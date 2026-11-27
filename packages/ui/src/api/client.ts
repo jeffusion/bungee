@@ -54,12 +54,18 @@ async function request<T>(path: string, options: ApiRequestOptions = {}, base = 
     if (typeof window !== 'undefined') window.location.hash = '#/login';
   }
 
-  const data = await response.json();
+  if (response.status === 204) return undefined as T;
+  let data: unknown;
+  try { data = await response.json(); }
+  catch (error) {
+    if (response.ok) throw error;
+    throw new ApiError(response.status, null, errorMessage(null, response.status));
+  }
   if (!response.ok) {
     throw new ApiError(response.status, data, errorMessage(data, response.status));
   }
 
-  return data;
+  return data as T;
 }
 
 export const api = {
