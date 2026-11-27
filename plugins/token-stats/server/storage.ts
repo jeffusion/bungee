@@ -39,30 +39,45 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
   constructor(private readonly observation: PluginObservationStorage) {}
 
   async recordAttempt(row: TokenStatsAttempt): Promise<void> {
-    return this.observation.withDatabase((db) => {
-      validateTokenStatsAttempt(row);
-      const transaction = db.transaction(() => {
-        db.query(`
-          INSERT OR IGNORE INTO token_stats_attempts (
-            attempt_id, request_id, finished_at_ms, route_id, upstream_id, provider, outcome, model, key_id,
-            input_tokens, output_tokens, input_source, output_source,
-            cache_read_tokens, cache_write_tokens, cost_usd, observation_incomplete
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          row.attempt_id, row.request_id, row.finished_at_ms, row.route_id, row.upstream_id, row.provider,
-          row.outcome, row.model, row.key_id ?? null, row.input_tokens, row.output_tokens, row.input_source, row.output_source,
-          row.cache_read_tokens, row.cache_write_tokens, row.cost_usd, row.observation_incomplete ? 1 : 0,
-        );
-        // A fixed one-batch cleanup keeps the write transaction bounded.
-        db.query(`
-          DELETE FROM token_stats_attempts WHERE attempt_id IN (
-            SELECT attempt_id FROM token_stats_attempts INDEXED BY idx_token_stats_attempts_finished
-            WHERE finished_at_ms < ? ORDER BY finished_at_ms LIMIT 500
-          )
-        `).run(Date.now() - TOKEN_STATS_RETENTION_MS);
+    row = { ...row };
+    const deadline = performance.now() + 50;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const busy = await this.observation.withDatabase((db) => {
+        validateTokenStatsAttempt(row);
+        const transaction = db.transaction(() => {
+          db.query(`
+            INSERT OR IGNORE INTO token_stats_attempts (
+              attempt_id, request_id, finished_at_ms, route_id, upstream_id, provider, outcome, model, key_id,
+              input_tokens, output_tokens, input_source, output_source,
+              cache_read_tokens, cache_write_tokens, cost_usd, observation_incomplete
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            row.attempt_id, row.request_id, row.finished_at_ms, row.route_id, row.upstream_id, row.provider,
+            row.outcome, row.model, row.key_id ?? null, row.input_tokens, row.output_tokens, row.input_source, row.output_source,
+            row.cache_read_tokens, row.cache_write_tokens, row.cost_usd, row.observation_incomplete ? 1 : 0,
+          );
+          // A fixed one-batch cleanup keeps the write transaction bounded.
+          db.query(`
+            DELETE FROM token_stats_attempts WHERE attempt_id IN (
+              SELECT attempt_id FROM token_stats_attempts INDEXED BY idx_token_stats_attempts_finished
+              WHERE finished_at_ms < ? ORDER BY finished_at_ms LIMIT 500
+            )
+          `).run(Date.now() - TOKEN_STATS_RETENTION_MS);
+        });
+        return withReportingWriteTimeout(db, () => {
+          try { transaction.immediate(); }
+          catch (error) {
+            if (error instanceof Error && error.name === 'SQLiteError' && 'code' in error
+              && error.code === 'SQLITE_BUSY' && db.inTransaction === false) return error;
+            throw error;
+          }
+        });
       });
-      withReportingWriteTimeout(db, () => transaction.immediate());
-    });
+      if (!busy) return;
+      if (attempt === 7 || deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
+    }
   }
 
   async queryPricingModels(input: WindowQuery): Promise<{ models: string[]; throughRow: number }> {
