@@ -124,7 +124,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
     throw new Error('daemon root identity is unavailable for force stop');
   }
   const readTreeSnapshot = options.readSnapshot ?? ((targetPid, expectedExecutable) => options.platform === 'darwin'
-    ? readDarwinProcessSnapshot(targetPid, { expectedExecutable }) : readProcessTreeSnapshot(targetPid));
+    ? readDarwinProcessSnapshot(targetPid, { expectedExecutable }) : readProcessTreeSnapshot(targetPid, { expected: tree0ByPid.get(targetPid) }));
   const readSnapshot = (targetPid: number) => readTreeSnapshot(targetPid, expectedExecutable);
   const now = options.now ?? (() => performance.now());
   const sleep = options.sleep ?? ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
@@ -145,7 +145,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
         if (root && await options.probeProcess(pid, identity, metadata.boot_nonce) !== 'exact') throw new Error('daemon root identity changed while freezing');
         if (stopped(current.state)) return current;
       } catch (error) {
-        if (missing(error)) throw new Error('daemon process exited before freeze');
+        if (missing(error)) throw new Error(`daemon process exited before freeze (pid=${expected.pid}, phase=freeze)`, { cause: error });
         if (!transient(error)) throw error;
         lastError = error;
       }
@@ -155,7 +155,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
   };
   try {
     try { if (options.kill(pid, 'SIGSTOP') === false) throw new Error('SIGSTOP returned false'); }
-    catch { throw new Error('daemon root could not be stopped safely'); }
+    catch (error) { throw new Error(`daemon root could not be stopped safely (pid=${pid}, phase=SIGSTOP)`, { cause: error }); }
     stoppedCandidates.set(pid, root0);
     frozen.set(pid, await waitFrozen(root0, true));
     const initialDescendants = tree0.filter((snapshot) => snapshot.pid !== pid)
@@ -164,7 +164,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
       const current = await readSnapshot(snapshot.pid);
       if (current.uid !== verifiedUid || !sameSnapshotIgnoringState(current, snapshot) || !validChildMarker(current.processIdentity)) throw new Error('daemon child identity changed while freezing');
       try { if (options.kill(snapshot.pid, 'SIGSTOP') === false) throw new Error('SIGSTOP returned false'); }
-      catch { throw new Error('daemon child could not be stopped safely'); }
+      catch (error) { throw new Error(`daemon child could not be stopped safely (pid=${snapshot.pid}, phase=SIGSTOP)`, { cause: error }); }
       stoppedCandidates.set(snapshot.pid, snapshot);
       frozen.set(snapshot.pid, await waitFrozen(snapshot, false));
     }
@@ -185,7 +185,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
           const current = await readSnapshot(snapshot.pid);
           if (current.uid !== verifiedUid || !sameSnapshotIgnoringState(current, snapshot) || !validChildMarker(current.processIdentity)) throw new Error('daemon child identity marker is missing');
           try { if (options.kill(snapshot.pid, 'SIGSTOP') === false) throw new Error('SIGSTOP returned false'); }
-          catch { throw new Error('daemon child could not be stopped safely'); }
+          catch (error) { throw new Error(`daemon child could not be stopped safely (pid=${snapshot.pid}, phase=SIGSTOP)`, { cause: error }); }
           stoppedCandidates.set(snapshot.pid, snapshot);
           frozen.set(snapshot.pid, await waitFrozen(snapshot, false));
           tree0ByPid.set(snapshot.pid, snapshot);
@@ -197,7 +197,13 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
     if (stableCaptures < 2) throw new Error('daemon process tree did not stabilize while safely stopped');
 
     const expectedTree = [...frozen.values()];
-    const oldSnapshotPresent = async (expected: ProcessTreeSnapshot): Promise<boolean> => {
+    const sameInstancePresent = (current: ProcessTreeSnapshot, expected: ProcessTreeSnapshot): boolean => {
+      if (current.pid !== expected.pid) throw new Error('daemon process PID changed');
+      if (current.startTime !== expected.startTime) return false;
+      if (!sameProcessTreeSnapshot({ ...current, ppid: expected.ppid }, expected)) throw new Error('daemon process identity changed during exit confirmation');
+      return true;
+    };
+    const oldSnapshotPresent = async (expected: ProcessTreeSnapshot, phase = 'pre-SIGKILL'): Promise<boolean> => {
       try {
         if (expected.pid === pid) {
           const probe = await options.probeProcess(pid, identity, metadata.boot_nonce);
@@ -205,14 +211,14 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
           if (probe !== 'exact') return false;
           const rootSnapshot = await readSnapshot(pid);
           if (rootSnapshot.uid !== verifiedUid && sameSnapshotIgnoringUid(rootSnapshot, expected)) throw new Error('daemon root uid changed');
-          return rootSnapshot.uid === verifiedUid && sameProcessTreeSnapshot(rootSnapshot, expected);
+          return sameInstancePresent(rootSnapshot, expected);
         }
         const current = await readSnapshot(expected.pid);
         if (current.uid !== verifiedUid && sameSnapshotIgnoringUid(current, expected)) throw new Error('daemon descendant uid changed');
-        return current.uid === verifiedUid && sameProcessTreeSnapshot(current, expected);
+        return sameInstancePresent(current, expected);
       } catch (error) {
         if (missing(error)) return false;
-        throw new Error('daemon process tree identity became unknown');
+        throw new Error(`daemon process tree identity became unknown (pid=${expected.pid}, phase=${phase})`, { cause: error });
       }
     };
     const byPid = new Map(expectedTree.map((snapshot) => [snapshot.pid, snapshot]));
@@ -227,8 +233,8 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
       try { if (options.kill(expected.pid, 'SIGKILL') === false) throw new Error('SIGKILL returned false'); killPath.add(expected.pid); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-          if (await oldSnapshotPresent(expected)) killErrors.push(new Error('daemon descendant remained after SIGKILL failure'));
-        } else killErrors.push(error);
+          if (await oldSnapshotPresent(expected, 'SIGKILL-failure')) killErrors.push(new Error(`daemon descendant remained after SIGKILL failure (pid=${expected.pid})`, { cause: error }));
+        } else killErrors.push(new Error(`daemon descendant kill failed (pid=${expected.pid}, phase=SIGKILL)`, { cause: error }));
       }
     }
     const rootProbe = await options.probeProcess(pid, identity, metadata.boot_nonce);
@@ -240,14 +246,14 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
       try { if (options.kill(pid, 'SIGKILL') === false) throw new Error('SIGKILL returned false'); killPath.add(pid); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-          if (await oldSnapshotPresent(root0)) killErrors.push(new Error('daemon root remained after SIGKILL failure'));
-        } else killErrors.push(error);
+          if (await oldSnapshotPresent(root0, 'SIGKILL-failure')) killErrors.push(new Error(`daemon root remained after SIGKILL failure (pid=${pid})`, { cause: error }));
+        } else killErrors.push(new Error(`daemon root kill failed (pid=${pid}, phase=SIGKILL)`, { cause: error }));
       }
     }
     const postKillDeadline = now() + (options.forceWaitMs ?? 1_500);
     for (;;) {
       let survivor = false;
-      for (const expected of expectedTree) if (await oldSnapshotPresent(expected)) survivor = true;
+      for (const expected of expectedTree) if (await oldSnapshotPresent(expected, 'post-SIGKILL')) survivor = true;
       if (!survivor) break;
       if (now() >= postKillDeadline) { killErrors.push(new Error('forced daemon process tree did not disappear')); break; }
       await sleep(Math.min(50, Math.max(1, postKillDeadline - now())));
@@ -268,6 +274,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
             current = probe === 'exact' ? await readSnapshot(pid) : null;
           } else current = await readSnapshot(expected.pid);
           if (current === null) return;
+          current = { ...current, ppid: expected.ppid };
           if (current.uid !== verifiedUid && sameSnapshotIgnoringUid(current, expected)) throw new Error('daemon process uid changed while resuming');
           if (!sameSnapshotIgnoringState(current, expected) || current.uid !== verifiedUid) return;
           if (!stopped(current.state)) return;

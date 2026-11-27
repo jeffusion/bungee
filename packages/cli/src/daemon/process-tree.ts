@@ -77,20 +77,43 @@ async function bounded<T>(work: Promise<T>): Promise<T> {
   return Promise.race([work, timeout]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
 }
 
-export async function readProcessTreeSnapshot(pid: number): Promise<ProcessTreeSnapshot> {
+export async function readProcessTreeSnapshot(pid: number, options: Readonly<{
+  readFile?: typeof readFile;
+  realpath?: typeof realpath;
+  liveness?: (pid: number) => Promise<ProcessAliveProbe>;
+  expected?: ProcessTreeSnapshot;
+}> = {}): Promise<ProcessTreeSnapshot> {
   const root = `/proc/${pid}`;
-  const [statText, command, status, executable] = await bounded(Promise.all([
-    readFile(`${root}/stat`, 'utf8'), readFile(`${root}/cmdline`), readFile(`${root}/status`, 'utf8'), realpath(`${root}/exe`),
-  ]));
-  const parsed = statParts(statText);
-  if (parsed.state === 'Z') throw new TargetProcessMissingError(`process ${pid} is a zombie`);
-  const cmdline = command.toString().split('\0').filter(Boolean);
-  const env = await bounded(readFile(`${root}/environ`));
-  const roleEntry = env.toString().split('\0').find((value) => value.startsWith('BUNGEE_ROLE='));
-  return {
-    pid, ppid: parsed.ppid, startTime: parsed.startTime, state: parsed.state, uid: uidFromStatus(status),
-    executable: normalizedExecutable(executable), cmdline, bootNonce: bootFromArgv(cmdline), processIdentity: processIdentityFromArgv(cmdline), role: roleEntry?.slice('BUNGEE_ROLE='.length) ?? null,
+  const read = options.readFile ?? readFile;
+  const terminal = async (): Promise<boolean> => {
+    if (options.expected === undefined) return false;
+    const stat = statParts(await bounded(read(`${root}/stat`, 'utf8')));
+    const uid = uidFromStatus(await bounded(read(`${root}/status`, 'utf8')));
+    return stat.state === 'Z' && stat.startTime === options.expected.startTime && uid === options.expected.uid;
   };
+  try {
+    const [statText, command, status, executable] = await bounded(Promise.all([
+      read(`${root}/stat`, 'utf8'), read(`${root}/cmdline`), read(`${root}/status`, 'utf8'), (options.realpath ?? realpath)(`${root}/exe`),
+    ]));
+    const parsed = statParts(statText);
+    if (parsed.state === 'Z') throw new Error(`process ${pid} terminal identity is unavailable`);
+    const cmdline = command.toString().split('\0').filter(Boolean);
+    const env = await bounded(read(`${root}/environ`));
+    const roleEntry = env.toString().split('\0').find((value) => value.startsWith('BUNGEE_ROLE='));
+    return {
+      pid, ppid: parsed.ppid, startTime: parsed.startTime, state: parsed.state, uid: uidFromStatus(status),
+      executable: normalizedExecutable(executable), cmdline, bootNonce: bootFromArgv(cmdline), processIdentity: processIdentityFromArgv(cmdline), role: roleEntry?.slice('BUNGEE_ROLE='.length) ?? null,
+    };
+  } catch (error) {
+    if (error instanceof TargetProcessMissingError) throw error;
+    const alive = await (options.liveness ?? (async (target: number): Promise<ProcessAliveProbe> => {
+      try { process.kill(target, 0); return 'alive'; }
+      catch (probeError) { return (probeError as NodeJS.ErrnoException).code === 'ESRCH' ? 'dead' : 'unknown'; }
+    }))(pid).catch(() => 'unknown' as const);
+    if (alive === 'dead') throw new TargetProcessMissingError(`target process ${pid} is missing`);
+    if (await terminal().catch(() => false)) throw new TargetProcessMissingError(`process ${pid} is a zombie`);
+    throw error;
+  }
 }
 
 export async function captureProcessTree(rootPid: number): Promise<readonly ProcessTreeSnapshot[]> {

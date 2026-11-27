@@ -557,6 +557,39 @@ describe('DaemonManager stop', () => {
 });
 
 describe('force stop identity rules', () => {
+  test('post-SIGKILL confirmation rejects a reparented survivor and preserves unknown causes', async () => {
+    for (const outcome of ['reparented', 'unknown', 'missing'] as const) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      const boot = '44444444-4444-4444-8444-444444444444';
+      const root: ProcessTreeSnapshot = { pid: 80, ppid: 1, startTime: '80', state: 'Ts', uid, executable: realpathSync(testExecutable), cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
+      const child: ProcessTreeSnapshot = { ...root, pid: 81, ppid: 80, startTime: '81', processIdentity: '00000000-0000-4000-8000-000000000081' };
+      const failure = Object.assign(new Error('controlled permission failure'), { code: 'EACCES' });
+      const killed = new Set<number>();
+      const signals: Array<[number, NodeJS.Signals | number]> = [];
+      const error = await forceStopDaemon({ state: 'armed', pid: 80, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
+        platform: 'linux', forceWaitMs: 0, probeProcess: async () => killed.has(80) ? 'dead' : 'exact', findProcess: async () => 'none',
+        captureTree: async () => [root, child],
+        kill: (pid, signal) => { signals.push([pid, signal]); if (signal === 'SIGKILL') killed.add(pid); },
+        readSnapshot: async (pid) => {
+          if (killed.has(pid)) {
+            if (pid === 80 || outcome === 'missing') throw new TargetProcessMissingError('controlled exit');
+            if (outcome === 'unknown') throw failure;
+            return { ...child, ppid: 1, state: 'R' };
+          }
+          return pid === 80 ? root : child;
+        },
+      }).then(() => null, (error: unknown) => error);
+      expect(signals).toEqual([[80, 'SIGSTOP'], [81, 'SIGSTOP'], [81, 'SIGKILL'], [80, 'SIGKILL']]);
+      if (outcome === 'missing') expect(error).toBeNull();
+      else if (outcome === 'reparented') expect(error).toBeInstanceOf(AggregateError);
+      else {
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).cause).toBe(failure);
+        expect((error as Error).message).toContain('pid=81, phase=post-SIGKILL');
+      }
+    }
+  });
+
   test('fails closed when the POSIX metadata executable cannot be canonicalized', async () => {
     let probes = 0;
     const missingExecutable = '/definitely-not-a-bungee-executable';
@@ -682,19 +715,41 @@ describe('force stop identity rules', () => {
   });
 
   test('does not declare success when the root exits before surviving descendants', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const root: ProcessTreeSnapshot = { pid: 20, ppid: 1, startTime: '20', state: 'Ts', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
-    const child: ProcessTreeSnapshot = { ...root, pid: 21, ppid: 20, startTime: '21', processIdentity: '00000000-0000-4000-8000-000000000021' };
-    const killed = new Set<number>();
-    let probes = 0;
-    const calls: Array<[number, NodeJS.Signals | number]> = [];
-    await forceStopDaemon({ state: 'armed', pid: 20, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', forceWaitMs: 0, probeProcess: async () => probes++ < 3 ? 'exact' : 'dead', findProcess: async () => 'none',
-      kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGKILL') killed.add(pid); }, captureTree: async () => [root, child],
-      readSnapshot: async (pid) => { if (killed.has(pid)) throw new TargetProcessMissingError('test dead'); return pid === 20 ? root : child; },
-    });
-    expect(calls).toEqual([[20, 'SIGSTOP'], [21, 'SIGSTOP'], [21, 'SIGKILL']]);
+    for (const reparented of [false, true]) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      const boot = '44444444-4444-4444-8444-444444444444';
+      const root: ProcessTreeSnapshot = { pid: 20, ppid: 1, startTime: '20', state: 'Ts', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
+      const child: ProcessTreeSnapshot = { ...root, pid: 21, ppid: 20, startTime: '21', processIdentity: '00000000-0000-4000-8000-000000000021' };
+      const killed = new Set<number>();
+      let resumed = false;
+      let runningConfirmed = false;
+      let clock = 0;
+      let probes = 0;
+      const calls: Array<[number, NodeJS.Signals | number]> = [];
+      const error = await forceStopDaemon({ state: 'armed', pid: 20, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
+        now: () => clock, sleep: async (milliseconds) => { clock += milliseconds; },
+        platform: 'linux', forceWaitMs: 0, probeProcess: async () => probes++ < 3 ? 'exact' : 'dead', findProcess: async () => 'none',
+        kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGKILL') killed.add(pid); if (pid === 21 && signal === 'SIGCONT') resumed = true; }, captureTree: async () => [root, child],
+        readSnapshot: async (pid) => {
+          if (killed.has(pid)) throw new TargetProcessMissingError('test dead');
+          if (pid === 20) return root;
+          if (reparented && probes >= 4) {
+            if (resumed) runningConfirmed = true;
+            return { ...child, ppid: 1, state: resumed ? 'R' : 'Ts' };
+          }
+          return child;
+        },
+      }).then(() => null, (error: unknown) => error);
+      if (reparented) {
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('daemon descendant identity became unknown');
+        expect(calls).toEqual([[20, 'SIGSTOP'], [21, 'SIGSTOP'], [21, 'SIGCONT']]);
+        expect(runningConfirmed).toBe(true);
+      } else {
+        expect(error).toBeNull();
+        expect(calls).toEqual([[20, 'SIGSTOP'], [21, 'SIGSTOP'], [21, 'SIGKILL']]);
+      }
+    }
   });
 
   test('freezes a T1 descendant before hard kill', async () => {
