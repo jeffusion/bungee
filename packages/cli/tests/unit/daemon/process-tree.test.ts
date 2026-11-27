@@ -1,8 +1,37 @@
 import { expect, test } from 'bun:test';
-import { captureDarwinProcessTree } from '../../../src/daemon/process-tree';
+import { captureDarwinProcessTree, readProcessTreeSnapshot, type ProcessTreeSnapshot } from '../../../src/daemon/process-tree';
+import { TargetProcessMissingError } from '../../../src/daemon/process-identity';
 
 const start = 'Mon Jan  1 00:00:00 2024';
 const row = (pid: number, ppid: number, command: string): string => `${pid} ${ppid} 501 R ${start} ${command}`;
+
+test('Linux exit sampling requires disappearance or the expected zombie instance', async () => {
+  const expected = { pid: 10, startTime: '123', uid: 501 } as ProcessTreeSnapshot;
+  const stat = (state: string, startTime = '123') => `10 (bun) ${[state, '1', ...Array(17).fill('0'), startTime].join(' ')}`;
+  for (const scenario of [
+    { alive: 'dead', state: 'R', startTime: '123', code: 'ENOENT', missing: true },
+    { alive: 'alive', state: 'Z', startTime: '123', code: 'ENOENT', missing: true },
+    { alive: 'alive', state: 'Z', startTime: '123', code: 'ENOENT', missing: true, race: true },
+    { alive: 'alive', state: 'Z', startTime: '456', code: 'ENOENT', missing: false },
+    { alive: 'alive', state: 'Z', startTime: '123', code: 'ENOENT', missing: false, uid: 502 },
+    { alive: 'alive', state: 'R', startTime: '123', code: 'ENOENT', missing: false },
+    { alive: 'unknown', state: 'R', startTime: '123', code: 'EACCES', missing: false },
+  ] as const) {
+    const failure = Object.assign(new Error('controlled proc read failure'), { code: scenario.code });
+    let statReads = 0;
+    const readFile = async (path: string) => {
+      if (path.endsWith('/stat')) return stat('race' in scenario && statReads++ === 0 ? 'R' : scenario.state, scenario.startTime);
+      if (path.endsWith('/status') && scenario.code !== 'EACCES') return `Uid:\t${'uid' in scenario ? scenario.uid : 501}`;
+      throw failure;
+    };
+    const error = await readProcessTreeSnapshot(10, {
+      expected, readFile: readFile as never, realpath: (async () => { throw failure; }) as never,
+      liveness: async () => scenario.alive,
+    }).catch((error: unknown) => error);
+    expect(error instanceof TargetProcessMissingError).toBe(scenario.missing);
+    if (!scenario.missing) expect(error).toBe(failure);
+  }
+});
 
 test('Darwin tree discovery excludes unrelated long commands from detail queries', async () => {
   const topology = [
