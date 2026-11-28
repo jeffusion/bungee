@@ -18,13 +18,30 @@ export interface WorkerAdmissionPlugin {
   }): Promise<PreparedAdmissionAttempt>;
 }
 type Rpc = (operation: string,payload: unknown,signal?:AbortSignal)=>Promise<unknown>;
-export interface WorkerAdmissionSession { admission: Rpc; requestLogActive?: () => Promise<boolean> }
+export type RequestLogAdmissionStage = 'signal-created' | 'signal-aborted' | 'rpc-sign-begin' | 'rpc-sign-end'
+  | 'rpc-fetch-begin' | 'rpc-fetch-end' | 'rpc-body-begin' | 'rpc-body-end' | 'rpc-verify-begin' | 'rpc-verify-end' | 'rpc-end';
+export type RequestLogAdmissionTrace = (stage: RequestLogAdmissionStage, signal?: AbortSignal) => void;
+export function emitRequestLogAdmissionTrace(trace: RequestLogAdmissionTrace | undefined, stage: RequestLogAdmissionStage, signal?: AbortSignal): void {
+  try { trace?.(stage, signal); } catch { /* diagnostics cannot alter admission */ }
+}
+export interface WorkerAdmissionSession { admission: Rpc; requestLogActive?: (trace?: RequestLogAdmissionTrace) => Promise<boolean> }
 let session: WorkerAdmissionSession | null = null;
 export function setWorkerAdmissionSession(value: WorkerAdmissionSession | null): void { session=value; }
 export function hasWorkerAdmissionSession(): boolean { return session!==null; }
-export async function canStartRequestLogOperation(): Promise<boolean> {
-  try { return await (session?.requestLogActive?.() ?? true); }
-  catch { return false; }
+export type RequestLogAdmissionRejection = 'ingress-false' | 'rpc-timeout' | 'rpc-error';
+export async function canStartRequestLogOperation(onRejected?: (reason: RequestLogAdmissionRejection) => void, trace?: RequestLogAdmissionTrace): Promise<boolean> {
+  const rejected = (reason: RequestLogAdmissionRejection) => {
+    try { onRejected?.(reason); } catch { /* diagnostics cannot alter admission */ }
+  };
+  try {
+    const active = await (session?.requestLogActive?.(trace) ?? true);
+    if (!active) rejected('ingress-false');
+    return active;
+  }
+  catch (error) {
+    rejected(error instanceof DOMException && error.name === 'TimeoutError' ? 'rpc-timeout' : 'rpc-error');
+    return false;
+  }
 }
 export class WorkerRequestAdmission {
   private grant: AdmissionGrant | null = null;

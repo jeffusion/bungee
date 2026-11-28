@@ -1,4 +1,5 @@
 import { afterAll as afterDataPlaneTests } from 'bun:test';
+import { requestLogWriter } from '../helpers/request-log';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import {afterEach,expect,test} from 'bun:test';
@@ -8,7 +9,7 @@ const { emptyCatalogServiceHost } = await import('../helpers/empty-catalog-servi
 import capturedBase from '../../../../tests/fixtures/codex-requests/captured-app-base.json';
 import capturedPreferences from '../../../../tests/fixtures/codex-requests/captured-app-preferences.json';
 const originalFetch=globalThis.fetch,previous=getScopedPluginRegistry();afterEach(()=>{globalThis.fetch=originalFetch;setScopedPluginRegistry(previous);});
-const logging={accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 const path=new URL('../fixtures/codex-dispatch-plugin.ts',import.meta.url).pathname;
 for(const unavailable of ['missing','context','text'])test(`explicit source with ${unavailable} capability data refuses upstream dispatch`,async()=>{
   const config:any={routes:[{id:'e',path:'/codex',plugins:[{name:'codex-router',path,options:{unavailable,models:[{source:'original',provider:'p',model:'destination',target:{type:'route',id:'t',protocol:'responses'}}]}}],endpoints:[{target:'http://unused'}]},

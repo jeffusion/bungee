@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, te
 import { basename } from 'node:path';
 import { registerRequestLogs } from '../../helpers/request-log';
 import type { AppConfig } from '@jeffusion/bungee-types';
+import { createLogGateway,logInit } from '../../helpers/request-log-facts';
+import { LogQueryService,type LogEntry } from '../../../src/api/logs';
 
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets';
 import type { WorkerRateLimitHttpProvider } from '../../../src/config-worker/rate-limit-provider';
@@ -28,12 +30,18 @@ const gatewayHooks = createGatewayHooks();
 registerRequestLogs(gatewayHooks);
 let accessLogWriter: typeof import('../../../src/logger/access-log-writer').accessLogWriter;
 const paths: string[] = [];
+let gateway:Awaited<ReturnType<typeof createLogGateway>>;
+let currentConfig:AppConfig={routes:[]};
+let currentRuntime:{servingRevision?:number}|undefined;
+const settled=new Map<string,()=>void>();
 
 beforeAll(async () => {
   const startedAt = performance.now();
   logPhase('beforeAll:start', startedAt);
 
   ({ accessLogWriter } = await import('../../../src/logger/access-log-writer'));
+  accessLogWriter.setProjectionSink(entry=>settled.get(entry.path)?.());
+  gateway=await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks,()=>handleRequest(request,currentConfig,{...currentRuntime,logging:{accessLogWriter,ownerId}})));
   logPhase('beforeAll:done', startedAt);
 }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
@@ -49,6 +57,7 @@ afterEach(async () => {
   logPhase('delete:start', deleteStartedAt);
   const pathsToDelete = paths.splice(0);
   for (const path of pathsToDelete) {
+    db.prepare('DELETE FROM request_log_facts WHERE request_id IN (SELECT request_id FROM access_logs WHERE path=?)').run(path);
     db.prepare('DELETE FROM access_logs WHERE path = ?').run(path);
   }
   logPhase('delete:done', deleteStartedAt, `count=${pathsToDelete.length}`);
@@ -67,19 +76,27 @@ async function request(
   expectedStatus: number,
   init?: RequestInit,
   runtimeContext?: { servingRevision?: number },
-): Promise<Record<string, unknown>[]> {
-  const response = await runWithGatewayHooks(gatewayHooks, () => handleRequest(new Request(`http://localhost${path}`, init), config, {
-    ...runtimeContext, logging: { accessLogWriter },
-  }));
-  await accessLogWriter.flush();
+): Promise<LogEntry[]> {
+  currentConfig=config;currentRuntime=runtimeContext;
+  let timeout:ReturnType<typeof setTimeout>;
+  const terminal=new Promise<void>((resolve,reject)=>{settled.set(path,resolve);timeout=setTimeout(()=>reject(new Error(`request did not settle: ${path}`)),3000);});
+  try{
+  const id=expectedStatus===401?crypto.randomUUID():undefined;
+   if(id)accessLogWriter.beginRequest(logInit(id,{ownerId:gateway.ownerId,startedAt:Date.now(),path,method:init?.method??'GET',
+     input:{capture:{state:'empty'},contentRef:{state:'empty'},nativeRef:{state:'empty'},projection:'complete'},
+     output:{capture:{state:'unavailable',reason:'not_captured'},contentRef:{state:'unavailable',reason:'not_captured'},
+       nativeRef:{state:'unavailable',reason:'not_captured'},projection:'partial'}}));
+  const response=await fetch(`http://127.0.0.1:${id?gateway.workerPort:gateway.port}${path}`,{...init,redirect:'manual'});
   expect(response.status).toBe(expectedStatus);
-  if (expectedStatus === 401) expect(await response.json()).toEqual({ error: 'unauthorized' });
-  return accessLogWriter.getDatabase().prepare(
-    'SELECT status, upstream, request_type, success FROM access_logs WHERE path = ? ORDER BY id DESC',
-  ).all(path) as Record<string, unknown>[];
+  if(expectedStatus===401)expect(await response.json()).toEqual({error:'unauthorized'});else await response.arrayBuffer();
+  if(id)accessLogWriter.patchTransport({revision:1,requestId:id,ownerId:gateway.ownerId,transport:{transportType:'http',httpStatus:response.status,outcome:'completed',observedAt:Date.now()}});
+  await accessLogWriter.flush();await terminal;
+  return (await new LogQueryService(accessLogWriter.getDatabase()).query({path})).data;
+  }finally{clearTimeout(timeout!);settled.delete(path);}
 }
 
-afterAll(() => {
+afterAll(async () => {
+  await gateway.stop();
   setWorkerRateLimitClient(null);
 });
 
@@ -87,39 +104,39 @@ describe('root final access logging', () => {
   test('persists exactly one root final for route/auth/direct/redirect/CORS/no-upstream responses', async () => {
     const startedAt = performance.now();
     logPhase('test:start', startedAt);
-    const cases: Array<{ name: string; config: AppConfig; init?: RequestInit; status: number; success: number }> = [
-      { name: '404', config: { routes: [] }, status: 404, success: 0 },
+    const cases: Array<{ name: string; config: AppConfig; init?: RequestInit; status: number; state:'succeeded'|'failed' }> = [
+      { name: '404', config: { routes: [] }, status: 404, state:'failed' },
       {
         name: '401',
         config: { routes: [{ path: '/stats-root-401', endpoints: [] }] },
         init: { headers: { Authorization: 'Bearer wrong' } },
         status: 401,
-        success: 0,
+        state:'failed',
       },
       {
         name: 'direct',
         config: { routes: [{ path: '/stats-root-direct', endpoints: [], direct_response: { enabled: true, status: 200 } }] },
         status: 200,
-        success: 1,
+        state:'succeeded',
       },
       {
         name: 'redirect',
         config: { routes: [{ path: '/stats-root-redirect', endpoints: [], redirect: { enabled: true, url: 'https://example.com' } }] },
         status: 302,
-        success: 1,
+        state:'succeeded',
       },
       {
         name: 'cors',
         config: { routes: [{ path: '/stats-root-cors', endpoints: [], cors: { enabled: true, allowed_origins: ['*'] } }] },
         init: { method: 'OPTIONS', headers: { Origin: 'https://example.com' } },
         status: 204,
-        success: 1,
+        state:'succeeded',
       },
       {
         name: 'no-upstream',
         config: { routes: [{ path: '/stats-root-no-upstream', endpoints: [] }] },
         status: 500,
-        success: 0,
+        state:'failed',
       },
     ];
 
@@ -129,16 +146,15 @@ describe('root final access logging', () => {
       if (testCase.status === 401) setWorkerAdmissionSession({ admission: async () => {
         throw new Error('unsigned request must not reach admission RPC');
       } });
-      let rows: Record<string, unknown>[];
+      let rows: LogEntry[];
       try { rows = await request(path, testCase.config, testCase.status, testCase.init); }
       finally { setWorkerAdmissionSession(null); }
       expect(rows).toHaveLength(1);
-      expect(rows[0]).toEqual({
+      expect(rows[0]).toMatchObject({
         status: testCase.status,
-        upstream: null,
-        request_type: 'final',
-        success: testCase.success,
+        result:{state:testCase.state},transport:{outcome:'completed',httpStatus:testCase.status},
       });
+      expect(rows[0].upstream).toBeUndefined();
       logPhase('test:case-done', startedAt, `scenario=${testCase.name}`);
     }
 

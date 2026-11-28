@@ -33,7 +33,7 @@ export type WebSocketObservationEvent = Readonly<WebSocketSessionContext & {
   readonly isActive: () => boolean;
 } & (
   | { readonly phase: 'open' }
-  | { readonly phase: 'message'; readonly direction: 'client' | 'upstream'; readonly message: WebSocketMessageView }
+  | { readonly phase: 'message'; readonly direction: 'client' | 'upstream'; readonly message: WebSocketMessageView; readonly messageSequence?: number }
   | { readonly phase: 'incomplete'; readonly reason: 'observer-timeout' | 'observer-error' | 'buffer-limit' | 'message-limit' }
   | { readonly phase: 'close'; readonly code: number; readonly reason: string; readonly metrics: WebSocketSessionMetrics }
 )>;

@@ -1,4 +1,5 @@
 import { afterAll as afterDataPlaneTests } from 'bun:test';
+import { requestLogWriter } from '../helpers/request-log';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import { describe, test, expect } from 'bun:test';
@@ -80,7 +81,7 @@ describe('Request Snapshot', () => {
     initializeRuntimeState(config);
     global.fetch = (async (_input: any, init: RequestInit) => { sentBodies.push(JSON.parse(init.body as string)); return new Response('ok', { status: sentBodies.length === 1 ? 503 : 200 }); }) as any;
     try {
-      const response = await handleRequest(new Request('http://local/snapshot-isolation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"nested":{"value":42}}' }), config, { logging: { accessLogWriter: { write() {}, updateResponseBodyId() {}, updateProtocolOutcome() {} }, fileLogWriter: { async write() {} } } });
+      const response = await handleRequest(new Request('http://local/snapshot-isolation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"nested":{"value":42}}' }), config, { logging: { accessLogWriter: requestLogWriter, fileLogWriter: { async write() {} } } });
       expect(response.status).toBe(200); await response.text();
       expect(initialValues).toEqual([42, 42]); expect(sentBodies).toEqual([{ nested: { value: 43 } }, { nested: { value: 43 } }]);
     } finally { global.fetch = previousFetch; setScopedPluginRegistry(previousRegistry); runtimeState.clear(); }

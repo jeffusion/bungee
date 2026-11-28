@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { logger } from '../logger';
 import { DAEMON_UPDATES_PATH } from '@jeffusion/bungee-types';
 import { PLUGIN_STORAGE_RPC_PATH } from '../data-admission/rpc';
 import { isConfigurationMutationRequest } from '../master-runtime/control-api';
@@ -278,7 +279,14 @@ export function createManagementListener(options: ManagementListenerOptions): Ma
           return trackManagementResponse(response, settle);
         } catch (error) {
           release();
-          throw error;
+          const unavailable = error instanceof Error && 'code' in error && error.code === 'observability_unavailable';
+          const code = unavailable ? 'observability_unavailable' : 'internal_server_error';
+          const status = unavailable ? 503 : 500;
+          try { logger.error({ code, status }, 'management_request_failed'); }
+          catch { /* Logging must not break the JSON error boundary. */ }
+          return Response.json({ error: code }, {
+            status, headers: JSON_HEADERS,
+          });
         }
       };
       server = peer === undefined

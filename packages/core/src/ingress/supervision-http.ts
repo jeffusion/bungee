@@ -582,7 +582,7 @@ export class IngressSupervisionHttpServer {
           throw new SupervisionProtocolError('malformed_message', 'handoff timeout is invalid');
         }
         const admission = parseAdmissionSet(body.admission);
-        let collector: Parameters<IngressAdmissionRegistry['prepare']>[2];
+        let requestLoggingEnabled = false;
         if (admission.request_log_collector_entry !== undefined) {
           const entry = pathToFileURL(admission.request_log_collector_entry);
           entry.searchParams.set('catalog', admission.plugin_catalog_hash);
@@ -590,17 +590,16 @@ export class IngressSupervisionHttpServer {
           const load = async () => {
             const module = await import(entry.href);
             assertStillAuthorized();
-            if (typeof module.createIngressRequestLogCollector !== 'function') {
-              throw new AdmissionSetError('malformed', 'missing ingress request log collector factory');
+            if (module.requestLogging !== true) {
+              throw new AdmissionSetError('malformed', 'invalid ingress request logging capability');
             }
-            return module.createIngressRequestLogCollector();
+            return true;
           };
           const deadline = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new AdmissionSetError('malformed', 'ingress request log collector timed out')), 1000);
+            timer = setTimeout(() => reject(new AdmissionSetError('malformed', 'ingress request logging capability timed out')), 1000);
           });
-          collector = await Promise.race([load(), deadline]).finally(() => clearTimeout(timer));
+          requestLoggingEnabled = await Promise.race([load(), deadline]).finally(() => clearTimeout(timer));
           assertStillAuthorized();
-          if (typeof collector !== 'function') throw new AdmissionSetError('malformed', 'invalid ingress request log collector');
         }
         assertStillAuthorized();
         const staged = this.preparedPolicy;
@@ -608,7 +607,7 @@ export class IngressSupervisionHttpServer {
           if (admissionSetIdentity(staged.set) !== admissionSetIdentity(admission) || staged.input !== JSON.stringify(body.dataAdmission)) {
             throw new AdmissionRegistryError('conflict', 'prepared admission policy changed');
           }
-          this.registry.prepare(admission, body.handoff_timeout_ms, collector);
+          this.registry.prepare(admission, body.handoff_timeout_ms, requestLoggingEnabled);
         } else {
           this.clearPreparedPolicy();
           const policy = body.dataAdmission === undefined ? null : await this.loadCandidatePolicy(
@@ -616,7 +615,7 @@ export class IngressSupervisionHttpServer {
           );
           try {
             assertStillAuthorized();
-            const set = this.registry.prepare(admission, body.handoff_timeout_ms, collector);
+            const set = this.registry.prepare(admission, body.handoff_timeout_ms, requestLoggingEnabled);
             if (policy) this.preparedPolicy = { set, input: JSON.stringify(body.dataAdmission), data: policy };
           } catch (error) {
             policy?.abort();

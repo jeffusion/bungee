@@ -9,7 +9,7 @@ const { createPluginHooks } = await import('../../src/hooks');
 import type { RawResponseResult } from '../../src/plugin-control/contracts';
 const { logger } = await import('../../src/logger');
 import type { AccessLogEntry } from '../../src/logger/access-log-writer';
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
 import type { PhaseAwareHooks, PrecompiledHooks, ScopedPluginRegistry } from '../../src/scoped-plugin-registry';
 const { setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
@@ -114,46 +114,13 @@ function inputToUrl(input: Parameters<typeof fetch>[0]): string {
 
 function createTestLogging(): { logging: RequestLoggerDependencies; entries: Map<string, AccessLogEntry> } {
   const entries = new Map<string, AccessLogEntry>();
-  const pendingRespBodyIds = new Map<string, string>();
-  const pendingOutcomes = new Map<string, {
-    outcome: NonNullable<AccessLogEntry['protocolOutcome']>;
-    success: boolean;
-    code?: string;
-  }>();
 
   return {
     entries,
     logging: {
       accessLogWriter: {
-        write: (entry) => {
-          const captured = { ...entry };
-          const respBodyId = pendingRespBodyIds.get(entry.requestId);
-          if (respBodyId) captured.respBodyId = respBodyId;
-          const outcome = pendingOutcomes.get(entry.requestId);
-          if (outcome) {
-            captured.protocolOutcome = outcome.outcome;
-            captured.protocolCode = outcome.code;
-            captured.success = outcome.success;
-          }
-          entries.set(entry.requestId, captured);
-          if (respBodyId) pendingRespBodyIds.delete(entry.requestId);
-          if (outcome) pendingOutcomes.delete(entry.requestId);
-        },
-        updateResponseBodyId: (requestId, respBodyId) => {
-          const entry = entries.get(requestId);
-          if (entry) entry.respBodyId = respBodyId;
-          else pendingRespBodyIds.set(requestId, respBodyId);
-        },
-        updateProtocolOutcome: (requestId, outcome, success, code) => {
-          const entry = entries.get(requestId);
-          if (entry) {
-            entry.protocolOutcome = outcome;
-            entry.protocolCode = code;
-            entry.success = success;
-          } else {
-            pendingOutcomes.set(requestId, { outcome, success, code });
-          }
-        },
+        ...requestLogWriter,
+        writeAttempt: entry => { entries.set(entry.requestId, { ...entry }); },
       },
       fileLogWriter: { write: async () => {} },
     },
@@ -301,11 +268,12 @@ describe('phase-aware request pipeline', () => {
     for (const entry of logEntries) {
       expect(entry).toEqual(expect.objectContaining({
         status,
-        protocolOutcome: 'failed',
-        protocolCode: 'upstream_http_error',
-        success: false,
+        protocolOutcome: undefined,
+        protocolCode: undefined,
+        errorMessage: 'Response stream failed (upstream_http_error)',
         path: routePath,
       }));
+      expect(entry).not.toHaveProperty('success');
     }
   });
 
@@ -320,7 +288,8 @@ describe('phase-aware request pipeline', () => {
     const body=await Promise.race([response.text(),Bun.sleep(500).then(()=>{throw new Error('strict proof exceeded attempt deadline');})]);
     expect(body).toBe('finite');
     const entry=[...entries.values()].find(entry=>entry.isFailoverAttempt);
-    expect(entry?.protocolOutcome).toBe('failed');expect(entry?.protocolCode).toBe('request_timeout');
+    expect(entry?.protocolOutcome).toBeUndefined();expect(entry?.protocolCode).toBeUndefined();
+    expect(entry?.errorMessage).toBe('Response stream failed (request_timeout)');
     expect(getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
   });
 
@@ -382,8 +351,9 @@ describe('phase-aware request pipeline', () => {
     expect(fetchCalls).toBe(1);
     expect(cancelCalls).toBe(1);
     const attempt = [...entries.values()].find((entry) => entry.isFailoverAttempt);
-    expect(attempt?.status).toBe(503);
-    expect(attempt?.protocolOutcome).toBe('failed');
+    expect(attempt?.status).toBe(200);
+    expect(attempt?.protocolOutcome).toBeUndefined();expect(attempt?.protocolCode).toBeUndefined();
+    expect(attempt?.errorMessage).toBe('upstream attempt cleanup failed after request deadline');
   });
 
   test('explicit failover retry_on 400 still selects the sibling upstream', async () => {
@@ -433,12 +403,12 @@ describe('phase-aware request pipeline', () => {
     expect(fetchedUrls[1]).toContain('secondary.test');
     await accessLogWriter.flush();
     const primaryAttempt = accessLogWriter.getDatabase().prepare(
-      'SELECT status, success, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND attempt_upstream LIKE ? ORDER BY timestamp DESC LIMIT 1',
-    ).get('/explicit-400-retry', '%primary.test%') as { status: number; success: number; protocol_outcome: string; protocol_code: string } | null;
+      'SELECT status, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND attempt_upstream LIKE ? ORDER BY timestamp DESC LIMIT 1',
+    ).get('/explicit-400-retry', '%primary.test%') as { status: number; protocol_outcome: string; protocol_code: string } | null;
     const primaryAttemptCount = accessLogWriter.getDatabase().prepare(
       'SELECT COUNT(*) AS count FROM access_logs WHERE path = ? AND attempt_upstream LIKE ?',
     ).get('/explicit-400-retry', '%primary.test%') as { count: number };
-    expect(primaryAttempt).toEqual({ status: 400, success: 0, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
+    expect(primaryAttempt).toEqual({ status: 400, protocol_outcome: null, protocol_code: null });
     expect(primaryAttemptCount.count).toBe(3);
     accessLogWriter.getDatabase().prepare('DELETE FROM access_logs WHERE path = ?').run('/explicit-400-retry');
   });

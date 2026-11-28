@@ -21,13 +21,13 @@ import { WebSocketObservers } from '../websocket/observation';
 import { validateWebSocketRequest } from '../websocket';
 import { websocketCredential } from './websocket-credential';
 import {ResponsesWebSocketSession} from './responses-websocket-session';
-import { createRequestLog, hasRequestLogCollector } from './request-log';
-import type { RequestLogWebSocketEvent } from './request-log-contracts';
+import { createRequestLog, hasRequestLogCollector, type RequestLogSession } from './request-log';
+import type { RequestLogWebSocketEvent, LogExecutionCause } from './request-log-contracts';
+import type { AccessLogEntry } from '../logger/access-log-writer';
 import { createWebSocketMessageView } from '../websocket/message';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 
 function headerRecord(headers:Headers):Record<string,string> {const result:Record<string,string>={};headers.forEach((value,name)=>{result[name]=value;});return result;}
-const reject = (status:number,error:string):GatewayWebSocketResult=>({response:Response.json({error},{status})});
 /** WebSocket is a registered gateway provider, with handshake and read-only message hooks. */
 export class WebSocketGatewayPlugin implements Plugin {
   bodyRequirements() { return {request:'none' as const}; }
@@ -36,10 +36,28 @@ export class WebSocketGatewayPlugin implements Plugin {
   }
   private async upgrade(input: GatewayWebSocketInput): Promise<GatewayWebSocketResult> {
     const {request,config,bridge,nativeRequest,server,servingRevision} = input;
+    const identity = getTrustedDataIdentity(request);
+    const logging = input.logging && hasRequestLogCollector(gatewayHooks()) ? input.logging : undefined;
+    const binding = identity?.requestLog && identity.requestLog.observationOwnerId === logging?.ownerId
+      ? { requestId: identity.requestId, ...identity.requestLog } : undefined;
+    let connectionClosed = false;
+    let connectionCause: LogExecutionCause | undefined;
+    let requestLogApplication: RequestLogSession | undefined;
+    const fact = (write: () => void) => { try { write(); } catch { /* logging cannot alter forwarding */ } };
+    const closeConnection = () => {
+      if (connectionClosed || !binding) return;
+      connectionClosed = true;
+      fact(() => logging?.accessLogWriter?.writeSemantic({ ...binding, revision: 1, kind: 'closed',
+        observation: 'complete', observationEndedAt: Date.now(), executionCause: connectionCause }));
+    };
+    const reject = (status: number, error: string): GatewayWebSocketResult => {
+      connectionCause = { kind: 'rejected', code: error };
+      closeConnection();
+      return { response: Response.json({ error }, { status }) };
+    };
     const signal=AbortSignal.any([request.signal,AbortSignal.timeout(bridge.limits.handshakeTimeoutMs)]);
     const invalid = validateWebSocketRequest(request);
-    if (invalid) return {response:invalid};
-    const identity = getTrustedDataIdentity(request);
+    if (invalid) { connectionCause = { kind: 'rejected', code: 'invalid_websocket_upgrade' }; closeConnection(); return {response:invalid}; }
     if (hasWorkerAdmissionSession() && !identity) return reject(401,'unauthorized');
     const connectionId = identity?.requestId ?? randomUUID();
     const registry = getScopedPluginRegistry();
@@ -73,7 +91,7 @@ export class WebSocketGatewayPlugin implements Plugin {
       const route = decision.route;
       if (!route) return reject(404,'route_not_found');
       if (route.websocket?.enabled!==true) return reject(426,'websocket_disabled');
-      if (decision.response) return {response:decision.response};
+      if (decision.response) { connectionCause = { kind: 'rejected', code: 'websocket_route_rejected' }; return {response:decision.response}; }
       const routeHooks = registry?.getRoutePrecompiledHooks(route.path)?.hooks;
       const effective = requireGatewayResult(decision.effective,'onGatewayRoute');
       const headers = new Headers(request.headers);
@@ -86,14 +104,19 @@ export class WebSocketGatewayPlugin implements Plugin {
         url:{pathname:url.pathname,search:url.search,host:url.host,protocol:url.protocol},method:'GET',env:process.env as Record<string,string>});
       if (analyzeExpressionDependencies({request:route.request,selection:resolveReachableEndpoints(effective,config.services).map(e=>e.condition),hash:effective.load_balancing?.hash_policy?.expression,rate:route.rate_limit?.key_expression},'request').requestBody || hasBodyModification(route.request?.body)) return reject(422,'websocket_body_rules_unsupported');
       const rate = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route,trustedPeer:getTrustedWorkerPeer(request),context:expressionContext(),servingRevision,signal}),'onGatewayAdmission');
-      if (!rate.allowed) return {response:Response.json({error:rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited'},{status:rate.retryAfterMs===undefined?503:429,
+      if (!rate.allowed) { connectionCause = { kind: 'rejected', code: rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited' }; return {response:Response.json({error:rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited'},{status:rate.retryAfterMs===undefined?503:429,
         headers:rate.retryAfterMs===undefined?{}:{'retry-after':String(Math.max(1,Math.ceil(rate.retryAfterMs/1000)))}})};
+      }
       const sessionMode=await routeHooks?.onWebSocketSessionMode.promise(new URL(request.url));
-      const logging = input.logging && hasRequestLogCollector(gatewayHooks()) ? input.logging : undefined;
       const bodyConfig = config.logging?.body;
-      const requestLogApplication = createRequestLog(registry?.getRequestLogHooks?.(route.path), gatewayHooks(),
+      requestLogApplication = createRequestLog(registry?.getRequestLogHooks?.(route.path), gatewayHooks(),
         request, route.path, 'websocket', connectionId, logging, {
-          acceptsOperations: async () => bridge.accepting && await canStartRequestLogOperation() && bridge.accepting,
+          acceptsOperations: async (onRejected, trace) => {
+            if (!bridge.accepting) { onRejected?.('bridge-closing'); return false; }
+            if (!await canStartRequestLogOperation(onRejected, trace)) return false;
+            if (!bridge.accepting) { onRejected?.('bridge-closing'); return false; }
+            return true;
+          },
           webSocketMode: sessionMode,
           maxBodyBytes: bodyConfig?.enabled ? bodyConfig.max_size ?? DEFAULT_BODY_LOG_MAX_BYTES : undefined,
         });
@@ -101,23 +124,24 @@ export class WebSocketGatewayPlugin implements Plugin {
         { connectionId, routeId: route.path, upstreamId: '', upstreamUrl: '', servingRevision },
         [{
           pluginName: 'request-log-application',
-          onIncomplete: () => requestLogApplication.close(),
+          recoverClientTimeout: (message, detail) => requestLogApplication?.recoverWebSocketOperation(message, detail) === true,
+          onIncomplete: (reason, detail, message) => requestLogApplication?.close('lost', { observationCause: reason, observationDetail: detail, observationMessage: message }),
           hooks: {
             hasCallbacks: () => true,
             promise: async event => {
-              if (event.phase === 'message') await requestLogApplication.observeWebSocket(event.message, event.isActive);
+              if (event.phase === 'message') await requestLogApplication?.observeWebSocket(event.message, event.isActive);
             },
           },
         }],
       );
       const observeProtocolMessage = (direction: 'client' | 'upstream', message: WebSocketMessageView,
-        relatedOperationId?: string, disposition?: Pick<RequestLogWebSocketEvent, 'hostedErrorOutcome' | 'settled'>) => {
-        const projection = requestLogApplication?.prepareWebSocket({ kind: 'websocket', direction, message, relatedOperationId, ...disposition });
+        relatedOperationId?: string, disposition?: Pick<RequestLogWebSocketEvent, 'hostedErrorOutcome' | 'settled'>, messageSequence?: number) => {
+        const projection = requestLogApplication?.prepareWebSocket({ kind: 'websocket', direction, message, relatedOperationId, messageSequence, ...disposition });
         if (projection) protocolObservers?.emit({ phase: 'message', direction, message: projection });
       };
       const closeRequestLog = async (code: number, reason: string, metrics: import('./websocket-contracts').WebSocketSessionMetrics) => {
-        await protocolObservers?.close({ phase: 'close', code, reason, metrics });
-        requestLogApplication?.close();
+        try { await protocolObservers?.close({ phase: 'close', code, reason, metrics }); }
+        finally { requestLogApplication?.close('complete'); closeConnection(); }
       };
       if(sessionMode==='responses'){
         for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
@@ -131,26 +155,29 @@ export class WebSocketGatewayPlugin implements Plugin {
           if(!endpoint)return reject(503,'upstream_unavailable');
           await admission.prepare({attemptId:connectionId,upstreamId:endpoint.id ?? '0',url:endpoint.target,model:null,body:undefined,transport:'websocket'},signal);
         }
-        const session = new ResponsesWebSocketSession(input, gatewayHooks());
+        const session = new ResponsesWebSocketSession({ ...input, logging }, gatewayHooks());
         const response = await bridge.upgradeSession(nativeRequest, server, {
           signal,
-          onMessage: (transport, message) => {
+          onMessage: (transport, message, messageSequence) => {
+            const receivedAt = Date.now();
             const operationId = randomUUID();
             if (!protocolObservers) return session.onMessage(transport, message, operationId);
-            observeProtocolMessage('client', message, operationId);
-            const handling = session.onMessage(transport, message, operationId, (value, hostedErrorOutcome) => {
-              observeProtocolMessage('upstream', createWebSocketMessageView(value), operationId, { hostedErrorOutcome });
-            });
-            return handling?.finally(() => {
-              observeProtocolMessage('upstream', createWebSocketMessageView(''), operationId, { settled: true });
+            const receiveMetadata = requestLogApplication!.createExecutionMetadataReceiver(operationId, receivedAt);
+            const observationActive = requestLogApplication!.webSocketOperationActive(operationId);
+            observeProtocolMessage('client', message, operationId, undefined, messageSequence);
+            const handling = session.onMessage(transport, message, operationId, (value, hostedErrorOutcome, sequence) => {
+              if (observationActive()) observeProtocolMessage('upstream', createWebSocketMessageView(value), operationId, { hostedErrorOutcome }, sequence);
+            }, operationId, connectionId, receiveMetadata);
+            return Promise.resolve(handling).finally(() => {
+              if (observationActive()) observeProtocolMessage('upstream', createWebSocketMessageView(''), operationId, { settled: true });
             });
           },
           onClose: async (code, reason, metrics) => {
-            try { session.dispose(); await closeRequestLog(code, reason, metrics); }
+            try { await session.dispose(); await closeRequestLog(code, reason, metrics); }
             finally { await finish(); }
           },
         });
-        if(response){session.dispose();return {response};}
+        if(response){await session.dispose();connectionCause = { kind: 'rejected', code: 'websocket_upgrade_rejected' };return {response};}
         committed=true;return {};
       }
       const handlers=registry?.getGlobalAdmissionHandlers() ?? [];
@@ -160,6 +187,7 @@ export class WebSocketGatewayPlugin implements Plugin {
           invoke:(plugin,method,payload,target)=>registry!.invokeAdmissionRpc(plugin,method,payload,target,leases.get(`${plugin}\0global`)!)}),'onGatewayAdmissionSession');
       }
       const budget=new PhysicalRequestBudget(config,effective,signal);
+      let attemptNumber = 0;
       let handshake:WebSocketHandshakeContext={connectionId,routeId:route.path,upstreamId:'',url:new URL(url),headers:new Headers(headers),signal};
       for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
       const routePhase=registry?.getPrecompiledHooks(route.path).routePhase;
@@ -213,17 +241,51 @@ export class WebSocketGatewayPlugin implements Plugin {
               const attemptObservers=new WebSocketObservers({connectionId,keyId:identity?.principal.domain==='data'?identity.principal.keyId:null,routeId:route.path,
                 upstreamId:upstream.upstream_id,upstreamUrl:current.url.href.replace(/^wss:/,'https:').replace(/^ws:/,'http:'),servingRevision},owners);
               budget.take();
+              let attempt: AccessLogEntry | undefined;
+              let attemptCause: LogExecutionCause | undefined;
+              let attemptSettled = false;
+              connectionCause = undefined;
+              const writeAttempt = () => {
+                if (!attempt) return;
+                attempt.revision++;
+                const snapshot = { ...attempt };
+                fact(() => logging?.accessLogWriter?.writeAttempt(snapshot));
+              };
               last=await bridge.upgrade(nativeRequest,server,{url:target,headers:outbound,signal,
-                onOpen:()=>attemptObservers.emit({phase:'open'}),
-                onMessage:(direction,message)=>{
-                  attemptObservers.emit({phase:'message',direction,message});
-                  if (direction === 'client') observeProtocolMessage(direction, message);
+                onExecutionCause: cause => {
+                  if (connectionClosed) return;
+                  connectionCause ??= cause;
+                  if (!attemptSettled && !attemptCause) attemptCause = cause;
                 },
-                onDownstreamMessage: protocolObservers && (message => observeProtocolMessage('upstream', message)),
+                onExecution: () => {
+                  if (!binding || !logging?.accessLogWriter) return;
+                  attempt = { requestId: randomUUID(), revision: 0, scope: 'connection', recordKind: 'attempt',
+                    accessId: connectionId, parentRequestId: connectionId, timestamp: Date.now(), method: 'WS',
+                    path: new URL(request.url).pathname, status: null, duration: 0, transportType: 'websocket',
+                    routePath: route.path, upstream: `${target.origin}${target.pathname}`, attemptUpstream: `${target.origin}${target.pathname}`,
+                    attemptNumber: ++attemptNumber, requestType: 'final', transportOutcome: 'pending' };
+                  writeAttempt();
+                },
+                onUpstreamResponse: status => { if (attempt) { attempt.status = status; writeAttempt(); } },
+                onOpen:()=>attemptObservers.emit({phase:'open'}),
+                onMessage:(direction,message,messageSequence)=>{
+                  attemptObservers.emit({phase:'message',direction,message,messageSequence});
+                  if (direction === 'client') observeProtocolMessage(direction, message, undefined, undefined, messageSequence);
+                },
+                onDownstreamMessage: protocolObservers ? ((message, sequence) => observeProtocolMessage('upstream', message, undefined, undefined, sequence)) : undefined,
+                onDispatch: (message, outcome) => requestLogApplication?.dispatchWebSocket(message, outcome, `${target.origin}${target.pathname}`),
                 onClose:async(code,reason,metrics)=>{
                   try { await Promise.all([attemptObservers.close({phase:'close',code,reason,metrics}), closeRequestLog(code,reason,metrics)]); }
                   finally { await finish(); }
-                }});
+                  }});
+              attemptSettled = true;
+              if (attempt) {
+                attempt.duration = Math.max(0, Date.now() - attempt.timestamp);
+                attempt.transportOutcome = attemptCause?.kind === 'cancelled' ? 'cancelled'
+                  : attemptCause ? 'failed' : attempt.status === 101 ? 'completed' : 'failed';
+                attempt.transportCode = attemptCause?.code;
+                writeAttempt();
+              }
             }
             if(!last)return undefined;
             release();if(frame)await closeFrame(frame,false);
@@ -241,14 +303,16 @@ export class WebSocketGatewayPlugin implements Plugin {
         return last ?? Response.json({error:'upstream_unavailable'},{status:503});
       };
       const response=await dial(effective,handshake,[]);
-      if(response)return {response};
+      if(response){connectionCause ??= { kind: 'rejected', code: 'websocket_handshake_rejected' };return {response};}
       committed=true;return {};
     } catch (error) {
       const admissionError=normalizeAdmissionError(error);
-      return reject(admissionError?.status ?? 502,admissionError?.code ?? 'websocket_handshake_failed');
+      connectionCause ??= admissionError ? { kind: 'rejected', code: admissionError.code }
+        : { kind: 'transport_error', code: 'websocket_handshake_failed' };
+      return { response: Response.json({ error: admissionError?.code ?? 'websocket_handshake_failed' }, { status: admissionError?.status ?? 502 }) };
     } finally {
       // Successful upgrade transfers ownership to native close + observation cleanup.
-      if (!committed) await finish();
+      if (!committed) { requestLogApplication?.close('complete', { executionCause: connectionCause }); closeConnection(); await finish(); }
     }
 
   }

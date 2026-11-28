@@ -7,7 +7,8 @@ import path from 'node:path';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import type { AppConfig } from '@jeffusion/bungee-types';
-import { parseLogSse, parseLogText, registerRequestLogs } from '../../helpers/request-log';
+import { parseLogSse, parseLogText, registerRequestLogs, requestLogWriter } from '../../helpers/request-log';
+import { createLogGateway } from '../../helpers/request-log-facts';
 
 const { makeCanonicalTempDir } = await import('../../../../../tests/helpers/canonical-temp');
 
@@ -33,16 +34,12 @@ async function setup(maxSize = maxBytes) {
   const root = makeCanonicalTempDir('bungee-body-log-bypass');
   roots.push(root);
   const storage = new BodyStorageManager({ enabled: true, maxSize }, root);
-  const logging = { accessLogWriter: {
-    write(entry: Parameters<typeof accessLogWriter.write>[0]) {
+   const logging = { accessLogWriter: {
+    ...requestLogWriter,
+    writeAttempt(entry: Parameters<typeof accessLogWriter.writeAttempt>[0]) {
       if (!requestIds.includes(entry.requestId)) requestIds.push(entry.requestId);
-      accessLogWriter.write(entry);
+      accessLogWriter.writeAttempt(entry);
     },
-    updateBodyId: accessLogWriter.updateBodyId.bind(accessLogWriter),
-    updateResponseBodyId: accessLogWriter.updateResponseBodyId.bind(accessLogWriter),
-    updateProtocolOutcome: accessLogWriter.updateProtocolOutcome.bind(accessLogWriter),
-    updateTransportOutcome: accessLogWriter.updateTransportOutcome.bind(accessLogWriter),
-    appendProcessingStep: accessLogWriter.appendProcessingStep.bind(accessLogWriter),
   }, fileLogWriter: { write() {} }, bodyStorage: storage };
   const config = (target: string, route = {}): AppConfig => ({
     logging: { body: { enabled: true, max_size: maxSize, retention_days: 1 } },
@@ -59,7 +56,10 @@ async function setup(maxSize = maxBytes) {
 afterEach(async () => {
   await flushBodyCaptures();
   await accessLogWriter.flush();
-  for (const id of requestIds.splice(0)) accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE request_id=?').run(id);
+  for (const id of requestIds.splice(0)) {
+    accessLogWriter.getDatabase().query('DELETE FROM request_log_facts WHERE request_id=?').run(id);
+    accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE request_id=?').run(id);
+  }
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -72,7 +72,7 @@ test('models-sized opaque response is logged without a body demand', async () =>
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(text);
     const [row] = await rows();
-    expect(await storage.load(row.resp_body_id)).toEqual(JSON.parse(text));
+    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:JSON.parse(text)});
     const steps = JSON.parse(row.processing_steps);
     expect(steps).toContainEqual(expect.objectContaining({ step: 'response_body_plan', detail: expect.objectContaining({ mode: 'opaque-stream', reasons: [] }) }));
     expect(steps.some((step: any) => step.step === 'body_logging_incomplete')).toBe(false);
@@ -112,8 +112,8 @@ test('media type selects the body parser independently of the final outbound Acc
       expect(await response.text()).toBe(payload);
       const row = (await rows()).at(-1)!;
       if (fixture.expected === null) expect(row.resp_body_id).toBeNull();
-      else expect(await storage.load(row.resp_body_id)).toEqual(fixture.expected);
-      expect(await storage.load(row.req_body_id)).toEqual({ x: 1 });
+      else expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:fixture.expected});
+      expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 1 }});
       expect(JSON.parse(row.processing_steps).some((step: any) => step.step === 'body_logging_incomplete')).toBe(false);
     }
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
@@ -143,7 +143,7 @@ test('opaque request and response logging preserve compressed, malformed and bin
       const row = (await rows()).at(-1)!;
       for (const field of ['req_body_id', 'original_req_body_id', 'resp_body_id']) {
         if (expected === null) expect(row[field]).toBeNull();
-        else expect(await storage.load(row[field])).toEqual(expected);
+        else expect(await storage.load(row[field])).toEqual({found:true,value:expected});
       }
     }
   } finally { await server.stop(true); }
@@ -158,29 +158,46 @@ test('body modifications log the final request and response while retaining the 
       config(server.url.origin, { request: { body: { add: { x: 2 } } }, response: { body: { add: { x: 3, flag: false } } } }), { logging });
     expect(await response.json()).toEqual({ x: 3, flag: false });
     const [row] = await rows();
-    expect(await storage.load(row.original_req_body_id)).toEqual({ x: 1 });
-    expect(await storage.load(row.req_body_id)).toEqual({ x: 2 });
-    expect(await storage.load(row.resp_body_id)).toEqual({ x: 3, flag: false });
+    expect(await storage.load(row.original_req_body_id)).toEqual({found:true,value:{ x: 1 }});
+    expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 2 }});
+    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:{ x: 3, flag: false }});
   } finally { await server.stop(true); }
 });
 
 test('local responses and rejected requests also retain response bodies and failure codes', async () => {
   const { logging, storage, config, rows } = await setup();
-  const cfg = config('http://127.0.0.1:1', { response_rules: [{ path: '/test', match_type: 'exact', enabled: true, type: 'response', status: 201, body: 'local' }] });
-  expect(await (await handleRequest(new Request('http://gateway/test'), cfg, { logging })).text()).toBe('local');
-  const missing = await handleRequest(new Request('http://gateway/missing'), cfg, { logging });
+  let cfg = config('http://127.0.0.1:1', { response_rules: [{ path: '/test', match_type: 'exact', enabled: true, type: 'response', status: 201, body: 'local' }] });
+  const completed = Promise.withResolvers<void>();
+  const completedRequests = new Set<string>();
+  const gateway = await createLogGateway({...accessLogWriter,beginRequest(init){
+    requestIds.push(init.requestId);accessLogWriter.beginRequest(init);
+  },patchTransport(patch){
+    accessLogWriter.patchTransport(patch);
+    if(patch.transport.transportType==='http' && patch.transport.outcome!=='pending'){
+      completedRequests.add(patch.requestId);
+      if(completedRequests.size===3)completed.resolve();
+    }
+  }},(request,ownerId)=>handleRequest(request,cfg,{logging:{...logging,ownerId,accessLogWriter}}));
+  try {
+  const base = `http://127.0.0.1:${gateway.port}`;
+  const localResponse = await fetch(`${base}/test`);
+  expect(localResponse.status).toBe(201);
+  expect(await localResponse.text()).toBe('local');
+  const missing = await fetch(`${base}/missing`);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toEqual({ error: 'Route not found' });
-  const rejected = await handleRequest(new Request('http://gateway/test', { method: 'POST', body: 'x', headers: { 'content-length': '2048' } }),
-    { ...config('http://127.0.0.1:1'), body_parser_limit: '1kb' }, { logging });
+  cfg = { ...config('http://127.0.0.1:1'), body_parser_limit: '1kb' };
+  const rejected = await fetch(`${base}/test`, { method: 'POST', body: 'x'.repeat(2048) });
   expect(rejected.status).toBe(413);
   const rejectedBody = await rejected.json();
+  await completed.promise;
   const [local, notFound, failure] = await rows();
-  expect(await storage.load(local.resp_body_id)).toBe('local');
-  expect(notFound.resp_body_id).toBeNull();
-  expect(await storage.load(failure.resp_body_id)).toEqual(rejectedBody);
-  expect(failure.protocol_outcome).toBe('failed');
-  expect(failure.protocol_code).toBe('request_body_too_large');
+  expect([local,notFound,failure].every(row=>row.main_request===1)).toBe(true);
+  expect(await storage.load(JSON.parse(local.record_json).output.nativeRef.ref)).toEqual({found:true,value:'local'});
+  expect(JSON.parse(notFound.record_json).output.nativeRef.state).toBe('unavailable');
+  expect(await storage.load(JSON.parse(failure.record_json).output.nativeRef.ref)).toEqual({found:true,value:rejectedBody});
+  expect(JSON.parse(failure.record_json).result).toMatchObject({state:'failed',code:'request_body_too_large'});
+  } finally { await gateway.stop(); }
 });
 
 test('logging never reads ahead, waits for persistence, or turns storage failure into a transfer failure', async () => {
@@ -203,25 +220,47 @@ test('logging never reads ahead, waits for persistence, or turns storage failure
   expect(saved).toEqual(['firstlast']);
 
   const { logging, config, rows } = await setup();
-  const response = await handleRequest(new Request('http://gateway/test'), config('http://127.0.0.1:1', {
-    response_rules: [{ path: '/test', match_type: 'exact', enabled: true, type: 'response', body: 'ok' }],
-  }), { logging: { ...logging, bodyStorage: { async save() { throw new Error('disk unavailable'); } } } });
-  expect(await response.text()).toBe('ok');
-  const [row] = await rows();
-  expect(row.status).toBe(200); expect(row.success).toBe(1); expect(row.resp_body_id).toBeNull();
-  expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'body_logging_incomplete' }));
+  const completed = Promise.withResolvers<void>();
+  let streamSaves = 0;
+  const gateway=await createLogGateway({...accessLogWriter,beginRequest(init){
+    requestIds.push(init.requestId);accessLogWriter.beginRequest(init);
+  },patchTransport(patch){
+    accessLogWriter.patchTransport(patch);
+    if(patch.transport.transportType==='http' && patch.transport.outcome!=='pending')completed.resolve();
+  }},(request,ownerId)=>handleRequest(request,config('http://127.0.0.1:1',{
+    response_rules:[{path:'/test',match_type:'exact',enabled:true,type:'response',body:'ok'}],
+  }),{logging:{...logging,ownerId,accessLogWriter,bodyStorage:{
+    async save(){throw new Error('disk unavailable');},
+    async saveStream(){streamSaves++;throw new Error('disk unavailable');},
+  }}}));
+  try{
+    const response=await fetch(`http://127.0.0.1:${gateway.port}/test`);
+    expect(await response.text()).toBe('ok');
+    let completionTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([completed.promise,new Promise<never>((_,reject)=>{
+        completionTimer=setTimeout(()=>reject(new Error('storage-failure request transport did not finish')),2000);
+      })]);
+    } finally { clearTimeout(completionTimer); }
+    const records=await rows();
+    expect(streamSaves).toBeGreaterThan(0);
+    expect(records.filter(row=>row.record_kind==='attempt')).toEqual([]);
+    const main=records.find(row=>row.main_request===1)!;
+    expect(main).toMatchObject({record_kind:'access',status:200});
+    expect(JSON.parse(main.record_json).output.nativeRef).toMatchObject({state:'unavailable'});
+    expect(JSON.parse(main.processing_steps)).toContainEqual(expect.objectContaining({step:'body_logging_incomplete'}));
+  }finally{await gateway.stop();}
 });
 
-test('late body IDs are applied before enqueue, while queued and after persistence', async () => {
+test('attempt snapshots retain body IDs before enqueue, while queued and after persistence', async () => {
   for (const phase of ['before', 'queued', 'persisted']) {
     const id = crypto.randomUUID(); requestIds.push(id);
-    const write = () => accessLogWriter.write({ requestId: id, timestamp: Date.now(), method: 'POST', path: '/test', status: 200, duration: 1 });
+    const entry = { recordKind: 'attempt' as const, requestId: id, timestamp: Date.now(), method: 'POST', path: '/test', status: 200, duration: 1 };
+    let revision=0;
+    const write = (bodies = {}) => accessLogWriter.writeAttempt({scope:'request',revision:++revision,...entry, ...bodies});
     if (phase !== 'before') write();
     if (phase === 'persisted') await accessLogWriter.flush();
-    accessLogWriter.updateBodyId(id, 'request', 'req');
-    accessLogWriter.updateBodyId(id, 'response', 'resp');
-    accessLogWriter.updateBodyId(id, 'original-request', 'original');
-    if (phase === 'before') write();
+    write({ reqBodyId: 'req', respBodyId: 'resp', originalReqBodyId: 'original' });
     await accessLogWriter.flush();
     expect(accessLogWriter.getDatabase().query('SELECT req_body_id,resp_body_id,original_req_body_id FROM access_logs WHERE request_id=?').get(id))
       .toEqual({ req_body_id: 'req', resp_body_id: 'resp', original_req_body_id: 'original' });
@@ -232,15 +271,26 @@ test('oversized logs are skipped without truncating the wire and capacity is rel
   const { logging, config, storage, rows } = await setup(64);
   const text = 'x'.repeat(1024);
   const cfg = config('http://127.0.0.1:1', { response_rules: [{ path: '/test', match_type: 'exact', enabled: true, type: 'response', body: text }] });
-  expect(await (await handleRequest(new Request('http://gateway/test'), cfg, { logging })).text()).toBe(text);
+  const completed = Promise.withResolvers<void>();
+  const gateway = await createLogGateway({...accessLogWriter,beginRequest(init){
+    requestIds.push(init.requestId);accessLogWriter.beginRequest(init);
+  },patchTransport(patch){
+    accessLogWriter.patchTransport(patch);
+    if(patch.transport.transportType==='http' && patch.transport.outcome!=='pending')completed.resolve();
+  }},(request,ownerId)=>handleRequest(request,cfg,{logging:{...logging,ownerId,accessLogWriter}}));
+  try {
+  expect(await (await fetch(`http://127.0.0.1:${gateway.port}/test`)).text()).toBe(text);
+  await completed.promise;
   const [row] = await rows();
-  expect(row.resp_body_id).toBeNull();
+  expect(row.main_request).toBe(1);
+  expect(JSON.parse(row.record_json).output.nativeRef).toMatchObject({state:'unavailable'});
   expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'body_logging_incomplete', detail: expect.objectContaining({ reason: 'size_limit' }) }));
   const small = new RequestLogger(new Request('http://gateway/test'), undefined, { ...logging, bodyParser: () => parseLogText });
   const body = small.observeBody('ok', 'response', new Headers(), cfg.logging!.body);
   expect(await new Response(body).text()).toBe('ok');
   await small.bodyLoggingCompletion(); await small.complete(200);
-  expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toBe('ok');
+  expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toEqual({found:true,value:'ok'});
+  } finally { await gateway.stop(); }
 });
 
 test('route retries record the final response rather than the discarded first response', async () => {
@@ -254,9 +304,9 @@ test('route retries record the final response rather than the discarded first re
     const response = await handleRequest(new Request('http://gateway/test', { method: 'POST', body: '{"x":1}', headers: { 'content-type': 'application/json' } }),
       config(server.url.origin, { retry: { enabled: true, retry_on: [503], max_retries: 1 } }), { logging });
     expect(await response.text()).toBe('final'); expect(attempts).toBe(2);
-    const [row] = await rows();
-    expect(await storage.load(row.resp_body_id)).toBe('final');
-    expect(await storage.load(row.req_body_id)).toEqual({ x: 1 });
+    const row = (await rows()).find(row => row.status === 200)!;
+    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:'final'});
+    expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 1 }});
   } finally { await server.stop(true); }
 });
 
@@ -284,10 +334,10 @@ test('SSE logging preserves the final event envelope with and without modificati
       let wire = new TextDecoder().decode((first as ReadableStreamReadResult<Uint8Array>).value);
       while (true) { const next = await reader.read(); if (next.done) break; wire += new TextDecoder().decode(next.value); }
       expect(wire).toBe(modify ? text.replace('"x":1', '"x":2') : text);
-      expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toEqual([
+      expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toEqual({found:true,value:[
         { event: 'named', data: { x: modify ? 2 : 1 } },
         { event: 'message', data: '[DONE]' },
-      ]);
+      ]});
     }
   } finally { finish?.(); await server.stop(true); }
 });
@@ -307,7 +357,7 @@ test('all SSE body directions use the same array format while preserving compres
       expect(response.headers.get('content-encoding') ?? '').toBe(coding);
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(bytes));
       const row = (await rows()).at(-1)!;
-      for (const field of ['original_req_body_id', 'req_body_id', 'resp_body_id']) expect(await storage.load(row[field])).toEqual(expected);
+      for (const field of ['original_req_body_id', 'req_body_id', 'resp_body_id']) expect(await storage.load(row[field])).toEqual({found:true,value:expected});
     }
   } finally { await server.stop(true); }
 });
@@ -450,32 +500,57 @@ test('file logs retain all late body references even when flushed before body st
     const [row] = await rows();
     const entry = JSON.parse((await fs.readFile(file, 'utf8')).trim());
     expect(entry).toMatchObject({ reqBodyId: row.req_body_id, respBodyId: row.resp_body_id, originalReqBodyId: row.original_req_body_id });
-    expect(await storage.load(entry.reqBodyId)).toBe('sent');
-    expect(await storage.load(entry.respBodyId)).toBe('received');
-    expect(await storage.load(entry.originalReqBodyId)).toBe('original');
+    expect(await storage.load(entry.reqBodyId)).toEqual({found:true,value:'sent'});
+    expect(await storage.load(entry.respBodyId)).toEqual({found:true,value:'received'});
+    expect(await storage.load(entry.originalReqBodyId)).toEqual({found:true,value:'original'});
   } finally { finishSave(); await flushBodyCaptures(); await files.close(); }
 });
 
 test('locally generated upstream timeouts capture bodies before immutable file log completion', async () => {
-  const { logging, storage, config, rows } = await setup();
+  const { logging, storage, config } = await setup();
   const root = makeCanonicalTempDir('bungee-body-log-timeout'); roots.push(root);
   const { FileLogWriter } = await import('../../../src/logger/file-log-writer');
   const { initializeRuntimeState, runtimeState } = await import('../../../src/worker/state/runtime-state');
   const files = new FileLogWriter(root);
+  const { AccessLogWriter } = await import('../../../src/logger/access-log-writer');
+  const { spyOn } = await import('bun:test');
+  const writer = new AccessLogWriter(dataPlaneRuntime.dataPlaneAccessDb);
+  const sinkWrites: Promise<void>[] = [];
+  writer.setProjectionSink(entry=>{
+    const writing=files.write(entry);
+    sinkWrites.push(writing);
+    void writing.catch(()=>{});
+  });
   let release!: () => void;
   let gate: Promise<void>;
-  const dependencies = { ...logging, fileLogWriter: files, bodyStorage: {
+  let streamStarted = Promise.withResolvers<void>();
+  let streamSaves = 0;
+  const dependencies = { ...logging, accessLogWriter:writer, bodyStorage: {
     save: storage.save.bind(storage),
     async saveStream(...args: Parameters<typeof storage.saveStream>) {
+      streamSaves++;
+      streamStarted.resolve();
       const [id, chunks, type, max, completed, signal, format] = args;
       return storage.saveStream(id, chunks, type, max, Promise.all([completed, gate]).then(() => {}), signal, format);
     },
   } };
-  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch() { await Bun.sleep(100); return new Response('late'); } });
+  let upstreamHits = 0;
+  let received = Promise.withResolvers<void>();
+  let upstreamResponse = Promise.withResolvers<void>();
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch() {
+    upstreamHits++;received.resolve();await upstreamResponse.promise;return new Response('late');
+  } });
+  let stopAdmission: (()=>Promise<void>) | undefined;
   try {
+    const { startAnonymousAdmission } = await import('../../helpers/anonymous-admission');
+    stopAdmission = await startAnonymousAdmission();
     for (const mode of ['static', 'failover', 'blocked-backup']) {
       const failover = mode !== 'static';
       gate = new Promise<void>(resolve => { release = resolve; });
+      streamStarted = Promise.withResolvers<void>();
+      streamSaves = 0;
+      received = Promise.withResolvers<void>();
+      upstreamResponse = Promise.withResolvers<void>();
       const cfg = config(server.url.origin, { timeouts: { first_response_ms: 10, request_ms: 500 } });
       if (mode === 'blocked-backup') cfg.routes[0]!.endpoints!.push({ id: 'backup', target: 'http://127.0.0.1:1', priority: 1 });
       if (failover) {
@@ -487,21 +562,116 @@ test('locally generated upstream timeouts capture bodies before immutable file l
         const backup = runtimeState.get('timeout-service')!.upstreams.find(upstream => upstream.upstream_id === 'backup')!;
         backup.status = 'UNHEALTHY'; backup.last_failure_time = Date.now();
       }
-      const response = await handleRequest(new Request('http://gateway/test'), cfg, { logging: dependencies });
+      const completed = Promise.withResolvers<void>();
+      let mainId!: string;
+      const beginRequest = writer.beginRequest.bind(writer);
+      const patchTransport = writer.patchTransport.bind(writer);
+      const begin = spyOn(writer,'beginRequest').mockImplementation(init=>{
+        mainId=init.requestId;requestIds.push(mainId);beginRequest(init);
+      });
+      const transport = spyOn(writer,'patchTransport').mockImplementation(patch=>{
+        patchTransport(patch);
+        if(patch.requestId===mainId && patch.transport.transportType==='http' && patch.transport.outcome!=='pending')completed.resolve();
+      });
+      let gateway: Awaited<ReturnType<typeof createLogGateway>> | undefined;
+      const originalSetTimeout = globalThis.setTimeout;
+      const originalSignalTimeout = AbortSignal.timeout;
+      const processingController = new AbortController();
+      const clientController = new AbortController();
+      const deadline = Promise.withResolvers<()=>void>();
+      let requestEntered = false, processingCaptured = false, firstCaptured = false, requestCaptured = false;
+      let expireFirst!: ()=>void;
+      let now = 1000;
+      const clock = spyOn(performance,'now').mockImplementation(()=>now);
+      const signalTimeout = spyOn(AbortSignal,'timeout').mockImplementation(delay=>{
+        if(requestEntered && !processingCaptured && delay===500){
+          processingCaptured=true;return processingController.signal;
+        }
+        return originalSignalTimeout.call(AbortSignal,delay);
+      });
+      const timer = spyOn(globalThis,'setTimeout').mockImplementation(new Proxy(originalSetTimeout,{
+        apply(target,thisArg,args){
+          const [callback,delay,...callbackArgs]=args;
+          if(processingCaptured && !firstCaptured && delay===10 && typeof callback==='function'){
+            firstCaptured=true;expireFirst=()=>callback(...callbackArgs);
+          }else if(firstCaptured && !requestCaptured && delay===500 && typeof callback==='function'){
+            requestCaptured=true;deadline.resolve(expireFirst);
+          }else return Reflect.apply(target,thisArg,args);
+          const handle=Reflect.apply(target,thisArg,[()=>{},0]);
+          clearTimeout(handle);return handle;
+        },
+      }));
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      let pending: Promise<Response> | undefined;
+      try {
+      gateway = await createLogGateway(writer,(request,ownerId)=>{
+        requestEntered=true;
+        return handleRequest(request,cfg,{logging:{...dependencies,ownerId}});
+      });
+      const hitsBefore = upstreamHits;
+      let clientSettled = false;
+      pending = fetch(`http://127.0.0.1:${gateway.port}/test`,{signal:clientController.signal});
+      void pending.then(()=>{clientSettled=true;},()=>{clientSettled=true;});
+      const guarded = new Promise<never>((_,reject)=>{
+        guard=originalSetTimeout(()=>reject(new Error('controlled timeout request did not reach its deadline boundary')),2000);
+      });
+      const [,expire] = await Promise.race([Promise.all([received.promise,deadline.promise]),guarded]);
+      expect(upstreamHits-hitsBefore).toBe(1);
+      expect(clientSettled).toBe(false);
+      now=1009;
+      await Promise.resolve();
+      expect(clientSettled).toBe(false);
+      now=1010;expire();
+      const response = await Promise.race([pending,guarded]);
       expect(response.status).toBe(504);
+      expect(upstreamHits-hitsBefore).toBe(1);
+      const responseBody = await Promise.race([response.json(),guarded]);
+      expect(responseBody).toEqual({ error: 'Gateway Timeout' });
+      let completionTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all([completed.promise,streamStarted.promise]),new Promise<never>((_,reject)=>{
+          completionTimer=originalSetTimeout(()=>reject(new Error('timeout request transport or stream capture did not finish')),2000);
+        })]);
+      } finally { clearTimeout(completionTimer); }
+      expect(streamSaves).toBeGreaterThan(0);
+      await writer.flush();
+      await Promise.all(sinkWrites);
       await files.flush();
       const file = path.join(root, `access-${new Date().toISOString().slice(0, 10)}.log`);
       const before = await fs.readFile(file, 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
-      expect(before).not.toContain(requestIds.at(-1)!);
-      expect(await response.json()).toEqual({ error: 'Gateway Timeout' });
-      release(); await flushBodyCaptures(); await files.flush();
-      const row = (await rows()).at(-1)!;
-      const entry = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).find(entry => entry.requestId === row.request_id);
-      expect(row.resp_body_id).toBeString();
-      expect(entry.respBodyId).toBe(row.resp_body_id);
-      expect(await storage.load(entry.respBodyId)).toEqual({ error: 'Gateway Timeout' });
+      expect(before).not.toContain(mainId);
+      release(); await flushBodyCaptures(); await writer.flush(); await Promise.all(sinkWrites); await files.flush();
+      const row = writer.getDatabase().query<{record_json:string},[string]>('SELECT record_json FROM access_logs WHERE request_id=? AND main_request=1').get(mainId)!;
+      const record = JSON.parse(row.record_json);
+      const ref = record.output.nativeRef.ref;
+      expect(ref).toBeString();
+      const entry = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).find(entry => entry.requestId === mainId);
+      expect(entry.output.nativeRef.ref).toBe(ref);
+      expect(await storage.load(ref)).toEqual({found:true,value:responseBody});
+      } finally {
+        release();upstreamResponse.resolve();clientController.abort();
+        clearTimeout(guard);
+        try { await pending?.catch(()=>{});await gateway?.stop(); }
+        finally {
+          timer.mockRestore();clock.mockRestore();signalTimeout.mockRestore();
+          begin.mockRestore();transport.mockRestore();
+        }
+      }
     }
-  } finally { release?.(); runtimeState.clear(); await server.stop(true); await flushBodyCaptures(); await files.close(); }
+  } finally {
+    release?.();upstreamResponse.resolve();runtimeState.clear();
+    try { await server.stop(true); }
+    finally {
+      try { await stopAdmission?.(); }
+      finally {
+        try { await flushBodyCaptures(); }
+        finally {
+          try { await writer.close(); }
+          finally { try { await Promise.all(sinkWrites); } finally { await files.close(); } }
+        }
+      }
+    }
+  }
 });
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());

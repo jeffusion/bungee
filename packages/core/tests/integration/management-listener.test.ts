@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test, spyOn } from 'bun:test';
+import { logger } from '../../src/logger';
 import { createManagementListener, handleManagementRequest, mergeManagementRequestSignals } from '../../src/management-listener';
 import { closeForNormalShutdown } from '../../src/master-runtime/runtime-cleanup';
 import type { MasterRuntimeOptions } from '../../src/master-runtime/runtime-contracts';
@@ -133,6 +134,42 @@ test('merges an already-aborted request signal without retaining fallback listen
   const merged = mergeManagementRequestSignals(AbortSignal.abort('client cancelled'), shutdown.signal);
   expect(merged.signal.aborted).toBeTrue();
   merged.dispose();
+});
+
+test('handler rejections return safe JSON and release their request lifetime',async()=>{
+  const diagnostic=spyOn(logger,'error').mockImplementation(()=>{});
+  let signal:AbortSignal|undefined;
+  let unavailable=false;
+  const listener=createManagementListener({
+    profile:'management',hostname:'127.0.0.1',port:0,shutdownTimeoutMs:25,
+    controlApi:{async handle(request){
+      signal=request.signal;
+      throw Object.assign(new Error('private query and credentials'),unavailable?{code:'observability_unavailable'}:{});
+    }},
+  });
+  listener.start();listener.ready();
+  try {
+    for(const status of [500,503]){
+      unavailable=status===503;
+      const response=await fetch(`http://127.0.0.1:${listener.port}/api/logs`);
+      expect(response.status).toBe(status);
+      expect(response.headers.get('content-type')).toContain('application/json');
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({error:unavailable?'observability_unavailable':'internal_server_error'});
+      expect(diagnostic.mock.calls.at(-1)).toEqual([
+        {code:unavailable?'observability_unavailable':'internal_server_error',status},
+        'management_request_failed',
+      ]);
+    }
+    expect(diagnostic).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/private|query|credentials/);
+    diagnostic.mockImplementation(()=>{throw new Error('logger failed');});
+    const response=await fetch(`http://127.0.0.1:${listener.port}/api/logs`);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({error:'observability_unavailable'});
+    await listener.stop();
+    expect(signal!.aborted).toBe(false);
+  } finally {diagnostic.mockRestore();await listener.stop();}
 });
 
 test('forces a long-lived management stream to settle within its shutdown grace period', async () => {

@@ -1,5 +1,8 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { observeTransportResponse } from '../../src/logger/transport-outcome';
+import { createIngressPublicListener } from '../../src/public-listener/listener';
+import { generateWorkerTransportSecret } from '../../src/config-worker/private-transport';
+import { servingWorker } from '../fixtures/public-listener';
 
 test('HTTP errors and application error frames are independent of complete byte transport', async () => {
   for (const status of [200, 500]) {
@@ -23,6 +26,46 @@ test('preserves opaque binary bytes and backpressure without pre-reading', async
   expect(pulls).toBe(0);
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   expect(records).toEqual(['completed']);
+});
+
+test('public HEAD submission checks cancellation without waiting for a body Bun will omit', async () => {
+  let fetchHandler: Parameters<typeof Bun.serve>[0]['fetch'];
+  const server = {port:0,requestIP:()=>null,reload(){},stop(){}} as ReturnType<typeof Bun.serve>;
+  const serve = spyOn(Bun, 'serve').mockImplementation(options => { fetchHandler=options.fetch; return server; });
+  const fetch = spyOn(Bun, 'fetch').mockImplementation(async input => String(input).endsWith('/empty')
+    ? new Response(null,{status:204}) : new Response('submitted',{status:200}));
+  const outcomes: unknown[] = [];
+  const worker = servingWorker(0,1);
+  const listener = createIngressPublicListener({hostname:'127.0.0.1',port:0,transportSecret:generateWorkerTransportSecret(),ownerId:'ingress:boot',
+    admission:{requestLoggingEnabled:true,acquire:()=>({worker,release(){}})},
+    requestLogWriter:{beginRequest(){},bindObservation(){},writeSemantic(){},patchContent(){},
+      patchTransport(value){outcomes.push(value.transport);}}});
+  try {
+    listener.start();
+    const active = new AbortController();
+    const accepted = await fetchHandler!.call(server,new Request('http://local/head',{method:'HEAD',signal:active.signal}),server);
+    expect(accepted?.status).toBe(200);
+    active.abort();
+    const aborted = new AbortController();
+    aborted.abort();
+    const cancelled = await fetchHandler!.call(server,new Request('http://local/head',{method:'HEAD',signal:aborted.signal}),server);
+    expect(cancelled?.status).toBe(200);
+    const empty = await fetchHandler!.call(server,new Request('http://local/empty',{signal:aborted.signal}),server);
+    expect(empty?.status).toBe(204);
+    const submitted = new AbortController();
+    const body = await fetchHandler!.call(server,new Request('http://local/body',{signal:submitted.signal}),server);
+    await body?.body?.cancel();
+    submitted.abort();
+    expect(outcomes).toEqual([
+      expect.objectContaining({httpStatus:200,outcome:'completed'}),
+      expect.objectContaining({httpStatus:null,outcome:'cancelled',code:'client_cancelled'}),
+      expect.objectContaining({httpStatus:null,outcome:'cancelled',code:'client_cancelled'}),
+      expect.objectContaining({httpStatus:200,outcome:'pending'}),
+      expect.objectContaining({httpStatus:200,outcome:'cancelled',code:'client_cancelled'}),
+    ]);
+  } finally {
+    try { await listener.stop(); } finally { fetch.mockRestore(); serve.mockRestore(); }
+  }
 });
 
 test('a read failure after HTTP 200 uses transport deadline evidence', async () => {
@@ -55,6 +98,12 @@ test('empty bodies complete and log sink exceptions do not affect response bytes
   const response = new Response(null, { status: 204 });
   expect(observeTransportResponse(response, new AbortController().signal, value => records.push(value))).toBe(response);
   expect(records).toEqual(['completed']);
+  const aborted = new AbortController();
+  aborted.abort();
+  const cancelled: unknown[] = [];
+  const empty = new Response(null, { status: 304 });
+  expect(observeTransportResponse(empty, aborted.signal, (outcome, code) => cancelled.push([outcome, code]))).toBe(empty);
+  expect(cancelled).toEqual([['cancelled', 'client_cancelled']]);
   const finite = observeTransportResponse(new Response('ok'), new AbortController().signal, () => { throw new Error('log unavailable'); });
   expect(await finite.text()).toBe('ok');
 });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { HeaderStorageManager } from '../../../src/logger/header-storage';
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
 
@@ -19,12 +20,24 @@ describe('header storage', () => {
       'Proxy-Authorization': 'Basic proxy-secret',
       cookie: 'session=secret',
       'Set-Cookie': 'session=secret',
+      'API-Key': 'api-secret',
+      'X-API-Key': 'x-api-secret',
       'x-request-id': 'public-value',
     }, 'original-request');
 
     if (id === null) throw new Error('header persistence unexpectedly failed');
     expect(typeof id).toBe('string');
     expect(id.length).toBeGreaterThan(0);
-    expect(await storage.load(id)).toEqual({ 'x-request-id': 'public-value' });
+    const expected = {
+      authorization: '[REDACTED]',
+      'Proxy-Authorization': '[REDACTED]',
+      cookie: '[REDACTED]',
+      'Set-Cookie': '[REDACTED]',
+      'API-Key': '[REDACTED]',
+      'X-API-Key': '[REDACTED]',
+      'x-request-id': 'public-value',
+    };
+    expect(JSON.parse(readFileSync(join(root, `${id}.json`), 'utf8'))).toEqual(expected);
+    expect(await storage.load(id)).toEqual(expected);
   });
 });

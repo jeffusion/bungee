@@ -245,6 +245,7 @@ export async function runSupervisedWorkerProcess(
     requestShutdown: () => { void shutdown(0); },
     lifecycle: createConfigWorkerLifecycle({
       transportSecret: environment.transportSecret,
+      ownerId: `${environment.identity.worker_instance_id}:${bootNonce}`,
       services,
       onStartTarget: (command) => {
         appliedCatalogHash = command.plugin_catalog_hash;

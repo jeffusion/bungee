@@ -26,6 +26,24 @@ function admission(sequence: number, revision = sequence): AdmissionSet {
 }
 
 describe('ingress admission set and registry', () => {
+  test('requires an exact boolean logging capability matching its artifact and switches it only at commit', () => {
+    const registry = new IngressAdmissionRegistry();
+    const enabled = { ...admission(1), request_log_collector_entry: new URL('../../../../plugins/request-logs/ingress/index.ts', import.meta.url).pathname };
+    expect(registry.requestLoggingEnabled).toBe(false);
+    expect(() => registry.prepare(enabled)).toThrow(AdmissionRegistryError);
+    expect(() => registry.prepare(admission(1), 1000, true)).toThrow(AdmissionRegistryError);
+    expect(() => registry.prepare(enabled, 1000, 'true' as unknown as boolean)).toThrow(AdmissionRegistryError);
+    registry.prepare(enabled, 1000, true);
+    expect(registry.requestLoggingEnabled).toBe(false);
+    registry.commit(enabled);
+    expect(registry.requestLoggingEnabled).toBe(true);
+    const disabled = admission(2);
+    registry.prepare(disabled);
+    expect(registry.requestLoggingEnabled).toBe(true);
+    registry.commit(disabled);
+    expect(registry.requestLoggingEnabled).toBe(false);
+  });
+
   test('strictly parses, sorts, and deep freezes a complete set', () => {
     const parsed = parseAdmissionSet(admission(1));
     expect(Object.isFrozen(parsed)).toBeTrue();

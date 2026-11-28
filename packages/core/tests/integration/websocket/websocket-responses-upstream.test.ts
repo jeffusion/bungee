@@ -34,7 +34,7 @@ function request(gate: WebSocketBridge, url: URL, controller = new AbortControll
   return gate.requestResponses({ url, headers: new Headers({ Authorization: 'Bearer fixture', 'OpenAI-Beta': 'responses_websockets=2026-02-06' }), body, signal: controller.signal });
 }
 const send = (socket: Bun.ServerWebSocket<unknown>, event: Record<string, unknown>) => socket.send(JSON.stringify(event));
-const terminal = (type = 'response.completed') => ({ type, response: { id: 'resp_fixture', status: type.split('.')[1], usage: { input_tokens: 11, output_tokens: 4 } } });
+const terminal = (type = 'response.completed') => ({ type, response: { object:'response', id: 'resp_fixture', status: type.split('.')[1], usage: { input_tokens: 11, output_tokens: 4 } } });
 const sse = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 
 /** Native TCP fixture lets tests violate the handshake/frame protocol deliberately. */
@@ -61,14 +61,31 @@ const handshake = (accept: string, connection = 'Upgrade', extra = '') => `HTTP/
 
 describe('native WebSocket Responses upstream as bounded SSE', () => {
   test('one response.create request preserves headers and JSON SSE events/terminal usage', async () => {
-    const events = [{ type: 'response.created', response: { id: 'resp_fixture' } }, { type: 'response.output_text.delta', delta: '你好\nworld' }, terminal()];
+    const opening = {type:'response.created',response_id:'ignored-top-level',response:{object:'response',id:'resp_fixture',status:'completed'}};
+    const delta = {type:'response.output_text.delta',delta:'你好\nworld'};
+    const completed = {type:'response.completed',response_id:'resp_fixture',response:{object:'response',usage:{input_tokens:11,output_tokens:4}}};
+    const events = [{type:'session.created'},
+      {type:'response.created',response:{id:'not-a-response'}},
+      {type:'response.created',response:{object:'response'}}, opening,
+      {type:'response.output_text.delta',response_id:'stale',delta:'not this operation'},
+      delta, completed];
     const up = upstream((socket) => { for (const event of events) send(socket, event); });
-    const gate = bridge(); const response = await request(gate, up.url, undefined, { type: 'wrong', model: 'fixture', input: 'hello' });
+    const stages: string[] = [];
+    const wire: {direction:string;body:unknown}[] = [];
+    const protocol: string[] = [];
+    const gate = bridge(); const response = await gate.requestResponses({url:up.url,headers:new Headers({Authorization:'Bearer fixture','OpenAI-Beta':'responses_websockets=2026-02-06'}),
+      body:{type:'wrong',model:'fixture',input:'hello'},signal:new AbortController().signal,
+      onExecution(){stages.push('execution');},onDispatch(){stages.push('dispatch');},
+      onMessage(direction,message,outcome){wire.push({direction,body:message.json()});if(outcome)protocol.push(outcome);}});
     expect(response.status).toBe(200); expect(response.headers.get('content-type')).toBe('text/event-stream');
     expect(await response.text()).toBe(events.map(sse).join(''));
     expect(up.received).toEqual([{ type: 'response.create', model: 'fixture', input: 'hello' }]);
     expect(up.headers[0]?.get('authorization')).toBe('Bearer fixture');
     expect(up.headers[0]?.get('openai-beta')).toBe('responses_websockets=2026-02-06');
+    expect(stages).toEqual(['execution','dispatch']);
+    expect(protocol).toEqual(['completed']);
+    expect(wire).toEqual([{direction:'client',body:{type:'response.create',model:'fixture',input:'hello'}},
+      ...[opening,delta,completed].map(body=>({direction:'upstream',body}))]);
     await until(() => gate.stats.connections === 0);
     expect(gate.stats.handshakes).toBe(0); expect(gate.stats.processBufferedBytes).toBe(0);
   });
@@ -101,6 +118,7 @@ describe('native WebSocket Responses upstream as bounded SSE', () => {
   });
 
   test.each(['binary', 'json', 'type', 'error', 'truncated', 'oversize'])('%s cannot become a completed generation', async (kind) => {
+    const observed: unknown[] = [];
     const up = upstream((socket) => {
       if (kind === 'binary') socket.send(Buffer.from('{}'));
       else if (kind === 'json') socket.send('invalid JSON');
@@ -110,8 +128,11 @@ describe('native WebSocket Responses upstream as bounded SSE', () => {
       else { send(socket, { type: 'response.created' }); socket.close(1000, 'premature'); }
     });
     const gate = bridge(kind === 'oversize' ? { maxMessageBytes: 512 } : {});
-    const response = await request(gate, up.url); expect(response.status).toBe(200);
+    const response = await gate.requestResponses({url:up.url,headers:new Headers({Authorization:'Bearer fixture','OpenAI-Beta':'responses_websockets=2026-02-06'}),body:{model:'fixture',input:'hello'},
+      signal:new AbortController().signal,onMessage(direction,message,outcome){if(direction==='upstream')observed.push({body:message.json(),outcome});}});
+    expect(response.status).toBe(200);
     await expect(response.text()).rejects.toThrow();
+    expect(observed).toEqual([]);
     await until(() => gate.stats.connections === 0); expect(gate.stats.processBufferedBytes).toBe(0);
   });
 

@@ -8,6 +8,10 @@ import path from 'path';
 import type { AppConfig, ModificationRules } from '@jeffusion/bungee-types';
 import { parseLogSse } from '../helpers/request-log';
 import type { ExpressionContext } from '../../src/expression-engine';
+import { privateRequestHeaders } from '../../src/public-listener/headers';
+import { generateWorkerTransportSecret, restoreWorkerTransportRequest } from '../../src/config-worker/private-transport';
+import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
+import { logInit } from '../helpers/request-log-facts';
 
 
 const trackedRequestIds: string[] = [];
@@ -32,6 +36,7 @@ const baseContext: ExpressionContext = {
 };
 
 const emptyRules: ModificationRules = {};
+async function flushLogs(){await (await import('../../src/logger/body-capture')).flushBodyCaptures();await accessLogWriter.flush();}
 
 beforeAll(async () => {
 
@@ -41,7 +46,29 @@ beforeAll(async () => {
   ({ RequestLogger } = await import('../../src/logger/request-logger'));
   ({ prepareResponse } = await import('../../src/worker/response/processor'));
   ({ fileLogWriter } = await import('../../src/logger/file-log-writer'));
+  accessLogWriter.setProjectionSink(entry => { void fileLogWriter.write(entry); });
 });
+
+const ownerId='00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000002';
+const observationOwnerId='00000000-0000-4000-8000-000000000003:00000000-0000-4000-8000-000000000004';
+const accessIds=new Map<string,string>();
+let identitySequence=0;
+function createLogger(request:Request,dependencies:RequestLoggerDependencies){
+  const accessId=`00000000-0000-4000-8000-${String(++identitySequence).padStart(12,'0')}`;
+  const secret=generateWorkerTransportSecret();
+  const headers=privateRequestHeaders(request,secret,undefined,{requestId:accessId,principal:{domain:'anonymous',keyId:'',credentialVersion:0},requestLog:{ownerId,observationOwnerId}});
+  const restored=restoreWorkerTransportRequest(new Request('http://127.0.0.1/private',{method:request.method,headers,body:request.body}),secret);
+  if(!restored.ok)throw new Error('fixture rejected');
+  accessLogWriter.beginRequest(logInit(accessId,{ownerId,startedAt:Date.now(),method:request.method,path:new URL(request.url).pathname}));
+  accessLogWriter.bindObservation({requestId:accessId,ownerId,observationOwnerId});
+  const logger=new RequestLogger(restored.request,{accessId},{...dependencies,ownerId:observationOwnerId});
+  accessIds.set(logger.getRequestId(),accessId);trackedRequestIds.push(accessId);return logger;
+}
+function mainId(requestId:string){return accessIds.get(requestId)??requestId;}
+function record(requestId:string):any{
+  const row=accessLogWriter.getDatabase().query<any,[string]>('SELECT record_json FROM access_logs WHERE request_id=?').get(mainId(requestId));
+  return row?JSON.parse(row.record_json):null;
+}
 
 function createSSEBody(chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -56,14 +83,7 @@ function createSSEBody(chunks: string[]): ReadableStream<Uint8Array> {
 }
 
 function enqueueAccessLog(requestId: string): void {
-  accessLogWriter.write({
-    requestId,
-    timestamp: Date.now(),
-    method: 'POST',
-    path: '/v1/messages',
-    status: 200,
-    duration: 12,
-  });
+  accessLogWriter.patchTransport({revision:1,requestId:mainId(requestId),ownerId,transport:{transportType:'http',httpStatus:200,outcome:'completed',observedAt:Date.now()}});
 }
 
 function getBodyFilePath(bodyId: string): string {
@@ -71,11 +91,12 @@ function getBodyFilePath(bodyId: string): string {
 }
 
 afterEach(async () => {
-  await accessLogWriter.flush();
+  await flushLogs();
   const db = accessLogWriter.getDatabase();
 
   for (const requestId of trackedRequestIds.splice(0)) {
     db.prepare('DELETE FROM access_logs WHERE request_id = ?').run(requestId);
+    db.prepare('DELETE FROM request_log_facts WHERE request_id = ?').run(requestId);
   }
 
   for (const bodyId of trackedBodyIds.splice(0)) {
@@ -88,7 +109,7 @@ afterEach(async () => {
 
 describe('prepareResponse streamed logging', () => {
   test('body logging discards cancelled partial streams without blocking', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages'), undefined, { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages'), { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
     const steps = spyOn(reqLogger, 'addStep');
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
@@ -104,6 +125,7 @@ describe('prepareResponse streamed logging', () => {
       new Response(source, { headers: { 'content-type': 'text/event-stream' } }), emptyRules, baseContext,
       { requestId }, reqLogger, config, undefined, undefined, undefined, undefined, false, true,
     );
+    reqLogger.beginTransport(200);
     const reader = (prepared.body as ReadableStream<Uint8Array>).getReader();
     expect((await reader.read()).done).toBe(false);
     const pending = reader.read();
@@ -111,16 +133,16 @@ describe('prepareResponse streamed logging', () => {
     expect((await pending).done).toBe(true);
     expect(cancellations).toBe(1);
     await reqLogger.complete(200, { success: false });
-    await accessLogWriter.flush();
-    const row = accessLogWriter.getDatabase().query('SELECT resp_body_id FROM access_logs WHERE request_id=?').get(requestId) as { resp_body_id: string };
-    expect(row.resp_body_id).toBeNull();
+    await flushLogs();
+    const row = record(requestId);
+    expect(row.output.nativeRef.state).not.toBe('available');
     expect(steps).toHaveBeenCalledWith('body_logging_incomplete', { direction: 'response', reason: 'cancelled', observer_incomplete: true });
     steps.mockRestore();
   });
 
   test('opaque SSE errors retain the HTTP-200 failure reason without forcing capture', async () => {
     for (const withPartialBody of [true, false]) {
-      const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages'), undefined, { accessLogWriter, fileLogWriter, bodyStorage });
+      const reqLogger = createLogger(new Request('http://localhost/v1/messages'), { accessLogWriter, fileLogWriter, bodyStorage });
       const requestId = reqLogger.getRequestId();
       trackedRequestIds.push(requestId);
       let sourceController!: ReadableStreamDefaultController<Uint8Array>;
@@ -134,6 +156,7 @@ describe('prepareResponse streamed logging', () => {
         new Response(source, { headers: { 'content-type': 'text/event-stream' } }), emptyRules, baseContext,
         { requestId }, reqLogger, config, undefined, undefined, undefined, undefined, false, true,
       );
+      reqLogger.beginTransport(200);
       const reader = (prepared.body as ReadableStream<Uint8Array>).getReader();
       if (withPartialBody) {
         expect((await reader.read()).value).toBeDefined();
@@ -143,46 +166,48 @@ describe('prepareResponse streamed logging', () => {
       // Outcome and body updates can arrive before the final log is enqueued.
       reqLogger.updateProtocolOutcome('failed', false, 'body_limit');
       await reqLogger.complete(200, { success: false });
-      await accessLogWriter.flush();
-      const row = accessLogWriter.getDatabase().query('SELECT status,success,error_message,resp_body_id FROM access_logs WHERE request_id=?').get(requestId) as Record<string, any>;
-      expect(row).toMatchObject({ status: 200, success: 0, error_message: 'Response stream failed (body_limit)' });
-      expect(row.resp_body_id).toBeNull();
+      accessLogWriter.patchTransport({revision:1,requestId:mainId(requestId),ownerId,transport:{transportType:'http',httpStatus:200,outcome:'failed',code:'stream_read_failed',observedAt:Date.now()}});
+      await flushLogs();
+      const row = record(requestId);
+      expect(row).toMatchObject({ transport:{httpStatus:200,outcome:'failed'},result:{state:'failed',basis:'transport'},errorMessage:'Response stream failed (body_limit)' });
+      expect(row.output.nativeRef.state).not.toBe('available');
     }
   });
 
   test('fills failure reasons on already persisted records without overwriting existing explanations', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages'), undefined, { accessLogWriter, fileLogWriter, bodyStorage });
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages'), { accessLogWriter, fileLogWriter, bodyStorage });
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
     await reqLogger.complete(200, { errorMessage: 'Specific upstream error' });
-    await accessLogWriter.flush();
+    reqLogger.beginTransport(200);
+    await flushLogs();
     reqLogger.updateProtocolOutcome('failed', false, 'body_limit');
-    const row = accessLogWriter.getDatabase().query('SELECT success,error_message FROM access_logs WHERE request_id=?').get(requestId);
-    expect(row).toEqual({ success: 0, error_message: 'Specific upstream error' });
+    await flushLogs();
+    expect(record(requestId)).toMatchObject({errorMessage:'Specific upstream error'});
   });
 
   test('applies pending resp_body_id update when log entry is written later', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), undefined, { accessLogWriter, fileLogWriter, bodyStorage });
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), { accessLogWriter, fileLogWriter, bodyStorage });
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
 
     const expectedBodyId = `manual-${requestId}`;
-    accessLogWriter.updateResponseBodyId(requestId, expectedBodyId);
+    await flushLogs();
+    const init=logInit(mainId(requestId),{ownerId});
+    accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE request_id=?').run(mainId(requestId));
+    accessLogWriter.getDatabase().query('DELETE FROM request_log_facts WHERE request_id=?').run(mainId(requestId));
+    accessLogWriter.patchContent({requestId:mainId(requestId),direction:'output',content:{nativeRef:{state:'available',ref:expectedBodyId}}});
+    await flushLogs();
+    accessLogWriter.beginRequest(init);
 
     enqueueAccessLog(requestId);
-    await accessLogWriter.flush();
+    await flushLogs();
 
-    const row = accessLogWriter
-      .getDatabase()
-      .prepare('SELECT resp_body_id FROM access_logs WHERE request_id = ?')
-      .get(requestId) as { resp_body_id: string | null } | null;
-
-    expect(row).not.toBeNull();
-    expect(row?.resp_body_id).toBe(expectedBodyId);
+    expect(record(requestId)).toMatchObject({output:{nativeRef:{state:'available',ref:expectedBodyId}}});
   });
 
   test('opaque SSE beyond logging size remains byte-exact and reports incomplete', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), undefined, { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
     const steps = spyOn(reqLogger, 'addStep');
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
@@ -236,27 +261,22 @@ describe('prepareResponse streamed logging', () => {
     );
 
     expect(prepared.body).not.toBeNull();
+    reqLogger.beginTransport(200);
     const emittedText = await new Response(prepared.body as ReadableStream<Uint8Array>).text();
     expect(emittedText.includes('event: message_start')).toBeTrue();
     expect(emittedText.includes('data: [DONE]')).toBeTrue();
     expect(emittedText.includes(longSuffix)).toBeTrue();
     expect(emittedText).toBe(streamChunks.join(''));
 
-    await accessLogWriter.flush();
+    await flushLogs();
 
-    const row = accessLogWriter
-      .getDatabase()
-      .prepare('SELECT resp_body_id FROM access_logs WHERE request_id = ?')
-      .get(requestId) as { resp_body_id: string | null } | null;
-
-    expect(row).not.toBeNull();
-    expect(row?.resp_body_id).toBeNull();
+    expect(record(requestId).output.nativeRef.state).not.toBe('available');
     expect(steps).toHaveBeenCalledWith('body_logging_incomplete', { direction: 'response', reason: 'size_limit', observer_incomplete: true });
     steps.mockRestore();
   });
 
   test('does not record streamed body when body logging is disabled', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), undefined, { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages?stream=true', { method: 'POST' }), { accessLogWriter, fileLogWriter, bodyStorage, bodyParser: () => parseLogSse });
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
     enqueueAccessLog(requestId);
@@ -291,44 +311,40 @@ describe('prepareResponse streamed logging', () => {
     );
 
     expect(prepared.body).not.toBeNull();
+    reqLogger.beginTransport(200);
     await new Response(prepared.body as ReadableStream<Uint8Array>).text();
 
-    await accessLogWriter.flush();
+    await flushLogs();
 
-    const row = accessLogWriter
-      .getDatabase()
-      .prepare('SELECT resp_body_id FROM access_logs WHERE request_id = ?')
-      .get(requestId) as { resp_body_id: string | null } | null;
-
-    expect(row).not.toBeNull();
-    expect(row?.resp_body_id).toBeNull();
+    expect(record(requestId).output.nativeRef.state).not.toBe('available');
   });
 
-  test('writes the final protocol outcome and code to SQLite and file logs', async () => {
-    const reqLogger = new RequestLogger(new Request('http://localhost/v1/messages'), undefined, { accessLogWriter, fileLogWriter, bodyStorage });
+  test('keeps gateway rejection separate from upstream HTTP and protocol evidence in SQLite and file logs', async () => {
+    const reqLogger = createLogger(new Request('http://localhost/v1/messages'), { accessLogWriter, fileLogWriter, bodyStorage });
     const requestId = reqLogger.getRequestId();
     trackedRequestIds.push(requestId);
 
+    reqLogger.recordExecutionCause({kind:'rejected',code:'conversion_failed'});
     await reqLogger.complete(502, {
-      protocolOutcome: 'failed',
-      protocolCode: 'conversion_failed',
       success: false,
     });
-    await accessLogWriter.flush();
-    const row = accessLogWriter.getDatabase()
-      .prepare('SELECT protocol_outcome, protocol_code, success FROM access_logs WHERE request_id = ?')
-      .get(requestId) as { protocol_outcome: string; protocol_code: string; success: number } | null;
-    expect(row).toEqual({ protocol_outcome: 'failed', protocol_code: 'conversion_failed', success: 0 });
+    reqLogger.beginTransport(502);
+    accessLogWriter.patchTransport({revision:1,requestId:mainId(requestId),ownerId,transport:{transportType:'http',httpStatus:502,outcome:'completed',observedAt:Date.now()}});
+    accessLogWriter.writeSemantic({revision:1,requestId:mainId(requestId),ownerId,observationOwnerId,kind:'closed',observation:'complete',observationEndedAt:Date.now(),
+      executionCause:reqLogger.getExecutionCause()});
+    await flushLogs();
+    expect(record(requestId)).toMatchObject({result:{state:'failed',basis:'gateway',code:'conversion_failed'},transport:{httpStatus:502,outcome:'completed'}});
+    expect(reqLogger.getUpstreamResponse()).toBeUndefined();
+    const attempt = accessLogWriter.getDatabase().query<{status:number|null;protocol_outcome:string|null;protocol_code:string|null},[string]>(
+      "SELECT status, protocol_outcome, protocol_code FROM access_logs WHERE request_id=? AND record_kind='attempt'").get(requestId);
+    expect(attempt).not.toBeNull();
+    expect(attempt).toEqual({status:null,protocol_outcome:null,protocol_code:null});
 
     await fileLogWriter.flush();
     const filePath = path.join(dataPlaneFileLogDir, `access-${new Date().toISOString().split('T')[0]}.log`);
     const entries = (await fs.promises.readFile(filePath, 'utf8'))
       .trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
-    expect(entries.find(entry => entry.requestId === requestId)).toMatchObject({
-      protocolOutcome: 'failed',
-      protocolCode: 'conversion_failed',
-      success: false,
-    });
+    expect(entries.find(entry => entry.requestId === mainId(requestId))).toMatchObject({result:{state:'failed',basis:'gateway',code:'conversion_failed'}});
   });
 });
 

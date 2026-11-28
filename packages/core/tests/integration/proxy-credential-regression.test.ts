@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import type { AppConfig } from '@jeffusion/bungee-types';
-import { parseLogSse, registerRequestLogs } from '../helpers/request-log';
+import { parseLogSse, registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
 const { compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate } = await import('../../src/config-storage');
 const { createPluginHooks } = await import('../../src/hooks');
@@ -217,7 +217,7 @@ describe('proxy credential regressions', () => {
     const { RequestLogger } = await import('../../src/logger/request-logger');
     const logger = new RequestLogger(new Request('http://proxy.test/v1/chat'), undefined, {
       bodyParser: ({ stage }) => stage === 'client-response' ? parseLogSse : undefined,
-      accessLogWriter: { write() {}, updateResponseBodyId() {}, updateBodyId() {}, updateProtocolOutcome() {} }, fileLogWriter: { write() {} },
+      accessLogWriter: requestLogWriter, fileLogWriter: { write() {} },
       headerStorage: { async save(_id, headers, direction) { savedHeaders[direction] = structuredClone(headers); return direction; } },
       bodyStorage: { async save(_id, body, direction) { savedBodies[direction] = body; return direction; } },
     });
@@ -480,18 +480,13 @@ describe('proxy credential regressions', () => {
     } as unknown as InstanceType<typeof ScopedPluginRegistry>);
 
     const entries: Array<Record<string, unknown>> = [];
-    const outcomes = new Map<string, { outcome: string; success: boolean; code?: string }>();
     const logging = {
       accessLogWriter: {
-        write: (entry: Record<string, unknown>) => {
-          const outcome = outcomes.get(String(entry.requestId));
-          entries.push({ ...entry, ...(outcome ? { protocolOutcome: outcome.outcome, success: outcome.success, protocolCode: outcome.code } : {}) });
-        },
-        updateResponseBodyId: () => {},
-        updateProtocolOutcome: (requestId: string, outcome: string, success: boolean, code?: string) => {
-          outcomes.set(requestId, { outcome, success, code });
-          const entry = entries.find((item) => item.requestId === requestId);
-          if (entry) Object.assign(entry, { protocolOutcome: outcome, success, protocolCode: code });
+        ...requestLogWriter,
+        writeAttempt: (entry: Record<string, unknown>) => {
+          const index = entries.findIndex(item => item.requestId === entry.requestId);
+          if (index < 0) entries.push({ ...entry });
+          else entries[index] = { ...entry };
         },
       },
       fileLogWriter: { write: async () => {} },
@@ -511,7 +506,17 @@ describe('proxy credential regressions', () => {
       .toEqual({ status: 504, responseBody: expect.any(String), onErrorCalls: 1, observedProxyError: 'Upstream first response deadline exceeded', entries: expect.any(Array) });
     await lateCredential;
     expect(onErrorCalls).toBe(1);
-    expect(entries.some((entry) => entry.status === 504 && entry.protocolOutcome === 'failed')).toBe(true);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      requestId: expect.any(String),
+      recordKind: 'attempt',
+      attemptNumber: 1,
+      attemptUpstream: managedEndpoint.target,
+      status: null,
+      protocolOutcome: undefined,
+      protocolCode: undefined,
+      errorMessage: 'Upstream first response deadline exceeded',
+    });
   });
 
   test('first-response deadline safely classifies pending fetch aborts and sends one POST', async () => {

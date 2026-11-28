@@ -42,6 +42,7 @@ export type OwnedMaster = {
   ingress?: OwnedWorker;
   readonly shutdown?: () => Promise<void>;
   readonly diagnostics?: () => Promise<string>;
+  readonly shutdownEvidence?: () => Promise<unknown>;
   workerInventoryComplete: boolean;
 };
 
@@ -192,6 +193,12 @@ export async function spawnMaster(
       ingress: ingressByFixture.get(fixture),
       workerInventoryComplete: false,
       shutdown: () => manager.stop(),
+      shutdownEvidence: async () => {
+        try {
+          const metadata = JSON.parse(await readFile(join(runtimeDirectory, 'daemon.json'), 'utf8'));
+          return { state: metadata.state, pid: metadata.pid, boot_nonce: metadata.boot_nonce };
+        } catch (error) { return { metadataError: errorMessage(error) }; }
+      },
       diagnostics: async () => {
         const appLogs = await readdir(logsDirectory).catch(() => []);
         const paths = [logFile, errorLogFile, ...appLogs.filter((name) => /(?:error|stderr|stdout|\.log)/i.test(name)).map((name) => join(logsDirectory, name))];
@@ -238,44 +245,80 @@ export async function startTrackedGatewayMaster(
   }
 }
 
-export async function waitForHealth(master: OwnedMaster, port: number, fixture: GatewayFixture): Promise<void> {
+export function runtimeFailureSummary(body: { revision?: number; workers?: Array<{ pid?: number; worker_instance_id?: string; boot_nonce?: string; revision?: number }>; health?: unknown; publication?: unknown; error?: string }) {
+  return { revision: body.revision, workers: body.workers?.map(worker => ({ pid: worker.pid,
+    worker_instance_id: worker.worker_instance_id, boot_nonce: worker.boot_nonce, revision: worker.revision })),
+    health: body.health, publication: body.publication, error: body.error };
+}
+
+async function readinessFailure(master: OwnedMaster, fixture: GatewayFixture, error: unknown, evidence: unknown): Promise<Error> {
+  const diagnostics = await master.diagnostics?.() ?? master.output.join('');
+  const summary = scrub(`${errorMessage(error)}; master exit=${master.child.exitCode ?? master.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`, fixture);
+  return new Error(`readiness=${scrub(JSON.stringify(evidence), fixture)}; ${summary.slice(-24_576)}`, { cause: error });
+}
+
+export async function waitForManagementHealth(master: OwnedMaster, port: number, fixture: GatewayFixture) {
+  let stage = 'health';
+  let lastHealth: unknown;
+  let lastError: unknown;
   try {
     await waitUntil(async () => {
     if (master.child.exitCode !== null || master.child.signalCode !== null) {
       throw new Error('master exited before health');
     }
     try {
+      stage = 'health fetch';
       const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) });
+      stage = 'health JSON';
       const health = await response.json() as {live?: boolean; management?: boolean};
+      lastHealth = { status: response.status, live: health.live, management: health.management };
       return response.status === 200 && health.live === true && health.management === true;
-    } catch { return false; }
+    } catch (error) { lastError = { stage, message: errorMessage(error) }; return false; }
     }, 'management health did not become ready', SETUP_TIMEOUT_MS);
     // Capture the exact ingress owner before worker inventory: a later worker failure
     // must not leave a recoverable ingress process untracked.
+    stage = 'ingress identity';
     master.ingress = await captureOwnedIngress(master, port, fixture);
+    return { health: lastHealth, lastError };
+  } catch (error) {
+    throw await readinessFailure(master, fixture, error, { stage, health: lastHealth, lastError,
+      ingress: master.ingress, capturedWorkers: [...master.workers.values()] });
+  }
+}
+
+export async function waitForHealth(master: OwnedMaster, port: number, fixture: GatewayFixture): Promise<void> {
+  const { health: lastHealth, lastError: managementError } = await waitForManagementHealth(master, port, fixture);
+  let stage = 'runtime fetch';
+  let lastRuntime: unknown;
+  let lastError: unknown = managementError;
+  try {
     await waitUntil(async () => {
     if (master.child.exitCode !== null || master.child.signalCode !== null) {
       throw new Error('master exited before its worker inventory was captured');
     }
     try {
+      stage = 'runtime fetch';
       const response = await fetch(`http://127.0.0.1:${port}/api/config/runtime`, {
         signal: AbortSignal.timeout(500),
       });
+      stage = 'runtime JSON';
+      const body = await response.json() as Parameters<typeof runtimeFailureSummary>[0];
+      lastRuntime = { status: response.status, ...runtimeFailureSummary(body) };
       if (!response.ok) return false;
-      const body = await response.json() as { workers?: Array<{ pid?: number; worker_instance_id?: string }> };
+      stage = 'worker shape';
       if (body.workers?.length !== 2 || body.workers.some((worker) => !Number.isSafeInteger(worker.pid)
         || typeof worker.worker_instance_id !== 'string')) return false;
+      stage = 'OS identity capture';
       await recordOwnedWorkers(master, body.workers.map((worker) => ({
         pid: worker.pid!, worker_instance_id: worker.worker_instance_id!,
       })));
       master.workerInventoryComplete = true;
       return true;
-    } catch { return false; }
+    } catch (error) { lastError = { stage, message: errorMessage(error) }; return false; }
     }, 'master did not expose two workers with process identities', SETUP_TIMEOUT_MS);
   } catch (error) {
-    const diagnostics = await master.diagnostics?.() ?? master.output.join('');
-    const summary = scrub(`${errorMessage(error)}; master exit=${master.child.exitCode ?? master.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`, fixture);
-    throw new Error(summary.slice(-24_576));
+    throw await readinessFailure(master, fixture, error, { stage, health: lastHealth, runtime: lastRuntime, lastError,
+      ingress: master.ingress, capturedWorkers: [...master.workers.values()] });
   }
 }
 
@@ -359,13 +402,17 @@ export async function stopOwnedMaster(master: OwnedMaster, options: StopOwnedMas
   try {
     await stopOwnedMasterProcess(master, options);
   } catch (error) {
-    masterFailure = error;
+    const evidence = await shutdownFailureEvidence(master);
+    if (error instanceof Error) {
+      error.message = `shutdown=${JSON.stringify(evidence)}; ${error.message}`;
+      masterFailure = error;
+    } else masterFailure = new Error(`shutdown=${JSON.stringify(evidence)}; ${errorMessage(error)}`, { cause: error });
   }
   let ingressFailure: unknown;
   try {
     await stopOwnedIngress(master, options);
   } catch (error) {
-    ingressFailure = error;
+    ingressFailure = new Error(`shutdown=${JSON.stringify(await shutdownFailureEvidence(master))}; ${errorMessage(error)}`, { cause: error });
   }
   if (masterFailure === undefined) {
     if (ingressFailure !== undefined) {
@@ -381,6 +428,15 @@ export async function stopOwnedMaster(master: OwnedMaster, options: StopOwnedMas
     );
   }
   throw masterFailure;
+}
+
+async function shutdownFailureEvidence(master: OwnedMaster) {
+  const held = [...master.workers.values(), ...(master.ingress ? [master.ingress] : [])];
+  return { exitCode: master.child.exitCode, signalCode: master.child.signalCode,
+    daemon: await master.shutdownEvidence?.().catch(error => ({ error: errorMessage(error) })),
+    workerInventoryComplete: master.workerInventoryComplete,
+    processes: await Promise.all(held.map(async worker => ({ ...worker,
+      probe: worker.identity ? await probeProcessIdentity(worker.identity).catch(error => `error: ${errorMessage(error)}`) : 'unavailable' }))) };
 }
 
 async function stopOwnedMasterProcess(master: OwnedMaster, options: StopOwnedMasterOptions = {}): Promise<void> {

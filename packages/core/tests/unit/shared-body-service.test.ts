@@ -5,9 +5,13 @@ import { snapshotBodyResources } from '../../src/gateway/body-resources';
 import { captureBody } from '../../src/logger/body-capture';
 import { createAttemptResponseObserver } from '../../src/worker/response/attempt-observation';
 import { parseLogSse, parseLogText } from '../helpers/request-log';
-import type { RequestLogBodyParser } from '../../src/gateway/request-log-contracts';
+import type { JsonValue, RequestLogBodyParser } from '../../src/gateway/request-log-contracts';
 
-const parseLogJson: RequestLogBodyParser = async (body, consumer) => JSON.stringify(await body.json(consumer));
+const parseLogJson: RequestLogBodyParser = async (body, consumer, content) => {
+  const native = await body.json(consumer) as JsonValue;
+  content.project('output', [{ mode: 'replace', part: { type: 'json', value: native } }], 'complete');
+  return { native };
+};
 const context={requestId:'synthetic',routeId:'r',attemptId:'a',upstreamId:'u',status:200};
 const encoder=new TextEncoder();
 test('800 KiB and greater than 1 MiB JSON in a single wire chunk are observed completely',async()=>{
@@ -32,7 +36,7 @@ test('mandatory parsing, logging and observation share a decode and canonical pa
     expect(new Uint8Array(await new Response(new Response(output).body!.pipeThrough(observer)).arrayBuffer())).toEqual(wire);
     await Promise.all([capture.completion,observer.completion]);
     expect(observed.find(e=>e.phase==='response')?.body).toBe(mandatory);
-    expect(saved).toBe(original);expect(errors).toEqual([]);
+    expect(saved).toBe(mandatory);expect(saved).toEqual(JSON.parse(original));expect(errors).toEqual([]);
     const after=snapshotBodyResources();expect(after.decompressions-before.decompressions).toBe(1);expect(after.jsonParses-before.jsonParses).toBe(1);
     source.dispose();expect(snapshotBodyResources().retainedBytes).toBe(before.retainedBytes);
   }
@@ -83,10 +87,32 @@ test('an opaque request with a shared optional handle observes EOF without upgra
   expect(events.find(e=>e.phase==='request')?.body).toEqual({x:1});owner.dispose();expect(snapshotBodyResources().retainedBytes).toBe(before.retainedBytes);
 });
 test('central SSE full frames retain raw CR/LF bytes, control-only frames and EOF tails',async()=>{
-  const {BodySSEFramer}=await import('../../src/gateway/body-events');
-  const raw='\uFEFF: comment\r\nid: 3\r\nretry: 007\r\n\r\nevent: named\rdata: {"x":1}\r\rdata: [DONE]\n\n: tail';const frames:any[]=[];
-  const parser=new BodySSEFramer(1024,event=>frames.push(event));for(const byte of encoder.encode(raw))parser.feed(Uint8Array.of(byte));parser.finish(true);
+  const {BodySSEFramer,bodyEventByteOffset}=await import('../../src/gateway/body-events');
+  const first='\uFEFF: 注释\r\nid: 3\r\nretry: 007\r\n\r\n';
+  const second='event: named\rdata: {"x":1}\r\r';
+  const third='data: [DONE]\n\n';
+  const raw=first+second+third+': tail';const frames:any[]=[];
+  const parser=new BodySSEFramer(1024,event=>frames.push(event),true,()=>true);for(const byte of encoder.encode(raw))parser.feed(Uint8Array.of(byte));parser.finish(true);
   expect(frames.map(frame=>frame.raw).join('')).toBe(raw);expect(frames[0].hasData).toBe(false);expect(frames[0].retry).toBe('007');expect(frames[1].json).toEqual({x:1});expect(frames.at(-1).hasData).toBe(false);expect(frames.at(-1).truncated).toBe(true);
+  expect(frames.map(bodyEventByteOffset)).toEqual([Buffer.byteLength(first),Buffer.byteLength(first+second),Buffer.byteLength(first+second+third),undefined]);
+});
+test('a shared SSE observer cannot prove byte offsets after a wire gap',async()=>{
+  const {BodyEventSession,bodyEventByteOffset}=await import('../../src/gateway/body-events');
+  const session=new BodyEventSession('',1024,undefined,undefined,true);
+  const signal=new AbortController();
+  session.events({id:'departing',signal:signal.signal});
+  signal.abort();
+  session.push(encoder.encode(': missed bytes\n\n'));
+  const events=session.events({id:'arriving'})[Symbol.asyncIterator]();
+  session.push(encoder.encode('data: {"x":1}\n\n'));
+  session.end();
+  try {
+    const frame=await events.next();
+    if(frame.done)throw new Error('missing SSE frame after resubscription');
+    expect(frame.value.json).toEqual({x:1});
+    expect(bodyEventByteOffset(frame.value)).toBeUndefined();
+    expect((await events.next()).done).toBe(true);
+  } finally { await events.return?.();await session.completion; }
 });
 test('explicit SSE log parsing shares streaming decode even without a media type',async()=>{
   const before=snapshotBodyResources();const text='event: named\ndata: {"x":1}\n\ndata: [DONE]\n\n';const wire=new Uint8Array(gzipSync(encoder.encode(text)));let saved:unknown;

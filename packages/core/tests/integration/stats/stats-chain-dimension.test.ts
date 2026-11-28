@@ -1,184 +1,56 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'bun:test';
+import { describe,it,expect,beforeAll,beforeEach,afterAll } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { LogQueryService } from '../../../src/api/logs';
+import { AccessLogWriter } from '../../../src/logger/access-log-writer';
+import { migrateAccessDatabase } from '../../../src/migrations/migration-manager';
+import { logInit,httpTransport,closedObservation,logOwner } from '../../helpers/request-log-facts';
+import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
+import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 
-const SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS access_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    request_id TEXT UNIQUE NOT NULL,
-    timestamp INTEGER NOT NULL,
-    method TEXT NOT NULL,
-    path TEXT NOT NULL,
-    query TEXT,
-    status INTEGER NOT NULL,
-    duration INTEGER NOT NULL,
-    route_path TEXT,
-    upstream TEXT,
-    transformer TEXT,
-    transformed_path TEXT,
-    processing_steps TEXT,
-    auth_success INTEGER DEFAULT 1,
-    auth_level TEXT,
-    error_message TEXT,
-    req_body_id TEXT,
-    resp_body_id TEXT,
-    req_header_id TEXT,
-    resp_header_id TEXT,
-    original_req_header_id TEXT,
-    original_req_body_id TEXT,
-    is_failover_attempt INTEGER DEFAULT 0,
-    parent_request_id TEXT,
-    attempt_number INTEGER,
-    attempt_upstream TEXT,
-    request_type TEXT DEFAULT 'final',
-    success INTEGER NOT NULL DEFAULT 1,
-    protocol_outcome TEXT,
-    created_at INTEGER NOT NULL
-  )
-`;
-
-function insertRow(
-  db: Database,
-  requestId: string,
-  parentId: string | null,
-  timestamp: number,
-  status: number,
-  duration: number,
-  success: number,
-  attemptNumber: number | null,
-  requestType: string,
-): void {
-  db.run(
-    `INSERT INTO access_logs (request_id, parent_request_id, timestamp, method, path, status, duration, success, is_failover_attempt, attempt_number, request_type, created_at)
-     VALUES (?, ?, ?, 'GET', '/api/test', ?, ?, ?, ?, ?, ?, ?)`,
-    [requestId, parentId, timestamp, status, duration, success, attemptNumber !== null ? 1 : 0, attemptNumber, requestType, timestamp],
-  );
-}
-
-describe('stats chain dimension', () => {
-  let db: Database;
-  let logQueryService: LogQueryService;
-
-  beforeAll(() => {
-    db = new Database(':memory:');
-    db.run(SCHEMA_SQL);
-    logQueryService = new LogQueryService(db);
+describe('stats request and attempt dimensions',()=>{
+  let db:Database,writer:AccessLogWriter,query:LogQueryService;
+  const root=makeCanonicalTempDir('bungee-stats-chains');
+  beforeAll(()=>{db=new Database(join(root,'access.db'));migrateAccessDatabase(db);writer=new AccessLogWriter(db);query=new LogQueryService(db);});
+  beforeEach(async()=>{await writer.flush();db.run('DELETE FROM access_logs');db.run('DELETE FROM request_log_facts');db.run('DELETE FROM request_log_owner_ends');});
+  afterAll(async()=>{await writer.close();await rm(root,{recursive:true,force:true});});
+  function begin(id:string,start:number){writer.beginRequest(logInit(id,{startedAt:start,method:'GET',path:'/api/test'}));}
+  function attempt(id:string,root:string,start:number,status:number,duration:number,number:number){writer.writeAttempt({scope:'request',revision:1,requestId:id,accessId:root,parentRequestId:root,timestamp:start,method:'GET',path:'/api/test',status,duration,attemptNumber:number,recordKind:'attempt',requestType:'retry'});}
+  async function end(id:string,status:number,at:number){writer.patchTransport(httpTransport(id,'completed',status,at));writer.writeSemantic(closedObservation(id));await writer.flush();}
+  it('two failed attempts and a successful public response count one successful request',async()=>{
+    const base=1000000;begin('chain-1',base);attempt('req-1','chain-1',base,502,60000,1);attempt('req-2','chain-1',base+1000,503,60000,2);attempt('req-3','chain-1',base+2000,200,100,3);await end('chain-1',200,base+2100);
+    expect(await query.getStats(base-1,base+100000)).toMatchObject({totalRequests:1,successRequests:1,failedRequests:0});
   });
-
-  beforeEach(() => {
-    db.run('DELETE FROM access_logs');
+  it('all failed attempts and a failed public response count one failed request',async()=>{
+    const base=2000000;begin('chain-2',base);attempt('req-4','chain-2',base,502,60000,1);attempt('req-5','chain-2',base+1000,503,60000,2);attempt('req-6','chain-2',base+2000,503,60000,3);await end('chain-2',503,base+62000);
+    expect(await query.getStats(base-1,base+100000)).toMatchObject({totalRequests:1,successRequests:0,failedRequests:1});
   });
-
-  afterAll(() => {
-    db.close();
+  it('two independent requests preserve distinct success and failure counts',async()=>{
+    const base=3000000;begin('chain-A',base);begin('chain-B',base+1000);await end('chain-A',200,base+100);await end('chain-B',500,base+1100);
+    expect(await query.getStats(base-1,base+100000)).toMatchObject({totalRequests:2,successRequests:1,failedRequests:1});
   });
-
-  it('T1: chain with 3 attempts (2 fail + 1 final success) → totalRequests=1, successRequests=1, failedRequests=0', async () => {
-    const base = 1_000_000;
-    insertRow(db, 'req-1', 'chain-1', base, 502, 60000, 0, 1, 'failover');
-    insertRow(db, 'req-2', 'chain-1', base + 1000, 503, 60000, 0, 2, 'failover');
-    insertRow(db, 'req-3', 'chain-1', base + 2000, 200, 100, 1, 3, 'final');
-
-    const stats = await logQueryService.getStats(base - 1, base + 100000);
-
-    expect(stats.totalRequests).toBe(1);
-    expect(stats.successRequests).toBe(1);
-    expect(stats.failedRequests).toBe(0);
+  it('response time uses public request lifetime rather than attempt averages or persistence delay',async()=>{
+    const base=4000000;begin('chain-3',base);attempt('req-7','chain-3',base,502,60000,1);attempt('req-8','chain-3',base+65000,503,60000,2);attempt('req-9','chain-3',base+130000,200,100,3);await end('chain-3',200,base+130100);
+    expect((await query.getStats(base-1,base+200000)).avgResponseTime).toBe(130100);
   });
-
-  it('T2: chain with 3 attempts (all fail) → totalRequests=1, successRequests=0, failedRequests=1', async () => {
-    const base = 2_000_000;
-    insertRow(db, 'req-4', 'chain-2', base, 502, 60000, 0, 1, 'failover');
-    insertRow(db, 'req-5', 'chain-2', base + 1000, 503, 60000, 0, 2, 'failover');
-    insertRow(db, 'req-6', 'chain-2', base + 2000, 503, 60000, 0, 3, 'final');
-
-    const stats = await logQueryService.getStats(base - 1, base + 100000);
-
-    expect(stats.totalRequests).toBe(1);
-    expect(stats.successRequests).toBe(0);
-    expect(stats.failedRequests).toBe(1);
+  it('missing final response is not guessed from the last failed attempt',async()=>{
+    const base=5000000;begin('chain-4',base);attempt('req-A','chain-4',base,502,30000,1);attempt('req-B','chain-4',base+5000,503,30000,2);await writer.flush();
+    expect(await query.getStats()).toMatchObject({totalRequests:1,successRequests:0,failedRequests:0,requestCounts:{running:1}});
+    writer.endOwner({ownerId:logOwner(1),endedAt:base+35000,reason:'process_exit'});await writer.flush();
+    expect(await query.getStats()).toMatchObject({totalRequests:1,successRequests:0,failedRequests:0,requestCounts:{unconfirmed:1}});
   });
-
-  it('T3: 2 separate chains (1 success + 1 fail) → totalRequests=2, successRequests=1, failedRequests=1', async () => {
-    const base = 3_000_000;
-    insertRow(db, 'chain-A', null, base, 200, 100, 1, null, 'final');
-    insertRow(db, 'chain-B', null, base + 1000, 500, 100, 0, null, 'final');
-
-    const stats = await logQueryService.getStats(base - 1, base + 100000);
-
-    expect(stats.totalRequests).toBe(2);
-    expect(stats.successRequests).toBe(1);
-    expect(stats.failedRequests).toBe(1);
+  it('a request spanning buckets is assigned to its ingress start, not the final attempt',async()=>{
+    const bucketA=6000000,bucketB=bucketA+60000;begin('chain-5',bucketA);attempt('req-10','chain-5',bucketA,502,30000,1);attempt('req-11','chain-5',bucketB+500,503,30000,2);await end('chain-5',503,bucketB+30500);
+    const nonEmpty=(await query.getTimeSeriesStats(bucketA-1,bucketB+60000,'minute')).filter(point=>point.totalRequests>0);
+    expect(nonEmpty).toHaveLength(1);expect(nonEmpty[0]).toMatchObject({timestamp:bucketA,totalRequests:1,failedRequests:1});
   });
-
-  it('T4: chain wall-clock avgResponseTime (not attempt avg)', async () => {
-    const base = 4_000_000;
-    insertRow(db, 'req-7', 'chain-3', base, 502, 60000, 0, 1, 'failover');
-    insertRow(db, 'req-8', 'chain-3', base + 65000, 503, 60000, 0, 2, 'failover');
-    insertRow(db, 'req-9', 'chain-3', base + 130000, 200, 100, 1, 3, 'final');
-
-    const stats = await logQueryService.getStats(base - 1, base + 200000);
-
-    expect(stats.avgResponseTime).toBe(130100);
+  it('multiple buckets contain independent request-level totals',async()=>{
+    const bucketA=7000000,bucketB=bucketA+60000;begin('chain-A',bucketA);begin('chain-B',bucketB);await end('chain-A',200,bucketA+100);await end('chain-B',500,bucketB+200);
+    const nonEmpty=(await query.getTimeSeriesStats(bucketA-1,bucketB+60000,'minute')).filter(point=>point.totalRequests>0);
+    expect(nonEmpty).toHaveLength(2);expect(nonEmpty[0]).toMatchObject({totalRequests:1,successRequests:1});expect(nonEmpty[1]).toMatchObject({totalRequests:1,failedRequests:1});
   });
-
-  it('T5: chain without final row — fallback to last attempt status', async () => {
-    const base = 5_000_000;
-    insertRow(db, 'req-A', 'chain-4', base, 502, 30000, 0, 1, 'failover');
-    insertRow(db, 'req-B', 'chain-4', base + 5000, 503, 30000, 0, 2, 'failover');
-
-    const stats = await logQueryService.getStats(base - 1, base + 100000);
-
-    expect(stats.totalRequests).toBe(1);
-    expect(stats.successRequests).toBe(0);
-    expect(stats.failedRequests).toBe(1);
-  });
-
-  it('T6: chain spanning two time buckets — assigned to bucket of first attempt via getTimeSeriesStats', async () => {
-    const bucketSize = 60 * 1000;
-    const bucketA = 6_000_000;
-    const bucketB = bucketA + bucketSize;
-
-    insertRow(db, 'req-10', 'chain-5', bucketA, 502, 30000, 0, 1, 'failover');
-    insertRow(db, 'req-11', 'chain-5', bucketB + 500, 503, 30000, 0, 2, 'final');
-
-    const series = await logQueryService.getTimeSeriesStats(bucketA - 1, bucketB + bucketSize, 'minute');
-
-    const nonEmpty = series.filter(s => s.totalRequests > 0);
-    expect(nonEmpty.length).toBe(1);
-    expect(nonEmpty[0].timestamp).toBe(bucketA - (bucketA % bucketSize));
-    expect(nonEmpty[0].totalRequests).toBe(1);
-    expect(nonEmpty[0].failedRequests).toBe(1);
-  });
-
-  it('T7: getTimeSeriesStats returns multiple buckets with chain-level counts', async () => {
-    const bucketSize = 60 * 1000;
-    const bucketA = 7_000_000;
-    const bucketB = bucketA + bucketSize;
-
-    insertRow(db, 'chain-A', null, bucketA, 200, 100, 1, null, 'final');
-    insertRow(db, 'chain-B', null, bucketB, 500, 200, 0, null, 'final');
-
-    const series = await logQueryService.getTimeSeriesStats(bucketA - 1, bucketB + bucketSize, 'minute');
-
-    const nonEmpty = series.filter(s => s.totalRequests > 0);
-    expect(nonEmpty.length).toBe(2);
-    const first = nonEmpty.find(s => s.timestamp === bucketA - (bucketA % bucketSize));
-    const second = nonEmpty.find(s => s.timestamp === bucketB - (bucketB % bucketSize));
-    expect(first?.totalRequests).toBe(1);
-    expect(first?.successRequests).toBe(1);
-    expect(second?.totalRequests).toBe(1);
-    expect(second?.failedRequests).toBe(1);
-  });
-
-  it('treats a persisted cancelled 200 final row as failed', async () => {
-    insertRow(db, 'cancelled-200', null, 8_000_000, 200, 10, 1, null, 'final');
-    db.run(`UPDATE access_logs SET protocol_outcome = 'cancelled' WHERE request_id = 'cancelled-200'`);
-
-    await expect(logQueryService.getStats()).resolves.toMatchObject({
-      totalRequests: 1,
-      successRequests: 0,
-      failedRequests: 1,
-    });
+  it('cancelled HTTP 200 is counted separately rather than as a failure',async()=>{
+    begin('cancelled-200',8000000);writer.patchTransport(httpTransport('cancelled-200','cancelled',200,8000010));writer.writeSemantic(closedObservation('cancelled-200'));await writer.flush();
+    expect(await query.getStats()).toMatchObject({totalRequests:1,successRequests:0,failedRequests:0,requestCounts:{cancelled:1}});
   });
 });

@@ -1,5 +1,5 @@
 import { createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, REQUEST_LOG_RPC_PATH } from '../data-admission/rpc';
-import { setWorkerAdmissionSession } from '../data-admission/worker';
+import { emitRequestLogAdmissionTrace, setWorkerAdmissionSession } from '../data-admission/worker';
 import {
   createRateLimitCredential,
   createRateLimitHttpClient,
@@ -81,7 +81,14 @@ export function createWorkerRateLimitHttpProvider(options: {
     url: `http://127.0.0.1:${options.supervisionPort}${REQUEST_LOG_RPC_PATH}` });
   setWorkerAdmissionSession({
     admission,
-    requestLogActive: async () => await requestLog('request-log-active', null, AbortSignal.timeout(150)) === true,
+    requestLogActive: async trace => {
+      const signal = AbortSignal.timeout(150);
+      emitRequestLogAdmissionTrace(trace, 'signal-created', signal);
+      const aborted = () => emitRequestLogAdmissionTrace(trace, 'signal-aborted');
+      if (trace) signal.addEventListener('abort', aborted, { once: true });
+      try { return await requestLog('request-log-active', null, signal, trace) === true; }
+      finally { if (trace) signal.removeEventListener('abort', aborted); }
+    },
   });
   const domainKey = deriveRateLimitDomainKey(options.transportSecret);
   const client = createRateLimitHttpClient({

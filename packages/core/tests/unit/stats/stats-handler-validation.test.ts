@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { StatsHandler } from '../../../src/api/handlers/stats';
 import { LogsHandler } from '../../../src/api/handlers/logs';
+import { emptyRequestCounts,emptyHttpCounts,emptyTransportCounts } from '../../../src/logger/transport-outcome';
 
 const logsHandler = new LogsHandler({
   logQueryService: {} as any,
@@ -9,12 +10,14 @@ const logsHandler = new LogsHandler({
   cleanupService: {} as any,
 });
 
+const emptyStats={totalRequests:0,successRequests:0,failedRequests:0,avgResponseTime:0,successRate:null,failureRate:null,
+  requestCounts:emptyRequestCounts(),httpStatusCounts:emptyHttpCounts(),transportCounts:emptyTransportCounts()};
 const statsHandler = new StatsHandler({
-  getStats: async () => ({ totalRequests: 0, successRequests: 0, failedRequests: 0, avgResponseTime: 0 }),
+  getStats: async () => emptyStats,
   getChainCount: async () => 0,
   getCumulativeHistory: async () => [],
   getTimeSeriesStats: async () => [],
-  getDashboardStats: async () => ({ timeSeries: [], upstreams: [] }),
+  getDashboardStats: async () => ({...emptyStats,timeSeries:[],upstreams:[],connectionCounts:emptyRequestCounts(),totalConnections:0,connectionUpstreams:[]}),
   getUpstreamDistribution: async () => [],
   getUpstreamFailureStats: async () => [],
   getUnifiedUpstreamStats: async () => [],

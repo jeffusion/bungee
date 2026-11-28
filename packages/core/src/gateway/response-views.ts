@@ -44,9 +44,13 @@ export class ResponseViews {
   private viewIdentity():BodyViewIdentity {
     return {...this.identity,version:this.version,contentType:this.value.headers.get('content-type')??'',contentEncoding:this.value.headers.get('content-encoding')??''};
   }
-  context<T extends object>(context:T):T {
+  context<T extends {responseOrigin:'upstream'|'gateway'}>(context:T):T {
+    if(context.responseOrigin!=='upstream' && context.responseOrigin!=='gateway')throw new Error('response_origin_invalid');
+    let origin=context.responseOrigin;
     this.currentContext=context;this.updateContext();
     Object.defineProperty(context,WATERFALL_VIEW_TRANSFORM,{value:async(next:Response|RawResponseResult,_previous:Response|RawResponseResult)=>{
+      if((context.responseOrigin!=='upstream' && context.responseOrigin!=='gateway') || (origin==='gateway' && context.responseOrigin==='upstream'))throw new Error('response_origin_invalid');
+      origin=context.responseOrigin;
       const nextResponse=next instanceof Response?next:next.response;
       this.accept(nextResponse);
       return next instanceof Response?this.value:{...next,response:this.value};

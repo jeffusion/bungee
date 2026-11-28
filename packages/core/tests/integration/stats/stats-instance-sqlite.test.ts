@@ -7,6 +7,7 @@ import { MigrationManager } from '../../../src/migrations';
 import { LogQueryService } from '../../../src/api/logs';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets';
+import { logInit,httpTransport,closedObservation } from '../../helpers/request-log-facts';
 
 describe('instance stats backed by access.db', () => {
   test('combines independent writers, retries, and a restart without file stats', async () => {
@@ -19,40 +20,36 @@ describe('instance stats backed by access.db', () => {
 
       const first = new AccessLogWriter(dbPath);
       const second = new AccessLogWriter(dbPath);
-      first.write({
-        requestId: 'retry-1',
-        parentRequestId: 'chain-1',
-        timestamp: base,
-        method: 'GET',
-        path: '/test',
-        status: 502,
-        duration: 30,
-        success: false,
-        isFailoverAttempt: true,
-        attemptNumber: 1,
-        requestType: 'retry',
-      });
-      second.write({
-        requestId: 'chain-1',
-        timestamp: base + 100,
-        method: 'GET',
-        path: '/test',
-        status: 200,
-        duration: 40,
-        success: true,
-        attemptNumber: 2,
-        requestType: 'final',
-      });
-      second.write({
-        requestId: 'chain-2',
-        timestamp: base + 1_000,
-        method: 'GET',
-        path: '/test',
-        status: 503,
-        duration: 20,
-        success: false,
-        requestType: 'final',
-      });
+      first.beginRequest(logInit('chain-1',{startedAt:base}));
+      second.patchTransport(httpTransport('chain-1','completed',200,base+140));second.writeSemantic(closedObservation('chain-1'));
+      second.beginRequest(logInit('chain-2',{startedAt:base+1000}));
+      second.patchTransport(httpTransport('chain-2','completed',503,base+1020));second.writeSemantic(closedObservation('chain-2'));
+      first.writeAttempt({scope:'request',revision:1,requestId: 'retry-1',
+      accessId:'chain-1',recordKind:'attempt',
+      parentRequestId: 'chain-1',
+      timestamp: base,
+      method: 'GET',
+      path: '/test',
+      status: 502,
+      duration: 30,
+      isFailoverAttempt: true,
+      attemptNumber: 1,
+      requestType: 'retry',});
+      second.writeAttempt({scope:'request',revision:1,requestId: 'retry-2',accessId:'chain-1',recordKind:'attempt',
+      timestamp: base + 100,
+      method: 'GET',
+      path: '/test',
+      status: 200,
+      duration: 40,
+      attemptNumber: 2,
+      requestType: 'final',});
+      second.writeAttempt({scope:'request',revision:1,requestId: 'chain-2-attempt',accessId:'chain-2',recordKind:'attempt',
+      timestamp: base + 1_000,
+      method: 'GET',
+      path: '/test',
+      status: 503,
+      duration: 20,
+      requestType: 'final',});
       await Promise.all([first.close(), second.close()]);
 
       const restarted = new AccessLogWriter(dbPath);

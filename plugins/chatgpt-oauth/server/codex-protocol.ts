@@ -10,12 +10,15 @@ export class CodexProtocolError extends Error {
   readonly kind: ProtocolErrorKind;
   readonly reason?: string;
   readonly diagnostic?: RawResponseError;
-  constructor(kind: ProtocolErrorKind, message: string, reason?: string, diagnostic?: RawResponseError) {
+  readonly upstreamProtocol?: 'terminal' | 'protocol_error';
+  constructor(kind: ProtocolErrorKind, message: string, reason?: string, diagnostic?: RawResponseError,
+    upstreamProtocol?: 'terminal' | 'protocol_error') {
     super(message);
     this.name = 'CodexProtocolError';
     this.kind = kind;
     this.reason = reason;
     this.diagnostic = diagnostic;
+    if (upstreamProtocol) this.upstreamProtocol = upstreamProtocol;
   }
 }
 
@@ -315,9 +318,9 @@ export async function* parseCodexSSE(source: SSESource, options: CodexSSEOptions
         continue;
       }
       const parsed = frame.json;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new CodexProtocolError('invalid_sse', 'Codex response contained invalid SSE JSON');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new CodexProtocolError('invalid_sse', 'Codex response contained invalid SSE JSON', undefined, undefined, 'protocol_error');
       const object = parsed as JsonObject;
-      if (typeof object.type !== 'string' || !object.type) throw new CodexProtocolError('invalid_sse', 'Codex SSE event has no type');
+      if (typeof object.type !== 'string' || !object.type) throw new CodexProtocolError('invalid_sse', 'Codex SSE event has no type', undefined, undefined, 'protocol_error');
       yield { type: object.type, data: object, id: frame.id, envelope: frame };
     }
   } catch (error) {
@@ -465,7 +468,7 @@ function validateResponsesOutputItem(item: any): void {
 function incompleteFinishReason(reason: string): 'length' | 'content_filter' {
   if (reason === 'content_filter') return 'content_filter';
   if (reason === 'max_tokens' || reason === 'max_output_tokens') return 'length';
-  throw new CodexProtocolError('incomplete', `Codex response has an unsupported incomplete reason: ${reason || 'missing'}`, reason);
+  throw new CodexProtocolError('incomplete', `Codex response has an unsupported incomplete reason: ${reason || 'missing'}`, reason, undefined, 'terminal');
 }
 
 export class CodexResponseProcessor {
@@ -555,7 +558,7 @@ export class CodexResponseProcessor {
   private messageOwner(data: any, item?: any): string {
     const keys = this.messageKeys(data, item);
     const owners = new Set(keys.map((key) => this.messageOwners.get(key)).filter((owner): owner is string => owner !== undefined));
-    if (owners.size > 1) throw new CodexProtocolError('invalid_response', 'Codex message event identifiers point to different messages');
+    if (owners.size > 1) throw new CodexProtocolError('invalid_response', 'Codex message event identifiers point to different messages', undefined, undefined, 'protocol_error');
     const owner = owners.values().next().value as string | undefined ?? keys[0];
     for (const key of keys) this.messageOwners.set(key, owner);
     return owner;
@@ -587,16 +590,16 @@ export class CodexResponseProcessor {
     const type = event.type;
     if (type === 'done') { this.sawDone = true; return []; }
     if (type === 'response.failed' || data.response?.status === 'failed') throw new CodexProtocolError(
-      'failed', 'Codex response failed', undefined, upstreamErrorDiagnostic(data, 'Codex response failed', this.redactDiagnostic));
+      'failed', 'Codex response failed', undefined, upstreamErrorDiagnostic(data, 'Codex response failed', this.redactDiagnostic), 'terminal');
     if (this.sawDone && !this.terminal) throw new CodexProtocolError('incomplete', 'Codex emitted an event after [DONE] without a terminal response');
     if (this.terminal) {
       if (type === 'error' || type === 'response.failed') throw new CodexProtocolError(
-        'failed', 'Codex response failed after terminal event', undefined, upstreamErrorDiagnostic(data, 'Codex response failed after terminal event', this.redactDiagnostic));
+        'failed', 'Codex response failed after terminal event', undefined, upstreamErrorDiagnostic(data, 'Codex response failed after terminal event', this.redactDiagnostic), 'terminal');
       if (type === 'response.completed' || type === 'response.incomplete') return [];
       return [];
     }
     if (type === 'error') throw new CodexProtocolError(
-      'failed', 'Codex response contained an error event', undefined, upstreamErrorDiagnostic(data, 'Codex response contained an error event', this.redactDiagnostic));
+      'failed', 'Codex response contained an error event', undefined, upstreamErrorDiagnostic(data, 'Codex response contained an error event', this.redactDiagnostic), 'terminal');
     if (type === 'response.created' || type === 'response.in_progress') {
       const response = data.response ?? {};
       this.responseId ||= String(response.id ?? '');
@@ -708,7 +711,7 @@ export class CodexResponseProcessor {
           if (contentIndex === 'default') {
             const completed = this.completedText.get(owner);
             if (completed !== undefined) {
-              if (completed !== fullText) throw new CodexProtocolError('invalid_response', 'Codex repeated message completion changed its text');
+              if (completed !== fullText) throw new CodexProtocolError('invalid_response', 'Codex repeated message completion changed its text', undefined, undefined, 'protocol_error');
               return output;
             }
             const previous = this.messageTextValue(data, item);
@@ -734,7 +737,7 @@ export class CodexResponseProcessor {
     } else if (type === 'response.completed' || type === 'response.incomplete') {
       const response = data.response ?? {};
       const incomplete = type === 'response.incomplete' || response.status === 'incomplete';
-      if (response.status && !['completed', 'incomplete'].includes(response.status)) throw new CodexProtocolError('invalid_response', 'Codex response has an unsupported terminal status');
+      if (response.status && !['completed', 'incomplete'].includes(response.status)) throw new CodexProtocolError('invalid_response', 'Codex response has an unsupported terminal status', undefined, undefined, 'protocol_error');
       const incompleteReason = incomplete ? String(response.incomplete_details?.reason ?? '') : '';
       const incompleteFinish = incomplete ? incompleteFinishReason(incompleteReason) : undefined;
       this.terminal = incomplete ? 'incomplete' : 'completed';
@@ -743,7 +746,7 @@ export class CodexResponseProcessor {
       this.responseId ||= String(response.id ?? '');
       this.created ||= Number(response.created_at ?? 0);
       if (response.service_tier) this.serviceTier = String(response.service_tier);
-      if (response.output !== undefined && !Array.isArray(response.output)) throw new CodexProtocolError('invalid_response', 'Codex response output is not an array');
+      if (response.output !== undefined && !Array.isArray(response.output)) throw new CodexProtocolError('invalid_response', 'Codex response output is not an array', undefined, undefined, 'protocol_error');
       if (Array.isArray(response.output)) response.output.forEach((item: JsonObject, index: number) => {
         this.validateOutputItem(item);
         this.upsertOutput(item, index, true, typeof item.content_index === 'number' ? item.content_index : undefined);
@@ -766,7 +769,7 @@ export class CodexResponseProcessor {
   private findTool(data: any, allowUnknown = false): ToolState | undefined {
     const keys = [data.item_id ? `item:${String(data.item_id)}` : '', data.output_index !== undefined ? `output:${String(data.output_index)}` : '', data.item?.id ? `item:${String(data.item.id)}` : ''].filter(Boolean);
     const matches = [...new Set(keys.map((key) => this.tools.get(key)).filter((state): state is ToolState => Boolean(state)))];
-    if (matches.length > 1) throw new CodexProtocolError('invalid_response', 'Codex tool event identifiers point to different tool calls');
+    if (matches.length > 1) throw new CodexProtocolError('invalid_response', 'Codex tool event identifiers point to different tool calls', undefined, undefined, 'protocol_error');
     if (matches.length === 1) return matches[0];
     if (keys.length > 0) {
       if (allowUnknown) return undefined;

@@ -1,6 +1,6 @@
-import type { LogQueryService, StatsHistoryInterval, TimeSeriesStatsPoint } from '../logs';
+import { RESULT_STATES, type LogQueryService, type StatsHistoryInterval, type TimeSeriesStatsPoint } from '../logs';
 import type { StatsHistory, StatsHistoryV2, TimeRange } from '../types';
-import { emptyHttpCounts, emptyTransportCounts, type HttpStatusCounts, type TransportCounts } from '../../logger/transport-outcome';
+import { emptyHttpCounts, emptyTransportCounts, type RequestCounts, type HttpStatusCounts, type TransportCounts } from '../../logger/transport-outcome';
 
 export type StatsQueryService = Pick<LogQueryService,
   'getStats' | 'getChainCount' | 'getCumulativeHistory' | 'getTimeSeriesStats'
@@ -75,7 +75,8 @@ export class StatsHandler {
         totalRequests: stats.totalRequests,
         requestsPerSecond: recentRequests / 60,
         failedRequests: stats.failedRequests,
-        successRate: stats.totalRequests > 0 ? (stats.successRequests / stats.totalRequests) * 100 : 100,
+        successRate: stats.successRate,
+        failureRate: stats.failureRate,
         averageResponseTime: stats.avgResponseTime,
         requestCounts: stats.requestCounts,
         httpStatusCounts: stats.httpStatusCounts,
@@ -154,22 +155,18 @@ export class StatsHandler {
   }
 
   private historyDto(data: TimeSeriesStatsPoint[]): StatsHistoryV2 {
-    const rate = (count: number, total: number, empty = 0) => total ? Math.round(count / total * 10_000) / 100 : empty;
     return {
-      requestCounts: data.every(point => point.requestCounts) ? {
-        success: data.map(point => point.requestCounts!.success),
-        failed: data.map(point => point.requestCounts!.failed),
-      } : undefined,
+      requestCounts: Object.fromEntries(RESULT_STATES.map(state => [state,data.map(point => point.requestCounts[state])])) as Record<keyof RequestCounts,number[]>,
       httpStatusCounts: Object.fromEntries(Object.keys(emptyHttpCounts()).map(key => [key,
-        data.map(point => point.httpStatusCounts?.[key as keyof HttpStatusCounts] ?? 0)])) as StatsHistoryV2['httpStatusCounts'],
+        data.map(point => point.httpStatusCounts[key as keyof HttpStatusCounts])])) as StatsHistoryV2['httpStatusCounts'],
       transportCounts: Object.fromEntries(Object.keys(emptyTransportCounts()).map(key => [key,
-        data.map(point => point.transportCounts?.[key as keyof TransportCounts] ?? (key === 'unknown' ? point.totalRequests : 0))])) as StatsHistoryV2['transportCounts'],
+        data.map(point => point.transportCounts[key as keyof TransportCounts])])) as StatsHistoryV2['transportCounts'],
       timestamps: data.map(point => new Date(point.timestamp).toISOString()),
       requests: data.map(point => point.totalRequests),
       errors: data.map(point => point.failedRequests),
       responseTime: data.map(point => Math.round(point.avgResponseTime)),
-      successRate: data.map(point => rate(point.successRequests, point.totalRequests, 100)),
-      failureRate: data.map(point => rate(point.failedRequests, point.totalRequests)),
+      successRate: data.map(point => point.successRate),
+      failureRate: data.map(point => point.failureRate),
     };
   }
 
@@ -179,13 +176,14 @@ export class StatsHandler {
     try {
       const endTime = Date.now();
       const startTime = this.getStartTimeForRange(range, endTime);
-      const { timeSeries, upstreams, requestCounts, httpStatusCounts, transportCounts } = await this.logQueryService.getDashboardStats(
+      const { timeSeries, upstreams, requestCounts, httpStatusCounts, transportCounts,connectionCounts,totalConnections,connectionUpstreams,successRate,failureRate,totalRequests,avgResponseTime } = await this.logQueryService.getDashboardStats(
         startTime, endTime, this.getIntervalForRange(range),
       );
       return Response.json({
         startTime, endTime, range,
-        units: { history: 'request_chain', upstreams: 'upstream_attempt' },
+        units: { history: 'request', upstreams: 'upstream_attempt' },
         history: this.historyDto(timeSeries), upstreams, requestCounts, httpStatusCounts, transportCounts,
+        connectionCounts,totalConnections,connectionUpstreams,successRate,failureRate,totalRequests,avgResponseTime,
       });
     } catch (error) {
       if (isDatabaseFailure(error)) throw error;

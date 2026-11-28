@@ -9,7 +9,7 @@ export function object(value: unknown): JsonObject | undefined {
 
 export interface HttpProtocol {
   readonly operation: string;
-  matches(body: JsonObject, event: string | undefined, confirmed: boolean): boolean;
+  matches(body: JsonObject, event: string | undefined, confirmed: boolean): 'accepted' | 'foreign-terminal' | 'invalid';
   observe(body: JsonObject, event: string | undefined): Result | undefined;
   end?(): Result | undefined;
 }

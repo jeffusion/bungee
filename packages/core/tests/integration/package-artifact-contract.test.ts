@@ -65,8 +65,7 @@ test('published package artifacts satisfy the export and SDK contract', async ()
   const repair=new repairModule.default();const repairHooks=sdk.createPluginHooks();repair.register(repairHooks);
   const repairContext={requestId:'artifact-repair',method:'POST',body:{messages:[{role:'assistant',content:[{type:'thinking',thinking:'synthetic'}]}]}};
   await repairHooks.onBeforeRequest.promise(repairContext);
-  const action=await repairHooks.onResponse.promise(Response.json({error:{message:'missing thought signature'}},{status:400}),
-    {...repairContext,bodyHandle:{async json(){return {error:{message:'missing thought signature'}};}}}).catch((error:unknown)=>error);
+  const action=await repairHooks.onResponse.promise(Response.json({error:{message:'missing thought signature'}},{status:400}), { ...repairContext,bodyHandle:{async json(){return {error:{message:'missing thought signature'}};}}, responseOrigin: 'upstream' }).catch((error:unknown)=>error);
   expect(action instanceof RequestRetryAction).toBe(true);expect(action instanceof sdk.RequestRetryAction).toBe(true);
   expect(new Error('RequestRetryAction') instanceof RequestRetryAction).toBe(false);
   expect(action.body).toEqual({messages:[{role:'assistant',content:[]}]});

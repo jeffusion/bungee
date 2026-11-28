@@ -14,7 +14,7 @@ function request(path = '/responses', stream = true): MutableRequestContext {
   };
 }
 function rawContext(context: MutableRequestContext, response: Response): RawResponseContext {
-  const base = { ...context, attemptId: 'test', signal: new AbortController().signal };
+  const base = { ...context, attemptId: 'test', signal: new AbortController().signal, responseOrigin: 'upstream' as const };
   return { ...base, bodyHandle: responseBodyFixture(response, base).handle };
 }
 
@@ -123,7 +123,7 @@ test('none request demand and an unadapted compressed response remain transparen
   const wire = gzipSync(Buffer.from('opaque body'));
   const response = new Response(new Uint8Array(wire), { headers: { 'content-encoding': 'gzip' } });
   const input = { response, completion: completed() };
-  const output = await adapter.rawResponse(input, { ...context, attemptId: 'test', signal: new AbortController().signal });
+  const output = await adapter.rawResponse(input, { ...context, attemptId: 'test', signal: new AbortController().signal, responseOrigin: 'upstream' });
   expect(output).toBe(input);
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(wire));
 });
@@ -136,7 +136,7 @@ test('one compressed representation shares parsed frozen SSE events with an obse
     adapter.beforeRequest(context);
     const wire = coding === 'gzip' ? gzipSync(Buffer.from(payload)) : zstdCompressSync(Buffer.from(payload));
     const response = new Response(new Uint8Array(wire), { headers: { 'content-type': 'text/event-stream', 'content-encoding': coding } });
-    const base = { ...context, attemptId: 'shared-observer', signal: new AbortController().signal };
+    const base = { ...context, attemptId: 'shared-observer', signal: new AbortController().signal, responseOrigin: 'upstream' as const };
     const fixture = responseBodyFixture(response, base);
     const before = { ...bodyMetrics };
     const observed = fixture.source.handle().events({ id: 'observer', mandatory: false })[Symbol.asyncIterator]();
@@ -164,7 +164,7 @@ test('models inherit the host limit and reuse one decoded JSON view', async () =
     const json = JSON.stringify({ models: [{ slug: 'listed', visibility: 'list', metadata: 'x'.repeat(300 * 1024) }] });
     const wire = coding === 'gzip' ? gzipSync(Buffer.from(json)) : zstdCompressSync(Buffer.from(json));
     const response = new Response(new Uint8Array(wire), { headers: { 'content-type': 'application/json', 'content-encoding': coding } });
-    const base = { ...context, attemptId: 'model-json', signal: new AbortController().signal };
+    const base = { ...context, attemptId: 'model-json', signal: new AbortController().signal, responseOrigin: 'upstream' as const };
     const fixture = responseBodyFixture(response, base, 1024 * 1024);
     const before = { ...bodyMetrics };
     const result = await adapter.rawResponse({ response, completion: completed() }, { ...base, bodyHandle: fixture.handle });
@@ -182,7 +182,7 @@ test('host model limit produces a safe failure without a private adapter limit',
   const context = request('/v1/models', false);
   adapter.beforeRequest(context);
   const response = Response.json({ models: [{ slug: 'secret-model', visibility: 'list' }] });
-  const base = { ...context, attemptId: 'model-limit', signal: new AbortController().signal };
+  const base = { ...context, attemptId: 'model-limit', signal: new AbortController().signal, responseOrigin: 'upstream' as const };
   const fixture = responseBodyFixture(response, base, 16);
   const result = await adapter.rawResponse({ response, completion: completed() }, { ...base, bodyHandle: fixture.handle });
   expect(result.response.status).toBe(502);
@@ -210,7 +210,7 @@ test('attempt cancellation interrupts nonstream event aggregation and releases t
   adapter.beforeRequest(context);
   const response = new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled++; } }), { headers: { 'content-type': 'text/event-stream' } });
   const controller = new AbortController();
-  const base = { ...context, attemptId: 'cancelled-aggregate', signal: controller.signal };
+  const base = { ...context, attemptId: 'cancelled-aggregate', signal: controller.signal, responseOrigin: 'upstream' as const };
   const fixture = responseBodyFixture(response, base);
   const pending = adapter.rawResponse({ response, completion: new Promise(() => undefined) }, { ...base, bodyHandle: fixture.handle });
   setTimeout(() => controller.abort('attempt deadline'), 10);

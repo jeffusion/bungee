@@ -1,4 +1,5 @@
 import type { AsyncConfigRepository } from '../config-storage/async-config-repository';
+import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 import type { PublicationRetirement } from '../config-storage/retirement-store';
 import { probeExistingProcessLifetimeGuard, armProcessLifetimeGuard, PROCESS_LIFETIME_GUARD_ENV, type ProcessLifetimeGuardFacts } from '../supervision/process-lifetime-guard';
 import type { UnsettledWorkerLaunch, WorkerLaunch as DurableWorkerLaunch, WorkerLaunchAllocation, WorkerLaunchAllocationFacts, WorkerLaunchExitEvidence } from '../config-storage';
@@ -90,6 +91,8 @@ export type SupervisedConfigWorkerFactoryOptions = {
   /** Durable launch ledger; required for real native forks on guard-backed platforms. */
   readonly launchRepository?: WorkerLaunchRepository;
   readonly confirmOrphan?: () => Promise<AdmissionRegistryStatus>;
+  /** Best-effort bounded enqueue; recovery proofs need no live process adapter. */
+  readonly onRequestLogOwnerEnd?: (fact: ConfirmedLogOwnerEnd) => void;
 };
 
 type Owned = { readonly process: SupervisedConfigWorkerProcessAdapter; readonly child?: ChildProcess };
@@ -267,6 +270,27 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
     }
   }
 
+  private endRequestLogOwner(workerInstanceId: string, bootNonce: string): void {
+    try {
+      this.options.onRequestLogOwnerEnd?.({ownerId:`${workerInstanceId}:${bootNonce}`,endedAt:Date.now(),reason:'process_exit'});
+    } catch { console.error('Request log recovered owner settlement unavailable'); }
+  }
+
+  private async endLaunchRequestLogOwner(launch: DurableWorkerLaunch): Promise<void> {
+    if (!this.options.onRequestLogOwnerEnd) return;
+    try {
+      const raw = JSON.parse(await readFile(join(this.options.runtimeWorkersDirectory, `${launch.identity.worker_instance_id}.json`), 'utf8'));
+      const hint = parseWorkerDescriptorHint(raw);
+      if (identityKey(hint) !== identityKey(launch.identity)) return;
+      const seed = deriveWorkerSupervisionSeed(this.options.rootKey, hint.master_generation, hint.worker_instance_id, hint.worker_slot);
+      const descriptor = parseWorkerDescriptor(raw, deriveWorkerSupervisionCredential(seed, hint.boot_nonce));
+      if (!descriptor.lifetime_guard) return;
+      const {held:_held,...guard} = descriptor.lifetime_guard;
+      if (canonicalJson(guard) !== canonicalJson(launch.guard)) return;
+      this.endRequestLogOwner(descriptor.worker_instance_id, descriptor.boot_nonce);
+    } catch { console.error('Request log recovered launch owner identity unavailable'); }
+  }
+
   async spawn(identity: ConfigProcessIdentity, publication?: WorkerLaunchCommand): Promise<SupervisedConfigWorkerProcessAdapter> {
     const key = identityKey(identity);
     if (this.retiredInstanceIds.has(identity.worker_instance_id)) throw new SupervisedConfigWorkerFactoryError('already_owned', 'retired worker identity cannot rejoin');
@@ -374,9 +398,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
   async discoverAndAdopt(expectedAdmissionSet: AdmissionSet): Promise<SupervisedAdoptionResult> {
     const admission = parseAdmissionSet(expectedAdmissionSet);
     for (const identity of await this.options.retirementRepository?.getRetiredWorkerInstanceIds() ?? []) this.retiredInstanceIds.add(identity);
-    if (admission.workers.some(worker => this.retiredInstanceIds.has(worker.worker_instance_id))) {
-      return { kind: 'recovering', code: 'admission_mismatch', workers: [], issues: [] };
-    }
+    let blocked = admission.workers.some(worker => this.retiredInstanceIds.has(worker.worker_instance_id));
     if (this.options.processIdentity === undefined && process.platform !== 'win32') {
       // Reject older/incomplete evidence before any discovery attach changes authority.
       for (const worker of admission.workers) {
@@ -384,14 +406,18 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           const raw: unknown = JSON.parse(await readFile(join(this.options.runtimeWorkersDirectory, `${worker.worker_instance_id}.json`), 'utf8'));
           const seed = deriveWorkerSupervisionSeed(this.options.rootKey, worker.master_generation, worker.worker_instance_id, worker.worker_slot);
           const descriptor = parseWorkerDescriptor(raw, deriveWorkerSupervisionCredential(seed, worker.boot_nonce));
-          if (descriptor.lifetime_guard === undefined) return { kind: 'recovering', code: 'admission_mismatch', workers: [], issues: [] };
+          if (descriptor.lifetime_guard === undefined) { blocked = true; continue; }
           const { held: _held, ...facts } = descriptor.lifetime_guard;
           const proof = probeExistingProcessLifetimeGuard(facts);
-          if (proof.kind === 'confirmed') proof.fence.close();
-          if (proof.kind !== 'live') return { kind: 'recovering', code: 'admission_mismatch', workers: [], issues: [] };
-        } catch { return { kind: 'recovering', code: 'admission_mismatch', workers: [], issues: [] }; }
+          if (proof.kind === 'confirmed') {
+            this.endRequestLogOwner(worker.worker_instance_id, descriptor.boot_nonce);
+            proof.fence.close();
+          }
+          if (proof.kind !== 'live') blocked = true;
+        } catch { blocked = true; }
       }
     }
+    if (blocked) return { kind: 'recovering', code: 'admission_mismatch', workers: [], issues: [] };
     const discovered = await discoverSupervisedWorkers({
       runtimeWorkersDirectory: this.options.runtimeWorkersDirectory, rootKey: this.options.rootKey, authority: this.options.authority,
       masterControlPort: this.options.masterControlPort,
@@ -478,7 +504,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
   async recoverRetiredWorkers(retirement: PublicationRetirement): Promise<readonly ServingConfigWorker[]> {
     const workers: ServingConfigWorker[] = [];
     for (const member of retirement.members) {
-      if (retirement.evidence.some(item => item.member_id === member.identity.worker_instance_id && item.exit_state === 'confirmed')) continue;
+      if (retirement.evidence.some(item => item.member_id === member.identity.worker_instance_id && item.exit_state === 'confirmed')) {
+        this.endRequestLogOwner(member.identity.worker_instance_id, member.boot_nonce);
+        continue;
+      }
       const key = identityKey(member.identity);
       let adapter = this.adapters.get(key);
       if (adapter === undefined) {
@@ -499,7 +528,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
             const {held: _held, ...facts} = held;
             if (canonicalJson(facts) !== canonicalJson(member.guard)) continue;
             const probe = probeExistingProcessLifetimeGuard(facts);
-            if (probe.kind === 'confirmed') probe.fence.close();
+            if (probe.kind === 'confirmed') {
+              this.endRequestLogOwner(member.identity.worker_instance_id, member.boot_nonce);
+              probe.fence.close();
+            }
             if (probe.kind !== 'live') continue;
           } else if (process.platform !== 'win32' && this.options.processIdentity === undefined) continue;
           const client = this.clientFor(member.identity, this.options.authority, {...this.options.client,
@@ -590,6 +622,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
               if (proof !== 'dead' && proof !== 'mismatch') return false;
             } else return false;
           }
+          this.endRequestLogOwner(instance, member.boot_nonce);
           // Settle the exact attempt in both ledgers before the serving-set row. Candidate
           // evidence is only meaningful while the owner can still host a candidate.
           if (target.attempt_no > 0 && active.operation.state !== 'draining') {
@@ -623,7 +656,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
         worker_slot: item.worker_slot, attempt_no: item.attempt_no };
       const facts = await launchRepository!.getWorkerLaunchAllocationFacts(allocation);
       if (facts === null) return false;
-      if (facts.settled) continue;
+      if (facts.settled) {
+        if (facts.launch?.exited) await this.endLaunchRequestLogOwner(facts.launch);
+        continue;
+      }
       if (facts.launch === null) {
         // Only an intent-free reservation is the atomic proof that no child was forked.
         if (facts.reserved_at === null) return false;
@@ -677,6 +713,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
         continue;
       }
       const { launch } = entry;
+      if (launch.exited && !launch.not_started) await this.endLaunchRequestLogOwner(launch);
       if (legal.has(identityKey(launch.identity))) continue;
       if (launch.not_started || (launch.exited && launch.cleanup_released)) continue;
       if (await this.proveStandaloneWorkerLaunchExit(launch, 'success')) {
@@ -690,6 +727,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           if (proof.kind === 'confirmed') {
             try {
               if (proof.fence.isCurrent()) {
+                await this.endLaunchRequestLogOwner(launch);
                 await repository.recordWorkerLaunchExit(launch.identity.worker_instance_id,
                   { kind: 'exited', cleanup: 'unknown' }, Date.now());
                 await repository.recordWorkerLaunchCapacityReclaimed(launch.identity.worker_instance_id,
@@ -711,6 +749,24 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
       && await this.proveStandaloneWorkerLaunchExit(launch, 'failed');
   }
 
+  private descriptorMatchesWorkerLaunch(
+    launch: DurableWorkerLaunch,
+    descriptor: ReturnType<typeof parseWorkerDescriptor>,
+    publication: NonNullable<WorkerExitEvidence['terminalDrain']>['publication'],
+  ): boolean {
+    if (identityKey(descriptor) !== identityKey(launch.identity)) return false;
+    if (descriptor.lifetime_guard === undefined) {
+      if (process.platform !== 'win32') return false;
+    } else {
+      const { held: _held, ...facts } = descriptor.lifetime_guard;
+      if (canonicalJson(facts) !== canonicalJson(launch.guard)) return false;
+    }
+    return launch.allocation === null ? publication === null
+      : launch.identity.worker_slot === launch.allocation.worker_slot && publication !== null
+        && publication.mutation_id === launch.allocation.mutation_id
+        && publication.attempt_no === launch.allocation.attempt_no;
+  }
+
   /** Unlike publication-attempt proof this does not need a live active snapshot. */
   private async proveStandaloneWorkerLaunchExit(launch: DurableWorkerLaunch, cleanupState: 'success' | 'failed'): Promise<boolean> {
     let descriptor: ReturnType<typeof parseWorkerDescriptor>;
@@ -727,6 +783,13 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
     } catch { return false; }
     const cleanup = descriptor.cleanup;
     if (descriptor.phase !== 'stopped' || cleanup === undefined || cleanup.cleanup_state !== cleanupState) return false;
+    if (identityKey(descriptor) !== identityKey(launch.identity)) return false;
+    if (descriptor.lifetime_guard === undefined) {
+      if (process.platform !== 'win32') return false;
+    } else {
+      const { held: _held, ...facts } = descriptor.lifetime_guard;
+      if (canonicalJson(facts) !== canonicalJson(launch.guard)) return false;
+    }
     if (launch.allocation !== null) {
       if (launch.identity.worker_slot !== launch.allocation.worker_slot
         || cleanup.publication === null
@@ -745,8 +808,6 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
         || canonicalJson(message.publication) !== canonicalJson(cleanup.publication)) return false;
     }
     if (descriptor.lifetime_guard !== undefined) {
-      const { held: _held, ...facts } = descriptor.lifetime_guard;
-      if (canonicalJson(facts) !== canonicalJson(launch.guard)) return false;
       const proof = probeExistingProcessLifetimeGuard(launch.guard);
       if (proof.kind !== 'confirmed') return false;
       try {
@@ -755,12 +816,14 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           if (repository === undefined || !proof.fence.isCurrent()) return false;
           await repository.recordWorkerLaunchCapacityReclaimed(launch.identity.worker_instance_id, proof.fence.facts, Date.now());
         }
+        this.endRequestLogOwner(launch.identity.worker_instance_id, descriptor.boot_nonce);
         return true;
       } finally { proof.fence.close(); }
     }
     if (cleanupState === 'failed' || process.platform !== 'win32') return false;
     const proof = await (this.options.processIdentity?.probeInstance ?? probeProcessInstance)(
       descriptor.pid, launch.identity.worker_instance_id);
+    if (proof === 'dead' || proof === 'mismatch') this.endRequestLogOwner(launch.identity.worker_instance_id, descriptor.boot_nonce);
     return proof === 'dead' || proof === 'mismatch';
   }
 
@@ -778,7 +841,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
     if (launch.not_started) return true;
     const allocation = launch.allocation;
     if (allocation === null || allocation.mutation_id !== active.operation.mutation_id) return false;
-    if (launch.exited && launch.cleanup_released) { this.retiredInstanceIds.add(launch.identity.worker_instance_id); return true; }
+    if (launch.exited && launch.cleanup_released) {
+      await this.endLaunchRequestLogOwner(launch);
+      this.retiredInstanceIds.add(launch.identity.worker_instance_id); return true;
+    }
     let descriptor: ReturnType<typeof parseWorkerDescriptor>;
     try {
       const raw: unknown = JSON.parse(await readFile(join(this.options.runtimeWorkersDirectory, `${launch.identity.worker_instance_id}.json`), 'utf8'));
@@ -813,6 +879,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
       const proof = await (this.options.processIdentity?.probeInstance ?? probeProcessInstance)(descriptor.pid, launch.identity.worker_instance_id);
       if (proof !== 'dead' && proof !== 'mismatch') return false;
     }
+    this.endRequestLogOwner(launch.identity.worker_instance_id, descriptor.boot_nonce);
     await repository.recordWorkerLaunchExit(launch.identity.worker_instance_id, { kind: 'exited', cleanup: 'released' }, Date.now());
     this.retiredInstanceIds.add(launch.identity.worker_instance_id);
     return true;
@@ -833,7 +900,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
     let current = retirement;
     for (const member of retirement.members) {
       const saved = current.evidence.find(item => item.member_id === member.identity.worker_instance_id)!;
-      if (saved.exit_state === 'confirmed') continue;
+      if (saved.exit_state === 'confirmed') {
+        this.endRequestLogOwner(member.identity.worker_instance_id, member.boot_nonce);
+        continue;
+      }
       let exit: 'live' | 'confirmed' | 'unknown' = 'unknown';
       let cleanup: 'success' | 'failed' | 'unknown' = 'unknown';
       let exitDeadline: { readonly boot_id: string; readonly exit_deadline_ns: string } | undefined;
@@ -874,6 +944,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           exit = proof === 'dead' || proof === 'mismatch' ? 'confirmed' : proof === 'exact' ? 'live' : 'unknown';
         }
       } catch { /* missing, malformed, invalid MAC or untrusted guard stays unknown */ }
+      if (exit === 'confirmed') this.endRequestLogOwner(member.identity.worker_instance_id, member.boot_nonce);
       try {
         current = await repository.recordPublicationRetirementEvidence(retirement.mutation_id,
           member.identity.worker_instance_id, exit, cleanup, Date.now(), exitDeadline);
@@ -994,22 +1065,38 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
 
   async shutdownAll(): Promise<readonly ProcessCleanupResult[]> {
     const processes = this.snapshot();
-    await this.shutdownOwned();
-    // Durable exit/cleanup facts are part of shutdown: wait for every write started by
-    // exit listeners, without turning a rejected write into a cached success.
-    const entries = [...this.launchExitStates.values()];
-    const settled = await Promise.allSettled(entries.map((entry) => entry.written));
-    const failures: unknown[] = [...this.launchExitFailures.values()].map((failure) => failure.error);
-    for (const result of settled) if (result.status === 'rejected') failures.push(result.reason);
-    if (failures.length > 0) {
-      // Keep both the entries and the first-failure facts so a repeated shutdown cannot
-      // turn a previously failed durable write into success.
-      throw new AggregateError(failures, 'worker launch exit fact write failed');
+    const errors: unknown[] = [];
+    let results: readonly ProcessCleanupResult[] = [];
+    try {
+      await this.shutdownOwned();
+      // Durable exit/cleanup facts are part of shutdown: wait for every write started by
+      // exit listeners, without turning a rejected write into a cached success.
+      const entries = [...this.launchExitStates.values()];
+      const settled = await Promise.allSettled(entries.map((entry) => entry.written));
+      const failures: unknown[] = [...this.launchExitFailures.values()].map((failure) => failure.error);
+      for (const result of settled) if (result.status === 'rejected') failures.push(result.reason);
+      if (failures.length > 0) {
+        // Keep both the entries and the first-failure facts so a repeated shutdown cannot
+        // turn a previously failed durable write into success.
+        throw new AggregateError(failures, 'worker launch exit fact write failed');
+      }
+      this.launchExitStates.clear();
+      this.launchExitFailures.clear();
+      // Evidence is paired per process object, never re-associated by PID.
+      results = processes.map((process) => ({ process, exitEvidence: this.exitHistory.get(process) ?? null }));
+    } catch (error) { errors.push(error); }
+    finally {
+      for (const { client } of [...this.clients.values()]) {
+        try { client.disconnect(false); } catch (error) { errors.push(error); }
+      }
+      this.clients.clear();
+      for (const process of this.snapshot()) {
+        try { this.disconnectProcesses([process]); } catch (error) { errors.push(error); }
+      }
     }
-    this.launchExitStates.clear();
-    this.launchExitFailures.clear();
-    // Evidence is paired per process object, never re-associated by PID.
-    return processes.map((process) => ({ process, exitEvidence: this.exitHistory.get(process) ?? null }));
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'worker shutdown cleanup failed');
+    return results;
   }
 
   disconnectAll(): void {
@@ -1293,11 +1380,24 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           latestHint.worker_instance_id, latestHint.worker_slot);
         const latest = parseWorkerDescriptor(latestRaw, deriveWorkerSupervisionCredential(latestSeed, latestHint.boot_nonce));
         if (latest.pid !== descriptor.pid || latest.evidence.kind !== descriptor.evidence.kind
+          || JSON.stringify(latest.lifetime_guard) !== JSON.stringify(descriptor.lifetime_guard)
           || JSON.stringify(latest.evidence.message) !== JSON.stringify(terminal)) continue;
-        if (latest.phase === 'stopped' && latest.cleanup?.cleanup_state === 'failed') {
-          // Future masters need this signed result to distinguish failed cleanup from unknown cleanup.
-          const launch = await this.options.launchRepository?.getWorkerLaunch(identity.worker_instance_id);
-          if (launch?.admitted && !launch.cleanup_released) continue;
+        const launch = await this.options.launchRepository?.getWorkerLaunch(identity.worker_instance_id);
+        if (launch != null) {
+          if (!this.descriptorMatchesWorkerLaunch(launch, latest, terminal.publication)
+            || (latest.cleanup !== undefined && !this.descriptorMatchesWorkerLaunch(launch, latest, latest.cleanup.publication))) {
+            issues.push({ file: path, kind: 'unreachable', detail: 'completed worker descriptor does not match original launch' });
+            continue;
+          }
+        }
+        this.endRequestLogOwner(descriptor.worker_instance_id, descriptor.boot_nonce);
+        if (launch != null) {
+          await this.recordLaunchExit(identity.worker_instance_id, {
+            exited: true, pid: descriptor.pid, terminalDrain: terminal, cleanup_state: latest.cleanup?.cleanup_state,
+          });
+          // Keep negative or conflicting signed proof available to the next master.
+          if (terminal.cleanup_state !== 'success'
+            || (latest.cleanup !== undefined && latest.cleanup.cleanup_state !== 'success')) continue;
         }
         await removeWorkerDescriptor(path);
         try {
@@ -1526,7 +1626,9 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
   private recordLaunchExit(workerInstanceId: string, evidence: WorkerExitEvidence): Promise<void> {
     const repository = this.options.launchRepository;
     if (repository === undefined) return Promise.resolve();
-    const cleanup = evidence.cleanup_state === 'success' ? 'released' as const : 'unknown' as const;
+    const states = [evidence.cleanup_state, evidence.terminalDrain?.cleanup_state].filter((state) => state !== undefined);
+    const cleanup = states.length > 0 && states.every((state) => state === 'success')
+      ? 'released' as const : 'unknown' as const;
     const previous = this.launchExitStates.get(workerInstanceId);
     if (previous !== undefined && (previous.state === 'released' || previous.state === cleanup)) {
       return previous.written;

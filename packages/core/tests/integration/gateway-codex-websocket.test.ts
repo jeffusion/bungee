@@ -1,4 +1,4 @@
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import {afterEach,expect,spyOn,test} from 'bun:test';
 import {ScopedPluginRegistry,setScopedPluginRegistry,getScopedPluginRegistry} from '../../src/scoped-plugin-registry';
 import {runGatewayRequest,runGatewayWebSocket} from '../../src/gateway/runtime';
@@ -6,8 +6,12 @@ import type {AccessLogEntry} from '../../src/logger/access-log-writer';
 import type {FileLogEntry} from '../../src/logger/file-log-writer';
 import type {RequestLoggerDependencies} from '../../src/logger/request-logger';
 import {logger} from '../../src/logger';
+import type {LogRequestInit, LogSemanticFact, LogContentPatch, LogTransportPatch} from '../../src/gateway/request-log-contracts';
 import {createWebSocketBridge,isWebSocketUpgradeRequest} from '../../src/websocket';
 import {setWorkerAdmissionSession} from '../../src/data-admission/worker';
+import {ResponsesWebSocketSession} from '../../src/gateway/responses-websocket-session';
+import {RequestLogSession} from '../../src/gateway/request-log';
+import {ANONYMOUS_PRINCIPAL} from '../../src/plugin-extensions';
 import {
   generateWorkerTransportSecret, INTERNAL_DATA_IDENTITY_HEADER, INTERNAL_DATA_IDENTITY_MAC_HEADER,
   INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER, INTERNAL_TRANSPORT_TOKEN_HEADER, restoreWorkerTransportRequest, signDataIdentity,
@@ -15,27 +19,39 @@ import {
 import capturedBase from '../../../../tests/fixtures/codex-requests/captured-app-base.json';
 import capturedPreferences from '../../../../tests/fixtures/codex-requests/captured-app-preferences.json';
 const path=new URL('../fixtures/codex-dispatch-plugin.ts',import.meta.url).pathname;
-const previous=getScopedPluginRegistry();afterEach(()=>setScopedPluginRegistry(previous));
+const previous=getScopedPluginRegistry();afterEach(()=>{setScopedPluginRegistry(previous);setWorkerAdmissionSession(null);});
 async function waitUntil(predicate:()=>boolean){for(let i=0;i<200;i++){if(predicate())return;await Bun.sleep(10);}throw new Error('Timeout');}
 async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDependencies, authenticated=false){
   const config:any={logging:{body:{enabled:!!logging?.bodyStorage}},routes:[{id:'e',path:'/codex',websocket:{enabled:true},path_rewrite:{'^/codex':''},plugins:[{name:'codex-router',path,options:{models:!bindModels?[]:endpoints.map((endpoint,index)=>({source:`m${index}`,provider:endpoint.provider??'p',model:endpoint.model ?? `m${index}`,capabilityOverrides:endpoint.capabilityOverrides,allowLossyContinuation:endpoint.allowLossyContinuation,target:{type:'route',id:`t${index}`,protocol:endpoint.protocol}}))}}],endpoints:[{target:endpoints[0].target}]},...endpoints.map((endpoint,index)=>({id:`t${index}`,path:`/target${index}`,plugins:endpoint.plugins??[],path_rewrite:{[`^/target${index}`]:''},websocket:{enabled:endpoint.ws===true},endpoints:[{id:`u${index}`,target:endpoint.target}]}))]};
   const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);if(logging)registerRequestLogs(registry.getGatewayHooks());setScopedPluginRegistry(registry);
   const bridge=createWebSocketBridge({closeTimeoutMs:200});const completions=new Set<Promise<void>>();
-  const transportSecret=authenticated ? generateWorkerTransportSecret() : undefined;
+  const transportSecret=authenticated || logging ? generateWorkerTransportSecret() : undefined;
+  if(logging && !authenticated)setWorkerAdmissionSession({async admission(operation){
+    if(operation==='inspect')return {policyVersion:1,requirements:{}};
+    if(operation==='authorize')return {policyVersion:1};
+    if(operation==='preview' || operation==='admit')return {version:1,principal:ANONYMOUS_PRINCIPAL,snapshots:{}};
+    if(operation==='release')return null;
+    throw new Error(`Unexpected fixture admission operation: ${operation}`);
+  }});
   const server=Bun.serve({hostname:'127.0.0.1',port:0,websocket:bridge.websocket,async fetch(nativeRequest,server){
-    if(!isWebSocketUpgradeRequest(nativeRequest))return runGatewayRequest(nativeRequest,config,{logging});
+    const websocket=isWebSocketUpgradeRequest(nativeRequest);
     let request=nativeRequest;
     if(transportSecret){
-      const wire=JSON.stringify({requestId:crypto.randomUUID(),principal:{domain:'data',keyId:'fixture',credentialVersion:1}});
+      const wire=JSON.stringify({requestId:crypto.randomUUID(),
+        principal:authenticated ? {domain:'data',keyId:'fixture',credentialVersion:1} : ANONYMOUS_PRINCIPAL,
+        ...(websocket && logging?.ownerId ? { requestLog: { ownerId: '93000000-0000-4000-8000-000000000001:94000000-0000-4000-8000-000000000001',
+          observationOwnerId: logging.ownerId } } : {})});
       const headers=new Headers(nativeRequest.headers);
       headers.set(INTERNAL_TRANSPORT_TOKEN_HEADER,transportSecret);
       headers.set(INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER,nativeRequest.url);
       headers.set(INTERNAL_DATA_IDENTITY_HEADER,wire);
-      headers.set(INTERNAL_DATA_IDENTITY_MAC_HEADER,signDataIdentity(wire,'GET',nativeRequest.url,transportSecret));
-      const restored=restoreWorkerTransportRequest(new Request(nativeRequest.url,{headers}),transportSecret);
+      headers.set(INTERNAL_DATA_IDENTITY_MAC_HEADER,signDataIdentity(wire,nativeRequest.method,nativeRequest.url,transportSecret));
+      const restored=restoreWorkerTransportRequest(new Request(nativeRequest.url,{method:nativeRequest.method,headers,
+        body:nativeRequest.body,signal:nativeRequest.signal}),transportSecret);
       if(!restored.ok)throw new Error('Could not restore fixture principal');
       request=restored.request;
     }
+    if(!websocket)return runGatewayRequest(request,config,{logging});
     const result=await runGatewayWebSocket({request,nativeRequest,server,config,bridge,servingRevision:1,logging,retain(promise){completions.add(promise);void promise.finally(()=>completions.delete(promise));}});
     return result.response;
   }});
@@ -48,9 +64,166 @@ async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDep
 const chat=(text:string)=>[{choices:[{index:0,delta:{content:text},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:'stop'}]},{choices:[],usage:{prompt_tokens:2,completion_tokens:1}}];
 const anthropic=(text:string)=>[{type:'message_start',message:{usage:{input_tokens:2,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:1}},{type:'message_stop'}];
 function sse(events:any[]){return new Response(events.map(e=>`data: ${JSON.stringify(e)}\n\n`).join(''),{headers:{'content-type':'text/event-stream'}});}
+test('hosted WS log observation deadline loses only its generation and admits the next generation on the same connection',async()=>{
+  const operations=new Map<string,LogRequestInit>(),semantic:LogSemanticFact[]=[];
+  const calls:unknown[]=[];
+  let entered!:()=>void,release!:()=>void,lost!:()=>void;
+  let secondId:string|undefined,secondSettled!:()=>void;
+  let admissionReleased=false,admissionReturned=false;
+  const admissionEntered=new Promise<void>(resolve=>{entered=resolve;});
+  const admissionGate=new Promise<void>(resolve=>{release=resolve;});
+  const observationLost=new Promise<void>(resolve=>{lost=resolve;});
+  const secondSettlement=new Promise<void>(resolve=>{secondSettled=resolve;});
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
+    expect(request.method).toBe('POST');
+    calls.push(await request.json());
+    return sse(chat(`generation ${calls.length}`));
+  }});
+  const env=await setup([{protocol:'chat_completions',target:`http://127.0.0.1:${upstream.port}`}],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,
+      beginRequest(entry){operations.set(entry.requestId,structuredClone(entry));},
+      writeSemantic(fact){
+        semantic.push(structuredClone(fact));
+        if(fact.kind==='closed' && fact.requestId===secondId)secondSettled();
+      }},
+    fileLogWriter:{write(){}},
+  });
+  let checks=0;
+  setWorkerAdmissionSession({
+    async admission(operation){
+      if(operation==='inspect')return {policyVersion:1,requirements:{}};
+      if(operation==='authorize')return {policyVersion:1};
+      if(operation==='preview' || operation==='admit')return {version:1,principal:ANONYMOUS_PRINCIPAL,snapshots:{}};
+      if(operation==='release')return null;
+      throw new Error(`Unexpected fixture admission operation: ${operation}`);
+    },
+    async requestLogActive(trace){
+      if(++checks===1){
+        trace?.('rpc-fetch-begin');
+        entered();await admissionGate;admissionReturned=true;
+      }
+      return true;
+    },
+  });
+  const handling=spyOn(ResponsesWebSocketSession.prototype,'onMessage');
+  const observing=spyOn(RequestLogSession.prototype,'observeWebSocket');
+  const preparing=spyOn(RequestLogSession.prototype,'prepareWebSocket');
+  const diagnostics=spyOn(console,'error').mockImplementation((...args)=>{
+    if(typeof args[0]==='string' && args[0].startsWith('{"event":"request_log_websocket_observation_lost"'))lost();
+  });
+  const originalTimer=globalThis.setTimeout;
+  let closed=false;
+  let deadline:(()=>void)|undefined;
+  let heldTimer:ReturnType<typeof setTimeout>|undefined;
+  let guardTimer:ReturnType<typeof setTimeout>|undefined;
+  const timer=spyOn(globalThis,'setTimeout').mockImplementation(((callback:()=>void,delay?:number,...args:unknown[])=>{
+    // Only the first request-log branch timer is held; forwarding and other owners keep their real timers.
+    const stack=new Error().stack ?? '';
+    if(!deadline && delay===250 && stack.includes('observeProtocolMessage') && stack.includes('/websocket/observation.ts')){
+      deadline=callback;
+      heldTimer=originalTimer(()=>{},2_147_483_647);
+      return heldTimer;
+    }
+    return originalTimer(callback,delay,...args);
+  }) as typeof setTimeout);
+  const send=(input:string)=>{
+    const terminal=new Promise<any>(resolve=>{
+      const receive=(event:MessageEvent)=>{
+        const frame=JSON.parse(String(event.data));
+        if(['response.completed','response.failed','response.incomplete','error'].includes(frame.type)){
+          env.client.removeEventListener('message',receive);
+          resolve(frame);
+        }
+      };
+      env.client.addEventListener('message',receive);
+    });
+    env.client.send(JSON.stringify({type:'response.create',model:'m0',input}));
+    return terminal;
+  };
+  try{
+    const guard=new Promise<never>((_resolve,reject)=>{
+      guardTimer=originalTimer(()=>reject(new Error('hosted generation or log settlement did not complete while the first log RPC remained pending')),2000);
+    });
+    const firstTerminal=send('first');
+    await Promise.race([admissionEntered,guard]);
+    timer.mockRestore();
+    expect(deadline).toBeDefined();
+    expect(await Promise.race([firstTerminal,guard])).toMatchObject({type:'response.completed'});
+    expect(handling.mock.calls).toHaveLength(1);
+    await Promise.race([handling.mock.results[0]!.value,guard]);
+    const firstId=handling.mock.calls[0]![2];
+    // The gateway's finally handler prepares settlement before the next generation is sent.
+    await Promise.resolve();
+    expect(preparing.mock.calls.some(([event])=>event.relatedOperationId===firstId && event.settled===true)).toBe(true);
+    expect(preparing.mock.calls.some(([event])=>event.relatedOperationId===firstId && event.direction==='upstream'
+      && (event.message.json() as {type?:string}|undefined)?.type==='response.completed')).toBe(true);
+    expect(admissionReturned).toBe(false);
+    const secondTerminal=send('second');
+    expect(await Promise.race([secondTerminal,guard])).toMatchObject({type:'response.completed'});
+    expect(handling.mock.calls).toHaveLength(2);
+    await Promise.race([handling.mock.results[1]!.value,guard]);
+    secondId=handling.mock.calls[1]![2];
+    expect(secondId).not.toBe(firstId);
+    expect(calls).toHaveLength(2);
+    await Promise.resolve();
+    const secondCreate=preparing.mock.calls.findIndex(([event])=>event.relatedOperationId===secondId && event.direction==='client');
+    expect(secondCreate).toBeGreaterThanOrEqual(0);
+    expect(preparing.mock.results[secondCreate]!.value).toBeDefined();
+    expect(preparing.mock.calls.some(([event])=>event.relatedOperationId===secondId && event.settled===true)).toBe(true);
+    expect(checks).toBe(1);
+    expect(semantic.filter(fact=>fact.kind==='claim' && fact.requestId===secondId)).toEqual([]);
+    expect(admissionReturned).toBe(false);
+    deadline!();
+    await Promise.race([observationLost,guard]);
+    const firstClosed=semantic.filter(fact=>fact.kind==='closed' && fact.requestId===firstId);
+    expect(firstClosed.length).toBeGreaterThan(0);
+    expect(firstClosed.every(fact=>fact.kind==='closed' && fact.observation==='lost' && !fact.candidate)).toBe(true);
+    const firstSnapshot=structuredClone(firstClosed);
+    if(semantic.some(fact=>fact.kind==='closed' && fact.requestId===secondId))secondSettled();
+    await Promise.race([secondSettlement,guard]);
+    expect(checks).toBe(2);
+    expect(operations.get(secondId)).toMatchObject({requestId:secondId,transportType:'websocket'});
+    expect(semantic.filter(fact=>fact.kind==='claim' && fact.requestId===secondId)).toHaveLength(1);
+    const secondClosed=semantic.filter(fact=>fact.kind==='closed' && fact.requestId===secondId);
+    expect(secondClosed.at(-1)).toMatchObject({kind:'closed',requestId:secondId,observation:'complete',
+      claim:{protocol:'responses',operation:'response.create',requireTerminal:true},
+      candidate:{state:'succeeded',basis:'protocol'}});
+    const settled=secondClosed.at(-1);
+    if(settled?.kind!=='closed')throw new Error('expected second generation settlement');
+    expect(settled.requiredOutputSequence).toBeGreaterThan(0);
+    expect(admissionReleased).toBe(false);
+    expect(admissionReturned).toBe(false);
+    expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===firstId)).toEqual(firstSnapshot);
+    const secondSnapshot=structuredClone(secondClosed);
+    admissionReleased=true;
+    release();
+    await Promise.race([observing.mock.results[0]!.value,guard]);
+    expect(admissionReturned).toBe(true);
+    expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===firstId)).toEqual(firstSnapshot);
+    expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===secondId)).toEqual(secondSnapshot);
+    await env.close();
+    closed=true;
+    expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===firstId)).toEqual(firstSnapshot);
+    expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===secondId)).toEqual(secondSnapshot);
+    expect(diagnostics.mock.calls.some(([line])=>typeof line==='string'
+      && line.includes('"event":"request_log_websocket_observation_lost"')
+      && line.includes('"reason":"observer-timeout"')
+      && line.includes('"stage":"rpc-fetch-begin"'))).toBe(true);
+  }finally{
+    release();
+    timer.mockRestore();
+    if(heldTimer)clearTimeout(heldTimer);
+    if(guardTimer)clearTimeout(guardTimer);
+    try{await observing.mock.results[0]?.value;if(!closed)await env.close();}
+    finally{handling.mockRestore();observing.mockRestore();preparing.mockRestore();diagnostics.mockRestore();setWorkerAdmissionSession(null);upstream.stop(true);}
+  }
+});
 test('provider extensions survive HTTP JSON and WS SSE while invalid upstream output returns structured 502',async()=>{
  let calls=0;
- const files: FileLogEntry[] = [];
+ const operations = new Map<string, LogRequestInit>();
+ const semantic: LogSemanticFact[] = [];
  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
   calls++;const body=await request.json();
   const invalid=body.messages.some((message:any)=>JSON.stringify(message.content).includes('invalid-output'));
@@ -62,7 +235,10 @@ test('provider extensions survive HTTP JSON and WS SSE while invalid upstream ou
    {request_id:'trace',choices:[],usage:{prompt_tokens:2,completion_tokens:1}}]);
  }});
  const env=await setup([{protocol:'chat_completions',provider:'zai',model:'glm-5.3-flash',target:`http://127.0.0.1:${upstream.port}`}],true,{
-  accessLogWriter:{write(){},updateResponseBodyId(){},updateProtocolOutcome(){},updateTransportOutcome(){}},fileLogWriter:{write(entry){files.push(structuredClone(entry));}},
+  ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+  accessLogWriter:{...requestLogWriter,
+   beginRequest(entry){operations.set(entry.requestId,structuredClone(entry));},
+   writeSemantic(fact){semantic.push(structuredClone(fact));}},fileLogWriter:{write(){}},
  });
  const diagnostics = spyOn(console, 'error').mockImplementation(() => {});
  try{
@@ -82,7 +258,8 @@ test('provider extensions survive HTTP JSON and WS SSE while invalid upstream ou
   const failed=await env.terminal(start);
   expect(failed.at(-1)).toMatchObject({type:'error',status:502,error:{code:'codex_router_generation_failed'}});
   expect(failed.some(event=>event.type==='response.completed')).toBe(false);
-  const failedOperations = () => files.filter(entry=>entry.transportType==='websocket' && entry.protocolCode==='upstream_protocol_error');
+  const failedOperations = () => semantic.filter(fact=>fact.kind==='closed'
+   && fact.executionCause && operations.get(fact.requestId)?.transportType==='websocket');
   await waitUntil(()=>failedOperations().length===2);
   const failures = diagnostics.mock.calls.flatMap(([line]) =>
     typeof line === 'string' && line.startsWith('{"event":"codex_router_generation_failed"') ? [JSON.parse(line)] : []);
@@ -173,10 +350,14 @@ test('native Responses diagnostics distinguish a truncated stream from an invali
 });
 test('Responses logs distinguish client HTTP POST from a WebSocket operation on the same path',async()=>{
   const access=new Map<string,AccessLogEntry>(),files:FileLogEntry[]=[],calls:any[]=[];
+  const operations=new Map<string,LogRequestInit>(),semantic:LogSemanticFact[]=[],content=new Map<string,LogContentPatch>(),transports:LogTransportPatch[]=[];
   const bodies=new Map<string,unknown>();
   const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){calls.push({method:request.method,upgrade:request.headers.get('upgrade')});return sse(chat('answer'));}});
   const env=await setup([{protocol:'chat_completions',target:`http://127.0.0.1:${upstream.port}`,ws:true}],true,{
-    accessLogWriter:{write(entry){access.set(entry.requestId,structuredClone(entry));},updateResponseBodyId(){},updateProtocolOutcome(){},updateTransportOutcome(){}},
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeAttempt(entry){access.set(entry.requestId,structuredClone(entry));},
+      beginRequest(entry){operations.set(entry.requestId,entry);},writeSemantic(fact){semantic.push(fact);},
+      patchContent(patch){content.set(`${patch.requestId}:${patch.direction}`,patch);},patchTransport(patch){transports.push(patch);}},
     fileLogWriter:{write(entry){files.push(structuredClone(entry));}},
     bodyStorage:{async save(){return null;},async saveStream(id,chunks,type){
       let text='';for await(const chunk of chunks)text+=chunk;
@@ -191,21 +372,33 @@ test('Responses logs distinguish client HTTP POST from a WebSocket operation on 
     env.client.send(JSON.stringify(create));
     const frames=await env.terminal();expect(frames.at(-1).type).toBe('response.completed');
     const attempts=()=>files.filter(entry=>entry.recordKind!=='operation');
-    const operations=()=>files.filter(entry=>entry.transportType==='websocket');
-    await waitUntil(()=>attempts().some(entry=>entry.transportType==='http') && operations().length>0);
+    await waitUntil(()=>attempts().length===2 && operations.size===1 && content.size===2
+      && semantic.some(fact=>fact.kind==='closed'));
     const path='/codex/responses';
-    const operation={recordKind:'operation',method:'GET',path,status:101,transportType:'websocket',protocol:'responses',operation:'response.create',protocolOutcome:'completed'};
+    const operation={method:'GET',path,transportType:'websocket'};
     expect(attempts()).toEqual([
       expect.objectContaining({method:'POST',path,status:200,transportType:'http'}),
+      expect.objectContaining({method:'POST',path,status:200,transportType:'http'}),
     ]);
-    expect(operations()).toEqual([expect.objectContaining(operation)]);
-    const [file]=operations();
-    expect([...access.values()].filter(entry=>entry.transportType==='websocket')).toEqual([
-      expect.objectContaining({...operation,requestId:file!.requestId}),
-    ]);
+    expect([...operations.values()]).toEqual([expect.objectContaining(operation)]);
+    const [main]=operations.values();
+    expect(attempts().filter(entry=>entry.operationId===main!.requestId)).toHaveLength(1);
+    expect(access.get(attempts().find(entry=>entry.operationId===main!.requestId)!.requestId)).toMatchObject({
+      operationId:main!.requestId,accessId:main!.connectionId,attemptNumber:1,transportType:'http'});
+    expect(semantic.at(-1)).toMatchObject({kind:'closed',requestId:main!.requestId,observation:'complete',
+      claim:{protocol:'responses',operation:'response.create',requireTerminal:true},candidate:{state:'succeeded',basis:'protocol'}});
+    expect(transports).toEqual([]);
+    expect(main).toMatchObject({ scope: 'request', ownerId: '93000000-0000-4000-8000-000000000001:94000000-0000-4000-8000-000000000001' });
+    expect(semantic.at(-1)).toMatchObject({ requiredOutputSequence: frames.length, revision: expect.any(Number) });
+    expect(files.filter(entry=>entry.transportType==='websocket')).toEqual([]);
+    expect([...access.values()].filter(entry=>entry.transportType==='websocket')).toEqual([]);
     expect(access.get(attempts()[0]!.requestId)).toMatchObject({method:'POST',path,transportType:'http'});
-    expect(bodies.get(file!.originalReqBodyId!)).toEqual(create);
-    expect(bodies.get(file!.respBodyId!)).toEqual(frames);
+    const input=content.get(`${main!.requestId}:input`)!.content.nativeRef;
+    const output=content.get(`${main!.requestId}:output`)!.content.nativeRef;
+    expect(input?.state).toBe('available');expect(output?.state).toBe('available');
+    if(input?.state!=='available'||output?.state!=='available')throw new Error('missing native evidence');
+    expect(bodies.get(input.ref)).toEqual([create]);
+    expect(bodies.get(output.ref)).toEqual(frames);
     expect(calls).toEqual([{method:'POST',upgrade:null},{method:'POST',upgrade:null}]);
   }finally{await env.close();upstream.stop(true);}
 });
@@ -229,17 +422,33 @@ test('captured full WS requests preserve tools, canonical continuation and actio
 });
 test('real WS binding protocol selects HTTP conversion on WS-enabled targets; prewarm and history switch',async()=>{
   const calls:any[]=[]; let upgradeAttempts = 0;
+  const attempts = new Map<string, AccessLogEntry>();
+  const semantic: LogSemanticFact[] = [];
   const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){if (request.headers.get('upgrade') === 'websocket') upgradeAttempts++; const body=await request.json();calls.push({url:request.url,body});return sse(request.url.endsWith('/messages')?anthropic('second'):chat('first'));}});
-  const base=`http://127.0.0.1:${upstream.port}`;const env=await setup([{protocol:'chat_completions',target:base,ws:true},{protocol:'anthropic_messages',target:base,ws:true}]);
+  const base=`http://127.0.0.1:${upstream.port}`;const env=await setup([{protocol:'chat_completions',target:base,ws:true},{protocol:'anthropic_messages',target:base,ws:true}], true, {
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{ ...requestLogWriter, writeAttempt(entry) { attempts.set(entry.requestId, structuredClone(entry)); },
+      writeSemantic(fact) { semantic.push(structuredClone(fact)); } },
+  });
   try{
     env.client.send(JSON.stringify({type:'response.create',generate:false,model:'m0',input:[{role:'developer',content:'rules'}]}));const warm=await env.terminal();expect(calls).toHaveLength(0);const warmId=warm.at(-1).response.id;
+    await waitUntil(() => semantic.some(fact => fact.kind === 'closed' && fact.candidate?.basis === 'gateway' && fact.candidate.state === 'succeeded'));
+    const prewarm = semantic.find(fact => fact.kind === 'closed' && fact.candidate?.basis === 'gateway')!;
+    expect([...attempts.values()].filter(attempt => attempt.operationId === prewarm.requestId)).toEqual([]);
     let start=env.events.length;env.client.send(JSON.stringify({type:'response.create',model:'m0',previous_response_id:warmId,input:'hello'}));const first=await env.terminal(start);expect(first.at(-1).type).toBe('response.completed');expect(calls).toHaveLength(1);expect(calls[0].body.messages).toHaveLength(2);
     start=env.events.length;env.client.send(JSON.stringify({type:'response.create',model:'m1',previous_response_id:first.at(-1).response.id,input:'next'}));const second=await env.terminal(start);expect(second.at(-1).type).toBe('response.completed');expect(calls).toHaveLength(2);expect(calls[1].url).toEndWith('/messages');expect(calls[1].body.messages.map((m:any)=>m.role)).toEqual(['user','assistant','user']);expect(calls[1].body.system).toContain('rules'); expect(upgradeAttempts).toBe(0);
     start=env.events.length;env.client.send(JSON.stringify({type:'response.create',model:'m0',previous_response_id:'missing',input:'next'}));expect((await env.terminal(start)).at(-1).error.code).toContain('history_missing');expect(calls).toHaveLength(2);
+    await waitUntil(() => semantic.some(fact => fact.kind === 'closed' && fact.executionCause?.kind === 'rejected'));
+    const rejected = semantic.find(fact => fact.kind === 'closed' && fact.executionCause?.kind === 'rejected')!;
+    expect([...attempts.values()].filter(attempt => attempt.operationId === rejected.requestId)).toEqual([]);
+    expect([...attempts.values()].filter(attempt => attempt.operationId)).toEqual([
+      expect.objectContaining({ attemptNumber: 1 }), expect.objectContaining({ attemptNumber: 1 }),
+    ]);
   }finally{await env.close();upstream.stop(true);}
 });
 test('authenticated WS resolves opaque cross-model history only through an opted-in Chat binding',async()=>{
   const calls:any[]=[];
+  const semantic: LogSemanticFact[] = [];
   const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
     calls.push({path:new URL(request.url).pathname,body:await request.json()});
     return sse(chat('continued'));
@@ -250,7 +459,11 @@ test('authenticated WS resolves opaque cross-model history only through an opted
     {protocol:'chat_completions',target,provider:'zai',model:'glm-5.3',allowLossyContinuation:true},
     {protocol:'chat_completions',target},
     {protocol:'responses',target},
-  ],true,undefined,true);
+  ],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+  },true);
+  const diagnostics=spyOn(console,'error').mockImplementation(()=>{});
   const principal={domain:'data',keyId:'fixture',credentialVersion:1};
   setWorkerAdmissionSession({async admission(operation,payload){
     if(operation==='inspect')return {policyVersion:1,requirements:{}};
@@ -273,11 +486,24 @@ test('authenticated WS resolves opaque cross-model history only through an opted
     ];
     const first=await send({generate:false,model:'m0',input});
     const previous_response_id=first.response.id;
-    for(const model of ['m2','m3','unbound']) {
+    for(const [model,branch,reason] of [
+      ['m2','target_history_protocol','opaque_history_unsupported'],
+      ['m3','cross_model_dispatch','dispatch_protocol_mismatch'],
+      ['unbound','cross_model_dispatch','dispatch_target_missing'],
+    ]) {
+      diagnostics.mockClear();
+      const closedBefore=semantic.filter(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected').length;
       expect(await send({model,previous_response_id,input:'continue'})).toMatchObject({
         type:'error',status:422,error:{code:'codex_router_unrestorable_history_start_new_conversation'},
       });
+      await waitUntil(()=>semantic.filter(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected').length>closedBefore);
+      const rejected=semantic.filter(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected').at(-1)!;
+      expect(diagnostics.mock.calls).toEqual([[JSON.stringify({
+        event:'codex_router_history_rejected',code:'codex_router_unrestorable_history_start_new_conversation',
+        requestId:rejected.requestId,branch,reason,
+      })]]);
     }
+    diagnostics.mockClear();
     expect(calls).toHaveLength(0);
     expect(await send({model:'m1',previous_response_id,input:'continue',reasoning:{effort:'medium'}})).toMatchObject({type:'response.completed'});
     expect(calls).toEqual([{path:'/v1/chat/completions',body:expect.objectContaining({
@@ -290,7 +516,8 @@ test('authenticated WS resolves opaque cross-model history only through an opted
       {role:'user',content:expect.stringContaining('compacted and is unavailable')},
       {role:'user',content:'continue'},
     ]}});
-  }finally{try {await env.close();} finally {setWorkerAdmissionSession(null);upstream.stop(true);}}
+    expect(diagnostics.mock.calls).toEqual([]);
+  }finally{diagnostics.mockRestore();try {await env.close();} finally {setWorkerAdmissionSession(null);upstream.stop(true);}}
 });
 
 test('Chat accepts compaction and phased assistant history from an unbound native model over HTTP and WS',async()=>{
@@ -424,6 +651,58 @@ for (const bindModels of [false, true]) test(`unbound native model retains WS tr
     expect(terminal.type).toBe('response.completed');expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({type:'response.create',model:'unbound-model'});
   } finally {await env.close();upstream.stop(true);}
+});
+
+test('persistent unbound native WS plaintext history continues through a bound Chat model',async()=>{
+  const nativeCalls:any[]=[],chatCalls:any[]=[];
+  let nativeConnections=0;
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request,server){
+    if(request.headers.get('upgrade')==='websocket'){
+      if(server.upgrade(request))return;
+      return new Response('WS upgrade failed',{status:400});
+    }
+    if(new URL(request.url).pathname!=='/v1/chat/completions')return new Response('Not found',{status:404});
+    chatCalls.push(await request.json());
+    return sse(chat('continued'));
+  },websocket:{
+    open(){nativeConnections++;},
+    message(socket,message){
+      const body=JSON.parse(String(message));nativeCalls.push(body);
+      const response={id:'native-plaintext',object:'response',status:'completed',model:body.model,
+        output:[{type:'message',id:'native-message',status:'completed',role:'assistant',
+          content:[{type:'output_text',text:'native answer',annotations:[]}]}]};
+      socket.send(JSON.stringify({type:'response.created',response:{...response,status:'in_progress',output:[]}}));
+      socket.send(JSON.stringify({type:'response.completed',response}));
+    },
+  }});
+  const target=`http://127.0.0.1:${upstream.port}`;
+  const env=await setup([{protocol:'responses',target,ws:true},{protocol:'chat_completions',target}],true,{});
+  try{
+    env.client.send(JSON.stringify({type:'response.create',model:'unbound-model',input:[{role:'user',content:'first'}]}));
+    const frames=await env.terminal();
+    const first=frames.at(-1);
+    expect(first).toMatchObject({type:'response.completed',response:{id:'native-plaintext',output:[
+      expect.objectContaining({role:'assistant',content:[expect.objectContaining({type:'output_text',text:'native answer'})]}),
+    ]}});
+    expect(frames.find(event=>event.type==='response.created')).toMatchObject({response:{id:first.response.id}});
+    expect(nativeConnections).toBe(1);
+    const start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'m1',previous_response_id:first.response.id,input:[{role:'user',content:'next'}]}));
+    expect((await env.terminal(start)).at(-1)).toMatchObject({type:'response.completed'});
+    expect(chatCalls).toHaveLength(1);
+    expect(chatCalls[0].messages).toEqual([
+      {role:'user',content:'first'},
+      {role:'assistant',content:[{type:'text',text:'native answer'}]},
+      {role:'user',content:'next'},
+    ]);
+    expect(nativeCalls).toHaveLength(1);
+    expect(nativeCalls[0]).toMatchObject({type:'response.create',model:'unbound-model'});
+    expect(nativeConnections).toBe(1);
+    for(const body of [...nativeCalls,...chatCalls]){
+      expect(body).not.toHaveProperty('previous_response_id');
+      expect(JSON.stringify(body)).not.toContain(first.response.id);
+    }
+  }finally{await env.close();upstream.stop(true);}
 });
 
 for (const bound of [false,true]) test(`native WS reference continuation retains declaration carriers (${bound ? 'bound' : 'unbound'})`,async()=>{

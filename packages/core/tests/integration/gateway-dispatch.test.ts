@@ -2,14 +2,14 @@ import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import {afterEach,expect,test} from 'bun:test';
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 const { ScopedPluginRegistry, setScopedPluginRegistry, getScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
 const { handleRequest } = await import('../../src/worker/request/handler');
 const { createIngress } = await import('../../../../plugins/key-access/server/policy');
 const { ANONYMOUS_PRINCIPAL } = await import('../../src/plugin-extensions');
 const originalFetch=globalThis.fetch,previous=getScopedPluginRegistry();
 afterEach(()=>{globalThis.fetch=originalFetch;setScopedPluginRegistry(previous);});
-const logging={accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 const path=new URL('../fixtures/dispatch-plugin.ts',import.meta.url).pathname;
 const plugin=(mark:string,target?:any)=>({name:'dispatch-fixture',path,options:{mark,target}});
 for(const type of ['route','service'] as const) for(const trailing of [false,true]) test(`one native request dispatches to ${type} with final scoped plugins (${trailing?'trailing slash':'plain prefix'})`,async()=>{
@@ -82,10 +82,17 @@ test.each(['HEALTHY','HALF_OPEN'] as const)('a failed child Endpoint keeps one p
   globalThis.fetch=Object.assign(async(input:any)=>{if(String(input).includes('first.test'))throw Object.assign(new Error('fixture refused'),{code:'ECONNREFUSED'});return Response.json({ok:true});},{preconnect(){}}) as any;
   try{
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(new Request('http://local/entry'),config,{logging:{...logging,accessLogWriter:{...logging.accessLogWriter,write(row:any){rows.push(row);}}},onCompletion:value=>{completion=value;}});
-    expect(response.status).toBe(200);await response.text();await completion;
-    const completed=rows.filter(row=>row.protocolOutcome!==undefined);
-    expect(completed.map(row=>[row.status,row.requestType])).toEqual([[503,status==='HALF_OPEN'?'recovery':'retry'],[200,'final']]);
+    const response=await handleRequest(new Request('http://local/entry'),config,{logging:{...logging,accessLogWriter:{...logging.accessLogWriter,writeAttempt(row:any){const index=rows.findIndex(entry=>entry.requestId===row.requestId);if(index<0)rows.push(structuredClone(row));else rows[index]=structuredClone(row);}}},onCompletion:value=>{completion=value;}});
+    expect(response.status).toBe(200);await response.text();expect(completion).toBeDefined();await completion;
+    const completed=rows;
+    expect(completed).toHaveLength(2);
+    expect(completed.map(row=>[row.status,row.requestType])).toEqual([[null,status==='HALF_OPEN'?'recovery':'retry'],[200,'final']]);
+    expect(completed[0].errorMessage).toBe('Upstream connection error (ECONNREFUSED)');
+    for(const row of completed){
+      expect(row.recordKind).toBe('attempt');
+      expect(row.protocolOutcome).toBeUndefined();expect(row.protocolCode).toBeUndefined();
+      expect(row.parentRequestId).toEqual(expect.any(String));
+    }
     expect(rows.every(row=>row.transportType==='http')).toBe(true);
     expect(new Set(completed.map(row=>row.parentRequestId)).size).toBe(1);expect(completed.every(row=>row.isFailoverAttempt)).toBe(true);
   }finally{runtimeState.clear();await registry.destroy();}

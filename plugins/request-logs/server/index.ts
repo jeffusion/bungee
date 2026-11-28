@@ -16,8 +16,8 @@ export default definePlugin(class implements Plugin {
     hooks.onRequestLogBody.tap(fallback, context => {
       if (context.transportType !== 'http') return;
       const type = mediaType(context.contentType);
-      if (type === 'application/json' || type.endsWith('+json')) return json;
-      if (type === 'text/plain') return text;
+      if (type === 'application/json' || type.endsWith('+json')) return json(context);
+      if (type === 'text/plain') return text(context);
       return streamBodyParser(context);
     });
     hooks.onRequestLogApplication.tap(fallback, applicationObserver);

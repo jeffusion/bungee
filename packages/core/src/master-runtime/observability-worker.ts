@@ -1,10 +1,13 @@
 /// <reference lib="webworker" />
 import { Database } from 'bun:sqlite';
+import { dirname } from 'node:path';
 import { createMasterStats, type MasterStatsApi } from './master-stats';
 import { initializeAccessDatabaseForMaster } from '../access-database';
 import { MigrationManager } from '../migrations';
-import { AccessLogWriter, type AccessLogEntry } from '../logger/access-log-writer';
-import { FileLogWriter } from '../logger/file-log-writer';
+import { AccessLogWriter } from '../logger/access-log-writer';
+import type { AccessLogTask } from './observability-client';
+import { FileLogWriter, isReleasedFileLogDataLoss } from '../logger/file-log-writer';
+import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
 const scope = globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -12,12 +15,38 @@ let stats: MasterStatsApi | null = null;
 let database: Database | null = null;
 let accessLog: AccessLogWriter | undefined;
 let accessFile: FileLogWriter | undefined;
+let accessLogLabel = 'Ingress';
 const adapters = new Map<string, Readonly<Record<string, (...args: any[]) => unknown>>>();
 const bodies = new Map<number, {reader:ReadableStreamDefaultReader<Uint8Array>;lifetime:AbortController}>();
 let sequence = 0;
 let closing = false;
 let creatingResponses = 0;
 const operations = new Set<Promise<void>>();
+function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress') {
+  accessLogLabel = label;
+  try { accessLog = new AccessLogWriter(path, 4096); }
+  catch (error) {
+    if (!optional) throw error;
+    console.error(`${label} request log database unavailable`);
+  }
+  try { accessFile = new FileLogWriter(directory, 4096); }
+  catch { console.error(`${label} request log file storage unavailable`); }
+  // Every physical reducer, including owner-end/deadline recovery, emits only committed projection.
+  accessLog?.setProjectionSink(entry => {
+    void accessFile?.write(entry).catch(() => console.error(`${label} file access log write failed`));
+  });
+  return { database: accessLog !== undefined, file: accessFile !== undefined };
+}
+async function closeAccessLog(): Promise<void> {
+  const errors: unknown[] = [];
+  try { await accessLog?.close(); } catch (error) { errors.push(error); }
+  try { await accessFile?.close(); } catch (error) {
+    if (isReleasedFileLogDataLoss(error)) console.error(`${accessLogLabel} file access log data lost during close`);
+    else errors.push(error);
+  }
+  if (errors.length) throw new AggregateError(errors, 'Access log close failed');
+  accessLog = undefined; accessFile = undefined;
+}
 async function execute(method: string, args: readonly any[]): Promise<unknown> {
   if (method === 'migrate') {
     const settings = initializeAccessDatabaseForMaster(args[0]);
@@ -30,30 +59,68 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     database = new Database(args[0]);
     try { stats = createMasterStats({accessDbPath:args[0],database}); }
     catch (error) { database = null; throw error; }
+    try { openAccessLog(args[0], process.env.BUNGEE_FILE_LOG_DIR ?? dirname(args[0])); }
+    catch { console.error('Request log owner settlement storage unavailable'); }
     return null;
   }
   if (method === 'openAccessLog') {
     if (accessLog || accessFile) throw new Error('access_log_already_open');
-    try { accessLog = new AccessLogWriter(args[0], 4096); }
-    catch { console.error('Ingress request log database unavailable'); }
-    try { accessFile = new FileLogWriter(args[1], 4096); }
-    catch { console.error('Ingress request log file storage unavailable'); }
-    if (!accessLog && !accessFile) throw new Error('access_log_storage_unavailable');
-    return null;
+    return openAccessLog(args[0], args[1], args[2], args[3]);
   }
-  if (method === 'writeAccessLog' && (accessLog || accessFile)) {
-    for (const entry of args[0] as AccessLogEntry[]) {
-      accessLog?.write(entry);
-      if (entry.transportOutcome !== 'pending') {
-        void accessFile?.write(entry).catch(() => console.error('Ingress file access log write failed'));
+  if (method === 'writeAccessLogFacts') {
+    const errors: unknown[] = [];
+    let lost = 0;
+    for (const fact of args[0] as AccessLogTask[]) {
+      if (fact.method === 'writeFinalAttempt') {
+        // Optional file failure cannot poison SQL or prevent later accepted file tasks.
+        try {
+          if (!accessFile) throw new Error('access_log_file_unavailable');
+          void accessFile.write(fact.value).catch(() => console.error(`${accessLogLabel} final attempt file write failed`));
+        } catch { console.error(`${accessLogLabel} final attempt file write failed`); }
+        continue;
+      }
+      try {
+        if (!accessLog) throw new Error('access_log_storage_unavailable');
+        let accepted: boolean;
+        switch (fact.method) {
+          case 'beginRequest': accepted = accessLog.beginRequest(fact.value); break;
+          case 'bindObservation': accepted = accessLog.bindObservation(fact.value); break;
+          case 'writeSemantic': accepted = accessLog.writeSemantic(fact.value); break;
+          case 'patchTransport': accepted = accessLog.patchTransport(fact.value); break;
+          case 'patchContent': accepted = accessLog.patchContent(fact.value); break;
+          case 'patchMetadata': accepted = accessLog.patchMetadata(fact.value); break;
+          case 'endOwner': accepted = accessLog.endOwner(fact.value); break;
+          case 'writeAttempt': accepted = accessLog.writeAttempt(fact.value); break;
+          default: throw new Error('unknown_access_log_fact');
+        }
+        if (accepted === false) {
+          if (fact.method === 'endOwner') throw new Error('access_log_owner_end_admission_rejected');
+          lost++;
+        }
+      } catch (error) {
+        errors.push(error);
       }
     }
+    try { await accessLog?.flush(); } catch (error) { errors.push(error); }
+    if (errors.length) throw new AggregateError(errors, 'Access log fact commit failed');
+    return { lost };
+  }
+  if (method === 'flushAccessLog' || method === 'endRequestLogOwner') {
+    if (!accessLog) throw new Error('access_log_storage_unavailable');
+    if (method === 'endRequestLogOwner' && accessLog.endOwner(args[0] as ConfirmedLogOwnerEnd) === false) {
+      throw new Error('access_log_owner_end_admission_rejected');
+    }
+    await accessLog.flush();
     return null;
   }
-  if (method === 'close' && (accessLog || accessFile)) {
-    const results = await Promise.allSettled([accessLog?.close(), accessFile?.close()]);
-    const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
-    if (errors.length) throw new AggregateError(errors, 'Ingress access log close failed');
+  if (method === 'close') {
+    const errors: unknown[] = [];
+    try { await closeAccessLog(); } catch (error) { errors.push(error); }
+    try {
+      await Promise.all([...bodies.values()].map(async body=>{body.lifetime.abort();await body.reader.cancel();body.reader.releaseLock();}));
+      bodies.clear(); adapters.clear(); await stats?.close(); stats=null; database=null;
+    } catch (error) { errors.push(error); }
+    if (errors.length) throw Object.assign(new AggregateError(errors, 'Observability close failed'), {resourceUnreleased:true});
     return null;
   }
   if (!stats || !database) throw new Error('observability_unavailable');
@@ -100,10 +167,6 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     const body = bodies.get(args[0]);
     if (body) {bodies.delete(args[0]);body.lifetime.abort();await body.reader.cancel();body.reader.releaseLock();}
     return null;
-  }
-  if (method === 'close') {
-    await Promise.all([...bodies.values()].map(async body=>{body.lifetime.abort();await body.reader.cancel();body.reader.releaseLock();}));
-    bodies.clear();adapters.clear();await stats.close();stats=null;database=null;return null;
   }
   throw new Error('unknown_observability_operation');
 }

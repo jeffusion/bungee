@@ -2,7 +2,7 @@ import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import { afterEach, describe, expect, test } from 'bun:test';
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import type { AppConfig } from '@jeffusion/bungee-types';
 import type { AttemptObservationEvent } from '../../src/hooks';
 const { createPluginHooks, SyncBailHook } = await import('../../src/hooks');
@@ -15,13 +15,14 @@ import { gzipSync } from 'node:zlib';
 import {generateWorkerTransportSecret, restoreWorkerTransportRequest} from '../../src/config-worker/private-transport';
 import {privateRequestHeaders} from '../../src/public-listener/headers';
 const { DataAdmissionError } = await import('../../src/data-admission/errors');
+const { setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
 const { runtimeState, getActiveRequestCount } = await import('../../src/worker/state/runtime-state');
 import type { RuntimeUpstream } from '../../src/worker/types';
 
 const previousRegistry = getScopedPluginRegistry();
 const originalFetch = globalThis.fetch;
-afterEach(() => {globalThis.fetch=originalFetch;setScopedPluginRegistry(previousRegistry);});
-const logging = {accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+afterEach(() => {globalThis.fetch=originalFetch;setScopedPluginRegistry(previousRegistry);setWorkerAdmissionSession(null);});
+const logging = {accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 function fixtures(responseJson = false, observers: Array<{name:string;scope?:string;callback:(event:AttemptObservationEvent)=>Promise<void>}> = []) {
   const hooks=createPluginHooks();
   const handler={pluginName:'test',config:{},bodyRequirements(){return {request:responseJson ? 'none' as const:'json-read' as const,response:responseJson ? ['json' as const]:[]};},register(){}};
@@ -46,6 +47,164 @@ async function settled(events:AttemptObservationEvent[]) {
   expect(events.some(event=>event.phase==='request-end')).toBe(true);
 }
 describe('registered gateway pipeline',()=>{
+  test('HTTP observation receives a later execution cause after its semantic terminal', async () => {
+    const {config,hooks,phase,providers}=fixtures(true);
+    phase.hasRawResponseCallbacks=true;
+    let fetchCalls=0,rawCalls=0;
+    let finish!: (outcome:import('../../src/plugin-control/contracts').RawResponseCompletion)=>void;
+    const completion=new Promise<import('../../src/plugin-control/contracts').RawResponseCompletion>(resolve=>{finish=resolve;});
+    hooks.onRawResponse.tapPromise('controlled-completion',async result=>{rawCalls++;return {...result,completion};});
+    providers.onRequestLogApplication.tap({name:'controlled-observer',stage:-100},()=>({
+      async observe(event,records){
+        if(event.kind!=='http')return;
+        const id=await records.start({protocol:'fixture',operation:'response',requireTerminal:true});
+        if(typeof event.body!=='object' || event.body===null || !('events' in event.body))throw new Error('expected SSE body');
+        for await(const _frame of event.body.events({id:'terminal-observer'})){}
+        records.finish(id!,{state:'succeeded'});
+      },
+    }));
+    globalThis.fetch=Object.assign(async()=>{fetchCalls++;return new Response('data: terminal\n\n',{headers:{'content-type':'text/event-stream'}});},{preconnect(){}}) as typeof fetch;
+    const closed: Extract<import('../../src/gateway/request-log-contracts').LogSemanticFact,{kind:'closed'}>[]=[];
+    let firstClosed!:()=>void, finalClosed!:()=>void;
+    const observed=new Promise<void>(resolve=>{firstClosed=resolve;});
+    const finalized=new Promise<void>(resolve=>{finalClosed=resolve;});
+    const ownerId=`${crypto.randomUUID()}:${crypto.randomUUID()}`;
+    const observationOwnerId=`${crypto.randomUUID()}:${crypto.randomUUID()}`;
+    const requestId=crypto.randomUUID(), secret=generateWorkerTransportSecret();
+    const source=new Request('http://local/gateway-test',{method:'POST',body:'{}'});
+    const restored=restoreWorkerTransportRequest(new Request(source.url,{method:'POST',body:'{}',
+      headers:privateRequestHeaders(source,secret,undefined,{requestId,principal:{domain:'anonymous',keyId:'',credentialVersion:0},
+        requestLog:{ownerId,observationOwnerId}})}),secret);
+    if(!restored.ok)throw new Error('trusted HTTP fixture rejected');
+    const grant={version:1,principal:{domain:'anonymous',keyId:'',credentialVersion:0},snapshots:{}};
+    setWorkerAdmissionSession({async admission(operation){
+      switch(operation){
+        case 'inspect': return {policyVersion:1,requirements:{}};
+        case 'authorize': return {policyVersion:1};
+        case 'preview': case 'admit': return grant;
+        case 'release': return;
+        default: throw new Error(`unexpected fixture admission operation: ${operation}`);
+      }
+    }});
+    const response=await handleRequest(restored.request,config,{accessId:requestId,logging:{...logging,ownerId:observationOwnerId,
+      accessLogWriter:{...requestLogWriter,writeSemantic(fact){
+        if(fact.kind!=='closed')return;
+        closed.push(structuredClone(fact));firstClosed();
+        if(fact.executionCause)finalClosed();
+      }}}});
+    const reading=response.text().then(()=>undefined,error=>error);
+    try {
+      await observed;
+      expect(closed[0]?.candidate?.state).toBe('succeeded');
+      expect(fetchCalls).toBe(1);expect(rawCalls).toBe(1);
+      expect(closed[0]?.executionCause).toBeUndefined();
+      finish({status:'failed',code:'stream_failed',error:{source:'transport',code:'wire_reset',message:'wire reset'}});
+      await finalized;
+      expect(closed.at(-1)?.revision).toBeGreaterThan(closed[0]!.revision);
+      expect(closed.at(-1)?.executionCause).toEqual({kind:'transport_error',code:'wire_reset'});
+      expect(await reading).toBeUndefined();
+    } finally {
+      finish({status:'failed',code:'fixture_disposed'});
+      await reading;
+      setWorkerAdmissionSession(null);
+    }
+  });
+  test('explicit gateway replacements retain physical status and only their selected failure cause', async () => {
+    const {config,hooks,phase}=fixtures(true);
+    phase.hasRawResponseCallbacks=true;
+    let failed=false;
+    const attempts: import('../../src/logger/access-log-writer').AccessLogEntry[]=[];
+    const metadata: Parameters<NonNullable<import('../../src/gateway/request-plugin').HandleRequestRuntimeContext['operationLog']>['onExecutionMetadata']>[0][]=[];
+    const dependencies={...logging,accessLogWriter:{...requestLogWriter,writeAttempt(entry:typeof attempts[number]){attempts.push(structuredClone(entry));}}};
+    globalThis.fetch=Object.assign(async()=>Response.json({upstream:true},{status:503}),{preconnect(){}}) as typeof fetch;
+    hooks.onRawResponse.tapPromise('independent-local-response',async(result,context)=>{
+      expect(context.responseOrigin).toBe('upstream');
+      await context.bodyHandle!.json();
+      context.responseOrigin='gateway';
+      return {response:Response.json({local:true}),completion:Promise.resolve(failed
+        ? {status:'failed' as const,code:'body_view_missing'} : {status:'completed' as const})};
+    });
+    hooks.onResponse.tapPromise('ordinary-conversion',async(_response,context)=>{
+      expect(context.responseOrigin).toBe('gateway');
+      return Response.json(await context.bodyHandle!.json());
+    });
+    const run=()=>handleRequest(new Request('http://local/gateway-test'),config,{operationLog:{
+      operationId:crypto.randomUUID(),connectionId:crypto.randomUUID(),logging:dependencies,
+      onExecutionMetadata(value){metadata.push(value);},
+    }});
+    const replacement=await run();
+    expect(replacement.status).toBe(200);
+    expect(await replacement.json()).toEqual({local:true});
+    expect(metadata.at(-1)).toMatchObject({settled:true,responseOrigin:'gateway'});
+    expect(metadata.at(-1)?.finalUpstreamResponse).toBeUndefined();
+    expect(metadata.at(-1)?.executionCause).toBeUndefined();
+    expect(attempts.at(-1)?.status).toBe(503);
+    failed=true;
+    const rejection=await run();
+    expect(rejection.status).toBe(503);
+    expect(await rejection.json()).toEqual({error:'Service Unavailable'});
+    expect(metadata.at(-1)?.executionCause).toEqual({kind:'rejected',code:'body_view_missing'});
+    expect(metadata.at(-1)?.finalUpstreamResponse).toBeUndefined();
+    expect(attempts.at(-1)?.status).toBe(503);
+    expect(attempts.at(-1)?.protocolOutcome).toBeUndefined();
+  });
+  test('raw replacement settles logging and cancels a partially read open SSE source without token observers', async () => {
+    const {config,hooks,phase,providers}=fixtures(false);
+    phase.hasRawResponseCallbacks=true;
+    let matched=0,observed=0,cancelled=false;
+    const cancellation=Promise.withResolvers<void>();
+    const attempt=Promise.withResolvers<import('../../src/logger/access-log-writer').AccessLogEntry>();
+    const metadata=Promise.withResolvers<Parameters<NonNullable<import('../../src/gateway/request-plugin').HandleRequestRuntimeContext['operationLog']>['onExecutionMetadata']>[0]>();
+    providers.onRequestLogApplication.tap({name:'replacement-observer',stage:-100},()=>{
+      matched++;
+      return {async observe(event){
+        if(event.kind!=='http')return;
+        observed++;
+        if(typeof event.body!=='object'||event.body===null||!('events' in event.body))throw new Error('expected SSE body');
+        for await(const _frame of event.body.events({id:'replacement-observer'})){}
+      }};
+    });
+    const firstChunk=new TextEncoder().encode('data: {"upstream":true}\n\n');
+    let source!:ReadableStreamDefaultController<Uint8Array>;
+    globalThis.fetch=Object.assign(async()=>new Response(new ReadableStream<Uint8Array>({
+      start(controller){source=controller;controller.enqueue(firstChunk);},
+      cancel(){cancelled=true;cancellation.resolve();},
+    }),{status:503,headers:{'content-type':'text/event-stream'}}),{preconnect(){}}) as typeof fetch;
+    hooks.onRawResponse.tapPromise('partial-raw-replacement',async(result,context)=>{
+      const reader=result.response.body!.getReader();
+      try{
+        const first=await reader.read();
+        expect(first.done).toBe(false);expect(first.value).toEqual(firstChunk);
+        expect(result.response.bodyUsed).toBe(true);expect(cancelled).toBe(false);
+      }finally{reader.releaseLock();}
+      context.responseOrigin='gateway';
+      return {response:Response.json({local:true}),completion:Promise.resolve({status:'completed' as const})};
+    });
+    const abort=new AbortController();
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      await Promise.race([
+        (async()=>{
+          const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{}',headers:{'content-type':'application/json'},signal:abort.signal}),config,{operationLog:{
+            operationId:crypto.randomUUID(),connectionId:crypto.randomUUID(),
+            logging:{...logging,accessLogWriter:{...requestLogWriter,writeAttempt(entry){attempt.resolve(structuredClone(entry));}}},
+            onExecutionMetadata(value){if(value.settled)metadata.resolve(value);},
+          }});
+          expect(response.status).toBe(200);expect(await response.json()).toEqual({local:true});
+          const [entry,execution]=await Promise.all([attempt.promise,metadata.promise,cancellation.promise]);
+          expect(entry.status).toBe(503);
+          expect(execution).toMatchObject({settled:true,responseOrigin:'gateway'});
+          expect(execution.executionCause).toBeUndefined();expect(execution.finalUpstreamResponse).toBeUndefined();
+          expect(matched).toBeGreaterThan(0);expect(observed).toBe(1);expect(cancelled).toBe(true);
+        })(),
+        new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('raw replacement did not settle and cancel its source')),1500);}),
+      ]);
+    }finally{
+      if(timer)clearTimeout(timer);
+      abort.abort();
+      if(source&&!cancelled)source.error(new Error('fixture disposed'));
+    }
+  });
   test('an empty configuration still assembles required providers and serves the no-route response',async()=>{
     const registry=new ScopedPluginRegistry(import.meta.dir);
     await registry.initializeFromConfig({routes:[]});setScopedPluginRegistry(registry);

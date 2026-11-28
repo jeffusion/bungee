@@ -2,19 +2,27 @@ import type { BodyConsumer, BodyEvent } from './body-contracts';
 import { BodyBufferLease, BodyProcessingError, decodeStream, freezeBodyValue } from './body-service';
 import { bodyMetrics, bodyResources } from './body-resources';
 
+const frameByteOffsets = new WeakMap<BodyEvent, number>();
+export function bodyEventByteOffset(event: BodyEvent): number | undefined { return frameByteOffsets.get(event); }
+
 export class BodySSEFramer {
+  private offset=0;
   private text='';private raw='';private data:string[]=[];private event='';private id:string|undefined;private retry:string|undefined;private comments:string[]=[];private count=0;private tail=false;private firstLine=true;
   private decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  constructor(readonly configuredMax:number|(()=>number),readonly emit:(event:BodyEvent,bytes:number)=>void,readonly observeTime=true) {}
+  constructor(readonly configuredMax:number|(()=>number),readonly emit:(event:BodyEvent,bytes:number)=>void,readonly observeTime=true,readonly trackByteOffsets?:()=>boolean) {}
   get maxBytes():number{return typeof this.configuredMax==='number'?this.configuredMax:this.configuredMax();}
   private line(line:string,delimiter='\n'):void {
-    this.count+=Buffer.byteLength(line+delimiter);
+    const bytes=Buffer.byteLength(line+delimiter);
+    this.count+=bytes;
     if(this.count>this.maxBytes)throw new BodyProcessingError(413,'body_sse_frame_too_large',this.maxBytes,this.count);
+    if(this.trackByteOffsets)this.offset+=bytes;
     this.raw+=line+delimiter;
     if(this.firstLine){this.firstLine=false;if(line.startsWith('\uFEFF'))line=line.slice(1);}
     if(line===''){
       if(this.raw){const data=this.data.join('\n');let json:unknown;if(this.data.length)try{bodyMetrics.jsonParses++;json=freezeBodyValue(JSON.parse(data));}catch{}
-        this.emit(Object.freeze({observedAtMonotonicMs:this.observeTime?performance.now():undefined,data,hasData:this.data.length>0,json,event:this.event||undefined,id:this.id,retry:this.retry,comments:Object.freeze(this.comments) as unknown as string[],raw:this.raw,truncated:this.tail||undefined}),this.count);}
+        const event=Object.freeze({observedAtMonotonicMs:this.observeTime?performance.now():undefined,data,hasData:this.data.length>0,json,event:this.event||undefined,id:this.id,retry:this.retry,comments:Object.freeze(this.comments) as unknown as string[],raw:this.raw,truncated:this.tail||undefined});
+        if(!this.tail&&delimiter&&this.trackByteOffsets?.()&&Number.isSafeInteger(this.offset))frameByteOffsets.set(event,this.offset);
+        this.emit(event,this.count);}
       this.raw='';this.data=[];this.event='';this.comments=[];this.count=0;this.retry=undefined;return;
     }
     if(line.startsWith(':')){this.comments.push(line.slice(1));return;}
@@ -45,14 +53,17 @@ export class BodyEventSession {
   private chunks:Uint8Array[]=[];private wireLease=new BodyBufferLease(true);private wake?:()=>void;private eof=false;private ended=false;private error?:unknown;
   private subscribers=new Set<Subscriber>();private work:Promise<void>;private decodedStream?:ReturnType<typeof decodeStream>;private pendingLease?:BodyBufferLease;
   private readonly decodeAbort=new AbortController();private cancelled=false;
-  constructor(readonly coding:string,public maxBytes:number,readonly decodedChunk?:(chunk:Uint8Array)=>void,readonly decodedEnd?:()=>void) {
+  private missingWireBytes=false;
+  constructor(readonly coding:string,public maxBytes:number,readonly decodedChunk?:(chunk:Uint8Array)=>void,readonly decodedEnd?:()=>void,readonly fromWireStart=false) {
     const input=new ReadableStream<Uint8Array>({pull:async controller=>{
       while(!this.chunks.length&&!this.eof&&!this.ended)await new Promise<void>(resolve=>{this.wake=resolve;});this.wake=undefined;
       const chunk=this.chunks.shift();if(chunk){this.wireLease.release(chunk.byteLength);controller.enqueue(chunk);}else controller.close();
     }},{highWaterMark:0});
     this.work=(async()=>{let stream:ReturnType<typeof decodeStream>|undefined;let reader:ReadableStreamDefaultReader<Uint8Array>|undefined;const pending=new BodyBufferLease(true);this.pendingLease=pending;let pendingBytes=0;
       try{await Promise.resolve();stream=decodeStream(input,coding,Number.MAX_SAFE_INTEGER,this.decodeAbort.signal,![...this.subscribers].some(s=>s.consumer?.mandatory!==false));this.decodedStream=stream;if([...this.subscribers].some(s=>s.consumer?.mandatory!==false)){this.wireLease.promote();pending.promote();}reader=stream.getReader();bodyMetrics.sseParses++;
-        const parser=new BodySSEFramer(()=>this.maxBytes,(event,bytes)=>this.publish(event,bytes));
+        const identity=coding.trim().toLowerCase();
+        const parser=new BodySSEFramer(()=>this.maxBytes,(event,bytes)=>this.publish(event,bytes),true,
+          fromWireStart&&(!identity||identity==='identity')?()=>!this.missingWireBytes:undefined);
         while(this.subscribers.size || !this.ended){const part=await reader.read();if(part.done)break;
           if(!this.cancelled)this.decodedChunk?.(part.value);pending.add(part.value.byteLength*6);pendingBytes+=part.value.byteLength*6;parser.feed(part.value);
           // The framer bounds each frame. Keep a conservative one-frame lease between pulls.
@@ -64,9 +75,12 @@ export class BodyEventSession {
   }
   get completion():Promise<void>{return this.work;}
   push(chunk:Uint8Array):void {
-    if(this.ended||this.cancelled||!this.subscribers.size)return;
+    if(this.ended||this.cancelled||!this.subscribers.size){
+      if(chunk.byteLength)this.missingWireBytes=true;
+      return;
+    }
     try{this.wireLease.add(chunk.byteLength);this.chunks.push(new Uint8Array(chunk));this.wake?.();}
-    catch(error){this.error=error;this.end();}
+    catch(error){this.missingWireBytes=true;this.error=error;this.end();}
   }
   end(error?:unknown):void {this.error??=error;this.eof=true;this.wake?.();}
   cancel(error:unknown):void {

@@ -180,10 +180,18 @@ export class LogCleanupService {
       );
 
       // Keep live cleanup strictly to deletion; VACUUM would contend with workers.
-      const cutoffTime = Math.floor(Date.now() / 1000) - (config.retentionDays * 24 * 60 * 60);
-      const deletedSqliteRecords = database.query(
-        'DELETE FROM access_logs WHERE created_at < ?',
-      ).run(cutoffTime).changes;
+      const cutoffTime = Date.now() - (config.retentionDays * 24 * 60 * 60 * 1000);
+      database.run('BEGIN IMMEDIATE');
+      let deletedSqliteRecords: number;
+      try {
+        // One monotonic time fence rejects deleted history without retaining request UUIDs.
+        database.query('UPDATE request_log_retention SET cutoff=MAX(cutoff,?) WHERE id=1').run(cutoffTime);
+        database.query(`DELETE FROM request_log_facts WHERE request_id IN
+          (SELECT request_id FROM access_logs WHERE timestamp<? AND result_state IS NOT 'running')`).run(cutoffTime);
+        deletedSqliteRecords = database.query("DELETE FROM access_logs WHERE timestamp<? AND result_state IS NOT 'running'").run(cutoffTime).changes;
+        database.query("DELETE FROM request_log_facts WHERE received_at<? AND json_extract(facts,'$.init') IS NULL").run(cutoffTime);
+        database.run('COMMIT');
+      } catch (error) { database.run('ROLLBACK'); throw error; }
 
       // 清理 Body 文件
       const { deletedDirs: deletedBodyDirs, deletedFiles: deletedBodyFiles } = await bodyStorage.cleanup();

@@ -1,5 +1,6 @@
 import { mock } from 'bun:test';
 import { registerRequestLogs } from '../helpers/request-log';
+import { createLogGateway } from '../helpers/request-log-facts';
 
 const accessDb = process.env.BUNGEE_ACCESS_DB_PATH;
 if (!accessDb) throw new Error('BUNGEE_ACCESS_DB_PATH is required');
@@ -15,8 +16,10 @@ async function main(): Promise<void> {
     AttemptCleanupError,
     isManagedUpstreamAccessError: () => false,
     isUpstreamPhaseFailoverSignal: () => false,
-    proxyRequest: async (_snapshot: unknown, _route: unknown, upstream: { target: string; upstream_id: string }) => {
+    proxyRequest: async (_snapshot: unknown, _route: unknown, upstream: { target: string; upstream_id: string },
+      _requestLog: unknown, _config: unknown, _routeId: string, reqLogger?: import('../../src/logger/request-logger').RequestLogger) => {
       proxyTargets.push(upstream.target);
+      reqLogger?.recordUpstreamResponse(503);
       return {
         response: new Response('retryable', { status: 503 }),
         completion: Promise.resolve({ status: 'completed' as const }),
@@ -51,15 +54,16 @@ async function main(): Promise<void> {
     routes: [{ path: '/stats-cleanup-terminal', service_references:[{id:'ref-'+('cleanup-terminal'),service_id:'cleanup-terminal',position:0,weight:100,priority:1,is_disabled:false}] }],
   } as any;
 
+  const gateway=await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks,()=>handleRequest(request,config,{logging:{accessLogWriter,fileLogWriter,ownerId}})));
   try {
     initializeRuntimeState(config);
-    const response = await runWithGatewayHooks(gatewayHooks, () =>
-      handleRequest(new Request('http://proxy.test/stats-cleanup-terminal'), config, { logging: { accessLogWriter, fileLogWriter } }));
+    const response=await fetch(`http://127.0.0.1:${gateway.port}/stats-cleanup-terminal`);await response.text();
     await accessLogWriter.flush();
     const stats = await new LogQueryService(accessLogWriter.getDatabase()).getStats();
     console.log(`RESULT:${JSON.stringify({ status: response.status, proxyTargets, stats })}`);
   } finally {
     runtimeState.clear();
+    await gateway.stop();
     await Promise.all([accessLogWriter.close(), fileLogWriter.close()]);
   }
 }

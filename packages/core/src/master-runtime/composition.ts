@@ -1,5 +1,6 @@
 import {requestServiceDeclared, RequestRouteProtections} from '../plugin-control/request-service-authority';
 import type { UpdateController } from '../updates/controller';
+import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 import { PluginJournalRecovery } from './plugin-journal-recovery';
 import { kernelMonotonicNowNs, readKernelDeadlineClockId } from './kernel-monotonic-clock';
 import {ComponentRecoveryStopped, type ComponentRecovery} from './component-recovery';
@@ -259,6 +260,7 @@ type ConstructionResources = {
   pluginPeerJournal: PluginPeerJournalResolver | null;
   stopBackgroundTasks: (() => Promise<void>) | null;
   stats: MasterStatsApi | null;
+  closeRequestLogOwners: (() => Promise<void>) | null;
   statsResourceUnreleased: boolean;
   storageResourceUnreleased: boolean;
   ingressController: MasterIngressController | null;
@@ -434,11 +436,6 @@ async function cleanupConstruction(resources: ConstructionResources): Promise<re
   // Ordered close: the control journal belongs to the plugin runtime, so it is
   // released right after it and before the remaining resources.
   if (resources.pluginPeerJournal !== null) await capture(() => resources.pluginPeerJournal?.close());
-  let statsClosed = !resources.statsResourceUnreleased;
-  if (resources.stats !== null) {
-    try { await resources.stats.close(); }
-    catch (error) { statsClosed = false; errors.push(error); }
-  }
   let ingressDisposition: MasterIngressStartupFailureDisposition | undefined;
   let ingressDispositionKnown = resources.ingressController === null;
   if (resources.ingressController !== null) {
@@ -466,6 +463,12 @@ async function cleanupConstruction(resources: ConstructionResources): Promise<re
     }
     catch (error) { workersCleaned = false; errors.push(error); }
     exitsConfirmed = true;
+  }
+  if (resources.closeRequestLogOwners !== null) await capture(resources.closeRequestLogOwners);
+  let statsClosed = !resources.statsResourceUnreleased;
+  if (resources.stats !== null) {
+    try { await resources.stats.close(); }
+    catch (error) { statsClosed = false; errors.push(error); }
   }
   let storageClosed = !resources.storageResourceUnreleased;
   for (const store of [resources.pluginState, resources.repository]) if (store !== null) {
@@ -534,6 +537,7 @@ export async function startMasterComposition(
   const resources: ConstructionResources = {
     locks: [], repository: null, pluginState: null, admission: null, workerFactory: null, listener: null, controlListener: null,
     pluginControl: null, pluginControlBridge: null, pluginControlSubscriptions: null, pluginPeer: null, pluginPeerJournal: null, stopBackgroundTasks: null, stats: null,
+    closeRequestLogOwners: null,
     statsResourceUnreleased: false,
     storageResourceUnreleased: false,
     ingressController: null,
@@ -646,6 +650,23 @@ export async function startMasterComposition(
       resources.stats.configureLogging?.(authoritativeSnapshot.aggregate.logical_configuration.logging);
       resources.stats.startCleanup?.();
     }
+    const ownerEndTasks = new Set<Promise<void>>();
+    const endRequestLogOwner = (fact: ConfirmedLogOwnerEnd): void => {
+      const stats = resources.stats;
+      if (!stats?.endRequestLogOwner || ownerEndTasks.size >= 128) {
+        logger.warn('Request log owner settlement unavailable');
+        return;
+      }
+      const task = Promise.resolve().then(() => stats.endRequestLogOwner!(fact))
+        .catch(error => logger.warn({error:serializeErrorChain(error)}, 'Request log owner settlement failed'));
+      ownerEndTasks.add(task);
+      void task.finally(() => ownerEndTasks.delete(task));
+    };
+    let unsubscribeLogOwnerExit = () => {};
+    resources.closeRequestLogOwners = async () => {
+      unsubscribeLogOwnerExit();
+      await Promise.all([...ownerEndTasks]);
+    };
     const material = parsePluginSecretsKey(process.env.BUNGEE_PLUGIN_SECRETS_KEY);
     if (dependencies.createIngressController !== undefined && supervisionState === null) {
       throw new MasterRuntimeError('startup_incomplete', 'supervision state was not claimed');
@@ -1313,6 +1334,9 @@ export async function startMasterComposition(
     };
     const recoveryGateTokens = new Map<number, number>();
     const onNewBootAccepted = (event: Extract<MasterIngressRecoveryEvent, { readonly kind: 'new_boot' }>): void => {
+      // Controller accepts replacement only after the previous captured OS identity is dead/mismatched.
+      endRequestLogOwner({ownerId:`${event.previous.process_instance_id}:${event.previous.boot_nonce}`,
+        endedAt:Date.now(), reason:'process_replaced'});
       beginRouteProtectionPublication();
       pendingRouteProtections = null;
       const generation = ingressBootRecoveryGate.activate();
@@ -1958,6 +1982,7 @@ export async function startMasterComposition(
     const runtimeWorkersDirectory = resolve(options.configDbPath, '..', 'runtime', runtimeEpoch === 0 ? 'workers' : `workers-${runtimeEpoch}`);
     if (runtimeEpoch !== 0) await mkdir(runtimeWorkersDirectory, { recursive: true, mode: 0o700 });
     const workerFactoryOptions = {
+      onRequestLogOwnerEnd: endRequestLogOwner,
       ...workerFactoryBase,
       rootKey: material?.key ?? new Uint8Array(32),
       runtimeWorkersDirectory,
@@ -1980,6 +2005,15 @@ export async function startMasterComposition(
         : {}),
     } satisfies SupervisedConfigWorkerFactoryOptions;
     resources.workerFactory = dependencies.createWorkerFactory(workerFactoryOptions);
+    unsubscribeLogOwnerExit = resources.workerFactory.subscribeExit((process, evidence) => {
+      // Exact factory exit evidence belongs to this process object, never a PID lookup or RPC failure.
+      if (evidence.pid !== process.pid || !('bootNonce' in process) || typeof process.bootNonce !== 'string') {
+        logger.warn('Request log exited worker identity unavailable');
+        return;
+      }
+      endRequestLogOwner({ownerId:`${process.identity.worker_instance_id}:${process.bootNonce}`,
+        endedAt:Date.now(), reason:'process_exit'});
+    });
     if (hasControlPlugins && resources.ingressController !== null) {
       if (resources.workerFactory.lookupExactControlSession === undefined) {
         throw new MasterRuntimeError('startup_incomplete', 'plugin control worker lookup is unavailable');
@@ -2104,11 +2138,8 @@ export async function startMasterComposition(
         admissionRecovering = true;
       }
     }
-    // Peer stop is owned by the broker itself through each peer's own
-    // per-process exit subscription plus an exact-exit re-verification (see
-    // `resolvePeer` above). The factory-level exit notification is deliberately
-    // NOT used here: it is a cleanup-usable retirement signal, so a crashed
-    // worker without cleanup would never be broadcast through it.
+    // Peer stop stays scoped to the authenticated peer's process subscription
+    // and exact-exit re-verification, rather than a factory-wide subscription.
     const baseCoordinator = dependencies.createCoordinator({
       repository: resources.repository,
       workerFactory: resources.workerFactory,
@@ -2918,7 +2949,7 @@ export async function startMasterComposition(
       alwaysClose: async () => {
         const failures: unknown[] = [];
         for (const close of [() => resources.pluginPeer?.dispose(), () => peerJournal?.close(),
-          () => pluginState.close(), () => resources.stats?.close()]) {
+          () => pluginState.close(), () => resources.closeRequestLogOwners?.(), () => resources.stats?.close()]) {
           try { await close(); } catch (error) { failures.push(error); }
         }
         if (failures.length) throw new AggregateError(failures, 'master storage resources did not close');

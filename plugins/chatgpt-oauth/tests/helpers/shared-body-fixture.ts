@@ -18,7 +18,9 @@ export class ChatgptOauthAdapter extends ProductionAdapter {
   override async rawResponse(result: RawResponseResult, context: RawResponseContext): Promise<RawResponseResult> {
     if (context.bodyHandle) return super.rawResponse(result, context);
     const fixture = responseBodyFixture(result.response, context);
-    const output = await super.rawResponse(result, { ...context, bodyHandle: fixture.handle });
+    const fixtureContext = { ...context, bodyHandle: fixture.handle };
+    const output = await super.rawResponse(result, fixtureContext);
+    context.responseOrigin = fixtureContext.responseOrigin;
     void output.completion.finally(() => fixture.source.dispose()).catch(() => undefined);
     return output;
   }

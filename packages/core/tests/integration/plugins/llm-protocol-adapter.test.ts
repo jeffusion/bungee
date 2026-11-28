@@ -1,4 +1,5 @@
 import {afterAll as afterDataPlaneTests} from 'bun:test';
+import { requestLogWriter } from '../../helpers/request-log';
 import {createDataPlaneRuntime} from '../../helpers/data-plane-runtime';
 import {relayServiceHost} from '../../../../../tests/helpers/llm-protocol-adapter-service-host';
 const dataPlaneRuntime=await createDataPlaneRuntime();
@@ -56,7 +57,7 @@ for(const source of protocols)for(const target of protocols)for(const streaming 
   await hooks.onBeforeRequest.promise(context);expect(context.url.pathname).toBe(wirePath(source,target,streaming));
   if(source===target){expect(context.body).toEqual(raw);return;}
   await hooks.onValidateOutbound.promise({...context,url:context.url.href,model:context.body.model??'m',body:context.body});
-  if(!streaming){let reads=0;const response=await hooks.onResponse.promise(Response.json({}),{...context,bodyHandle:{json:async()=>{reads++;return Object.freeze(structuredClone(responses[target]));}}});expect(reads).toBe(1);expect(JSON.stringify(await response.json())).toContain('answer');}
+  if(!streaming){let reads=0;const response=await hooks.onResponse.promise(Response.json({}), { ...context,bodyHandle:{json:async()=>{reads++;return Object.freeze(structuredClone(responses[target]));}}, responseOrigin: 'upstream' });expect(reads).toBe(1);expect(JSON.stringify(await response.json())).toContain('answer');}
   else {const out:any[]=[];for(const value of streams[target])out.push(...await hooks.onStreamChunk.promise(Object.freeze({data:JSON.stringify(value),json:Object.freeze(value)}),context)??[]);out.push(...await hooks.onFlushStream.promise([],context));expect(JSON.stringify(out)).toContain('answer');const wire=out.map(x=>x.json?.type);if(source==='responses')expect(wire).toContain('response.completed');if(source==='anthropic_messages')expect(wire).toContain('message_stop');}
   await hooks.onFinally.promise(context);
 });
@@ -81,7 +82,7 @@ for(const streaming of [false,true])test(`explicit Responses→Gemini binding pr
     items=events.filter((event:any)=>event.json?.type==='response.output_item.added'||event.json?.type==='response.output_item.done').map((event:any)=>event.json.item);
     items.push(...events.find((event:any)=>event.json?.type==='response.completed').json.response.output);
   }else{
-    const response=await hooks.onResponse.promise(Response.json({}),{...context,bodyHandle:{json:async()=>chunk}});
+    const response=await hooks.onResponse.promise(Response.json({}), { ...context,bodyHandle:{json:async()=>chunk}, responseOrigin: 'upstream' });
     items=(await response.json() as any).output;
   }
   expect(items.length).toBeGreaterThan(0);
@@ -98,7 +99,7 @@ test('strict scoped conversion rejects unknown inputs/tools/history/structured o
 
 import {ScopedPluginRegistry,setScopedPluginRegistry,getScopedPluginRegistry} from '../../../src/scoped-plugin-registry';
 const {handleRequest}=await import('../../../src/worker/request/handler');
-const logging={accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 const gatewayPairs=[
   ['responses','gemini_generate_content'],
   ['gemini_generate_content','anthropic_messages'],
@@ -123,11 +124,11 @@ for(const [source,target] of gatewayPairs)for(const streaming of [false,true])te
 
 test('migrated Messages tool history converts losslessly and restores frozen declared tool responses',async()=>{
   const {hooks}=await adapter('anthropic_messages','chat_completions');const raw:any={requestId:'message-tools',method:'POST',url:new URL('http://local/v1/messages'),body:{model:'m',max_tokens:32,tools:[{name:'lookup',input_schema:{type:'object',properties:{q:{type:'string'}}}}],messages:[{role:'assistant',content:[{type:'tool_use',id:'call',name:'lookup',input:{q:'中文'}}]},{role:'user',content:[{type:'tool_result',tool_use_id:'call',content:'found'}]}]}};await hooks.onBeforeRequest.promise(raw);expect(raw.body.messages[0].tool_calls[0]).toMatchObject({id:'call',function:{name:'bungee_tool_0',arguments:'{"q":"中文"}'}});expect(raw.body.messages[1]).toMatchObject({role:'tool',tool_call_id:'call',content:'found'});
-  const result=await hooks.onResponse.promise(Response.json({}),{...raw,bodyHandle:{json:async()=>Object.freeze({choices:[{message:{content:null,tool_calls:[{id:'next',type:'function',function:{name:'bungee_tool_0',arguments:'{"q":"next"}'}}]},finish_reason:'tool_calls'}]})}});expect(await result.json()).toMatchObject({type:'message',stop_reason:'tool_use',content:[{type:'tool_use',id:'next',name:'lookup',input:{q:'next'}}]});await hooks.onFinally.promise(raw);
+  const result=await hooks.onResponse.promise(Response.json({}), { ...raw,bodyHandle:{json:async()=>Object.freeze({choices:[{message:{content:null,tool_calls:[{id:'next',type:'function',function:{name:'bungee_tool_0',arguments:'{"q":"next"}'}}]},finish_reason:'tool_calls'}]})}, responseOrigin: 'upstream' });expect(await result.json()).toMatchObject({type:'message',stop_reason:'tool_use',content:[{type:'tool_use',id:'next',name:'lookup',input:{q:'next'}}]});await hooks.onFinally.promise(raw);
 });
 test('migrated terminal/transport contracts reject missing terminal and preserve provider errors',async()=>{
   const {hooks}=await adapter('anthropic_messages','chat_completions');const ctx:any={requestId:'missing-terminal',method:'POST',url:new URL('http://local/v1/messages'),body:requests.anthropic_messages};await hooks.onBeforeRequest.promise(ctx);await hooks.onStreamChunk.promise({data:'{"choices":[]}',json:{choices:[]}},ctx);await expect(hooks.onFlushStream.promise([],ctx)).rejects.toThrow('llm_adapter_missing_terminal');await hooks.onError.promise(ctx);
-  const errorAdapter=await adapter('responses','chat_completions');const errorCtx:any={requestId:'provider-error',method:'POST',url:new URL('http://local/v1/responses'),body:requests.responses};await errorAdapter.hooks.onBeforeRequest.promise(errorCtx);const denied=Response.json({error:{code:'rate_limit'}},{status:429});expect(await errorAdapter.hooks.onResponse.promise(denied,errorCtx)).toBe(denied);await errorAdapter.hooks.onFinally.promise(errorCtx);
+  const errorAdapter=await adapter('responses','chat_completions');const errorCtx:any={requestId:'provider-error',responseOrigin:'upstream', method:'POST',url:new URL('http://local/v1/responses'),body:requests.responses};await errorAdapter.hooks.onBeforeRequest.promise(errorCtx);const denied=Response.json({error:{code:'rate_limit'}},{status:429});expect(await errorAdapter.hooks.onResponse.promise(denied,errorCtx)).toBe(denied);await errorAdapter.hooks.onFinally.promise(errorCtx);
 });
 
 test('endpoint native adapter reuses its generation session across ordinary 503 retries',async()=>{

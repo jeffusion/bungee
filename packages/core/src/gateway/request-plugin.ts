@@ -12,7 +12,9 @@ import { DataAdmissionError } from '../data-admission/host';
  */
 
 import { logger } from '../logger';
-import { RequestLogger, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
+import { RequestLogger, requestLogNow, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
+import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
+import { trackBodyLogTask } from '../logger/body-capture';
 import type { AppConfig, RouteConfig, Service } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../expression-engine';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../worker/types';
@@ -50,8 +52,19 @@ function isStreamingResponse(response: Response): boolean { return response.body
 
 import type { RawResponseCompletion } from '../plugin-control/contracts';
 import { observeTransportResponse } from './body-observation-stream';
-import { createRequestLog, hasRequestLogCollector, observeRequestLogHttp, type RequestLogSession } from './request-log';
+import { createRequestLog, selectRequestLogApplicationFactory, hasRequestLogCollector, observeRequestLogHttp, type RequestLogApplicationFactory, type RequestLogSession, type RequestLogExecutionMetadata } from './request-log';
 import { parseBodyParserLimit } from '../config-storage/global-scalars';
+
+function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch' | 'cross_model_preparation' | 'required_upstream',
+  reason: 'session_context_invalid' | 'dispatch_target_missing' | 'dispatch_protocol_mismatch' | 'dispatch_preparation_missing' | 'history_reference_mismatch' | 'canonical_input_missing' | 'history_reference_retained' | 'upstream_mismatch'): void {
+  try {
+    console.error(JSON.stringify({
+      event: 'codex_router_history_rejected', code: 'codex_router_unrestorable_history_start_new_conversation',
+      ...(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) ? {requestId} : {}),
+      branch, reason,
+    }));
+  } catch { /* Diagnostics must not change admission. */ }
+}
 
 export interface HandleRequestRuntimeContext {
   accessId?: string;
@@ -65,11 +78,25 @@ export interface HandleRequestRuntimeContext {
   transport?: 'websocket';
   webSocketRequestId?: string;
   websocketBridge?: import('../websocket').WebSocketBridge;
+  nativeResponses?: import('../websocket/transport').NativeResponsesTurn;
+  onNativeExecutionMetadata?: (metadata: RequestLogExecutionMetadata) => void;
   crossModelHistory?: import('./contracts').DispatchRequestPreparationInput['crossModelHistory'];
   skipEntryRate?: boolean;
   /** Host session receives the codec's logical history without re-reading the request body. */
   onCanonicalInput?: (input: readonly unknown[]) => void;
   logging?: RequestLoggerDependencies;
+  operationLog?: {
+    operationId: string;
+    connectionId: string;
+    message?: import('./websocket-contracts').WebSocketMessageView;
+    logging: RequestLoggerDependencies;
+    onExecutionMetadata(metadata: {
+      settled: boolean;
+      responseOrigin: 'upstream' | 'gateway';
+      executionCause?: import('./request-log-contracts').LogExecutionCause;
+      finalUpstreamResponse?: { attemptId: string; httpStatus: number };
+    }): void;
+  };
 }
 
 type UpstreamSelector = (
@@ -80,7 +107,14 @@ type UpstreamSelector = (
 
 type RequestTransportContext = {
   requestLogApplication?: RequestLogSession;
+  httpExecutionMetadata?: ReturnType<RequestLogSession['createExecutionMetadataReceiver']>;
+  responseOrigin?: 'upstream' | 'gateway';
+  finalUpstreamResponse?: ReturnType<RequestLogger['getUpstreamResponse']>;
+  executionCause?: () => ReturnType<RequestLogger['getExecutionCause']>;
+  executionSettled?: boolean;
+  publishExecutionMetadata?: () => void;
   logger?: RequestLogger;
+  rootLogger?: RequestLogger;
   loggers?: RequestLogger[];
   routePath?: string;
   upstream?: string;
@@ -350,15 +384,38 @@ export async function executeHttpRequest(
   selectorOverride?: UpstreamSelector,
 ): Promise<Response> {
   const transport: RequestTransportContext = {};
+  const runtimeContext = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector;
+  const publishExecutionMetadata = () => {
+    if (runtimeContext?.auxiliary) return;
+    try {
+      const metadata: RequestLogExecutionMetadata = {
+        settled: transport.executionSettled === true,
+        responseOrigin: transport.responseOrigin ?? 'gateway',
+        executionCause: transport.executionCause?.(),
+        finalUpstreamResponse: transport.finalUpstreamResponse,
+      };
+      runtimeContext?.onNativeExecutionMetadata?.(metadata);
+      if (runtimeContext?.operationLog) runtimeContext.operationLog.onExecutionMetadata(metadata);
+      else transport.httpExecutionMetadata?.(metadata);
+    } catch { /* diagnostic metadata cannot own forwarding */ }
+  };
   let response: Response;
   try { response = await executeHttpRequestInternal(req, config, runtimeContextOrSelector, selectorOverride, transport); }
   catch (error) {
-    transport.requestLogApplication?.close();
+    transport.executionSettled = true;
+    publishExecutionMetadata();
+    transport.rootLogger?.finishUnreturnedBodyLogging();
+    transport.requestLogApplication?.close('lost', {
+      executionCause: transport.executionCause?.(),
+      finalUpstreamResponse: transport.finalUpstreamResponse,
+    });
     for (const requestLogger of transport.loggers ?? []) {
       try { requestLogger.releaseUnreturnedTransportFileLog(); } catch { /* diagnostic sink failure */ }
     }
     throw error;
   }
+  transport.publishExecutionMetadata = publishExecutionMetadata;
+  publishExecutionMetadata();
   // A repair can fall back to an earlier response. Release other attempts only
   // once the selected client response is known, so their immutable logs stay final.
   for (const requestLogger of transport.loggers ?? []) {
@@ -374,7 +431,11 @@ export async function executeHttpRequest(
   if (transport.requestLogApplication) {
     const accessId = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector.accessId;
     response = observeRequestLogHttp(response, transport.requestLogApplication, accessId ?? transport.logger!.getRequestId(),
-      req.signal, parseBodyParserLimit(config.body_parser_limit));
+      req.signal, parseBodyParserLimit(config.body_parser_limit), {
+        responseOrigin: transport.responseOrigin ?? 'gateway',
+        executionCause: transport.executionCause,
+        finalUpstreamResponse: transport.finalUpstreamResponse,
+      });
   }
   return observeTransportResponse(response, req.signal,
     (outcome, code) => recordTransport(() => requestLogger.updateTransportOutcome(outcome, code)),
@@ -394,7 +455,13 @@ async function executeHttpRequestInternal(
     : selectorOverride ?? selectUpstream;
   const hooks = gatewayHooks();
   const suppliedLogging = runtimeContext?.transport || runtimeContext?.auxiliary ? undefined : runtimeContext?.logging;
-  const logging = suppliedLogging && hasRequestLogCollector(hooks) ? suppliedLogging : undefined;
+  const logging = runtimeContext?.operationLog?.logging ?? (suppliedLogging && hasRequestLogCollector(hooks) ? suppliedLogging : undefined);
+  const trustedLogIdentity = getTrustedDataIdentity(req)?.requestLog;
+  if (!runtimeContext?.operationLog && logging && trustedLogIdentity && trustedLogIdentity.observationOwnerId === logging.ownerId) {
+    transport.requestLogApplication = createRequestLog(undefined, hooks, req, '', 'http',
+      getTrustedDataIdentity(req)!.requestId, logging);
+    transport.httpExecutionMetadata = transport.requestLogApplication?.createExecutionMetadataReceiver(getTrustedDataIdentity(req)!.requestId);
+  }
   const requestRegistry = getScopedPluginRegistry();
   let entryLogHooks: PluginHooks | undefined;
   const bodyParser: RequestLoggerDependencies['bodyParser'] = context => {
@@ -405,8 +472,13 @@ async function executeHttpRequestInternal(
   const requestLoggers: RequestLogger[] = [];
   if (logging) transport.loggers = requestLoggers;
   const fileLogReleases: Array<() => void> = [];
+  let rootLogger: RequestLogger | undefined;
+  let requestPreparation: ReturnType<RequestLogger['startRequestPreparation']> | undefined;
   const createRequestLogger = (request: Request, options?: ConstructorParameters<typeof RequestLogger>[1]): RequestLogger => {
+    if (requestPreparation) rootLogger?.endPhase(requestPreparation);
     const logOptions = {...options, accessId: runtimeContext?.accessId,
+      ...(runtimeContext?.operationLog ? { accessId: runtimeContext.operationLog.connectionId,
+        operationId: runtimeContext.operationLog.operationId, executionRequired: true } : {}),
       ...(runtimeContext?.auxiliary ? {parentRequestId:options?.parentRequestId ?? runtimeContext.auxiliary.parentRequestId} : {})};
     const requestLogger = new RequestLogger(request, logOptions, dependencies);
     if (logging) {
@@ -419,6 +491,17 @@ async function executeHttpRequestInternal(
   };
   const url = new URL(req.url);
   const reqLogger = createRequestLogger(req,runtimeContext?.auxiliary ? {parentRequestId:runtimeContext.auxiliary.parentRequestId} : undefined);
+  transport.executionCause = () => {
+    reqLogger.recordRequestAbort(req.signal);
+    return reqLogger.getExecutionCause();
+  };
+  rootLogger = reqLogger;
+  if (logging && !runtimeContext?.operationLog && !runtimeContext?.auxiliary && !runtimeContext?.transport) transport.rootLogger = reqLogger;
+  requestPreparation = reqLogger.startRequestPreparation();
+  if (runtimeContext?.operationLog?.message && config.logging?.body?.enabled) {
+    try { reqLogger.captureOriginalWebSocket(runtimeContext.operationLog.message, config.logging.body.max_size ?? DEFAULT_BODY_LOG_MAX_BYTES); }
+    catch { /* logging cannot own generation admission */ }
+  }
   const requestLog = reqLogger.getRequestInfo();
   if (runtimeContext?.webSocketRequestId) requestLog.requestId = runtimeContext.webSocketRequestId;
 
@@ -467,12 +550,17 @@ async function executeHttpRequestInternal(
   let rootErrorMessage: string | undefined;
   let rootFailure:unknown;
   let rootProtocolCode: string | undefined;
+  let requestProcessingSignal = req.signal;
   const observeApplicationResponse = (response: Response): Response => {
     const session = transport.requestLogApplication;
     if (!session) return response;
     transport.requestLogApplication = undefined;
     return observeRequestLogHttp(response, session, runtimeContext?.accessId ?? requestId, req.signal,
-      parseBodyParserLimit(config.body_parser_limit));
+      parseBodyParserLimit(config.body_parser_limit), {
+        responseOrigin: transport.responseOrigin ?? 'gateway',
+        executionCause: transport.executionCause,
+        finalUpstreamResponse: transport.finalUpstreamResponse,
+      });
   };
   let rootPersisted = false;
   let rootPersisting: Promise<void> | undefined;
@@ -580,8 +668,7 @@ async function executeHttpRequestInternal(
     if (!logging || completedAttemptLoggers.has(attemptLogger)) return;
     const inFlight = completingAttemptLoggers.get(attemptLogger);
     if (inFlight) return inFlight;
-    const endedAt = Date.now();
-    attemptLogger.addSteps(reqLogger.getSteps());
+    const endedAt = requestLogNow();
     const complete = async () => {
       await attemptLogger.complete(status, options, endedAt);
       completedAttemptLoggers.add(attemptLogger);
@@ -594,9 +681,10 @@ async function executeHttpRequestInternal(
   };
 
   const persistRoot = (status: number, options: RequestLogCompletionOptions): Promise<void> => {
+    if (runtimeContext?.operationLog) return Promise.resolve();
     if (!logging || rootPersisted) return Promise.resolve();
     if (rootPersisting) return rootPersisting;
-    const endedAt = Date.now();
+    const endedAt = requestLogNow();
     const complete = async () => {
       await reqLogger.persistRoot(status, options, endedAt);
       rootPersisted = true;
@@ -616,6 +704,7 @@ async function executeHttpRequestInternal(
       return;
     }
     finalized = true;
+    let finalizationPhase: ReturnType<RequestLogger['startPhase']> | undefined;
     try {
 
     const latencyMs = Date.now() - startTime;
@@ -665,6 +754,7 @@ async function executeHttpRequestInternal(
       }
     }
 
+    finalizationPhase = reqLogger.startPhase('request_finalization');
     if (!routeId) {
       return;
     }
@@ -720,15 +810,22 @@ async function executeHttpRequestInternal(
     catch(error){logger.error({error,request:requestLog},'Failed to finish dispatch adapter');}
   }
     } finally {
-      for (const requestLogger of requestLoggers) requestLogger.stopBodyLogging();
-      for (const release of fileLogReleases.splice(0)) release();
-      for(const dispose of auxiliaryDisposers)dispose();
-      auxiliaryDisposers.clear();
-      for(const dispose of branchDisposers)dispose();
-      branchDisposers.clear();
-      requestBodySource?.dispose();
-      await dataAdmission?.release();
-      for (const release of leaseReleases.splice(0)) release();
+      finalizationPhase ??= reqLogger.startPhase('request_finalization');
+      try {
+        for (const requestLogger of requestLoggers) requestLogger.stopBodyLogging();
+        for (const release of fileLogReleases.splice(0)) release();
+        for(const dispose of auxiliaryDisposers)dispose();
+        auxiliaryDisposers.clear();
+        for(const dispose of branchDisposers)dispose();
+        branchDisposers.clear();
+        requestBodySource?.dispose();
+        await dataAdmission?.release();
+        for (const release of leaseReleases.splice(0)) release();
+      } finally {
+        reqLogger.endPhase(finalizationPhase);
+        transport.executionSettled = true;
+        transport.publishExecutionMetadata?.();
+      }
     }
   };
 
@@ -738,6 +835,12 @@ async function executeHttpRequestInternal(
     attemptLogger: RequestLogger,
     onOutcome?: (outcome: ProtocolOutcome) => Promise<void> | void,
   ): Response => {
+    transport.finalUpstreamResponse = result.responseOrigin === 'gateway' ? undefined : attemptLogger.getUpstreamResponse();
+    transport.responseOrigin = result.responseOrigin;
+    transport.executionCause = () => {
+      attemptLogger.recordRequestAbort(req.signal);
+      return attemptLogger.getExecutionCause();
+    };
     if (logging) transport.logger = attemptLogger;
     transport.failureCode = result.transportFailureCode;
     const responseHeaders: Record<string, string> = {};
@@ -776,6 +879,7 @@ async function executeHttpRequestInternal(
     const settleOutcome = (outcome: ProtocolOutcome): Promise<ProtocolOutcome> => {
       if (settledOutcome) return settledOutcome;
       settledOutcome = (async () => {
+        attemptLogger.recordRequestAbort(req.signal);
         const persistedSuccess = outcome.status === 'completed' && response.status < 400;
         success = persistedSuccess;
         if (result.streamCompletionState) {
@@ -816,18 +920,21 @@ async function executeHttpRequestInternal(
           if (done) {
             const rawCompletion = result.streamCompletionState?.completion ?? result.completion;
             let completion = await awaitProtocolCompletion(rawCompletion, req.signal);
+            const nativeTurn = runtimeContext?.nativeResponses;
+            const nativeEOF = result.responseOrigin === 'upstream' && completion.status === 'completed' && !req.signal.aborted
+              && nativeTurn?.connection.markHostCompleted(nativeTurn.turnId) === true;
             // Wire EOF depends only on transport/protocol proof. Side observers
             // finish before accounting and lease cleanup, after the client closes.
-            if (result.observationCompletion) controller.close();
+            if (result.observationCompletion || nativeEOF) controller.close();
             await result.observationCompletion;
             try {
               await cleanupAttempt(result, req.signal, false);
             } catch {
-              completion = { status: 'failed', code: 'attempt_cleanup_failed' };
+              attemptLogger.addStep('attempt_cleanup_error', { message: 'upstream attempt cleanup failed' });
             }
             logger.info({ request: requestLog, httpStatus: response.status, protocolOutcome: completion.status, protocolCode: 'code' in completion ? completion.code : undefined }, 'Upstream response protocol settled');
             await settleOutcome(resolveOutcome(completion));
-            if (!result.observationCompletion) controller.close();
+            if (!result.observationCompletion && !nativeEOF) controller.close();
             await finalizeRequest();
             return;
           }
@@ -843,11 +950,11 @@ async function executeHttpRequestInternal(
           const streamOutcome: ProtocolOutcome = !aborted && completedOutcome.status === 'completed'
             ? { status: 'failed', code: 'stream_read_failed' }
             : completedOutcome;
+          controller.error(error);
           await cancelReader(error);
           await cleanupAttempt(result, req.signal, false).catch(() => undefined);
           await settleOutcome(resolveOutcome(streamOutcome));
           await finalizeRequest();
-          controller.error(error);
         }
       },
       async cancel(reason) {
@@ -866,7 +973,14 @@ async function executeHttpRequestInternal(
   };
 
   const finalizeRootStreamingResponse = (response: Response): Response => {
-    const responseLogger = finalAttemptLogger ?? reqLogger;
+    transport.responseOrigin = 'gateway';
+    transport.finalUpstreamResponse = undefined;
+    transport.executionCause = () => {
+      reqLogger.recordRequestAbort(req.signal);
+      return reqLogger.getExecutionCause();
+    };
+    const responseLogger = reqLogger;
+    if (logging) transport.logger = reqLogger;
     responseLogger.beginResponseBodyLogging();
     const responseHeaders: Record<string, string> = {};
     response.headers.forEach((value, key) => { responseHeaders[key] = value; });
@@ -934,11 +1048,12 @@ async function executeHttpRequestInternal(
   try {
     logger.debug({ request: requestLog }, `\n=== Incoming Request ===`);
 
-    const routeMatchStart = performance.now();
+    const routeMatchStart = requestLogNow();
     const routeDecision = requireGatewayResult(await gatewayHooks().onGatewayRoute.promise({request:req,config}), 'onGatewayRoute');
     let route = routeDecision.route;
 
     if (!route) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: 'route_not_found' });
       logger.error({ request: requestLog }, `No route found for path: ${url.pathname}`);
       success = false;
       responseStatus = 404;
@@ -949,11 +1064,15 @@ async function executeHttpRequestInternal(
     routePath = route.path;
     transport.routePath = route.path;
     entryLogHooks = logging ? requestRegistry?.getRequestLogHooks?.(route.path) : undefined;
-    if (logging) {
+    let attemptApplicationFactory: RequestLogApplicationFactory | undefined;
+    if (logging && !runtimeContext?.operationLog) {
       transport.requestLogApplication = createRequestLog(entryLogHooks, gatewayHooks(), req,
         route.path, 'http', runtimeContext?.accessId ?? requestId, logging);
+      transport.httpExecutionMetadata = transport.requestLogApplication?.createExecutionMetadataReceiver(runtimeContext?.accessId ?? requestId);
     }
-    reqLogger.addStepWithDuration('route_matched', performance.now() - routeMatchStart, { path: route.path });
+    if (logging) attemptApplicationFactory = transport.requestLogApplication?.applicationFactory
+      ?? selectRequestLogApplicationFactory(entryLogHooks, gatewayHooks(), { method: req.method, path: url.pathname, transportType: 'http' });
+    reqLogger.addStepWithDuration('route_matched', routeMatchStart, requestLogNow(), { path: route.path });
 
     // 记录原始请求头和请求体（转换前）
     const originalHeaders: Record<string, string> = {};
@@ -963,6 +1082,7 @@ async function executeHttpRequestInternal(
     reqLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
 
     if (hasWorkerAdmissionSession() && !trustedIdentity) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: 'unauthorized' });
       success = false; responseStatus = 401;
       return finalizeLocalResponse(Response.json({ error: 'unauthorized' }, { status: 401, headers: { 'www-authenticate': 'Bearer' } }));
     }
@@ -974,10 +1094,11 @@ async function executeHttpRequestInternal(
 
     // 创建请求快照（在任何 plugin 执行之前）
     // This ensures each upstream retry gets a clean copy of the original request
-    const snapshotStart = performance.now();
+    const snapshotStart = requestLogNow();
     const processingDeadline = AbortSignal.timeout(route.timeouts?.request_ms ?? 30_000);
     const processingSignal = AbortSignal.any([req.signal,processingDeadline]);
-    const originalBody = reqLogger.observeBody(req.body, 'original-request', req.headers, config.logging?.body, req.signal, undefined,
+    requestProcessingSignal = processingSignal;
+    const originalBody = runtimeContext?.operationLog ? req.body : reqLogger.observeBody(req.body, 'original-request', req.headers, config.logging?.body, req.signal, undefined,
       { identity: { requestId, attemptId: requestId, direction: 'request', stage: 'original-request', version: 0,
         contentType: req.headers.get('content-type') ?? '', contentEncoding: req.headers.get('content-encoding') ?? '' } });
     const requestSnapshot = await createRequestSnapshot(req, config.body_parser_limit, processingSignal, originalBody as ReadableStream<Uint8Array> | null,{requestId,attemptId:requestId,direction:'request',stage:'original-request',version:0,contentType:req.headers.get('content-type') ?? '',contentEncoding:req.headers.get('content-encoding') ?? ''});
@@ -997,12 +1118,27 @@ async function executeHttpRequestInternal(
       const locked=resolveDispatchTarget(config,entryRoute,runtimeContext.auxiliary.target,dispatchContext,'responses');
       dispatch={route:locked,effective:resolveEffectiveRoute(config,locked),context:dispatchContext,target:runtimeContext.auxiliary.target,entryRouteId:entryRoute.id??entryRoute.path,protocol:'responses'};
     }else dispatch=requireGatewayResult(await (requestRegistry ? requestRegistry.runWithRequestLeases(ownerLeases,dispatchWork) : dispatchWork()), 'onGatewayDispatch');
+    const nativeResponses = runtimeContext?.nativeResponses;
+    const nativePath = runtimeContext?.transport === 'websocket' && dispatch.route.websocket?.enabled === true
+      && (dispatch.protocol ?? 'responses') === 'responses' && !dispatch.target && !dispatch.adapter && !dispatch.prepareRequest;
+    if (nativeResponses?.reference && (!nativePath || !trustedIdentity)) {
+      throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+    }
+    // Conversion cannot inherit the native socket's continuity or its capabilities.
+    if (nativeResponses && !nativePath) await nativeResponses.connection.reset();
     const crossModelHistory = runtimeContext?.crossModelHistory;
     if (crossModelHistory && (runtimeContext?.transport !== 'websocket' || !runtimeContext.webSocketConnection ||
       !trustedIdentity || trustedIdentity.principal.domain === 'anonymous' ||
       !dispatch.target || dispatch.protocol !== 'chat_completions' || !dispatch.prepareRequest ||
-      dispatch.context.body?.previous_response_id !== crossModelHistory.responseId))
+      dispatch.context.body?.previous_response_id !== crossModelHistory.responseId)) {
+      const reason = runtimeContext?.transport !== 'websocket' || !runtimeContext.webSocketConnection ||
+        !trustedIdentity || trustedIdentity.principal.domain === 'anonymous' ? 'session_context_invalid'
+        : !dispatch.target ? 'dispatch_target_missing'
+        : dispatch.protocol !== 'chat_completions' ? 'dispatch_protocol_mismatch'
+        : !dispatch.prepareRequest ? 'dispatch_preparation_missing' : 'history_reference_mismatch';
+      recordHistoryRejection(requestId, 'cross_model_dispatch', reason);
       throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+    }
     if (dispatch.canonicalInput) runtimeContext?.onCanonicalInput?.(dispatch.canonicalInput);
     if (dispatch.diagnostics?.length) reqLogger.addStep('codex_router_conversion',{requestId,protocol:dispatch.protocol,diagnostics:dispatch.diagnostics});
     route = dispatch.route;
@@ -1043,8 +1179,10 @@ async function executeHttpRequestInternal(
           }});
         const prepared=await (requestRegistry?requestRegistry.runWithRequestLeases(ownerLeases,preparation):preparation());
         processingSignal.throwIfAborted();
-        if(crossModelHistory && (!prepared.canonicalInput || dispatch.context.body?.previous_response_id !== undefined))
+        if(crossModelHistory && (!prepared.canonicalInput || dispatch.context.body?.previous_response_id !== undefined)) {
+          recordHistoryRejection(requestId, 'cross_model_preparation', !prepared.canonicalInput ? 'canonical_input_missing' : 'history_reference_retained');
           throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+        }
         dispatch={...dispatch,...prepared};requestSnapshot.body=dispatch.context.body;
         if(prepared.canonicalInput)runtimeContext?.onCanonicalInput?.(prepared.canonicalInput);
         if(prepared.diagnostics?.length)reqLogger.addStep('dispatch_conversion',{requestId,protocol:dispatch.protocol,diagnostics:prepared.diagnostics});
@@ -1071,7 +1209,7 @@ async function executeHttpRequestInternal(
       selectionNeedsBody ? 'selection-expression' : routeDemand.request !== 'none' ? 'plugin-body-demand' : 'route-expression',
       routeDemand.request === 'json-write' && !['GET','HEAD'].includes(req.method));
     reqLogger.addStep('request_body_plan',{mode:requestBodySource?.mode,reasons:requestBodySource?.reasons ?? [],replay:requestBodySource?.replayable ?? false,source:'wire'});
-    reqLogger.addStepWithDuration('request_snapshot_created', performance.now() - snapshotStart, {
+    reqLogger.addStepWithDuration('request_snapshot_created', snapshotStart, requestLogNow(), {
       method: requestSnapshot.method,
       hasBody: !!requestSnapshot.body,
       bodyType: requestSnapshot.is_json_body ? 'json' : 'binary'
@@ -1096,6 +1234,7 @@ async function executeHttpRequestInternal(
       servingRevision:runtimeContext?.servingRevision,signal:req.signal,
     }), 'onGatewayAdmission');
     if (!rateLimit.allowed) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: 'rate_limited' });
       success = false;
       if (rateLimit.retryAfterMs === undefined) {
         responseStatus = 503;
@@ -1240,16 +1379,22 @@ async function executeHttpRequestInternal(
       attemptLogger: RequestLogger,
       layer:EffectiveRouteConfig, branchContext:MutableRequestContext, serviceIds:string[]
     ): Promise<ProxyRequestResult> => {
-      if(dispatch.requiredUpstreamId && selectedUpstream.upstream_id!==dispatch.requiredUpstreamId)throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+      if(dispatch.requiredUpstreamId && selectedUpstream.upstream_id!==dispatch.requiredUpstreamId) {
+        recordHistoryRejection(requestId, 'required_upstream', 'upstream_mismatch');
+        throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+      }
       const phaseAwareHooks = scopedRegistry?.getPrecompiledHooks(currentRouteId, selectedUpstream.upstream_id, serviceIds, dispatch.adapter) ?? null;
       const derived=deriveRequestSnapshot(requestSnapshot,branchContext,{requestId,attemptId:requestId,direction:'request',stage:'outbound-request',version:1,
         contentType:requestSnapshot.content_type,contentEncoding:requestSnapshot.headers['content-encoding'] ?? ''});
       const branchSnapshot=derived.snapshot;branchDisposers.add(derived.dispose);
       if(requestSnapshot.bodySource?.replayable)await branchSnapshot.bodySource?.buffer('branch-replay');
       const attemptLoggers=new Map<ProxyRequestResult,RequestLogger>();
+      const recoveryAttempt=selectedUpstream.status==='HALF_OPEN';
+      let attemptStarted=false;
       const runAttempt = async (requestOverride?:import('./contracts').GatewayRequestOverride): Promise<ProxyRequestResult> => {
-        const currentLogger=requestOverride?createRequestLogger(req,{isFailoverAttempt:true,parentRequestId:reqLogger.getRequestId(),attemptUpstream:selectedUpstream.target,requestType:'final'}):attemptLogger;
-        if (requestOverride) {
+        const currentLogger=attemptStarted?createRequestLogger(req,{isFailoverAttempt:true,parentRequestId:reqLogger.getRequestId(),attemptNumber:++attemptNumber,attemptUpstream:selectedUpstream.target,requestType:recoveryAttempt?'recovery':'final'}):attemptLogger;
+        attemptStarted=true;finalAttemptLogger=currentLogger;
+        if (currentLogger!==attemptLogger) {
           currentLogger.inheritOriginalBody(reqLogger);
           currentLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
         }
@@ -1266,7 +1411,8 @@ async function executeHttpRequestInternal(
         for (const owner of owners) {
           participatingObservationOwners.set(`${owner.pluginName}\0${owner.scopeKey}`, { owner, event: selectedEvent });
         }
-        await notifyObservationOwners(owners, selectedEvent);
+        try { await notifyObservationOwners(owners, selectedEvent); }
+        catch (error) { currentLogger.endPhase(); throw error; }
         let physicalStatus:number|undefined;let endpointErrorNotified=false;let physicalError:unknown;
         endpointFinalizers.set(attemptId,async outcome=>{
           endpointFinalizers.delete(attemptId);
@@ -1304,7 +1450,13 @@ async function executeHttpRequestInternal(
               servingRevision: runtimeContext?.servingRevision,
               websocketBridge: runtimeContext?.websocketBridge,
               nativeWebSocket: runtimeContext?.transport === 'websocket' && route.websocket?.enabled === true && (dispatch.protocol ?? 'responses') === 'responses',
+              nativeResponses: nativePath && trustedIdentity ? nativeResponses : undefined,
+              nativeResponsesScope: nativePath && trustedIdentity ? JSON.stringify([
+                dispatch.entryRouteId ?? entryRoute.id ?? entryRoute.path, route.id ?? currentRouteId,
+                serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,
+              ]) : undefined,
               attemptId,requestOverride,
+              requestLogApplicationFactory: attemptApplicationFactory,
               beforeReuse: runtimeContext?.auxiliary ? async (identity,target) => {
                 await dataAdmission?.inspect({...target,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},processingSignal);
                 return runtimeContext.auxiliary!.onIdentity(identity);
@@ -1334,16 +1486,30 @@ async function executeHttpRequestInternal(
           );
           const result = await (scopedRegistry?.runWithRequestLeases
             ? scopedRegistry.runWithRequestLeases(ownerLeases, executeProxy) : executeProxy());
+          if (nativeResponses?.connection.ownsTurn(nativeResponses.turnId)) {
+            result.upstreamConnected = true;
+            delete result.repairRetry;
+          }
           physicalStatus=result.response.status;
           result.attemptLogger=currentLogger;attemptLoggers.set(result,currentLogger);
           attemptEndCallbacks.set(result, end);endpointResults.set(result,attemptId);
           return result;
         } catch (error) {
+          currentLogger.endPhase();
+          currentLogger.recordRequestAbort(req.signal);
+          const rejection = normalizeAdmissionError(error);
+          if (rejection) currentLogger.recordExecutionCause({ kind: 'rejected', code: rejection.code });
           physicalError=error;
           await end(req.signal.aborted && !isDeadlineFailure(error) ? 'cancelled' : 'failed');
           await endpointFinalizers.get(attemptId)?.(req.signal.aborted?'cancelled':'failed');
-          if(requestOverride)await completeAttempt(currentLogger,503,{routePath,upstream:selectedUpstream.target,protocolOutcome:req.signal.aborted?'cancelled':'failed',
-            protocolCode:'repair_attempt_failed',errorMessage:'repair attempt failed',success:false});
+          if(requestOverride){
+            if(!recoveryAttempt)currentLogger.setRequestType('retry');
+            await completeAttempt(currentLogger,503,{routePath,upstream:selectedUpstream.target,protocolOutcome:req.signal.aborted?'cancelled':'failed',
+              protocolCode:'repair_attempt_failed',errorMessage:'repair attempt failed',success:false});
+          }
+          if (nativeResponses?.connection.ownsTurn(nativeResponses.turnId) && !normalizeAdmissionError(error)) {
+            throw new DataAdmissionError(502, 'upstream_websocket_response_failed');
+          }
           throw error;
         }
       };
@@ -1359,9 +1525,10 @@ async function executeHttpRequestInternal(
         snapshot:branchSnapshot,route,signal:processingSignal,clientSignal:req.signal,runAttempt,finish:finishFromCompletion,
         claimRepair:()=>{if(repairClaimed)return false;repairClaimed=true;return true;},
         recordAttempt:async(result)=>{const currentLogger=attemptLoggers.get(result);if(!currentLogger)return;
-          const outcome=await result.completion;await completeAttempt(currentLogger,result.response.status,{routePath,upstream:selectedUpstream.target,
+          if(!recoveryAttempt)currentLogger.setRequestType('retry');
+          trackBodyLogTask((async()=>{const outcome=await result.completion;await completeAttempt(currentLogger,result.response.status,{routePath,upstream:selectedUpstream.target,
             protocolOutcome:outcome.status,protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,
-            success:outcome.status==='completed'&&result.response.ok});},
+            success:outcome.status==='completed'&&result.response.ok});})().catch(error=>logger.warn({error,requestId},'Attempt diagnostic logging failed')));},
         cleanup:cleanupAttempt,end:(result,cancelled)=>finishAttemptObservation(result,cancelled ? 'cancelled':'failed'),
       }), 'onGatewayRetry');
     };
@@ -1407,15 +1574,23 @@ async function executeHttpRequestInternal(
     const executeLayer=async(layer:EffectiveRouteConfig,context:MutableRequestContext,serviceIds:string[],ancestorCanSwitch=false):Promise<Branch>=>{
       processingSignal.throwIfAborted();
       const upstreams=layerEndpoints(layer);
-      const coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,
-        references:layerReferences(config,layer),route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,
-        context:expressionFor(context)}),'onGatewayFailover');
+      const failoverPhase=attemptLoggerCreated ? reqLogger.startPhase('failover_coordination') : undefined;
+      let coordinator: NonNullable<Awaited<ReturnType<typeof hooks.onGatewayFailover.promise>>>;
+      try {
+        coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,
+          references:layerReferences(config,layer),route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,
+          context:expressionFor(context)}),'onGatewayFailover');
+      } finally { if(failoverPhase)reqLogger.endPhase(failoverPhase); }
       const useCustomSelector=upstreamSelector!==selectUpstream && !layer.service_references?.length && !layer.failover?.enabled;
       let lastError:unknown;
       while(coordinator.hasNext()){
         processingSignal.throwIfAborted();
-        const choice=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,
-          context:expressionFor(context),coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
+        const selectionPhase=attemptLoggerCreated ? reqLogger.startPhase('upstream_selection') : undefined;
+        let choice: NonNullable<Awaited<ReturnType<typeof hooks.onGatewaySelect.promise>>>;
+        try {
+          choice=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,
+            context:expressionFor(context),coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
+        } finally { if(selectionPhase)reqLogger.endPhase(selectionPhase); }
         if(!choice.upstream && !choice.reference)break;
         let branch:Branch|undefined;
         let frame:ServiceFrame|undefined;
@@ -1462,18 +1637,21 @@ async function executeHttpRequestInternal(
             finalAttemptLogger=attemptLogger;
             attemptLogger.inheritOriginalBody(reqLogger);attemptLoggerCreated=true;
             attemptLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
-            reqLogger.addStep('upstream_selected',{target:endpoint.target,serviceIds});
+            attemptLogger.addStep('upstream_selected',{target:endpoint.target,serviceIds});
             try{
               const result=await proxyWithRouteRetry(endpoint,attemptLogger,layer,context,serviceIds);
               attemptLogger=result.attemptLogger ?? attemptLogger;
               branch={result,endpoint,layer,context,frames:[],release,logger:attemptLogger};
             }catch(caught){
+              attemptLogger=finalAttemptLogger ?? attemptLogger;
+              attemptLogger.endPhase();
               const error=normalizeAdmissionError(caught) ?? caught;
               release();
               if(!terminalError(error))settleUpstreamFailure(endpoint,error instanceof Error?error.message:'upstream_failed',layer);
               if(!terminalError(error) && (ancestorCanSwitch || layer.failover?.enabled && coordinator.hasNext()) && !recoveryAttempt)attemptLogger.setRequestType('retry');
               if(!(error instanceof DataAdmissionError) && !(error instanceof BodyProcessingError))await completeAttempt(attemptLogger,isUpstreamTimeoutError(error)?504:503,{routePath,upstream:endpoint.target,
-                protocolOutcome:req.signal.aborted && !isDeadlineFailure(error)?'cancelled':'failed',success:false,
+                protocolOutcome:req.signal.aborted && !isDeadlineFailure(error)?'cancelled'
+                  : error instanceof UpstreamResponseValidationError && attemptLogger.getExecutionCause()?.kind==='rejected'?undefined:'failed',success:false,
                 protocolCode:isUpstreamTimeoutError(error)?'upstream_timeout':error instanceof DataAdmissionError?error.code:undefined,errorMessage:error instanceof Error?error.message:'upstream_failed'});
               throw error;
             }
@@ -1497,6 +1675,9 @@ async function executeHttpRequestInternal(
     catch(error){
       rootFailure=error;
       if(error instanceof LocalServiceResponse){responseStatus=error.response.status;success=responseStatus<400;return finalizeRootStreamingResponse(requireGatewayResult(await gatewayHooks().onGatewayCors.promise(error.response,route.cors,req),'onGatewayCors'));}
+      const executionCause = finalAttemptLogger?.getExecutionCause();
+      if (executionCause) reqLogger.recordExecutionCause(executionCause);
+      else if (error instanceof SelectionUnavailableError) reqLogger.recordExecutionCause({ kind: 'rejected', code: 'upstream_unavailable' });
       if(error instanceof DataAdmissionError || error instanceof BodyProcessingError)throw error;
       if(!isUpstreamNetworkError(error) && !isUpstreamTimeoutError(error) && !isUpstreamPhaseFailoverSignal(error) && !(error instanceof SelectionUnavailableError) && !(error instanceof UpstreamResponseValidationError) && !(error instanceof AttemptCleanupError) && !isManagedUpstreamAccessError(error))throw error;
       success=false;responseStatus=isUpstreamTimeoutError(error)?504:error instanceof SelectionUnavailableError && !effectiveRoute.service_references?.length && !effectiveRoute.failover?.enabled?500:503;
@@ -1525,25 +1706,31 @@ async function executeHttpRequestInternal(
       result,attemptLogger,settleFinal);
 
   } catch (error) {
+    (finalAttemptLogger ?? reqLogger).endPhase();
+    (finalAttemptLogger ?? reqLogger).recordRequestAbort(req.signal);
+    reqLogger.recordRequestAbort(requestProcessingSignal);
     error=normalizeAdmissionError(error) ?? error;rootFailure=error;
     success = false;
     if (error instanceof DataAdmissionError) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: error.code });
       responseStatus = error.status;
       rootProtocolOutcome = 'failed'; rootProtocolCode = error.code; rootErrorMessage = error.code;
       reqLogger.addStep('request_rejected',{code:error.code,...(error.details?.param?{param:error.details.param}:{})});
       return localFailureResponse ?? prepareProcessingErrorResponse(error);
     }
     if (error instanceof BodyProcessingError && !(error instanceof RequestBodyTooLargeError)) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: error.code });
       responseStatus = error.status; rootProtocolOutcome = 'failed'; rootProtocolCode = error.code;
       rootErrorMessage = error.message;
       const body = {error:error.code, code:error.code, message:error.code,
         ...(error.limitBytes === undefined ? {} : {limit_bytes:error.limitBytes}),
         ...(error.receivedBytes === undefined ? {} : {received_bytes:error.receivedBytes})};
       reqLogger.addStep(error.status === 413 ? 'request_body_rejected' : 'body_processing_rejected',body);
-      (finalAttemptLogger ?? reqLogger).setResponseHeaders({'content-type':'application/json'});
+      reqLogger.setResponseHeaders({'content-type':'application/json'});
       return localFailureResponse ?? finalizeLocalResponse(Response.json(body,{status:error.status}));
     }
     if (error instanceof RequestBodyTooLargeError) {
+      reqLogger.recordExecutionCause({ kind: 'rejected', code: error.code });
       responseStatus = 413;
       rootProtocolOutcome = 'failed';
       rootProtocolCode = error.code;
@@ -1556,11 +1743,12 @@ async function executeHttpRequestInternal(
         received_bytes: error.receivedBytes,
       };
       reqLogger.addStep('request_body_rejected', body);
-      (finalAttemptLogger ?? reqLogger).setResponseHeaders({ 'content-type': 'application/json' });
+      reqLogger.setResponseHeaders({ 'content-type': 'application/json' });
       return finalizeLocalResponse(Response.json(body, { status: responseStatus }));
     }
     throw error;
   } finally {
+    if (requestPreparation) reqLogger.endPhase(requestPreparation);
     if (!deferFinallyToStream) {
       await finalizeRequest();
     }

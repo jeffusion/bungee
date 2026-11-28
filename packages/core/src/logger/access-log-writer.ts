@@ -1,507 +1,541 @@
 import { Database } from 'bun:sqlite';
-import path from 'path';
-import fs from 'fs';
+import path from 'node:path';
+import fs from 'node:fs';
 import { initializeAccessDatabaseConnection } from '../access-database';
-import type { TransportOutcome, TransportType } from './transport-outcome';
+import { storageMessageBytes } from '../plugin-state/message-size';
+import { LogQueryService, type LogEntry } from '../api/logs';
+import type { ConfirmedLogOwnerEnd, ContentView, LogContentPatch, LogMetadataPatch, LogRequestMetadata, LogObservationBinding, LogRequestInit,
+  LogSemanticFact, LogTransportPatch, RequestLogRecord, RequestResult, RequestLogScope, RequestLogTransportFacts } from '../gateway/request-log-contracts';
 
-export interface ProcessingStep {
-  step: string;
-  detail?: any;
-  timestamp: number;
-  /** 步骤耗时（毫秒），如果提供则优先使用 */
-  duration?: number;
-}
-
+export interface ProcessingStep { step: string; detail?: any; timestamp: number; duration?: number }
 export interface AccessLogIdentity {
-  recordKind?: 'access' | 'operation' | 'attempt';
-  accessId?: string;
-  operationId?: string;
-  protocol?: string;
-  operation?: string;
-  closeCode?: number;
-  observationOutcome?: 'complete' | 'incomplete';
+  recordKind?: 'access' | 'operation' | 'attempt'; accessId?: string; operationId?: string;
+  protocol?: string; operation?: string; closeCode?: number;
 }
-
+/** Attempt fields describe diagnostic executions, never the primary request result. */
 export interface AccessLogEntry extends AccessLogIdentity {
-  requestId: string;
-  timestamp: number;
-  method: string;
-  transportType?: TransportType | null;
-  path: string;
-  query?: string;
-  status: number;
-  duration: number;
-  routePath?: string;
-  upstream?: string;
-  transformer?: string;
-  transformedPath?: string;       // 转换后的路径（经过 pathRewrite）
-  processingSteps?: ProcessingStep[];
-  authSuccess?: boolean;
-  authLevel?: string;
-  errorMessage?: string;
-  reqBodyId?: string;
-  respBodyId?: string;
-  reqHeaderId?: string;
-  respHeaderId?: string;
-  originalReqHeaderId?: string;  // 原始请求头 ID（转换前）
-  originalReqBodyId?: string;     // 原始请求体 ID（转换前）
-  // 故障转移相关字段
-  isFailoverAttempt?: boolean;    // 是否是故障转移尝试（false=最终响应, true=重试尝试）
-  parentRequestId?: string;       // 关联到主请求 ID（仅用于重试尝试）
-  attemptNumber?: number;         // 尝试序号（1, 2, 3...）
-  attemptUpstream?: string;       // 此次尝试的上游地址
-  // 请求类型分类（互斥）
-  requestType?: 'final' | 'retry' | 'recovery';  // final=返回客户端, retry=重试尝试, recovery=故障恢复测试
-  protocolOutcome?: 'completed' | 'failed' | 'incomplete' | 'cancelled';
-  protocolCode?: string;
-  transportOutcome?: TransportOutcome;
-  transportCode?: string;
-  /** Only RequestLogger may replace its provisional in-progress entry. */
-  replacePendingTransport?: boolean;
-  /** Final outcome, not derived from HTTP status (200 may still be a protocol failure). */
-  success?: boolean;
+  scope: RequestLogScope; revision: number;
+  requestId: string; timestamp: number; method: string; path: string; status: number | null; duration: number;
+  transportType?: 'http' | 'websocket' | null; query?: string; routePath?: string; upstream?: string;
+  transformer?: string; transformedPath?: string; processingSteps?: ProcessingStep[];
+  authSuccess?: boolean; authLevel?: string; errorMessage?: string;
+  reqBodyId?: string; respBodyId?: string; reqHeaderId?: string; respHeaderId?: string;
+  originalReqHeaderId?: string; originalReqBodyId?: string; isFailoverAttempt?: boolean;
+  parentRequestId?: string; attemptNumber?: number; attemptUpstream?: string; requestType?: 'final' | 'retry' | 'recovery';
+  /** Upstream-attempt diagnostics only; these never project the primary result. */
+  transportOutcome?: 'pending'|'completed'|'failed'|'cancelled'|'unknown'; transportCode?: string;
+  protocolOutcome?: 'completed'|'failed'|'incomplete'|'cancelled'; protocolCode?: string;
+}
+type Facts = {
+  init?: LogRequestInit; binding?: LogObservationBinding; semantic?: LogSemanticFact;
+  transport?: LogTransportPatch; input?: Partial<ContentView>; output?: Partial<ContentView>;
+  result?: RequestResult; settledAt?: number; deadline?: number; metadata?: LogRequestMetadata;
+  deliveryClosed?: true; deliverySequence?: number;
+};
+type Event = { kind: 'init'; value: LogRequestInit } | { kind: 'binding'; value: LogObservationBinding }
+  | { kind: 'semantic'; value: LogSemanticFact } | { kind: 'transport'; value: LogTransportPatch }
+  | { kind: 'content'; value: LogContentPatch } | { kind: 'owner'; value: ConfirmedLogOwnerEnd }
+  | { kind: 'metadata'; value: LogMetadataPatch }
+  | { kind: 'attempt'; value: AccessLogEntry };
+const DEADLINE_MS = 1000;
+const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
+function validateContent(content: Partial<ContentView>, complete = false): void {
+  if (!content || typeof content !== 'object' || Object.keys(content).some(key=>!['capture','contentRef','nativeRef','projection'].includes(key))) throw new Error('request_log_content_invalid');
+  if (content.projection !== undefined && content.projection !== 'complete' && content.projection !== 'partial') throw new Error('request_log_content_invalid');
+  for (const key of ['capture','contentRef','nativeRef'] as const) {
+    const value=content[key];
+    if (complete && !value) throw new Error('request_log_content_invalid');
+    if (value && (!['pending','available','empty','unavailable'].includes(value.state)
+      || (value.state==='unavailable' && (typeof value.reason!=='string'||!value.reason))
+      || (key!=='capture' && value.state==='available' && (typeof (value as any).ref!=='string'||!(value as any).ref)))) throw new Error('request_log_content_invalid');
+  }
+  if (complete && !content.projection) throw new Error('request_log_content_invalid');
+}
+function mergeContent(current: Partial<ContentView> = {}, patch: Partial<ContentView>): Partial<ContentView> {
+  const merged = { ...current };
+  for (const key of ['capture', 'contentRef', 'nativeRef'] as const) {
+    const value = patch[key];
+    if (value && (!current[key] || current[key]?.state === 'pending')) (merged as any)[key] = value;
+  }
+  if (patch.projection) merged.projection = current.projection === 'partial' ? 'partial' : patch.projection;
+  return merged;
+}
+function identityEqual(a: LogObservationBinding, b: LogObservationBinding): boolean {
+  return a.requestId === b.requestId && a.ownerId === b.ownerId && a.observationOwnerId === b.observationOwnerId;
 }
 
-/**
- * 异步日志写入器
- *
- * 特性：
- * - 异步队列，不阻塞请求响应
- * - 批量提交（事务）
- * - 定期刷新（5秒）
- * - 队列超过 100 条立即刷新
- */
+/** Every physical writer uses this same persisted transaction reducer. */
 export class AccessLogWriter {
-  private db: Database;
-  private writeQueue: AccessLogEntry[] = [];
-  private pendingBodyIdUpdates: Map<string, Partial<Pick<AccessLogEntry, 'reqBodyId' | 'respBodyId' | 'originalReqBodyId'>>> = new Map();
-  private pendingProtocolOutcomeUpdates: Map<string, { outcome: NonNullable<AccessLogEntry['protocolOutcome']>; success: boolean; code?: string; errorMessage?: string; detailed: boolean }> = new Map();
-  private pendingTransportUpdates = new Map<string, { outcome: TransportOutcome; code?: string }>();
-  private static readonly MAX_PENDING_UPDATES = 4096;
-  private inFlightFlush: Promise<void> | null = null;
-  private flushInterval: Timer | null = null;
-  private droppedEntries = 0;
-
-  constructor(database: Database, maxQueuedEntries?: number);
-  constructor(dbPath: string, maxQueuedEntries?: number);
-  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = Infinity) {
-    let database: Database;
-    if (typeof databaseOrPath === 'string') {
-      const dir = path.dirname(databaseOrPath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      // Schema initialization is owned by the migration system in master.ts.
-      database = new Database(databaseOrPath);
-    } else {
-      database = databaseOrPath;
-    }
+  private readonly db: Database;
+  private queue: { event: Event; bytes: number }[] = [];
+  private retainedBytes = 0;
+  private inFlight: Promise<void> | undefined;
+  private deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  private scheduled = false;
+  private closed = false;
+  private projectionSink?: (entry: LogEntry) => void;
+  private pendingNotifications = 0;
+  private notifications = new Set<Promise<void>>();
+  private projected = new Set<string>();
+  private correctionCursor = '';
+  private correctionsPending = false;
+  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = 4096) {
+    if (typeof databaseOrPath === 'string') fs.mkdirSync(path.dirname(databaseOrPath), { recursive: true });
+    this.db = typeof databaseOrPath === 'string' ? new Database(databaseOrPath) : databaseOrPath;
     try {
-      initializeAccessDatabaseConnection(database);
-    } catch (error) {
-      database.close(true);
-      throw error;
-    }
-    this.db = database;
-
-    this.startFlushInterval();
+      initializeAccessDatabaseConnection(this.db);
+      this.db.query('SELECT facts,deadline,settled,owner_pending FROM request_log_facts LIMIT 0').all();
+      this.db.query('SELECT record_json,result_state,main_request,scope,revision FROM access_logs LIMIT 0').all();
+      this.retentionWatermark();
+      this.armDeadline();
+    } catch (error) { this.db.close(true); throw error; }
   }
-
-  /**
-   * 异步写入日志（入队）
-   * 注意：此方法不等待 flush() 完成，以避免阻塞请求处理
-   */
-  write(entry: AccessLogEntry): void {
-    if (this.writeQueue.length >= this.maxQueuedEntries) {
-      const existing = this.writeQueue.findLastIndex(row => row.requestId === entry.requestId);
-      if (existing >= 0 && entry.replacePendingTransport) { this.writeQueue[existing] = entry; return; }
-      this.droppedEntries++;
+  beginRequest(value: LogRequestInit): boolean { return this.enqueue({ kind: 'init', value }); }
+  bindObservation(value: LogObservationBinding): boolean { return this.enqueue({ kind: 'binding', value }); }
+  writeSemantic(value: LogSemanticFact): boolean { return this.enqueue({ kind: 'semantic', value }); }
+  patchTransport(value: LogTransportPatch): boolean { return this.enqueue({ kind: 'transport', value }); }
+  patchContent(value: LogContentPatch): boolean { return this.enqueue({ kind: 'content', value }); }
+  patchMetadata(value: LogMetadataPatch): boolean { return this.enqueue({ kind: 'metadata', value }); }
+  endOwner(value: ConfirmedLogOwnerEnd): boolean { return this.enqueue({ kind: 'owner', value }); }
+  writeAttempt(value: AccessLogEntry): boolean { return this.enqueue({ kind: 'attempt', value }); }
+  getDatabase(): Database { return this.db; }
+  setProjectionSink(sink: (entry: LogEntry) => void): void {
+    this.projectionSink = sink;this.correctionsPending=true;this.correctionCursor='';this.scheduleFlush();
+  }
+  private enqueue(event: Event): boolean {
+    if (this.closed || this.queue.length >= Math.min(this.maxQueuedEntries,4096)) return false;
+    // Copy producer-owned objects before returning to proxy traffic.
+    try {
+      const bytes = storageMessageBytes([event]);
+      if (this.retainedBytes + bytes > MAX_RETAINED_BYTES) return false;
+      this.queue.push({ event: structuredClone(event), bytes });
+      this.retainedBytes += bytes;
+    } catch { console.error('Rejected request log fact: uncloneable value'); return false; }
+    this.scheduleFlush();
+    return true;
+  }
+  private scheduleFlush():void{
+    if (!this.scheduled && !this.closed) {
+      this.scheduled = true;
+      queueMicrotask(() => { this.scheduled = false; if (!this.closed) void this.flush().catch(error => console.error('Access log flush failed:', error)); });
+    }
+  }
+  async flush(): Promise<void> {
+    if (this.inFlight) { await this.inFlight; if (this.queue.length) return this.flush(); return; }
+    this.inFlight = Promise.resolve().then(() => {
+      while (this.queue.length) {
+        const batch = this.queue.splice(0);
+        try {
+          this.db.run('BEGIN IMMEDIATE');
+          for (const { event } of batch) {
+            this.db.run('SAVEPOINT request_log_event');
+            try { this.apply(event); this.db.run('RELEASE request_log_event'); }
+            catch (error) {
+              this.db.run('ROLLBACK TO request_log_event'); this.db.run('RELEASE request_log_event');
+              if (!(error instanceof Error) || !error.message.startsWith('request_log_')) throw error;
+              console.error('Rejected request log fact:', error.message);
+            }
+          }
+          this.settleDeadlines();
+          this.db.run('COMMIT');
+        } catch (error) {
+          if (this.db.inTransaction) this.db.run('ROLLBACK'); this.projected.clear();
+          const pending = batch.concat(this.queue), limit = Math.min(this.maxQueuedEntries,4096);
+          this.retainedBytes -= pending.slice(limit).reduce((sum, entry) => sum + entry.bytes, 0);
+          this.queue = pending.slice(0,limit); throw error;
+        }
+        // The transaction committed; projection and later maintenance do not own its credit.
+        this.retainedBytes -= batch.reduce((sum, entry) => sum + entry.bytes, 0);
+        this.emitProjections();
+      }
+      this.db.run('BEGIN IMMEDIATE');
+      try { this.settleDeadlines(); this.recoverCorrections(); this.db.run('COMMIT'); this.emitProjections(); }
+      catch (error) { if(this.db.inTransaction)this.db.run('ROLLBACK');this.projected.clear();this.correctionCursor='';throw error; }
+      this.armDeadline();
+    });
+    let succeeded=false;
+    try { await this.inFlight;succeeded=true; } finally {
+      this.inFlight = undefined;
+      if(succeeded && this.correctionsPending && this.pendingNotifications<4096)this.scheduleFlush();
+    }
+  }
+  private read(requestId: string): Facts {
+    const row = this.db.query<{ facts: string }, [string]>('SELECT facts FROM request_log_facts WHERE request_id=?').get(requestId);
+    return row ? JSON.parse(row.facts) : {};
+  }
+  private apply(event: Event): void {
+    if (event.kind === 'owner') {
+      if (!event.value.ownerId || !Number.isFinite(event.value.endedAt) || !['process_exit','process_replaced','observation_ended'].includes(event.value.reason)) throw new Error('request_log_owner_invalid');
+      this.db.query('INSERT INTO request_log_owner_ends VALUES(?,?,?) ON CONFLICT(owner_id) DO NOTHING')
+        .run(event.value.ownerId, event.value.endedAt, event.value.reason);
+      const rows = this.db.query<{ request_id: string; facts: string }, [string,string,string,string]>(`SELECT request_id,facts FROM request_log_facts WHERE owner_pending=1 AND
+        (json_extract(facts,'$.init.ownerId')=? OR json_extract(facts,'$.binding.observationOwnerId')=?
+        OR json_extract(facts,'$.binding.ownerId')=? OR json_extract(facts,'$.transport.ownerId')=?)`)
+        .all(event.value.ownerId,event.value.ownerId,event.value.ownerId,event.value.ownerId);
+      for (const row of rows) {
+        const facts: Facts = JSON.parse(row.facts);
+        if ([facts.init?.ownerId, facts.binding?.ownerId, facts.binding?.observationOwnerId, facts.semantic?.observationOwnerId, facts.transport?.ownerId].includes(event.value.ownerId)) this.save(row.request_id, facts);
+      }
       return;
     }
-    const pendingBodyIds = this.pendingBodyIdUpdates.get(entry.requestId);
-    if (pendingBodyIds) {
-      Object.assign(entry, pendingBodyIds);
-    }
-    const pendingOutcome = this.pendingProtocolOutcomeUpdates.get(entry.requestId);
-    if (pendingOutcome) {
-      entry.protocolOutcome = pendingOutcome.outcome;
-      entry.protocolCode = pendingOutcome.code;
-      entry.success = pendingOutcome.success;
-      entry.errorMessage = pendingOutcome.detailed ? pendingOutcome.errorMessage : entry.errorMessage ?? pendingOutcome.errorMessage;
-    }
-
-    this.applyPendingTransport(entry);
-    this.writeQueue.push(entry);
-
-    // 队列超过 100 条立即刷新（不等待完成）
-    if (this.writeQueue.length >= 100) {
-      this.flush().catch(err => {
-        // 静默处理 flush 错误，避免影响请求处理
-        console.error('Background flush failed:', err);
-      });
-    }
-  }
-
-  /**
-   * 批量刷新到数据库
-   */
-  async flush(): Promise<void> {
-    while (true) {
-      const inFlightFlush = this.inFlightFlush;
-      if (inFlightFlush) {
-        await inFlightFlush;
-        continue;
+    if (event.kind === 'attempt') { this.saveAttempt(event.value); return; }
+    const id = event.value.requestId;
+    if (!id) throw new Error('request_log_identity_invalid');
+    const facts = this.read(id);
+    const previousTransport=facts.transport?.transport;
+    const previous=JSON.stringify(facts);
+    if (!facts.init && this.db.query('SELECT 1 FROM access_logs WHERE request_id=?').get(id)) throw new Error('request_log_identity_conflict');
+    if (event.kind==='init' && !facts.init && event.value.startedAt<this.retentionWatermark()) return;
+    if (event.kind === 'content') {
+      if (event.value.direction!=='input' && event.value.direction!=='output') throw new Error('request_log_content_invalid');
+      validateContent(event.value.content);
+      facts[event.value.direction] = mergeContent(facts[event.value.direction], event.value.content);
+    } else if (event.kind === 'init') {
+      const init = event.value;
+      if (!['request','connection'].includes(init.scope) || !init.ownerId || !init.accessId || typeof init.method!=='string' || !init.method || typeof init.path!=='string'
+        || !Number.isFinite(init.startedAt) || !['http','websocket'].includes(init.transportType) || (init.transportType === 'http' && init.accessId !== id)) throw new Error('request_log_init_invalid');
+      validateContent(init.input,true);validateContent(init.output,true);
+      if (facts.init && ['scope','requestId','accessId','ownerId','transportType','startedAt','method','path'].some(key => (facts.init as any)[key] !== (init as any)[key])) throw new Error('request_log_init_conflict');
+      facts.init ??= init;
+    } else if (event.kind === 'binding' || event.kind === 'semantic' || event.kind === 'metadata') {
+      const value = event.value;
+      if (!value.ownerId || !value.observationOwnerId || (facts.init && facts.init.ownerId !== value.ownerId)) throw new Error('request_log_owner_conflict');
+      if (facts.binding && !identityEqual(facts.binding, value)) throw new Error('request_log_binding_conflict');
+      if (facts.transport && facts.transport.ownerId !== value.ownerId) throw new Error('request_log_owner_conflict');
+      facts.binding ??= { requestId: id, ownerId: value.ownerId, observationOwnerId: value.observationOwnerId };
+      if (event.kind === 'semantic') {
+        const semantic=event.value;
+        if (!Number.isSafeInteger(semantic.revision) || semantic.revision<1) throw new Error('request_log_revision_invalid');
+        if (semantic.kind!=='claim' && semantic.kind!=='closed') throw new Error('request_log_semantic_invalid');
+        if (semantic.kind==='claim' && !semantic.claim) throw new Error('request_log_semantic_invalid');
+        if (semantic.claim && (!semantic.claim.protocol || !semantic.claim.operation || typeof semantic.claim.requireTerminal!=='boolean')) throw new Error('request_log_semantic_invalid');
+        if (semantic.kind==='closed' && (!['complete','lost'].includes(semantic.observation) || !Number.isFinite(semantic.observationEndedAt)
+          || (semantic.candidate && (!['succeeded','failed','cancelled','incomplete'].includes(semantic.candidate.state)
+            || !['protocol','gateway'].includes(semantic.candidate.basis) || !Number.isFinite(semantic.candidate.observedAt))))) throw new Error('request_log_semantic_invalid');
+        if (semantic.kind==='closed' && ((semantic.requiredOutputSequence!==undefined && (!Number.isSafeInteger(semantic.requiredOutputSequence)||semantic.requiredOutputSequence<1))
+          || (semantic.requiredHttpBodyBytes!==undefined && (!Number.isSafeInteger(semantic.requiredHttpBodyBytes)||semantic.requiredHttpBodyBytes<1
+            || !semantic.claim?.requireTerminal || semantic.candidate?.state!=='succeeded' || semantic.candidate.basis!=='protocol'))
+          || (semantic.finalUpstreamResponse && (!semantic.finalUpstreamResponse.attemptId || !Number.isInteger(semantic.finalUpstreamResponse.httpStatus)
+            || semantic.finalUpstreamResponse.httpStatus<100 || semantic.finalUpstreamResponse.httpStatus>599)))) throw new Error('request_log_semantic_invalid');
+        if(semantic.kind==='closed' && semantic.executionCause){
+          const cause=semantic.executionCause;
+          if(!['cancelled','timeout','rejected','transport_error','interrupted'].includes(cause.kind)
+            || (cause.kind==='cancelled' && !['caller','gateway','unknown'].includes(cause.source))
+            || (['timeout','rejected','transport_error'].includes(cause.kind) && (typeof cause.code!=='string'||!cause.code))
+            || (cause.code!==undefined && typeof cause.code!=='string')) throw new Error('request_log_semantic_invalid');
+        }
+        if ((!facts.semantic || semantic.revision>facts.semantic.revision) && !(facts.semantic?.kind==='closed' && semantic.kind==='claim')) facts.semantic=semantic;
       }
-
-      if (this.writeQueue.length === 0) { this.flushPendingTransportUpdates(); return; }
-
-      const nextFlush = Promise.resolve().then(() => this.drainQueue());
-      this.inFlightFlush = nextFlush;
-      void nextFlush.then(
-        () => {
-          if (this.inFlightFlush === nextFlush) this.inFlightFlush = null;
-        },
-        () => {
-          if (this.inFlightFlush === nextFlush) this.inFlightFlush = null;
-        },
-      );
-      await nextFlush;
-    }
-  }
-
-  private async drainQueue(): Promise<void> {
-    while (this.writeQueue.length > 0) {
-      const batch = this.writeQueue.splice(0);
-      await this.flushBatch(batch);
-    }
-  }
-
-  private async flushBatch(batch: AccessLogEntry[]): Promise<void> {
-    let transactionStarted = false;
-
-    try {
-      // Database-owned cached statement: survives/invalidates with db lifecycle (Bun .query()).
-      const insert = this.db.query(`
-        INSERT INTO access_logs (
-          request_id, timestamp, method, path, query,
-          status, duration, route_path, upstream, transformer,
-          processing_steps, auth_success, auth_level,
-          error_message, req_body_id, resp_body_id, req_header_id, resp_header_id,
-          original_req_header_id, original_req_body_id, transformed_path, success, created_at,
-          is_failover_attempt, parent_request_id, attempt_number, attempt_upstream, request_type,
-          protocol_outcome, protocol_code, transport_outcome, transport_code, transport_type,
-          record_kind, access_id, operation_id, protocol, operation, close_code, observation_outcome
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?
-        )
-        ON CONFLICT(request_id) DO UPDATE SET
-          timestamp = excluded.timestamp,
-          method = excluded.method,
-          path = excluded.path,
-          query = excluded.query,
-          status = excluded.status,
-          duration = excluded.duration,
-          route_path = excluded.route_path,
-          upstream = excluded.upstream,
-          transformer = excluded.transformer,
-          processing_steps = excluded.processing_steps,
-          auth_success = excluded.auth_success,
-          auth_level = excluded.auth_level,
-          error_message = excluded.error_message,
-          req_body_id = excluded.req_body_id,
-          resp_body_id = excluded.resp_body_id,
-          req_header_id = excluded.req_header_id,
-          resp_header_id = excluded.resp_header_id,
-          original_req_header_id = excluded.original_req_header_id,
-          original_req_body_id = excluded.original_req_body_id,
-          transformed_path = excluded.transformed_path,
-          success = excluded.success,
-          created_at = excluded.created_at,
-          is_failover_attempt = excluded.is_failover_attempt,
-          parent_request_id = excluded.parent_request_id,
-          attempt_number = excluded.attempt_number,
-          attempt_upstream = excluded.attempt_upstream,
-          request_type = excluded.request_type,
-          protocol_outcome = excluded.protocol_outcome,
-          protocol_code = excluded.protocol_code,
-          transport_outcome = excluded.transport_outcome,
-          transport_code = excluded.transport_code,
-          transport_type = excluded.transport_type,
-          record_kind = excluded.record_kind,
-          access_id = excluded.access_id,
-          operation_id = excluded.operation_id,
-          protocol = excluded.protocol,
-          operation = excluded.operation,
-          close_code = excluded.close_code,
-          observation_outcome = excluded.observation_outcome
-        WHERE ? = 1
-      `);
-
-      this.db.run('BEGIN TRANSACTION');
-      transactionStarted = true;
-
-      const appliedBodyUpdates = new Set<string>();
-      const appliedProtocolOutcomeUpdates = new Set<string>();
-      const appliedTransportUpdates = new Set<string>();
-      const duplicateRequestIds: string[] = [];
-
-      for (const entry of batch) {
-        const pendingBodyIds = this.pendingBodyIdUpdates.get(entry.requestId);
-        if (pendingBodyIds) {
-          Object.assign(entry, pendingBodyIds);
+      if (event.kind === 'metadata') {
+        const metadata = { ...facts.metadata };
+        const keys=['routePath','upstream','transformer','transformedPath','authSuccess','authLevel','errorMessage','reqHeaderId','respHeaderId','originalReqHeaderId','processingSteps'];
+        if (!event.value.metadata || Object.keys(event.value.metadata).some(key=>!keys.includes(key))) throw new Error('request_log_metadata_invalid');
+        for (const [key,value] of Object.entries(event.value.metadata)) if (value!==undefined && (key==='authSuccess'?typeof value!=='boolean':key==='processingSteps'?!Array.isArray(value):typeof value!=='string')) throw new Error('request_log_metadata_invalid');
+        try { JSON.stringify(event.value.metadata); } catch { throw new Error('request_log_metadata_invalid'); }
+        for (const key of ['routePath','upstream','transformer','transformedPath','authSuccess','authLevel','errorMessage','reqHeaderId','respHeaderId','originalReqHeaderId','processingSteps'] as const) {
+          if (event.value.metadata[key] !== undefined) (metadata as any)[key] = event.value.metadata[key];
         }
-        const pendingOutcome = this.pendingProtocolOutcomeUpdates.get(entry.requestId);
-        if (pendingOutcome) {
-          entry.protocolOutcome = pendingOutcome.outcome;
-          entry.protocolCode = pendingOutcome.code;
-          entry.success = pendingOutcome.success;
-          entry.errorMessage = pendingOutcome.detailed ? pendingOutcome.errorMessage : entry.errorMessage ?? pendingOutcome.errorMessage;
-        }
-
-        const pendingTransport = this.pendingTransportUpdates.get(entry.requestId);
-        this.applyPendingTransport(entry);
-        this.db.run('SAVEPOINT access_log_entry');
-        try {
-          const result = insert.run(
-            entry.requestId,
-            entry.timestamp,
-            entry.method,
-            entry.path,
-            entry.query || null,
-            entry.status,
-            entry.duration,
-            entry.routePath || null,
-            entry.upstream || null,
-            entry.transformer || null,
-            entry.processingSteps ? JSON.stringify(entry.processingSteps) : null,
-            entry.authSuccess !== undefined ? (entry.authSuccess ? 1 : 0) : 1,
-            entry.authLevel || null,
-            entry.errorMessage || null,
-            entry.reqBodyId || null,
-            entry.respBodyId || null,
-            entry.reqHeaderId || null,
-            entry.respHeaderId || null,
-            entry.originalReqHeaderId || null,
-            entry.originalReqBodyId || null,
-            entry.transformedPath || null,
-            entry.success !== undefined ? (entry.success ? 1 : 0) : entry.status < 400 ? 1 : 0,
-            Math.floor(entry.timestamp / 1000),
-            entry.isFailoverAttempt ? 1 : 0,
-            entry.parentRequestId || null,
-            entry.attemptNumber || null,
-            entry.attemptUpstream || null,
-            entry.requestType || 'final',
-            entry.protocolOutcome || null,
-            entry.protocolCode || null,
-            entry.transportOutcome ?? null,
-            entry.transportCode ?? null,
-            entry.transportType ?? null,
-            entry.recordKind ?? null,
-            entry.accessId ?? null,
-            entry.operationId ?? null,
-            entry.protocol ?? null,
-            entry.operation ?? null,
-            entry.closeCode ?? null,
-            entry.observationOutcome ?? null,
-            entry.replacePendingTransport ? 1 : 0
-          );
-          this.db.run('RELEASE SAVEPOINT access_log_entry');
-
-          if (result.changes === 0) duplicateRequestIds.push(entry.requestId);
-          if (pendingBodyIds) appliedBodyUpdates.add(entry.requestId);
-          if (pendingOutcome) appliedProtocolOutcomeUpdates.add(entry.requestId);
-          if (pendingTransport && result.changes > 0) appliedTransportUpdates.add(entry.requestId);
-        } catch (error) {
-          this.db.run('ROLLBACK TO SAVEPOINT access_log_entry');
-          this.db.run('RELEASE SAVEPOINT access_log_entry');
-          if (!isDeterministicEntryError(error)) throw error;
-          console.error('Dropped invalid access log entry:', { requestId: entry.requestId, error });
+        facts.metadata = metadata;
+      }
+    } else {
+      const transport=event.value.transport;
+      if (!Number.isSafeInteger(event.value.revision) || event.value.revision<1) throw new Error('request_log_revision_invalid');
+      if (!event.value.ownerId || !transport || !Number.isFinite(transport.observedAt) || (transport.transportType==='http'
+        ? !['pending','completed','failed','cancelled','unknown'].includes(transport.outcome) || (transport.httpStatus!==null && (!Number.isInteger(transport.httpStatus)||transport.httpStatus<100||transport.httpStatus>599))
+        : transport.transportType!=='websocket' || transport.httpStatus!==null || (transport.delivery!==undefined && !['pending','accepted','failed','cancelled'].includes(transport.delivery)))) throw new Error('request_log_transport_invalid');
+      if (facts.init && facts.init.ownerId !== event.value.ownerId) throw new Error('request_log_owner_conflict');
+      if ((facts.binding && facts.binding.ownerId!==event.value.ownerId) || (facts.transport && facts.transport.ownerId!==event.value.ownerId)) throw new Error('request_log_owner_conflict');
+      if (transport.transportType==='websocket' && transport.deliveredThrough!==undefined && (!Number.isSafeInteger(transport.deliveredThrough)||transport.deliveredThrough<1)) throw new Error('request_log_transport_invalid');
+      if (event.value.committedBodyBytes!==undefined && (!Number.isSafeInteger(event.value.committedBodyBytes)||event.value.committedBodyBytes<0
+        || transport.transportType!=='http' || transport.outcome==='pending')) throw new Error('request_log_transport_invalid');
+      if (!facts.transport || event.value.revision>facts.transport.revision) facts.transport=event.value;
+    }
+    if (facts.init && ((facts.binding && facts.binding.ownerId !== facts.init.ownerId) || (facts.transport && facts.transport.ownerId !== facts.init.ownerId)
+      || (facts.transport && facts.transport.transport.transportType !== facts.init.transportType))) throw new Error('request_log_owner_conflict');
+    if (JSON.stringify(facts)!==previous) {
+      this.save(id, facts);
+      if(facts.init?.scope==='connection' && (event.kind==='transport'||event.kind==='init')){
+        const transport=facts.transport?.transport;
+        if(transport?.transportType==='websocket'){
+          const ended=transport.closeCode!==undefined||transport.delivery==='failed'||transport.delivery==='cancelled';
+          const lower=event.kind==='init'?-1:previousTransport?.transportType==='websocket'?previousTransport.deliveredThrough??-1:-1;
+          const rows=ended
+            ?this.db.query<{request_id:string;facts:string},[string]>(`SELECT request_id,facts FROM request_log_facts
+              WHERE connection_id=? AND delivery_closed=0`).all(id)
+            :this.db.query<{request_id:string;facts:string},[string,number,number]>(`SELECT request_id,facts FROM request_log_facts
+              WHERE connection_id=? AND delivery_closed=0 AND required_output_sequence>? AND required_output_sequence<=?`)
+              .all(id,lower,transport.deliveredThrough??-1);
+          for(const row of rows)this.save(row.request_id,JSON.parse(row.facts));
         }
       }
-
-      this.db.run('COMMIT');
-      transactionStarted = false;
-      for (const requestId of appliedBodyUpdates) this.pendingBodyIdUpdates.delete(requestId);
-      for (const requestId of appliedProtocolOutcomeUpdates) this.pendingProtocolOutcomeUpdates.delete(requestId);
-      for (const requestId of appliedTransportUpdates) this.pendingTransportUpdates.delete(requestId);
-      if (duplicateRequestIds.length > 0) {
-        console.warn('Skipped duplicate access log entries:', { requestIds: duplicateRequestIds });
-      }
-
-    } catch (error) {
-      // 只有在事务已启动且尚未提交时才尝试回滚
-      if (transactionStarted) {
-        try {
-          this.db.run('ROLLBACK');
-        } catch (rollbackError) {
-          // SQLite 可能已经自动回滚事务，忽略此错误
-          // 这是正常行为，不需要记录为错误
-        }
-      }
-      console.error('Failed to flush access logs:', error);
-      // 失败的日志重新入队
-      this.writeQueue.unshift(...batch);
-      throw error;
     }
   }
-
-  /**
-   * 定期刷新（每 5 秒）
-   */
-  private startFlushInterval() {
-    this.flushInterval = setInterval(() => {
-      if (this.droppedEntries) {
-        console.error('SQLite access log queue lost entries:', this.droppedEntries);
-        this.droppedEntries = 0;
-      }
-      this.flush().catch((error) => console.error('Background flush failed:', error));
-    }, 5000);
+  private ownerEnd(ownerId:string|undefined):number|undefined{
+    return ownerId?this.db.query<{ended_at:number},[string]>('SELECT ended_at FROM request_log_owner_ends WHERE owner_id=?').get(ownerId)?.ended_at:undefined;
   }
-
-  /**
-   * 优雅关闭
-   */
+  private publicTransport(facts:Facts):RequestLogTransportFacts|undefined{
+    const init=facts.init;
+    if(init?.transportType!=='websocket'||init.scope==='connection')return facts.transport?.transport;
+    const required=facts.semantic?.kind==='closed'?facts.semantic.requiredOutputSequence:undefined;
+    if(facts.deliveryClosed && facts.deliverySequence===required)return facts.transport?.transport;
+    delete facts.deliveryClosed;delete facts.deliverySequence;delete facts.transport;
+    if(!init.connectionId)return;
+    const connection=this.read(init.connectionId);
+    if(!connection.init)return;
+    if(connection.init.scope!=='connection'||connection.init.transportType!=='websocket'
+      ||connection.init.ownerId!==init.ownerId||connection.init.accessId!==init.accessId
+      ||connection.transport?.ownerId!==init.ownerId||connection.transport.transport.transportType!=='websocket')return;
+    const transport=connection.transport.transport;
+    if((required!==undefined && transport.deliveredThrough!==undefined && transport.deliveredThrough>=required)
+      ||transport.closeCode!==undefined||transport.delivery==='failed'||transport.delivery==='cancelled'){
+      facts.transport={...connection.transport,requestId:init.requestId};
+      facts.deliveryClosed=true;
+      facts.deliverySequence=required;
+    }
+    return transport;
+  }
+  private projectResult(facts: Facts, now: number): void {
+    const closed = facts.semantic?.kind === 'closed' ? facts.semantic : undefined;
+    const transport = this.publicTransport(facts);
+    const transportEnded = transport?.transportType === 'http' && transport.outcome !== 'pending';
+    const init = facts.init;
+    if (!init) {
+      if (transportEnded && !closed) {
+        facts.deadline ??= now + DEADLINE_MS;
+        if (now >= facts.deadline) { facts.result={state:'unconfirmed',reason:'settlement_deadline'};facts.settledAt=now;delete facts.deadline; }
+      } else delete facts.deadline;
+      return;
+    }
+    const candidate = closed?.candidate;
+    let result: RequestResult | undefined;
+    if(init.scope==='connection' && transport?.transportType==='websocket'){
+      if(transport.delivery==='failed')result={state:'failed',basis:'transport',code:transport.code};
+      else if(transport.delivery==='cancelled')result={state:'cancelled',basis:'transport',code:transport.code};
+      else if(transport.closeCode!==undefined)result=transport.closeCode===1000||transport.closeCode===1001
+        ?{state:'succeeded',basis:'transport'}:{state:'failed',basis:'transport',code:String(transport.closeCode)};
+    }
+    if(!closed && transport?.transportType==='http' && transport.outcome==='failed') result={state:'failed',basis:'transport',code:transport.code};
+    else if(!closed && transport?.transportType==='http' && transport.outcome==='completed' && transport.httpStatus!==null && transport.httpStatus>=400) result={state:'failed',basis:'http',code:String(transport.httpStatus)};
+    if (init.scope==='request' && closed && (init.transportType === 'websocket' || transportEnded)) {
+      const cause=closed.executionCause;
+      const delivered=transport?.transportType==='http' ? transport.outcome==='completed'
+        : transport?.transportType==='websocket' && closed.requiredOutputSequence!==undefined
+          && transport.deliveredThrough!==undefined && transport.deliveredThrough>=closed.requiredOutputSequence;
+      if(candidate?.state==='failed')result={state:'failed',basis:candidate.basis,code:candidate.code};
+      else if(init.transportType==='websocket' && closed.finalUpstreamResponse && closed.finalUpstreamResponse.httpStatus>=400)result={state:'failed',basis:'http',code:String(closed.finalUpstreamResponse.httpStatus)};
+      else if (cause && cause.kind!=='interrupted' && cause.kind!=='cancelled') result={state:'failed',basis:'gateway',code:cause.code};
+      else if (transport?.transportType==='http' && (transport.outcome==='cancelled'
+        || (transport.outcome==='completed' && cause?.kind==='cancelled'))
+        && transport.httpStatus!==null && transport.httpStatus>=200 && transport.httpStatus<400
+        && closed.observation==='complete' && closed.claim?.requireTerminal
+        && candidate?.state==='succeeded' && candidate.basis==='protocol'
+        && facts.binding && identityEqual(facts.binding,closed)
+        && facts.transport?.requestId===init.requestId && facts.transport.ownerId===init.ownerId
+        && closed.requiredHttpBodyBytes!==undefined && facts.transport.committedBodyBytes!==undefined
+        && facts.transport.committedBodyBytes>=closed.requiredHttpBodyBytes) result={state:'succeeded',basis:'protocol',code:candidate.code};
+      else if (cause?.kind==='cancelled') result={state:'cancelled',basis:'gateway',code:cause.code};
+      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='failed' : transport?.delivery==='failed')) result={state:'failed',basis:'transport',code:transport?.code};
+      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='cancelled' : transport?.delivery==='cancelled')) result={state:'cancelled',basis:'transport',code:transport?.code};
+      else if (transport?.transportType==='http' && transport.httpStatus!==null && transport.httpStatus>=400) result={state:'failed',basis:'http',code:String(transport.httpStatus)};
+      else if (candidate && candidate.state!=='succeeded') result = { state: candidate.state, basis: candidate.basis, code: candidate.code };
+      else if (closed.observation === 'lost') result = { state: 'unconfirmed', reason: 'observation_lost' };
+      else if (candidate) {
+        result=delivered?{state:'succeeded',basis:candidate.basis,code:candidate.code}:{state:'unconfirmed',reason:'transport_unconfirmed'};
+      }
+      else if (closed.claim?.requireTerminal) result = { state: 'unconfirmed', reason: 'terminal_missing' };
+      else if (transport?.transportType === 'http' && transport.outcome==='completed' && transport.httpStatus !== null)
+        result=transport.httpStatus>=200 && transport.httpStatus<400 ? {state:'succeeded',basis:'http',code:String(transport.httpStatus)}
+          : transport.httpStatus>=400 ? {state:'failed',basis:'http',code:String(transport.httpStatus)} : {state:'unconfirmed',reason:'transport_unconfirmed'};
+      else if (transport?.transportType === 'http' && transport.outcome==='cancelled') result = {state:'cancelled',basis:'transport',code:transport.code};
+      else result = { state: 'unconfirmed', reason: 'terminal_missing' };
+    }
+    const ownerEnded = (id: string | undefined) => this.ownerEnd(id)!==undefined;
+    const missingTransport = init.transportType === 'http' && (!transport || (transport.transportType === 'http' && transport.outcome === 'pending'));
+    const missingObservation = !closed && ownerEnded(facts.binding?.observationOwnerId ?? (init.transportType === 'websocket' ? init.ownerId : undefined));
+    if (!result && ((missingTransport && ownerEnded(init.ownerId)) || missingObservation)) {
+      result = { state: 'unconfirmed', reason: 'owner_ended' };
+    }
+    if (!result && transportEnded && !closed) {
+      facts.deadline ??= facts.result?.state==='unconfirmed' && facts.result.reason==='settlement_deadline' ? now : now + DEADLINE_MS;
+      if (now >= facts.deadline) result = { state: 'unconfirmed', reason: 'settlement_deadline' };
+    } else delete facts.deadline;
+    facts.result = result ?? { state: 'running' };
+    if (result) { facts.settledAt ??= now; delete facts.deadline; }
+  }
+  private save(id: string, facts: Facts): void {
+    const now = Date.now();
+    this.projectResult(facts, now);
+    const init = facts.init;
+    const semantic = facts.semantic;
+    const claim = semantic?.claim;
+    let record:RequestLogRecord|undefined;
+    if(init){
+    const observerEnd=this.ownerEnd(facts.binding?.observationOwnerId??init.ownerId);
+    const publicTransport=this.publicTransport(facts);
+    const connectionEnded=init.scope==='connection' && publicTransport?.transportType==='websocket'
+      && (publicTransport.closeCode!==undefined || publicTransport.delivery==='failed' || publicTransport.delivery==='cancelled');
+    const content=(direction:'input'|'output'):ContentView=>{
+      const view=mergeContent(init[direction],facts[direction]??{}) as ContentView;
+      if(observerEnd===undefined)return view;
+      const unavailable={state:'unavailable',reason:'owner_ended'} as const;
+      const contentRef=view.contentRef.state==='pending'?unavailable:view.contentRef;
+      const nativeRef=view.nativeRef.state==='pending'?unavailable:view.nativeRef;
+      const capture=view.capture.state!=='pending'?view.capture
+        :contentRef.state==='available'||nativeRef.state==='available'?{state:'available'} as const
+        :contentRef.state==='empty'&&nativeRef.state==='empty'?{state:'empty'} as const:unavailable;
+      return {...view,capture,contentRef,nativeRef};
+    };
+    record = { ...init, ...facts.metadata, input: content('input'),output: content('output'),
+      observationOwnerId: facts.binding?.observationOwnerId, protocol: claim?.protocol, operation: claim?.operation,
+      settledAt: facts.settledAt, observationEndedAt: connectionEnded ? publicTransport?.observedAt : semantic?.kind === 'closed' ? semantic.observationEndedAt : observerEnd,
+      observation: connectionEnded ? 'complete' : semantic?.kind === 'closed' ? semantic.observation : observerEnd!==undefined ? 'lost' : 'active',
+      requireTerminal: claim?.requireTerminal ?? false, result: facts.result!,
+      transport: publicTransport ?? (init.transportType === 'http'
+        ? { transportType: 'http', httpStatus: null, outcome: 'pending', observedAt: init.startedAt }
+         : { transportType: 'websocket', httpStatus: null, delivery: 'pending', observedAt: init.startedAt }) };
+    }
+    const ownerPending=!record||record.result.state==='running'||record.observation==='active'
+      ||[record.input,record.output].some(view=>view.capture.state==='pending'||view.contentRef.state==='pending'||view.nativeRef.state==='pending');
+    const connectionId=init?.scope==='request' && init.transportType==='websocket'?init.connectionId:undefined;
+    this.db.query(`INSERT INTO request_log_facts(request_id,facts,deadline,settled,owner_pending,received_at,connection_id,required_output_sequence,delivery_closed) VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(request_id) DO UPDATE SET facts=excluded.facts,deadline=excluded.deadline,settled=excluded.settled,owner_pending=excluded.owner_pending,
+      connection_id=excluded.connection_id,required_output_sequence=excluded.required_output_sequence,delivery_closed=excluded.delivery_closed`)
+      .run(id, JSON.stringify(facts), facts.deadline ?? null, facts.result && facts.result.state !== 'running' ? 1 : 0,Number(ownerPending), now,
+        connectionId??null,semantic?.kind==='closed'?semantic.requiredOutputSequence??null:null,Number(!!facts.deliveryClosed));
+    if(!record||!init)return;
+    const serialized=JSON.stringify(record);
+    if(this.db.query<{record_json:string},[string]>('SELECT record_json FROM access_logs WHERE request_id=?').get(id)?.record_json===serialized){
+      this.claimProjection(id,facts.result);return;
+    }
+    this.db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,query,status,duration,route_path,created_at,
+      transport_type,record_kind,access_id,operation_id,record_json,result_state,scope,main_request)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET
+      status=excluded.status,duration=excluded.duration,record_json=excluded.record_json,result_state=excluded.result_state`)
+      .run(id, init.startedAt, init.method, init.path, init.query ?? null, record.transport.httpStatus,
+        Math.max(0,(record.transport.transportType==='http' && record.transport.outcome!=='pending' ? record.transport.observedAt
+          : record.observationEndedAt ?? facts.settledAt ?? now)-init.startedAt), init.routePath ?? null, Math.floor(init.startedAt/1000),
+        init.transportType, init.transportType === 'http' || init.scope==='connection' ? 'access' : 'operation', init.accessId,
+        init.transportType === 'websocket' && init.scope==='request' ? id : null, serialized, record.result.state,init.scope);
+    const metadata = facts.metadata;
+    if (metadata) this.db.query(`UPDATE access_logs SET route_path=?,upstream=?,transformer=?,transformed_path=?,auth_success=?,auth_level=?,error_message=?,
+      req_header_id=?,resp_header_id=?,original_req_header_id=?,processing_steps=? WHERE request_id=?`)
+      .run(metadata.routePath ?? init.routePath ?? null,metadata.upstream ?? null,metadata.transformer ?? null,metadata.transformedPath ?? null,
+        metadata.authSuccess === undefined ? null : Number(metadata.authSuccess),metadata.authLevel ?? null,metadata.errorMessage ?? null,
+        metadata.reqHeaderId ?? null,metadata.respHeaderId ?? null,metadata.originalReqHeaderId ?? null,
+        metadata.processingSteps ? JSON.stringify(metadata.processingSteps) : null,id);
+    this.db.run('UPDATE request_log_cursor SET value=value+1 WHERE singleton=1');
+    this.db.query('UPDATE access_logs SET change_id=(SELECT value FROM request_log_cursor WHERE singleton=1) WHERE request_id=?').run(id);
+    this.claimProjection(id,facts.result);
+  }
+  private claimProjection(id:string,result:RequestResult|undefined):void{
+    if (this.projectionSink && result && result.state !== 'running' && this.pendingNotifications + this.projected.size < 4096) {
+      const fingerprint=JSON.stringify(result);
+      const claimed = this.db.query(`UPDATE request_log_facts AS facts SET jsonl_result=?,jsonl_pending=0
+        FROM access_logs AS logs WHERE facts.request_id=? AND logs.request_id=facts.request_id
+        AND facts.jsonl_result IS NOT ? AND facts.settled=1
+        AND (json_extract(logs.record_json,'$.result.state')='unconfirmed' OR (
+          json_extract(logs.record_json,'$.input.capture.state')<>'pending'
+          AND json_extract(logs.record_json,'$.input.contentRef.state')<>'pending'
+          AND json_extract(logs.record_json,'$.input.nativeRef.state')<>'pending'
+          AND json_extract(logs.record_json,'$.output.capture.state')<>'pending'
+          AND json_extract(logs.record_json,'$.output.contentRef.state')<>'pending'
+          AND json_extract(logs.record_json,'$.output.nativeRef.state')<>'pending'
+        ))`).run(fingerprint,id,fingerprint);
+      if (claimed.changes) this.projected.add(id);
+      else this.db.query('UPDATE request_log_facts SET jsonl_pending=0 WHERE request_id=? AND jsonl_result=? AND jsonl_pending=1').run(id,fingerprint);
+    }
+  }
+  private recoverCorrections():void{
+    if(!this.projectionSink||!this.correctionsPending)return;
+    const limit=Math.min(128,4096-this.pendingNotifications-this.projected.size);
+    if(limit<=0)return;
+    const rows=this.db.query<{request_id:string;facts:string},[string,number]>(`SELECT request_id,facts FROM request_log_facts
+      WHERE jsonl_pending=1 AND request_id>? ORDER BY request_id LIMIT ?`).all(this.correctionCursor,limit);
+    for(const row of rows){
+      this.claimProjection(row.request_id,(JSON.parse(row.facts) as Facts).result);
+      this.correctionCursor=row.request_id;
+    }
+    this.correctionsPending=rows.length===limit;
+  }
+  private emitProjections(): void {
+    const ids = [...this.projected]; this.projected.clear();
+    if (!this.projectionSink) return;
+    const query = new LogQueryService(this.db);
+    for (const id of ids) {
+      this.pendingNotifications++;
+      const notification = query.getById(id).then(entry => { if (entry && !('diagnostic' in entry)) this.projectionSink?.(entry); })
+        .catch(error => console.error('Access log projection sink failed:',error))
+        .finally(() => {
+          this.pendingNotifications--; this.notifications.delete(notification);
+          if(this.correctionsPending)this.scheduleFlush();
+        });
+      this.notifications.add(notification);
+    }
+  }
+  private settleDeadlines(): void {
+    const rows = this.db.query<{ request_id: string; facts: string }, [number]>(
+      'SELECT request_id,facts FROM request_log_facts WHERE deadline<=? AND settled=0').all(Date.now());
+    for (const row of rows) this.save(row.request_id, JSON.parse(row.facts));
+  }
+  private armDeadline(): void {
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
+    if (this.closed) return;
+    const row = this.db.query<{ deadline: number | null }, []>('SELECT MIN(deadline) AS deadline FROM request_log_facts WHERE settled=0 AND deadline IS NOT NULL').get();
+    if (row?.deadline != null) this.deadlineTimer = setTimeout(() => { void this.flush().catch(error => console.error('Access log deadline failed:', error)); }, Math.max(0,row.deadline-Date.now()));
+  }
+  private saveAttempt(entry: AccessLogEntry): void {
+    if (!['request','connection'].includes(entry.scope) || !Number.isSafeInteger(entry.revision) || entry.revision<1
+      || (entry.status!==null && (!Number.isInteger(entry.status)||entry.status<100||entry.status>599))) throw new Error('request_log_attempt_invalid');
+    if (!entry.requestId || !Number.isFinite(entry.timestamp) || (entry.recordKind!==undefined && entry.recordKind!=='attempt')) throw new Error('request_log_attempt_invalid');
+    if (this.db.query("SELECT 1 FROM access_logs WHERE request_id=? AND (main_request=1 OR record_kind IS NOT 'attempt')").get(entry.requestId)) throw new Error('request_log_attempt_identity_conflict');
+    if (!this.db.query('SELECT 1 FROM access_logs WHERE request_id=?').get(entry.requestId) && entry.timestamp<this.retentionWatermark()) return;
+    const previous=this.db.query<{revision:number;scope:string},[string]>('SELECT revision,scope FROM access_logs WHERE request_id=?').get(entry.requestId);
+    if(previous && previous.scope!==entry.scope) throw new Error('request_log_attempt_identity_conflict');
+    if(previous && previous.revision>=entry.revision) return;
+    this.db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,record_kind,
+      access_id,operation_id,parent_request_id,attempt_number,attempt_upstream,upstream,request_type,
+      req_body_id,resp_body_id,req_header_id,resp_header_id,original_req_header_id,original_req_body_id,processing_steps)
+      VALUES(?,?,?,?,?,?,?,'attempt',?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(request_id) DO NOTHING`)
+      .run(entry.requestId,entry.timestamp,entry.method,entry.path,entry.status,entry.duration,Math.floor(entry.timestamp/1000),
+        entry.accessId ?? entry.parentRequestId ?? null,entry.operationId ?? null,entry.parentRequestId ?? null,
+        entry.attemptNumber ?? null,entry.attemptUpstream ?? null,entry.upstream ?? null,entry.requestType ?? 'retry',
+        entry.reqBodyId ?? null,entry.respBodyId ?? null,entry.reqHeaderId ?? null,entry.respHeaderId ?? null,
+        entry.originalReqHeaderId ?? null,entry.originalReqBodyId ?? null,JSON.stringify(entry.processingSteps ?? []));
+    this.db.query(`UPDATE access_logs SET status=?,duration=?,transport_type=?,transport_outcome=?,transport_code=?,
+      protocol_outcome=?,protocol_code=?,error_message=?,req_body_id=?,resp_body_id=?,req_header_id=?,resp_header_id=?,
+       original_req_header_id=?,original_req_body_id=?,processing_steps=?,upstream=?,query=?,route_path=?,transformed_path=?,
+       is_failover_attempt=?,request_type=?,scope=?,revision=? WHERE request_id=? AND main_request=0 AND record_kind='attempt'`)
+      .run(entry.status,entry.duration,entry.transportType ?? null,entry.transportOutcome ?? null,entry.transportCode ?? null,
+        entry.protocolOutcome ?? null,entry.protocolCode ?? null,entry.errorMessage ?? null,
+        entry.reqBodyId ?? null,entry.respBodyId ?? null,entry.reqHeaderId ?? null,entry.respHeaderId ?? null,
+        entry.originalReqHeaderId ?? null,entry.originalReqBodyId ?? null,JSON.stringify(entry.processingSteps ?? []),entry.upstream ?? null,
+        entry.query ?? null,entry.routePath ?? null,entry.transformedPath ?? null,entry.isFailoverAttempt ? 1 : 0,
+        entry.requestType ?? 'retry',entry.scope,entry.revision,entry.requestId);
+  }
+  private retentionWatermark(): number {
+    return this.db.query<{cutoff:number},[]>('SELECT cutoff FROM request_log_retention WHERE id=1').get()!.cutoff;
+  }
   async close(): Promise<void> {
-    if (this.flushInterval) {
-      clearInterval(this.flushInterval);
-      this.flushInterval = null;
-    }
-
-    try { await this.flush(); }
-    catch (error) { console.error('Failed to flush access logs during close:', error); }
-    finally {
-      this.pendingProtocolOutcomeUpdates.clear();
-      this.pendingBodyIdUpdates.clear();
-      this.pendingTransportUpdates.clear();
-      this.db.close(true);
-    }
-  }
-
-  /**
-   * 获取数据库实例（只读）
-   */
-  getDatabase(): Database {
-    return this.db;
-  }
-
-  updateResponseBodyId(requestId: string, respBodyId: string): void {
-    this.updateBodyId(requestId, 'response', respBodyId);
-  }
-
-  updateBodyId(requestId: string, type: 'request' | 'response' | 'original-request', bodyId: string): void {
-    if (!requestId || !bodyId) return;
-    const fields = { request: ['reqBodyId', 'req_body_id'], response: ['respBodyId', 'resp_body_id'],
-      'original-request': ['originalReqBodyId', 'original_req_body_id'] } as const;
-    const [field, column] = fields[type];
-    if (!this.pendingBodyIdUpdates.has(requestId)
-      && this.pendingBodyIdUpdates.size >= AccessLogWriter.MAX_PENDING_UPDATES) {
-      const oldest = this.pendingBodyIdUpdates.keys().next().value;
-      if (oldest) this.pendingBodyIdUpdates.delete(oldest);
-    }
-    const updates = { ...this.pendingBodyIdUpdates.get(requestId), [field]: bodyId };
-    this.pendingBodyIdUpdates.set(requestId, updates);
-    for (const entry of this.writeQueue) if (entry.requestId === requestId) Object.assign(entry, updates);
-    try {
-      const result = this.db.query(`UPDATE access_logs SET ${column} = ? WHERE request_id = ?`).run(bodyId, requestId);
-      if (result.changes > 0) this.pendingBodyIdUpdates.delete(requestId);
-    } catch (error) {
-      this.pendingBodyIdUpdates.delete(requestId);
-      console.error('Failed to update captured body id:', { requestId, type, error });
-    }
-  }
-
-  private flushPendingTransportUpdates(): void {
-    if (this.pendingTransportUpdates.size === 0) return;
-    const update = this.db.query('UPDATE access_logs SET transport_outcome = ?, transport_code = ? WHERE request_id = ?');
-    for (const [requestId, pending] of this.pendingTransportUpdates) {
-      const result = update.run(pending.outcome, pending.code ?? null, requestId);
-      if (result.changes > 0) this.pendingTransportUpdates.delete(requestId);
-    }
-  }
-
-  private applyPendingTransport(entry: AccessLogEntry): void {
-    const pending = this.pendingTransportUpdates.get(entry.requestId);
-    if (pending) { entry.transportOutcome = pending.outcome; entry.transportCode = pending.code; }
-  }
-
-  updateTransportOutcome(requestId: string, outcome: TransportOutcome, code?: string): void {
-    if (!requestId) return;
-    if (!this.pendingTransportUpdates.has(requestId) && this.pendingTransportUpdates.size >= AccessLogWriter.MAX_PENDING_UPDATES) {
-      const oldest = this.pendingTransportUpdates.keys().next().value;
-      if (oldest) this.pendingTransportUpdates.delete(oldest);
-    }
-    this.pendingTransportUpdates.set(requestId, { outcome, code });
-    for (const entry of this.writeQueue) if (entry.requestId === requestId) this.applyPendingTransport(entry);
-  }
-
-  appendProcessingStep(requestId: string, step: ProcessingStep): void {
-    for (const entry of this.writeQueue) {
-      if (entry.requestId !== requestId) continue;
-      entry.processingSteps ??= [];
-      if (!entry.processingSteps.includes(step)) entry.processingSteps.push(step);
-    }
-    try {
-      this.db.query("UPDATE access_logs SET processing_steps=json_insert(COALESCE(processing_steps,'[]'),'$[#]',json(?)) WHERE request_id=?")
-        .run(JSON.stringify(step), requestId);
-    } catch (error) { console.error('Failed to append body logging diagnostic:', { requestId, error }); }
-  }
-
-  updateProtocolOutcome(
-    requestId: string,
-    outcome: 'completed' | 'failed' | 'incomplete' | 'cancelled',
-    success: boolean,
-    code?: string,
-    diagnosticMessage?: string,
-  ): void {
-    if (!requestId) return;
-    if (!this.pendingProtocolOutcomeUpdates.has(requestId)
-      && this.pendingProtocolOutcomeUpdates.size >= AccessLogWriter.MAX_PENDING_UPDATES) {
-      const oldest = this.pendingProtocolOutcomeUpdates.keys().next().value;
-      if (oldest) this.pendingProtocolOutcomeUpdates.delete(oldest);
-    }
-    const errorMessage = diagnosticMessage ?? (outcome === 'failed' || outcome === 'incomplete'
-      ? `Response stream ${outcome}${code ? ` (${code})` : ''}`
-      : undefined);
-    const detailed = diagnosticMessage !== undefined;
-    this.pendingProtocolOutcomeUpdates.set(requestId, { outcome, success, code, errorMessage, detailed });
-    for (const entry of this.writeQueue) {
-      if (entry.requestId === requestId) {
-        entry.protocolOutcome = outcome;
-        entry.protocolCode = code;
-        entry.success = success;
-        entry.errorMessage = detailed ? errorMessage : entry.errorMessage ?? errorMessage;
-      }
-    }
-    try {
-      const result = this.db.query(
-        'UPDATE access_logs SET protocol_outcome = ?, protocol_code = ?, success = ?, error_message = CASE WHEN ? THEN ? ELSE COALESCE(error_message, ?) END WHERE request_id = ?',
-      ).run(outcome, code || null, success ? 1 : 0, detailed ? 1 : 0, errorMessage ?? null, errorMessage ?? null, requestId);
-      if (result.changes > 0) this.pendingProtocolOutcomeUpdates.delete(requestId);
-    } catch (error) {
-      this.pendingProtocolOutcomeUpdates.delete(requestId);
-      console.error('Failed to update protocol outcome for streamed log:', { requestId, outcome, error });
-    }
+    this.closed = true;
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
+    try { await this.flush(); await Promise.all(this.notifications); }
+    finally { this.db.close(true); }
   }
 }
-
-function isDeterministicEntryError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /constraint failed|datatype mismatch/i.test(message);
-}
-
-// Embedded defaults are acquired on use; importing the plugin registry owns no database or timer.
 let defaultWriter: AccessLogWriter | undefined;
 const defaultDatabasePath = process.env.BUNGEE_ACCESS_DB_PATH ?? path.resolve(process.cwd(), 'logs', 'access.db');
-function writer(): AccessLogWriter {
-  return defaultWriter ??= new AccessLogWriter(defaultDatabasePath);
-}
+function writer(): AccessLogWriter { return defaultWriter ??= new AccessLogWriter(defaultDatabasePath); }
 export const accessLogWriter = {
-  write: (...args: Parameters<AccessLogWriter['write']>) => writer().write(...args),
-  appendProcessingStep: (...args: Parameters<AccessLogWriter['appendProcessingStep']>) => writer().appendProcessingStep(...args),
+  beginRequest: (value: LogRequestInit) => writer().beginRequest(value),
+  bindObservation: (value: LogObservationBinding) => writer().bindObservation(value),
+  writeSemantic: (value: LogSemanticFact) => writer().writeSemantic(value),
+  patchTransport: (value: LogTransportPatch) => writer().patchTransport(value),
+  patchContent: (value: LogContentPatch) => writer().patchContent(value),
+  patchMetadata: (value: LogMetadataPatch) => writer().patchMetadata(value),
+  endOwner: (value: ConfirmedLogOwnerEnd) => writer().endOwner(value),
+  writeAttempt: (value: AccessLogEntry) => writer().writeAttempt(value),
   getDatabase: () => writer().getDatabase(),
-  updateResponseBodyId: (...args: Parameters<AccessLogWriter['updateResponseBodyId']>) => writer().updateResponseBodyId(...args),
-  updateBodyId: (...args: Parameters<AccessLogWriter['updateBodyId']>) => writer().updateBodyId(...args),
-  updateProtocolOutcome: (...args: Parameters<AccessLogWriter['updateProtocolOutcome']>) => writer().updateProtocolOutcome(...args),
-  updateTransportOutcome: (...args: Parameters<AccessLogWriter['updateTransportOutcome']>) => writer().updateTransportOutcome(...args),
+  setProjectionSink: (sink: (entry: LogEntry) => void) => writer().setProjectionSink(sink),
   flush: () => defaultWriter?.flush() ?? Promise.resolve(),
-  close: () => defaultWriter?.close() ?? Promise.resolve(),
+  close: async () => { await defaultWriter?.close(); defaultWriter = undefined; },
 };

@@ -7,6 +7,7 @@ import { BodyStorageManager } from '../logger/body-storage';
 import { HeaderStorageManager } from '../logger/header-storage';
 import { LogCleanupService, type LogCleanupServiceOptions } from '../logger/log-cleanup';
 import { initializeAccessDatabaseConnection } from '../access-database';
+import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' } as const;
 
@@ -37,6 +38,7 @@ export interface MasterStatsApi {
   activeRequests?(): number;
   healthy?(): boolean;
   configureLogging?(logging?: MasterLoggingConfig): void;
+  endRequestLogOwner?(fact: ConfirmedLogOwnerEnd): Promise<void>;
   startCleanup?(): void;
   close(): Promise<void>;
 }
@@ -102,12 +104,14 @@ export function createMasterStats(
   let bodyStorage = options.bodyStorage;
   let headerStorage = options.headerStorage;
   let cleanupService = options.cleanupService;
+  let logQueryService:LogQueryService;
   const storageRoot = accessDbPath === undefined ? join(process.cwd(), 'logs') : dirname(accessDbPath);
   try {
     if (database === undefined) {
       database = (options.openDatabase ?? ((databasePath) => new Database(databasePath)))(accessDbPath!);
     }
     initializeAccessDatabaseConnection(database);
+    logQueryService=new LogQueryService(database);
     bodyStorage ??= new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(storageRoot, 'bodies'));
     headerStorage ??= new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(storageRoot, 'headers'));
     cleanupService ??= new LogCleanupService({
@@ -125,7 +129,6 @@ export function createMasterStats(
     throw new Error('master observability resources were not initialized');
   }
 
-  const logQueryService = new LogQueryService(database);
   const stats = new StatsHandler(logQueryService);
   const shutdown = new AbortController();
   const logs = new LogsHandler({
@@ -150,14 +153,23 @@ export function createMasterStats(
     ? Promise.resolve()
     : new Promise(resolve => { resolveIdle = resolve; });
 
+  const decodeStorageId = (encodedId: string): string | null => {
+    let id: string;
+    try { id = decodeURIComponent(encodedId); }
+    catch { return null; }
+    const parts = id.split('/');
+    // Storage must receive no remaining escapes that it could decode again.
+    return /[%\\\0]/.test(id) || parts.length !== 2
+      || parts.some(part => part.length === 0 || part === '.' || part === '..') ? null : id;
+  };
   const knownLogPath = (requestPath: string): boolean => {
     if (LOG_PATHS.has(requestPath)) return true;
     if (!requestPath.startsWith('/api/logs/')) return false;
     const suffix = requestPath.slice('/api/logs/'.length);
     if (suffix.length === 0) return false;
+    if (/^[^/]+\/content\/(input|output)$/.test(suffix)) return true;
     if (suffix.startsWith('body/') || suffix.startsWith('headers/')) {
-      const parts = suffix.split('/');
-      return parts.length === 3 && parts[1].length > 0 && parts[2].length > 0;
+      return decodeStorageId(suffix.slice(suffix.indexOf('/') + 1)) !== null;
     }
     if (suffix.startsWith('chain/')) return suffix.split('/').length === 2 && suffix.slice('chain/'.length).length > 0;
     return !suffix.includes('/');
@@ -182,6 +194,8 @@ export function createMasterStats(
   };
 
   const handleLogs = async (request: Request, requestPath: string): Promise<{ response: Response; stream: boolean }> => {
+    const contentMatch = /^\/api\/logs\/([^/]+)\/content\/(input|output)$/.exec(requestPath);
+    if (contentMatch) return { response: await logs.getContent(decodeURIComponent(contentMatch[1]), contentMatch[2]), stream: false };
     if (requestPath === '/api/logs') return { response: await logs.query(request), stream: false };
     if (requestPath === '/api/logs/stream') {
       const response = await logs.stream(request, release);
@@ -192,8 +206,8 @@ export function createMasterStats(
     if (requestPath === '/api/logs/stats/timeseries') return { response: await logs.getTimeSeriesStats(request), stream: false };
     if (requestPath === '/api/logs/cleanup') return { response: await logs.triggerCleanup(), stream: false };
     if (requestPath === '/api/logs/cleanup/config') return { response: logs.getCleanupConfig(), stream: false };
-    if (requestPath.startsWith('/api/logs/body/')) return { response: await logs.getBodyById(requestPath.slice('/api/logs/body/'.length)), stream: false };
-    if (requestPath.startsWith('/api/logs/headers/')) return { response: await logs.loadHeader(requestPath.slice('/api/logs/headers/'.length)), stream: false };
+    if (requestPath.startsWith('/api/logs/body/')) return { response: await logs.getBodyById(decodeStorageId(requestPath.slice('/api/logs/body/'.length))!), stream: false };
+    if (requestPath.startsWith('/api/logs/headers/')) return { response: await logs.loadHeader(decodeStorageId(requestPath.slice('/api/logs/headers/'.length))!), stream: false };
     if (requestPath.startsWith('/api/logs/chain/')) return { response: await logs.getChainDetail(requestPath.slice('/api/logs/chain/'.length)), stream: false };
     if (requestPath.startsWith('/api/logs/')) return { response: await logs.getById(requestPath.slice('/api/logs/'.length)), stream: false };
     return { response: notFound(), stream: false };

@@ -12,12 +12,12 @@ test('tool input repair clones the shared JSON view and only replaces changed re
   new AnthropicToolNameTransformerPlugin().register(hooks);
   const response = new Response(null, { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '123' } });
   const shared = frozenBody({ content: [{ type: 'tool_use', input: { list: '[1,2]' } }] });
-  const result = await hooks.onResponse.promise(response, { response, bodyHandle: { json: async () => shared } } as any);
+  const result = await hooks.onResponse.promise(response, { responseOrigin: 'upstream', response, bodyHandle: { json: async () => shared } } as any);
   expect(result).not.toBe(response);
   expect((await result.json()).content[0].input.list).toEqual([1, 2]);
   expect(shared.content[0].input.list).toBe('[1,2]');
   const unchanged = frozenBody({ content: [{ type: 'text', text: 'unchanged' }] });
-  expect(await hooks.onResponse.promise(response, { response, bodyHandle: { json: async () => unchanged } } as any)).toBe(response);
+  expect(await hooks.onResponse.promise(response, { responseOrigin: 'upstream', response, bodyHandle: { json: async () => unchanged } } as any)).toBe(response);
   expect(response.headers.get('content-encoding')).toBe('gzip');
   expect(response.headers.get('content-length')).toBe('123');
 });

@@ -247,6 +247,11 @@ function completionFromError(error: unknown, redact?: RawResponseContext['redact
   return { status: 'failed', code: 'body_error', error: errorDiagnostic(error, 'transport', 'Upstream response body could not be read', redact) };
 }
 
+function reportProtocolError(error: unknown, report: RawResponseContext['reportUpstreamProtocol']): void {
+  if (!(error instanceof CodexProtocolError) || !error.upstreamProtocol || !report) return;
+  report({ kind: error.upstreamProtocol, outcome: error.kind === 'incomplete' ? 'incomplete' : 'failed', code: error.kind });
+}
+
 function bodyConsumer(signal: AbortSignal) {
   return { id: 'chatgpt-oauth', mandatory: true, signal } as const;
 }
@@ -355,6 +360,7 @@ function protocolStreamBody(
   redact?: RawResponseContext['redactDiagnostic'],
   preserveCustomTools = false,
   native = false,
+  report?: RawResponseContext['reportUpstreamProtocol'],
 ): { body: ReadableStream<Uint8Array>; completion: Promise<RawResponseCompletion> } {
   const protocolController = new AbortController();
   const onAbort = () => protocolController.abort(signal.reason ?? 'cancelled');
@@ -378,12 +384,17 @@ function protocolStreamBody(
         const output = processor?.process(event) ?? [];
         if (native) {
           const outcome = nativeTerminal(event);
-          if (outcome) { terminalOutcome = outcome; settle(outcome); }
+          if (outcome) {
+            report?.({ kind: 'code' in outcome && outcome.code === 'invalid_response' ? 'protocol_error' : 'terminal',
+              outcome: outcome.status, code: 'code' in outcome ? outcome.code : undefined });
+            terminalOutcome = outcome; settle(outcome);
+          }
         } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
           const final = processor!.finish();
           terminalOutcome = final.terminal === 'completed'
             ? { status: 'completed' }
             : { status: 'incomplete', code: 'incomplete' };
+          report?.({ kind: 'terminal', outcome: terminalOutcome.status, code: 'code' in terminalOutcome ? terminalOutcome.code : undefined });
           // A complete, validated protocol terminal is proof even if the client
           // closes the transport immediately after receiving this event.
           settle(terminalOutcome);
@@ -397,6 +408,7 @@ function protocolStreamBody(
       if (target === 'chat') yield 'data: [DONE]\n\n';
       settle(outcome);
     } catch (error) {
+      reportProtocolError(error, report);
       const outcome = completionFromError(error, redact);
       settle(outcome.status === 'cancelled' ? terminalOutcome ?? outcome : outcome);
       if (!native && outcome.status === 'failed' && outcome.error) {
@@ -546,6 +558,7 @@ export class ChatgptOauthAdapter {
     current.adaptedResponses.add(result.response);
     if (current.native) this.nativeResponses.add(result.response);
     const state = current;
+    const report = context.responseOrigin === 'upstream' ? context.reportUpstreamProtocol : undefined;
     const trackCompletion = (completion: Promise<RawResponseCompletion>) => {
       if (!state.native) convertedCompletions.add(completion);
     };
@@ -555,6 +568,7 @@ export class ChatgptOauthAdapter {
       return response;
     };
     const errorResponse = (status: number, completion: Promise<RawResponseCompletion>, error?: RawResponseError): RawResponseResult => {
+      if (error?.source !== 'upstream') context.responseOrigin = 'gateway';
       const response = mark(new Response(JSON.stringify({ error: errorBody(error) }), {
         status,
         statusText: result.response.statusText,
@@ -584,6 +598,7 @@ export class ChatgptOauthAdapter {
 
     if (!result.response.ok) {
       const failure = await readHttpError(context);
+      if (failure.status === 'failed') report?.({ kind: 'http_error', outcome: 'failed', code: 'upstream_http_error' });
       return errorResponse(result.response.status, joinCompletion(result.completion, Promise.resolve(failure), context.signal), 'error' in failure ? failure.error : undefined);
     }
 
@@ -633,7 +648,7 @@ export class ChatgptOauthAdapter {
       return errorResponse(502, joinCompletion(result.completion, bodyCompletion, context.signal));
     }
     if (state.stream) {
-      const converted = protocolStreamBody(context.bodyHandle, state.target, state.includeUsage, context.signal, context.redactDiagnostic, state.siwc, state.native);
+      const converted = protocolStreamBody(context.bodyHandle, state.target, state.includeUsage, context.signal, context.redactDiagnostic, state.siwc, state.native, report);
       // A validated terminal is proof before transport EOF. An already failed
       // upstream must still settle even if its body never reaches a terminal.
       const streamCompletion = Promise.race([
@@ -655,6 +670,7 @@ export class ChatgptOauthAdapter {
         target: state.target,
         redactDiagnostic: context.redactDiagnostic,
       });
+      report?.({ kind: 'terminal', outcome: stateResult.terminal, code: stateResult.terminal === 'incomplete' ? 'incomplete' : undefined });
       const body = state.target === 'chat' ? responsesToChatCompletion(stateResult.response, state.siwc) : stateResult.response;
       const protocolCompletion: Promise<RawResponseCompletion> = Promise.resolve(
         stateResult.terminal === 'completed' ? { status: 'completed' } : { status: 'incomplete', code: 'incomplete' },
@@ -663,6 +679,7 @@ export class ChatgptOauthAdapter {
       trackCompletion(nonStreamCompletion);
       return { response: mark(new Response(JSON.stringify(body), { status: result.response.status, statusText: result.response.statusText, headers: responseHeaders(result.response, 'application/json; charset=utf-8') })), completion: nonStreamCompletion };
     } catch (error) {
+      reportProtocolError(error, report);
       const failure = completionFromError(error, context.redactDiagnostic);
       const failedCompletion = joinCompletion(result.completion, Promise.resolve(failure), context.signal);
       return errorResponse(502, failedCompletion, 'error' in failure ? failure.error : undefined);

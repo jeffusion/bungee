@@ -36,7 +36,7 @@ export class MigrationManager {
       migrateAccessDatabase(db);
       return {success:true};
     } catch (error) {
-      return {success:false,fallback:'readonly',userMessage:'数据库升级失败，日志功能以只读模式运行。',error:error instanceof Error ? error.message : String(error)};
+      return {success:false,fallback:'unavailable',userMessage:'数据库升级失败，请求日志读写不可用；代理继续运行。',error:error instanceof Error ? error.message : String(error)};
     } finally { db?.close(true); }
   }
   async status(): Promise<Array<{version:string;name:string;applied:boolean}>> {

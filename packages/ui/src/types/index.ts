@@ -1,6 +1,7 @@
 import type { DirectionalModificationRules } from '@jeffusion/bungee-types';
 // Monitoring types for dashboard
 export type TimeRange = '1h' | '12h' | '24h';
+export type RequestLogScope = 'request' | 'connection';
 
 /**
  * 插件配置值类型
@@ -22,7 +23,14 @@ export interface PluginConfig {
 export interface HttpStatusCounts {
   status2xx: number; status3xx: number; status4xx: number; status5xx: number; statusOther: number;
 }
-export interface RequestCounts { success: number; failed: number; }
+export interface RequestCounts {
+  running: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  incomplete: number;
+  unconfirmed: number;
+}
 export interface TransportCounts {
   pending: number; completed: number; failed: number; cancelled: number; unknown: number;
 }
@@ -36,8 +44,8 @@ export interface StatsHistoryV2 {
   requests: number[];
   errors: number[];
   responseTime: number[];
-  successRate: number[];
-  failureRate: number[];
+  successRate: (number | null)[];
+  failureRate: (number | null)[];
 }
 
 export interface UpstreamDistribution {
@@ -73,23 +81,42 @@ export interface UpstreamStatusCodeStats {
   totalRequests: number;
 }
 
-export interface UpstreamOutcomeStats extends UnifiedUpstreamStats, UpstreamStatusCodeStats {
-  requestCounts?: RequestCounts;
-  httpStatusCounts?: HttpStatusCounts;
-  transportCounts?: TransportCounts;
-  successRate: number;
+export interface UpstreamOutcomeStats extends UpstreamStatusCodeStats {
+  scope: RequestLogScope;
+  unit: 'attempt';
+  upstream: string;
+  count: number;
+  percentage: number;
+  totalRequests: number;
+  successRequests: number;
+  failedRequests: number;
+  successRate: number | null;
+  failureRate: number | null;
+  status2xx: number;
+  status3xx: number;
+  status4xx: number;
+  status5xx: number;
   statusOther: number;
   failed2xx: number;
+  httpStatusCounts?: HttpStatusCounts;
+  transportCounts?: TransportCounts;
 }
 
 export interface DashboardStats {
-  requestCounts?: RequestCounts;
-  httpStatusCounts?: HttpStatusCounts;
-  transportCounts?: TransportCounts;
+  avgResponseTime: number;
+  requestCounts: RequestCounts;
+  httpStatusCounts: HttpStatusCounts;
+  transportCounts: TransportCounts;
+  connectionCounts: RequestCounts;
+  totalConnections: number;
+  totalRequests: number;
+  successRate: number | null;
+  failureRate: number | null;
+  connectionUpstreams: UpstreamOutcomeStats[];
   startTime: number;
   endTime: number;
   range: TimeRange;
-  units: { history: 'request_chain'; upstreams: 'upstream_attempt' };
+  units: { history: 'request'; upstreams: 'upstream_attempt' };
   history: StatsHistoryV2;
   upstreams: UpstreamOutcomeStats[];
 }

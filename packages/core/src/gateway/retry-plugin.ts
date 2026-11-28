@@ -18,7 +18,7 @@ export class RetryPlugin implements Plugin {
         try{
           const bytes=await fallbackSource.buffer('repair-fallback');
           original.response=new Response(bytes as BodyInit,{status:original.response.status,statusText:original.response.statusText,headers:original.response.headers});
-          await original.observationCompletion;await input.finish(original,true);await input.recordAttempt?.(original);
+          await original.observationCompletion;await input.finish(original,true);
           await input.cleanup(original,input.signal);
           const cleanup=original.cleanup;
           const fallback=():ProxyRequestResult=>({...original,repairFallback:true,
@@ -41,7 +41,7 @@ export class RetryPlugin implements Plugin {
           }catch(error){if((input.clientSignal ?? input.signal).aborted)throw error;}
           await input.cleanup(repaired,input.signal);await repaired.observationCompletion;await input.finish(repaired);await input.recordAttempt?.(repaired);
           keepFallback=true;return fallback();
-        }finally{if(!keepFallback)fallbackSource.dispose();}
+        }finally{if(!keepFallback){fallbackSource.dispose();await input.recordAttempt?.(original);}}
       };
       let result = await repair(await input.runAttempt());
       const retryConfig = input.route.retry;
@@ -63,6 +63,7 @@ export class RetryPlugin implements Plugin {
           await input.cleanup(previousAttempt, input.signal);
           await previousAttempt.observationCompletion;
           await input.finish(previousAttempt);
+          await input.recordAttempt?.(previousAttempt);
           const retryResponse = await repair(await input.runAttempt());
           result = retryResponse;
           if (repairUsed || !retryOn.includes(retryResponse.response.status)) {
