@@ -111,8 +111,10 @@ async function router(cache: CatalogValidators, failure?: 'get' | 'put' | 'consu
 
 async function rawResponse(hooks: ReturnType<typeof createPluginHooks>, response: Response, post: ReturnType<typeof request>) {
   const raw = {response, completion: Promise.resolve({status: 'completed' as const})};
-  const result = await hooks.onRawResponse.promise(raw, {...post.context, signal: post.signal, attemptId: post.context.requestId,
-    bodyHandle: {json: async () => {throw new Error('generation body must not be read');}}} as any);
+  const context = {...post.context, signal: post.signal, attemptId: post.context.requestId, responseOrigin: 'upstream',
+    bodyHandle: {json: async () => {throw new Error('generation body must not be read');}}};
+  const result = await hooks.onRawResponse.promise(raw, context as any);
+  expect(context.responseOrigin).toBe('upstream');
   expect(result).toBe(raw); expect(result.completion).toBe(raw.completion);
   return result.response;
 }
@@ -123,8 +125,10 @@ test('hooks publish the actual body validator and rewrite metadata without readi
   // Provider rewrites cannot change the captured client identity/version.
   get.context.headers.Authorization = 'Bearer provider-token'; get.context.headers.Version = 'provider-version';
   const native = {models: [{slug: 'native', label: '你好🙂'}]};
-  const models = await hooks.onResponse.promise(Response.json(native), {...get.context, response: Response.json(native), latencyMs: 0,
-    bodyHandle: {json: async () => native}} as any);
+  const context = {...get.context, response: Response.json(native), latencyMs: 0, responseOrigin: 'upstream',
+    bodyHandle: {json: async () => native}};
+  const models = await hooks.onResponse.promise(Response.json(native), context as any);
+  expect(context.responseOrigin).toBe('gateway');
   const saved = models.headers.get('etag'); expect(saved).toMatch(/^"[a-f0-9]{64}"$/);
   expect(await models.json()).toEqual(native);
   for (const [type, body] of [['application/json', '{"status":"completed"}'], ['text/event-stream', 'data: {"type":"response.completed"}\n\n']]) {
@@ -143,7 +147,7 @@ test('missing, expired, unknown-client and unavailable notification state leave 
   for (const failure of [undefined, 'get', 'put', 'consume'] as const) {
     const cache = new CatalogValidators(), {hooks, plugin} = await router(cache, failure);
     const get = request(); await hooks.onDispatchRequest.promise(get);
-    if (failure) await hooks.onResponse.promise(Response.json({models: []}), {...get.context, response: Response.json({}), latencyMs: 0,
+    if (failure) await hooks.onResponse.promise(Response.json({models: []}), {...get.context, responseOrigin: 'upstream', response: Response.json({}), latencyMs: 0,
       bodyHandle: {json: async () => ({models: []})}} as any);
     const post = request('POST'); await hooks.onDispatchRequest.promise(post);
     const response = new Response('unchanged', {headers: {'x-models-etag': 'upstream'}});
@@ -208,7 +212,7 @@ test('model hooks reuse fresh snapshots, revalidate upstream ETags and renew a 3
       return input;
     };
     const publish = async (input: ReturnType<typeof request>, response: Response, body = native) => hooks.onResponse.promise(response,
-      {...input.context, response, latencyMs: 0, bodyHandle: {json: async () => body}} as any);
+      {...input.context, responseOrigin: 'upstream', response, latencyMs: 0, bodyHandle: {json: async () => body}} as any);
     const first = await directory();
     expect(first.context.headers['If-None-Match']).toBeUndefined();
     expect(first.context.headers['If-Modified-Since']).toBeUndefined();
@@ -235,8 +239,9 @@ test('model hooks reuse fresh snapshots, revalidate upstream ETags and renew a 3
     expect(stale.context.headers['if-none-match']).toBe('W/"upstream"');
     expect(await hooks.onInterceptRequest.promise(stale.context)).toBeUndefined();
     const completion = Promise.resolve({status: 'completed' as const});
-    const restored = await hooks.onRawResponse.promise({response: new Response(null, {status: 304}), completion},
-      {...stale.context, signal: stale.signal} as any);
+    const context = {...stale.context, signal: stale.signal, responseOrigin: 'upstream'};
+    const restored = await hooks.onRawResponse.promise({response: new Response(null, {status: 304}), completion}, context as any);
+    expect(context.responseOrigin).toBe('gateway');
     expect(restored.completion).toBe(completion); expect(restored.response.status).toBe(200);
     const final = await publish(stale, restored.response, await restored.response.json() as any);
     expect(final.headers.get('etag')).toBe(downstreamEtag);
@@ -258,7 +263,7 @@ test('explicit revalidation uses only the upstream ETag, updates the snapshot, a
   };
   const publish = async (input: ReturnType<typeof request>, body: unknown, upstreamEtag?: string) => hooks.onResponse.promise(
     Response.json(body, {headers: upstreamEtag ? {etag: upstreamEtag} : {}}),
-    {...input.context, latencyMs: 0, bodyHandle: {json: async () => body}} as any);
+     {...input.context, responseOrigin: 'upstream', latencyMs: 0, bodyHandle: {json: async () => body}} as any);
   const first = await directory(); await publish(first, native, '"upstream-before"');
   const force = await directory(true);
   expect(await hooks.onInterceptRequest.promise(force.context)).toBeUndefined();
@@ -270,7 +275,7 @@ test('explicit revalidation uses only the upstream ETag, updates the snapshot, a
   expect(await hooks.onInterceptRequest.promise((await directory(false, 'different-client')).context)).toBeUndefined();
   for (const status of [401, 403]) {
     const refresh = await directory(true);
-    await hooks.onRawResponse.promise({response: new Response(null, {status}), completion: Promise.resolve({status: 'completed'})}, {...refresh.context, signal: refresh.signal} as any);
+    await hooks.onRawResponse.promise({response: new Response(null, {status}), completion: Promise.resolve({status: 'completed'})}, {...refresh.context, responseOrigin: 'upstream', signal: refresh.signal} as any);
     const missing = await directory(); expect(missing.context.headers['if-none-match']).toBeUndefined();
     expect(await hooks.onInterceptRequest.promise(missing.context)).toBeUndefined();
     await publish(missing, native);
@@ -278,7 +283,7 @@ test('explicit revalidation uses only the upstream ETag, updates the snapshot, a
   const withoutEtag = await directory(true);
   expect(withoutEtag.context.headers['if-none-match']).toBeUndefined();
   await expect(hooks.onRawResponse.promise({response: new Response(null, {status: 304}), completion: Promise.resolve({status: 'completed'})},
-    {...withoutEtag.context, signal: withoutEtag.signal} as any)).rejects.toThrow('without_snapshot');
+    {...withoutEtag.context, responseOrigin: 'upstream', signal: withoutEtag.signal} as any)).rejects.toThrow('without_snapshot');
   plugin.reset();
   expect(await hooks.onInterceptRequest.promise((await directory()).context)).toBeUndefined();
 });
@@ -291,7 +296,7 @@ test('oversized model directories remain deliverable, replace old snapshots and 
     input.context.headers['cache-control'] = 'no-cache';
     await hooks.onDispatchRequest.promise(input); await hooks.onBeforeRequest.promise(input.context);
     const result = await hooks.onResponse.promise(Response.json(native, {headers: {etag: '"upstream"'}}),
-      {...input.context, latencyMs: 0, bodyHandle: {json: async () => native}} as any);
+      {...input.context, responseOrigin: 'upstream', latencyMs: 0, bodyHandle: {json: async () => native}} as any);
     expect(result.status).toBe(200); expect(await result.json()).toEqual(native);
   };
   await load({models: []});
@@ -313,17 +318,17 @@ test('failed or cancelled refreshes do not publish a fresh model snapshot', asyn
     };
     const first = await directory();
     await hooks.onResponse.promise(Response.json({models: []}, {headers: {etag: '"upstream"'}}),
-      {...first.context, latencyMs: 0, bodyHandle: {json: async () => ({models: []})}} as any);
+      {...first.context, responseOrigin: 'upstream', latencyMs: 0, bodyHandle: {json: async () => ({models: []})}} as any);
     now = 600_000;
     const expired = await directory();
     const failed = new Response(null, {status: 500});
-    expect(await hooks.onResponse.promise(failed, {...expired.context} as any)).toBe(failed);
+    expect(await hooks.onResponse.promise(failed, {...expired.context, responseOrigin: 'upstream'} as any)).toBe(failed);
     const retry = await directory();
     expect(retry.context.headers['if-none-match']).toBe('"upstream"');
     expect(await hooks.onInterceptRequest.promise(retry.context)).toBeUndefined();
     const controller = new AbortController(), cancelled = await directory(controller.signal);
     await hooks.onResponse.promise(Response.json({models: [{slug: 'cancelled'}]}),
-      {...cancelled.context, latencyMs: 0, bodyHandle: {json: async () => {controller.abort(); return {models: [{slug: 'cancelled'}]};}}} as any);
+      {...cancelled.context, responseOrigin: 'upstream', latencyMs: 0, bodyHandle: {json: async () => {controller.abort(); return {models: [{slug: 'cancelled'}]};}}} as any);
     expect(await hooks.onInterceptRequest.promise((await directory()).context)).toBeUndefined();
   } finally { clock.mockRestore(); }
 });

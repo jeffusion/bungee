@@ -4,15 +4,21 @@ import { ANONYMOUS_PRINCIPAL, type DataPrincipal } from '../plugin-extensions';
 import type { ServingConfigWorker } from '../config-publication/coordinator-types';
 import { parseWorkerTransportSecret } from '../config-worker/private-transport';
 import { privateRequestHeaders, publicResponseHeaders, requestsUpgrade } from './headers';
-import type { IngressRequestLogCollector } from './request-log-observation';
+import type { AdmissionWorker } from '../ingress/admission-set';
+import type { RequestLogFactWriter } from '../gateway/request-log-contracts';
+
+export function selectedObservationOwner(worker: AdmissionWorker | ServingConfigWorker): string | undefined {
+  const instanceId = 'worker_instance_id' in worker ? worker.worker_instance_id : worker.process.identity.worker_instance_id;
+  return worker.boot_nonce ? `${instanceId}:${worker.boot_nonce}` : undefined;
+}
 
 export interface AdmittedWorkerSelector {
   readonly websocketMaxConnections?: number | null;
   readonly websocketMaxMessageBytes?: number;
-  readonly requestLogCollector?: IngressRequestLogCollector;
+  readonly requestLoggingEnabled?: boolean;
   subscribeWebSocketMessagePolicy?(listener: (maxMessageBytes: number) => void): () => void;
   acquire(): {
-    readonly worker: Pick<ServingConfigWorker, 'private_port'> | null;
+    readonly worker: AdmissionWorker | ServingConfigWorker | null;
     readonly retirementSignal?: AbortSignal;
     release(): void;
   };
@@ -22,6 +28,8 @@ export type ForwardPublicRequestOptions = {
   readonly admission: AdmittedWorkerSelector;
   readonly transportSecret: string;
   readonly authenticate?: (request: Request) => DataPrincipal | null;
+  readonly ownerId?: string;
+  readonly requestLogWriter?: Pick<RequestLogFactWriter, 'beginRequest' | 'bindObservation' | 'patchTransport' | 'writeSemantic' | 'patchContent'>;
 };
 
 type BunForwardRequestInit = RequestInit & {
@@ -50,10 +58,25 @@ async function forwardToSelectedWorker(
   requestId: string,
   trustedPeer?: string,
 ): Promise<Response> {
+  const notApplicable = (code: string) => {
+    if (!options.ownerId || !options.admission.requestLoggingEnabled) return;
+    for (const direction of ['input', 'output'] as const) {
+      try { options.requestLogWriter?.patchContent({ requestId, direction, content: {
+        capture: { state: 'unavailable', reason: 'not_captured' }, projection: 'partial',
+        contentRef: { state: 'unavailable', reason: 'not_captured' }, nativeRef: { state: 'unavailable', reason: 'not_captured' },
+      } }); } catch { /* local rejection has no body collector */ }
+    }
+    try { options.requestLogWriter?.writeSemantic({ requestId, ownerId: options.ownerId,
+      observationOwnerId: options.ownerId, revision: 1, kind: 'closed', observation: 'complete', observationEndedAt: Date.now(),
+      executionCause: { kind: 'rejected', code } }); }
+    catch { /* no worker was selected; logging remains optional */ }
+  };
   if (request.method.toUpperCase() === 'CONNECT') {
+    notApplicable('method_not_allowed');
     return Response.json({ error: 'method_not_allowed' }, { status: 405, headers: JSON_HEADERS });
   }
   if (requestsUpgrade(request)) {
+    notApplicable('upgrade_required');
     return Response.json({ error: 'upgrade_required' }, {
       status: 426,
       headers: { ...JSON_HEADERS, upgrade: 'websocket' },
@@ -61,12 +84,20 @@ async function forwardToSelectedWorker(
   }
 
   const principal = options.authenticate?.(request) ?? ANONYMOUS_PRINCIPAL;
-  const identity = { requestId, principal };
+  const identity: import('../config-worker/private-transport').TrustedDataIdentity = { requestId, principal };
   const lease = options.admission.acquire();
   const worker = lease.worker;
   if (worker === null) {
     lease.release();
+    notApplicable('service_unavailable');
     return errorResponse(503);
+  }
+  const observationOwnerId = options.ownerId && options.admission.requestLoggingEnabled
+    ? selectedObservationOwner(worker) : undefined;
+  if (options.ownerId && observationOwnerId) {
+    identity.requestLog = { ownerId: options.ownerId, observationOwnerId };
+    try { options.requestLogWriter?.bindObservation({ requestId, ...identity.requestLog }); }
+    catch { /* logging cannot own worker selection */ }
   }
   const method = request.method.toUpperCase();
   const startedAt = performance.now();
@@ -116,6 +147,8 @@ export function createPublicRequestForwarder(
   const forwardingOptions = {
     admission: options.admission,
     authenticate: options.authenticate,
+    ownerId: options.ownerId,
+    requestLogWriter: options.requestLogWriter,
     transportSecret: parseWorkerTransportSecret(options.transportSecret),
   } satisfies ForwardPublicRequestOptions;
   return (request, trustedPeer, requestId = randomUUID()) => forwardToSelectedWorker(

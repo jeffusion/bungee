@@ -1,7 +1,7 @@
 import {afterAll,afterEach,describe,expect,test,spyOn} from 'bun:test';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
 const runtime=await createDataPlaneRuntime();
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 const {ScopedPluginRegistry,getScopedPluginRegistry,setScopedPluginRegistry}=await import('../../src/scoped-plugin-registry');
 const {handleRequest}=await import('../../src/worker/request/handler');
 const {initializeRuntimeState,cleanupRuntimeState,runtimeState,getActiveRequestCount}=await import('../../src/worker/state/runtime-state');
@@ -12,7 +12,7 @@ const {privateRequestHeaders}=await import('../../src/public-listener/headers');
 import type {AppConfig,Service,ServiceReference,Endpoint} from '@jeffusion/bungee-types';
 const originalFetch=globalThis.fetch;
 const originalRegistry=getScopedPluginRegistry();
-const logging={accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 const ref=(id:string,weight=100,priority=1):ServiceReference=>({id:`ref-${id}`,service_id:id,position:0,weight,priority,is_disabled:false});
 const endpoint=(id:string,extra:Partial<Endpoint>={}):Endpoint=>({id,target:`http://${id}.test`,...extra});
 const service=(id:string,endpoints:Endpoint[],extra:Partial<Service>={}):Service=>({id,name:id,endpoints,...extra});
@@ -57,7 +57,7 @@ describe('layered Service execution',()=>{
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');
     let writes=0;
     registerRequestLogs(registry!.getGatewayHooks());
-    const failingLogging={...logging,accessLogWriter:{...logging.accessLogWriter,write(){writes++;throw Error('controlled access log failure');}}};
+    const failingLogging={...logging,accessLogWriter:{...logging.accessLogWriter,writeAttempt(){writes++;throw Error('controlled access log failure');}}};
     let completion:Promise<unknown>|undefined;
     const response=await handleRequest(restored.request,config,{logging:failingLogging,onCompletion:value=>{completion=value;}});
     expect(response.status).toBe(403);expect(await response.json()).toEqual({error:'fixture.scope_denied'});

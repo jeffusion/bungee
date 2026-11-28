@@ -1,15 +1,28 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { _ } from '$i18n';
-  import type { ChainEntry, LogEntry } from '$api/logs';
+  import { _, isLoading } from '$i18n';
+  import type { ChainEntry, LogDiagnosticEntry } from '$api/logs';
   import { getChainDetail } from '$api/logs';
-  import { httpStatusLabel, transportOutcome, transportTone, transportTypeLabel } from './outcomes';
+  import {
+    httpStatusLabel,
+    transportTone,
+    protocolTone,
+    transportTypeLabel,
+    transportExplanation,
+    resultStateTone,
+    entryResultPresentation,
+    getStatusToneClass,
+  } from './outcomes';
   import LogDetailContent from './LogDetailContent.svelte';
   import { LoadingIndicator } from '$components/industrial';
+  import IndustrialDialog from '../../industrial/IndustrialDialog.svelte';
 
   let { chain, onClose }: { chain: ChainEntry; onClose: () => void } = $props();
 
-  let chainDetail = $state<{ chain: ChainEntry; attempts: LogEntry[] } | null>(null);
+  let open = $state(true);
+  const t = (key: string, values?: any) => ($isLoading ? key : $_(key, values));
+
+  let chainDetail = $state<{ chain: ChainEntry; attempts: LogDiagnosticEntry[] } | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let expandedAttempt = $state<number | null>(null);
@@ -19,17 +32,25 @@
   }
 
   function formatDuration(ms: number): string {
-    if (ms < 1000) return `${ms}ms`;
+    if (ms < 1000) return `${Number(ms.toFixed(2))}ms`;
     if (ms < 60000) return `${(ms / 1000).toFixed(2)}s`;
-    return `${(ms / 60000).toFixed(1)}m ${(ms % 60000 / 1000).toFixed(0)}s`;
+    const totalSec = Math.round(ms / 1000);
+    const minutes = Math.floor(totalSec / 60);
+    const seconds = totalSec % 60;
+    return `${minutes}m ${seconds}s`;
   }
 
-  function getStatusToneClass(status: number): string {
-    if (httpStatusLabel(status) === '—') return 'border-carbon-500 bg-carbon-700/50 text-zinc-400';
-    if (status < 300) return 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300';
-    if (status < 400) return 'border-nexus-500/60 bg-nexus-500/10 text-nexus-300';
-    if (status < 500) return 'border-amber-500/60 bg-amber-500/10 text-amber-300';
-    return 'border-red-500/60 bg-red-500/10 text-red-300';
+  function getTransportTooltip(attempt: LogDiagnosticEntry): string {
+    const outcomeLabel = t(`logs.transport.${attempt.transportOutcome}`);
+    if (attempt.transportCode) {
+      const key = transportExplanation(attempt.transportCode);
+      const detail = key ? t(key) : attempt.transportCode;
+      return `${outcomeLabel}: ${detail}`;
+    }
+    if (attempt.transportOutcome === 'cancelled') {
+      return `${outcomeLabel} (${t('logs.detail.transportCodeUnrecorded')})`;
+    }
+    return outcomeLabel;
   }
 
   function getRequestTypeToneClass(requestType?: string): string {
@@ -45,13 +66,7 @@
 
   function getRequestTypeLabel(requestType?: string): string {
     if (!requestType) return '-';
-    return $_(`logs.requestType_${requestType}`);
-  }
-
-  function handleBackdropClick(event: MouseEvent) {
-    if (event.target === event.currentTarget) {
-      onClose();
-    }
+    return t(`logs.requestType_${requestType}`);
   }
 
   function toggleAttempt(index: number) {
@@ -70,34 +85,20 @@
   });
 </script>
 
-<div
-  class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
-  role="presentation"
-  onclick={handleBackdropClick}
-  onkeydown={(e) => e.key === 'Escape' && onClose()}
+<IndustrialDialog
+  bind:open
+  title={t('logs.chain.detailTitle')}
+  description=""
+  width="72rem"
+  scrollBody={true}
+  closeLabel={t('common.close')}
+  onOpenChange={(isOpen) => { if (!isOpen) onClose(); }}
 >
-  <div class="nx-panel-raised nx-bracketed relative w-full max-w-6xl h-[90vh] flex flex-col p-0" role="dialog" aria-labelledby="chain-modal-title" aria-modal="true" data-testid="chain-detail-modal">
-    <span class="nx-corner nx-corner-tl" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-tr" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-bl" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-br" aria-hidden="true"></span>
-
-    <div class="flex items-center justify-between px-6 py-3 border-b border-carbon-600 bg-carbon-900">
-      <h3 id="chain-modal-title" class="flex items-center gap-2.5 font-mono text-sm font-bold uppercase tracking-command text-zinc-100">
-        <span class="nx-stripe" aria-hidden="true"></span>
-        {$_('logs.chain.detailTitle')}
-      </h3>
-      <button class="inline-flex items-center justify-center h-7 w-7 border-2 border-carbon-500 hover:border-nexus-500 hover:text-nexus-300 transition-colors" onclick={onClose} aria-label={$_('common.close')}>
-        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
-    </div>
-
-    <div class="flex-1 overflow-y-auto px-6 py-4 space-y-6">
+  {#snippet body()}
+    <div data-testid="chain-detail-modal" class="space-y-6">
       {#if loading}
         <div class="flex items-center justify-center py-12">
-          <LoadingIndicator label={$_('common.loading')} size="md" centered={true} />
+          <LoadingIndicator label={t('common.loading')} size="md" centered={true} />
         </div>
       {:else if error}
         <div class="border-l-2 border-l-red-500 bg-red-500/5 px-4 py-3">
@@ -105,47 +106,89 @@
         </div>
       {:else if chainDetail}
         {@const c = chainDetail.chain}
-        {@const timeline = chainDetail.attempts.length ? chainDetail.attempts : [c]}
+        {@const presentation = entryResultPresentation(c, t)}
+
+        <!-- Overview Panel of Main Logical Chain -->
         <div class="nx-panel-sunken p-4">
-          <h4 class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{$_('logs.chain.overview')}</h4>
-          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.detail.status')}</div>
-              <span class={chipClass(getStatusToneClass(c.chainStatus))}>{httpStatusLabel(c.chainStatus)}</span>
+          <h4 class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.overview')}</h4>
+          <div class="grid gap-4">
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.detail.status')}</div>
+                <span class={chipClass(getStatusToneClass(c.chainStatus))}>{httpStatusLabel(c.chainStatus)}</span>
+              </div>
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.transportType')}</div>
+                <span class={chipClass()} title={c.transportType === null ? t('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(c.transportType)}</span>
+              </div>
+              {#if c.operation}
+                <div class="min-w-0">
+                  <div class="text-xs opacity-60 mb-1">{t('logs.detail.operation')}</div>
+                  <span
+                    class={`${chipClass()} max-w-[11rem] min-w-0`}
+                    title={`${c.operation}${c.method ? ` · ${t('logs.detail.method')}: ${c.method}` : ''}`}
+                  >
+                    <span class="truncate">{c.operation}</span>
+                  </span>
+                </div>
+              {:else}
+                <div>
+                  <div class="text-xs opacity-60 mb-1">{t('logs.detail.method')}</div>
+                  <span class={chipClass()}>{c.method || '—'}</span>
+                </div>
+              {/if}
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.chain.attemptsCount')}</div>
+                <div class="font-semibold font-mono">{c.chainAttempts}</div>
+              </div>
+              <div>
+                <div class="text-xs opacity-60 mb-1" title={t('logs.chain.totalDurationHelp')}>{t('logs.chain.requestDuration')}</div>
+                <div class="font-semibold font-mono" title={t('logs.chain.totalDurationHelp')}>{formatDuration(c.chainDurationMs)}</div>
+              </div>
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.detail.timestamp')}</div>
+                <div class="text-sm font-mono">{formatTime(c.chainStartTs)}</div>
+              </div>
             </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.transportType')}</div>
-              <span class={chipClass()} title={c.transportType === null ? $_('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(c.transportType)}</span>
-            </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.detail.method')}</div>
-              <span class={chipClass()}>{c.method || '—'}</span>
-            </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.chain.attemptsCount')}</div>
-              <div class="font-semibold font-mono">{c.chainAttempts}</div>
-            </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.detail.duration')}</div>
-              <div class="font-semibold font-mono">{formatDuration(c.chainDurationMs)}</div>
-            </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{$_('logs.detail.timestamp')}</div>
-              <div class="text-sm">{formatTime(c.chainStartTs)}</div>
-            </div>
-            <div class="col-span-2 md:col-span-3 lg:col-span-6">
-              <div class="text-xs opacity-60 mb-1">{$_('logs.chain.chainId')}</div>
-              <div class="font-mono text-xs break-all">{c.chainId}</div>
-            </div>
-            <div class="col-span-2 md:col-span-3 lg:col-span-6">
-              <div class="text-xs opacity-60 mb-1">{$_('logs.detail.path')}</div>
-              <div class="font-mono text-sm bg-carbon-700 p-2 break-all">{c.path}</div>
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.result')}</div>
+                <span class={chipClass(resultStateTone(c.result.state))} title={presentation.title}>
+                  {presentation.text}
+                </span>
+              </div>
+              <div>
+                <div class="text-xs opacity-60 mb-1">{t('logs.scopeTitle')}</div>
+                <span class={chipClass()}>{t(`logs.scope.${c.scope}`)}</span>
+              </div>
+              {#if c.connectionId}
+                <div>
+                  <div class="text-xs opacity-60 mb-1">{t('logs.connectionId')}</div>
+                  <span class="font-mono text-xs text-zinc-300 select-all" title={c.connectionId}>{c.connectionId}</span>
+                </div>
+              {/if}
+              {#if (c.transport?.closeCode !== undefined || c.closeCode !== undefined)}
+                {@const code = c.transport?.closeCode ?? c.closeCode}
+                <div>
+                  <div class="text-xs opacity-60 mb-1">{t('logs.closeCode')}</div>
+                  <span class={chipClass(code === 1000 || code === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{code}</span>
+                </div>
+              {/if}
+              <div class="col-span-2 md:col-span-3 lg:col-span-6">
+                <div class="text-xs opacity-60 mb-1">{t('logs.chain.chainId')}</div>
+                <div class="font-mono text-xs break-all">{c.chainId}</div>
+              </div>
+              <div class="col-span-2 md:col-span-3 lg:col-span-6">
+                <div class="text-xs opacity-60 mb-1">{t('logs.detail.path')}</div>
+                <div class="font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200">{c.path}</div>
+              </div>
             </div>
           </div>
         </div>
 
+        {@const timeline = chainDetail.attempts.length ? chainDetail.attempts : [c]}
         <section aria-labelledby="chain-timeline-title">
-          <h4 id="chain-timeline-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{$_('logs.chain.timelineTitle')}</h4>
+          <h4 id="chain-timeline-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.timelineTitle')}</h4>
           <div class="space-y-2">
             {#each timeline as attempt, index (attempt.requestId)}
               {@const isExpanded = expandedAttempt === index}
@@ -160,10 +203,18 @@
                 >
                   <span class="col-start-1 row-start-1 font-mono text-[11px] text-zinc-400 tabular-nums">{chainDetail.attempts.length ? `#${index + 1}` : ''}</span>
                   <span class="col-start-2 col-span-2 sm:col-span-1 row-start-1 min-w-0 flex flex-nowrap items-center gap-1">
-                    <span class={`${chipClass(getStatusToneClass(attempt.status))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`}>{httpStatusLabel(attempt.status)}</span>
-                    <span class={`${chipClass(transportTone(attempt.transportOutcome))} min-w-0 overflow-hidden !px-1.5 !tracking-normal`} title={$_(`logs.transport.${transportOutcome(attempt.transportOutcome)}`)}>
-                      <span class="truncate">{$_(`logs.transport.${transportOutcome(attempt.transportOutcome)}`)}</span>
-                    </span>
+                    <span class={`${chipClass(getStatusToneClass(attempt.status))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t(chainDetail.attempts.length ? 'logs.upstreamStatus' : 'logs.detail.status')}>{httpStatusLabel(attempt.status)}</span>
+                    <span class={`${chipClass()} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.transportType')}>{transportTypeLabel(attempt.transportType)}</span>
+                    {#if 'protocolOutcome' in attempt && attempt.protocolOutcome}
+                      <span class={`${chipClass(protocolTone(attempt.protocolOutcome))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}>
+                        {t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}
+                      </span>
+                    {/if}
+                    {#if attempt.transportOutcome}
+                      <span class={`${chipClass(transportTone(attempt.transportOutcome))} min-w-0 overflow-hidden !px-1.5 !tracking-normal`} title={getTransportTooltip(attempt)}>
+                        <span class="truncate">{t(`logs.transport.${attempt.transportOutcome}`)}</span>
+                      </span>
+                    {/if}
                     {#if attempt.requestType}
                       <span class={`${chipClass(getRequestTypeToneClass(attempt.requestType))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`}>{getRequestTypeLabel(attempt.requestType)}</span>
                     {/if}
@@ -171,7 +222,12 @@
                   <span class="col-start-1 col-span-2 row-start-2 sm:col-start-3 sm:col-span-1 sm:row-start-1 min-w-0 font-mono text-[11px] text-zinc-400 truncate" title={attempt.attemptUpstream || attempt.upstream || '-'}>
                     {attempt.attemptUpstream || attempt.upstream || '—'}
                   </span>
-                  <span class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap text-right">{formatDuration(attempt.duration)}</span>
+                  <span
+                    class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap text-right"
+                    title={chainDetail.attempts.length
+                      ? t('logs.detail.attemptDuration', { values: { duration: formatDuration(attempt.duration) } })
+                      : t('logs.chain.totalDurationHelp')}
+                  >{formatDuration(attempt.duration)}</span>
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     class="col-start-4 sm:col-start-5 row-start-1 h-3 w-3 text-zinc-400 {isExpanded ? 'rotate-180' : ''}"
@@ -184,7 +240,7 @@
                 <div id={`chain-attempt-content-${index}`} role="region" aria-labelledby={`chain-attempt-trigger-${index}`} hidden={!isExpanded} class="min-w-0 border-t border-carbon-600 py-3 px-3 sm:px-4">
                   {#if isExpanded}
                     {#key attempt.requestId}
-                      <LogDetailContent log={timeline.length === 1 ? c : attempt} showHeader={false} embedded={true} />
+                      <LogDetailContent log={attempt} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
                     {/key}
                   {/if}
                 </div>
@@ -194,5 +250,5 @@
         </section>
       {/if}
     </div>
-  </div>
-</div>
+  {/snippet}
+</IndustrialDialog>

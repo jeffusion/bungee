@@ -17,7 +17,6 @@ import type { RequestLoggerDependencies } from '../logger/request-logger';
 import { getTrustedDataIdentity, parseWorkerTransportSecret, restoreWorkerTransportRequest } from './private-transport';
 import { getWorkerPluginStorageFactory } from './runtime-dependencies';
 import type { PluginServiceHost } from '../plugin-services';
-import { logger } from '../logger';
 
 type LifecycleServer = Pick<Server<unknown>, 'port' | 'stop'>;
 
@@ -26,7 +25,7 @@ export type ConfigWorkerServingHandle = {
   readonly websocket?: WebSocketBridge;
   readonly sessions?: Set<Promise<void>>;
   closeTimer?: ReturnType<typeof setTimeout>;
-  readonly cleanup: () => Promise<void>;
+  readonly cleanup: (observationEnded?: boolean) => Promise<void>;
   drainPromise: Promise<void> | null;
   drainComplete: boolean;
   stopped: boolean;
@@ -48,6 +47,7 @@ export type ProductionResources = {
   initializeRuntimeState(config: AppConfig): void;
   cleanupRuntimeState(): void;
   readonly requestLogging?: RequestLoggerDependencies;
+  initializeRequestLogging?(): Promise<void>;
   initializePluginContext(): void;
   cleanupPluginContexts(): Promise<void>;
   initializePluginRuntime(config: AppConfig, activatedPluginNames: readonly string[], services?: PluginServiceHost, beforeBootstrap?: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<{
@@ -58,12 +58,13 @@ export type ProductionResources = {
   handleRequest(request: Request, config: AppConfig, context: ServingRequestContext): Promise<Response>;
   serve(fetch: LifecycleFetch): LifecycleServer;
   serveWebSocket?(fetch: WebSocketFetch, websocket: Bun.WebSocketHandler<WebSocketBridgeData>): LifecycleServer;
-  closeAccessLog(): Promise<void>;
-  closeFileLog(): Promise<void>;
+  closeAccessLog(observationEnded?: boolean): Promise<void>;
 };
 
 export type ConfigWorkerLifecycleOptions = {
   readonly transportSecret: string;
+  /** Exact worker process UUID:boot_nonce, supplied by the supervised process entry. */
+  readonly ownerId?: string;
   readonly loadResources?: () => Promise<ProductionResources>;
   /**
    * Canonical worker-process service host (peer-communication enabled) shared
@@ -96,14 +97,13 @@ export type ConfigWorkerLifecycleOptions = {
   readonly onDrainStart?: () => void;
 };
 
-async function cleanupAll(resources: ProductionResources): Promise<void> {
+async function cleanupAll(resources: ProductionResources, observationEnded: boolean): Promise<void> {
   const errors: unknown[] = [];
   const operations = [
     () => resources.cleanupPluginRuntime(),
     () => resources.cleanupPluginContexts(),
     () => Promise.resolve().then(() => resources.cleanupRuntimeState()),
-    () => resources.closeAccessLog(),
-    () => resources.closeFileLog(),
+    () => resources.closeAccessLog(observationEnded),
   ];
   for (const operation of operations) {
     try { await operation(); } catch (error) { errors.push(error); }
@@ -115,13 +115,16 @@ export function createConfigWorkerLifecycle(
   options: ConfigWorkerLifecycleOptions,
 ): ConfigWorkerLifecycle<ConfigWorkerServingHandle> {
   const transportSecret = parseWorkerTransportSecret(options.transportSecret);
-  const loadResources = options.loadResources ?? loadProductionResources;
+  const loadResources = options.loadResources ?? (() => {
+    if (!options.ownerId) throw new Error('worker_request_log_owner_missing');
+    return loadProductionResources(options.ownerId);
+  });
   return {
     async start(config: AppConfig, command: StartWorkerCommand, signal?: AbortSignal) {
       const shutdownSignal = signal ?? new AbortController().signal;
       const resources = await loadResources();
       let cleanupPromise: Promise<void> | null = null;
-      const cleanup = () => cleanupPromise ??= cleanupAll(resources);
+      const cleanup = (observationEnded = false) => cleanupPromise ??= cleanupAll(resources, observationEnded);
       let server: LifecycleServer | null = null;
       const websocket = createWebSocketBridge(webSocketMessageLimits(config.websocket_max_message_bytes));
       const sessions = new Set<Promise<void>>();
@@ -155,7 +158,10 @@ export function createConfigWorkerLifecycle(
         if (readiness.failed.length > 0) {
           throw new ConfigWorkerLifecycleReadinessError(readiness.failed);
         }
-        const requestLogging = hasRequestLogCollector(gatewayHooks()) ? resources.requestLogging : undefined;
+        const loggingEnabled = hasRequestLogCollector(gatewayHooks());
+        if (loggingEnabled) await resources.initializeRequestLogging?.();
+        shutdownSignal.throwIfAborted();
+        const requestLogging = loggingEnabled ? resources.requestLogging : undefined;
         const fetchHandler: WebSocketFetch = async (request, nativeServer) => {
           const restored = restoreWorkerTransportRequest(request, transportSecret);
           if (!restored.ok) return new Response(null, { status: restored.status });
@@ -198,11 +204,13 @@ export function createConfigWorkerLifecycle(
       } catch (error) {
         let cleanupFailed = error instanceof PluginRuntimeInitializationCleanupError;
         const failures: unknown[] = [error];
+        let observationEnded = server === null;
         if (server !== null) {
-          try { await server.stop(true); } catch (stopError) { failures.push(stopError); cleanupFailed = true; }
+          try { await server.stop(true); await Promise.all(sessions); observationEnded = true; }
+          catch (stopError) { failures.push(stopError); cleanupFailed = true; }
         }
         try {
-          await cleanup();
+          await cleanup(observationEnded);
         } catch (cleanupError) {
           cleanupFailed = true;
           if (cleanupError instanceof AggregateError) failures.push(...cleanupError.errors);
@@ -261,7 +269,7 @@ export function createConfigWorkerLifecycle(
           } catch (error) { stopError = error; }
         }
         try {
-          await handle.cleanup();
+          await handle.cleanup(stopError === undefined && (handle.drainComplete || handle.forceStopped));
         } catch (cleanupError) {
           if (stopError !== undefined) throw new AggregateError([stopError, cleanupError], 'config worker stop failed');
           throw cleanupError;
@@ -274,32 +282,35 @@ export function createConfigWorkerLifecycle(
   };
 }
 
-export async function loadProductionResources(): Promise<ProductionResources> {
+export async function loadProductionResources(ownerId: string): Promise<ProductionResources> {
   const { BodyStorageManager } = await import('../logger/body-storage');
   const { HeaderStorageManager } = await import('../logger/header-storage');
-  const { AccessLogWriter } = await import('../logger/access-log-writer');
-  const { FileLogWriter } = await import('../logger/file-log-writer');
+  const { createAsyncAccessLog } = await import('../master-runtime/observability-client');
   const runtimeState = await import('../worker/state/runtime-state');
   const pluginContexts = await import('../plugin-context-manager');
   const pluginRuntime = await import('../worker/state/plugin-manager');
   const requestHandler = await import('../worker/request/handler');
-  let accessLogWriter: InstanceType<typeof AccessLogWriter> | undefined;
-  let fileLogWriter: InstanceType<typeof FileLogWriter> | undefined;
+  let accessLog: Awaited<ReturnType<typeof createAsyncAccessLog>> | undefined;
+  let openingLog: Promise<void> | undefined;
   const accessLogPath = process.env.BUNGEE_ACCESS_DB_PATH ?? join(process.cwd(), 'logs', 'access.db');
   const logDirectory = dirname(accessLogPath);
   const bodyStorage = new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(logDirectory, 'bodies'));
   const headerStorage = new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(logDirectory, 'headers'));
   return {
+    initializeRequestLogging() {
+      return openingLog ??= (async () => {
+        const plugins = pluginRuntime.getPluginRegistry()?.getAllPluginStateSnapshots();
+        if (!plugins || ![...plugins.values()].some(plugin => plugin.persistedEnabled === 'enabled'
+          && plugin.manifest?.capabilities?.includes('requestLogging'))) return;
+        accessLog = await createAsyncAccessLog(accessLogPath, process.env.BUNGEE_FILE_LOG_DIR ?? logDirectory,
+          { role: 'worker', optionalStorage: true });
+      })();
+    },
     get requestLogging() {
-      const plugins = pluginRuntime.getPluginRegistry()?.getAllPluginStateSnapshots();
-      if (!plugins || ![...plugins.values()].some(plugin => plugin.persistedEnabled === 'enabled'
-        && plugin.manifest?.capabilities?.includes('requestLogging'))) return undefined;
-      try { accessLogWriter ??= new AccessLogWriter(accessLogPath, 4096); }
-      catch { logger.warn('Worker request log database unavailable'); }
-      try { fileLogWriter ??= new FileLogWriter(process.env.BUNGEE_FILE_LOG_DIR ?? logDirectory, 4096); }
-      catch { logger.warn('Worker request log file storage unavailable'); }
-      if (!accessLogWriter && !fileLogWriter) return undefined;
-      return { accessLogWriter, fileLogWriter, bodyStorage, headerStorage };
+      if (!accessLog || (!accessLog.databaseAvailable && !accessLog.fileAvailable)) return undefined;
+      return { ownerId, accessLogWriter: accessLog.databaseAvailable ? accessLog : undefined,
+        fileLogWriter: accessLog.fileAvailable ? { write: accessLog.writeFinalAttempt } : undefined,
+        bodyStorage, headerStorage };
     },
     configureBodyStorage(config) {
       const body = config.logging?.body;
@@ -352,11 +363,20 @@ export async function loadProductionResources(): Promise<ProductionResources> {
     serve(fetch) {
       return Bun.serve({hostname:'127.0.0.1',port:0,reusePort:false,idleTimeout:0,maxRequestBodySize:Number.MAX_SAFE_INTEGER,fetch});
     },
-    closeAccessLog: async () => {
+    closeAccessLog: async observationEnded => {
       const { flushBodyCaptures } = await import('../logger/body-capture');
-      await flushBodyCaptures();
-      await accessLogWriter?.close();
+      const errors: unknown[] = [];
+      try { await flushBodyCaptures(); } catch (error) { errors.push(error); }
+      // Drain accepted facts before reserving the exact owner's terminal fact.
+      try { await accessLog?.flush(); } catch (error) { errors.push(error); }
+      try {
+        if (observationEnded && accessLog?.databaseAvailable) {
+          accessLog.endOwner({ownerId, endedAt: Date.now(), reason:'observation_ended'});
+          await accessLog.flush();
+        }
+      } catch (error) { errors.push(error); }
+      try { await accessLog?.close(); } catch (error) { errors.push(error); }
+      if (errors.length) throw new AggregateError(errors, 'Worker access log close failed');
     },
-    closeFileLog: async () => { await fileLogWriter?.close(); },
   };
 }

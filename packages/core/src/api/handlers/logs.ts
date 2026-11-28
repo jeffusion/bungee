@@ -1,4 +1,5 @@
-import { type LogQueryParams, type LogEntry, type LogQueryService } from '../logs';
+import { RESULT_STATES, type LogQueryParams, type LogEntry, type LogQueryService } from '../logs';
+import type { ContentPart, ContentView, RequestLogContentContribution } from '../../gateway/request-log-contracts';
 import type { Database } from 'bun:sqlite';
 import { TRANSPORT_OUTCOMES, type TransportOutcome } from '../../logger/transport-outcome';
 import type { BodyStorageManager } from '../../logger/body-storage';
@@ -19,15 +20,21 @@ function getSingleParam(url: URL, name: string): string | undefined | null {
 }
 
 function getLogFilters(url: URL): Pick<LogQueryParams,
-  'status' | 'transportOutcome' | 'transportType' | 'recordKind' | 'accessId' | 'operationId'
+  'scope' | 'status' | 'transportOutcome' | 'transportType' | 'recordKind' | 'accessId' | 'operationId' | 'resultState'
 > | Response {
   const values = url.searchParams.getAll('status');
+  const scope=getSingleParam(url,'scope');
+  if(scope!==undefined && scope!=='request' && scope!=='connection') return Response.json({error:'scope must be request or connection'},{status:400});
   const statuses = values.map(value => /^\d{3}$/.test(value) ? Number(value) : NaN);
   const transport = getSingleParam(url, 'transportOutcome');
   const transportType = getSingleParam(url, 'transportType');
   const recordKind = getSingleParam(url, 'recordKind');
   const accessId = getSingleParam(url, 'accessId');
   const operationId = getSingleParam(url, 'operationId');
+  const resultState = getSingleParam(url, 'resultState');
+  if (url.searchParams.has('success') || resultState === null || (resultState !== undefined && !RESULT_STATES.includes(resultState as any))) {
+    return Response.json({ error: 'Use resultState: running, succeeded, failed, cancelled, incomplete or unconfirmed' }, { status: 400 });
+  }
   if (transportType !== undefined && transportType !== 'http' && transportType !== 'websocket') {
     return Response.json({ error: 'transportType must be http or websocket' }, { status: 400 });
   }
@@ -44,7 +51,7 @@ function getLogFilters(url: URL): Pick<LogQueryParams,
     return Response.json({ error: 'accessId and operationId must be nonempty single values' }, { status: 400 });
   }
   return { status: statuses.length === 0 ? undefined : statuses.length === 1 ? statuses[0] : [...new Set(statuses)],
-    transportType, transportOutcome: transport as TransportOutcome | undefined, recordKind, accessId, operationId };
+    scope, transportType, transportOutcome: transport as TransportOutcome | undefined, recordKind, accessId, operationId, resultState: resultState as LogQueryParams['resultState'] };
 }
 
 function getPollInterval(url: URL): number | null {
@@ -82,6 +89,66 @@ export interface LogsHandlerDependencies {
 export class LogsHandler {
   constructor(private readonly dependencies: LogsHandlerDependencies) {}
 
+  /** Canonical projection and native evidence remain independently available. */
+  async getContent(requestId: string, direction: string): Promise<Response> {
+    if (direction !== 'input' && direction !== 'output') return Response.json({ error: 'Invalid content direction' }, { status: 400 });
+    try {
+      const log = await this.dependencies.logQueryService.getById(requestId);
+      if (!log || 'diagnostic' in log) return Response.json({ error: 'Request log not found' }, { status: 404 });
+      let view: ContentView = log[direction];
+      const parts: ContentPart[] = [];
+      if (view.contentRef.state === 'available') {
+        const ref = view.contentRef.ref;
+        let value: unknown;
+        let exists = true;
+        if (ref.endsWith('.stream') && this.dependencies.bodyStorage.openStream) {
+          const file = await this.dependencies.bodyStorage.openStream(ref);
+          exists = file !== null;
+          if (file) value = (await file.json()).content;
+        } else {
+          const loaded = await this.dependencies.bodyStorage.load(ref);
+          exists = loaded.found;
+          if (loaded.found) value = loaded.value;
+        }
+        if (!exists) {
+          view = { ...view, capture: { state: 'unavailable', reason: 'expired' }, contentRef: { state: 'unavailable', reason: 'expired' },
+            ...(view.nativeRef.state === 'available' && view.nativeRef.ref === ref ? { nativeRef: { state: 'unavailable' as const, reason: 'expired' } } : {}) };
+        } else if (view.nativeRef.state === 'available' && view.nativeRef.ref === ref) {
+          if(log.transportType!=='http')throw new Error('Unsupported native content projection');
+          parts.push({ type: 'json', value: value as any });
+        } else {
+          if (!Array.isArray(value)) throw new Error('Invalid canonical content');
+          for (const contribution of value as RequestLogContentContribution[]) {
+            const { mode, part } = contribution;
+            if ((mode !== 'append' && mode !== 'replace') || !part || !['text','json','blob'].includes(part.type)) throw new Error('Invalid canonical contribution');
+            if (mode === 'replace') {
+              const first = parts.findIndex(candidate => candidate.group === part.group && candidate.type === part.type);
+              if (first >= 0) {
+                parts[first] = part;
+                for (let index = parts.length-1; index > first; index--) if (parts[index].group === part.group && parts[index].type === part.type) parts.splice(index,1);
+                continue;
+              }
+            }
+            const previous = parts.findLast(candidate => candidate.group === part.group && candidate.type === 'text');
+            if (part.type === 'text' && previous?.type === 'text' && mode === 'append') {
+              const index = parts.indexOf(previous); parts[index] = { ...previous, text: previous.text + part.text };
+            } else parts.push(part);
+          }
+        }
+      }
+      if (view.nativeRef.state === 'available' && (view.contentRef.state !== 'available' || view.nativeRef.ref !== view.contentRef.ref)) {
+        const ref = view.nativeRef.ref;
+        const exists = ref.endsWith('.stream') && this.dependencies.bodyStorage.openStream
+          ? await this.dependencies.bodyStorage.openStream(ref) !== null
+          : (await this.dependencies.bodyStorage.load(ref)).found;
+        if (!exists) view = { ...view, nativeRef: { state: 'unavailable', reason: 'expired' } };
+      }
+      return Response.json({ requestId, direction, view, parts });
+    } catch (error) {
+      return databaseFailure(error) ?? Response.json({ error: 'content_unavailable' }, { status: 503 });
+    }
+  }
+
   /**
    * GET /api/logs
    * Query logs with pagination, filtering, and sorting
@@ -105,11 +172,10 @@ export class LogsHandler {
         routePath: url.searchParams.get('routePath') || undefined,
         upstream: url.searchParams.get('upstream') || undefined,
         transformer: url.searchParams.get('transformer') || undefined,
-        success: url.searchParams.has('success') ? url.searchParams.get('success') === 'true' : undefined,
         searchTerm: url.searchParams.get('searchTerm') || undefined,
         sortBy: (url.searchParams.get('sortBy') as any) || undefined,
         sortOrder: (url.searchParams.get('sortOrder') as any) || undefined,
-        requestType: url.searchParams.get('requestType') as 'final' | 'retry' | 'recovery' | undefined,
+        requestType: (url.searchParams.get('requestType') ?? undefined) as LogQueryParams['requestType'],
         hasRetry: url.searchParams.has('hasRetry') ? url.searchParams.get('hasRetry') === 'true' : undefined,
         chainStatusMin: url.searchParams.has('chainStatusMin') ? parseInt(url.searchParams.get('chainStatusMin')!) : undefined,
         chainStatusMax: url.searchParams.has('chainStatusMax') ? parseInt(url.searchParams.get('chainStatusMax')!) : undefined,
@@ -206,14 +272,14 @@ export class LogsHandler {
       }
       const body = await this.dependencies.bodyStorage.load(bodyId);
 
-      if (body === null || body === undefined) {
+      if (!body.found) {
         return new Response(
           JSON.stringify({ error: 'Body not found' }),
           { status: 404, headers: { 'Content-Type': 'application/json' } }
         );
       }
 
-      return new Response(JSON.stringify({ bodyId, content: body }), {
+      return new Response(JSON.stringify({ bodyId, content: body.value }), {
         headers: { 'Content-Type': 'application/json' },
       });
     } catch (error) {
@@ -346,7 +412,7 @@ export class LogsHandler {
               if (!running) break;
               await waitForCapacity();
               if (!running) break;
-              lastId = entry.id;
+              lastId = entry.changeId;
               if (!safeEnqueue(encoder.encode(`data: ${JSON.stringify(entry)}\n\n`))) break;
               lastHeartbeat = Date.now();
             }
@@ -407,9 +473,8 @@ export class LogsHandler {
         routePath: url.searchParams.get('routePath') || undefined,
         upstream: url.searchParams.get('upstream') || undefined,
         transformer: url.searchParams.get('transformer') || undefined,
-        success: url.searchParams.has('success') ? url.searchParams.get('success') === 'true' : undefined,
         searchTerm: url.searchParams.get('searchTerm') || undefined,
-        requestType: url.searchParams.get('requestType') as 'final' | 'retry' | 'recovery' | undefined,
+        requestType: (url.searchParams.get('requestType') ?? undefined) as LogQueryParams['requestType'],
       };
 
       const data = await this.dependencies.logQueryService.exportLogs(params, format);

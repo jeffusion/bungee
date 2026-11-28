@@ -2,6 +2,8 @@ import type { AppConfig } from '@jeffusion/bungee-types';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerRequestLogs } from '../helpers/request-log';
+import { createLogGateway } from '../helpers/request-log-facts';
+import { startAnonymousAdmission } from '../helpers/anonymous-admission';
 
 type Scenario = 'managed' | 'failover' | 'cancelled' | 'timed-out' | 'edges' | 'aborted' | 'stats-api'
   | 'terminal-responses' | 'terminal-chat' | 'terminal-anthropic' | 'terminal-incomplete'
@@ -18,10 +20,6 @@ if (!accessDb || !['managed', 'failover', 'cancelled', 'timed-out', 'edges', 'ab
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function closeWithin(action: () => Promise<void>): Promise<void> {
-  await Promise.race([action(), sleep(500)]);
-}
-
 async function waitForLogs(
   writer: typeof import('../../src/logger/access-log-writer').accessLogWriter,
   path: string,
@@ -30,8 +28,8 @@ async function waitForLogs(
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
     await writer.flush();
-    const result = writer.getDatabase().prepare('SELECT COUNT(*) AS count FROM access_logs WHERE path = ? AND protocol_outcome IS NOT NULL').get(path) as { count: number };
-    if (result.count >= count) return;
+    const result = writer.getDatabase().prepare("SELECT SUM(main_request=1 AND result_state!='running') AS complete,SUM(main_request=0 AND record_kind='attempt') AS attempts FROM access_logs WHERE path=?").get(path) as { complete:number;attempts:number };
+    if (result.complete>=1 && (count<=1 || result.attempts>=count)) return;
     await sleep(25);
   }
   throw new Error(`timed out waiting for ${count} access log(s) at ${path}`);
@@ -44,6 +42,7 @@ async function main(): Promise<void> {
 
   const { accessLogWriter } = await import('../../src/logger/access-log-writer');
   const { fileLogWriter } = await import('../../src/logger/file-log-writer');
+  accessLogWriter.setProjectionSink(entry=>{void fileLogWriter.write(entry);});
   const { handleRequest } = await import('../../src/worker/request/handler');
   const { createGatewayHooks, runWithGatewayHooks } = await import('../../src/gateway/runtime');
   const gatewayHooks = createGatewayHooks();
@@ -55,20 +54,19 @@ async function main(): Promise<void> {
   const { LogQueryService } = await import('../../src/api/logs');
 
   const servers: Array<ReturnType<typeof Bun.serve>> = [];
+  const gateways:Array<Awaited<ReturnType<typeof createLogGateway>>>=[];
+  const cleanups: Array<() => void> = [];
+  let closeAdmission: (() => Promise<void>) | undefined;
   const fileLogs = async () => {
     await fileLogWriter.flush();
     const dir = process.env.BUNGEE_FILE_LOG_DIR!;
     return readdirSync(dir).filter(name => name.startsWith('access-')).flatMap(name =>
-      readFileSync(join(dir, name), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)));
+      readFileSync(join(dir, name), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))).filter(entry=>entry.recordKind!=='attempt');
   };
   try {
-    const serve = (config: AppConfig) => {
-      const server = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: (request) => runWithGatewayHooks(gatewayHooks, () => handleRequest(request, config, { servingRevision: 1, logging })),
-      });
-      servers.push(server);
+    const serve = async (config: AppConfig) => {
+      const server = await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks, () => handleRequest(request,config,{servingRevision:1,logging:{...logging,ownerId}})));
+      gateways.push(server);
       return server;
     };
 
@@ -101,6 +99,7 @@ async function main(): Promise<void> {
       return;
     }
 
+    closeAdmission = await startAnonymousAdmission();
     if (scenario === 'managed') {
       let upstreamHits = 0;
       const upstream = Bun.serve({
@@ -142,7 +141,7 @@ async function main(): Promise<void> {
         routes: [{ path: '/control-unavailable', service_references:[{id:'ref-'+('managed'),service_id:'managed',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
       initializeRuntimeState(config);
-      const gateway = serve(config);
+      const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/control-unavailable`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: 'test' }),
       });
@@ -170,7 +169,7 @@ async function main(): Promise<void> {
         routes: [{ path: '/failover', service_references:[{id:'ref-'+('failover'),service_id:'failover',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
       initializeRuntimeState(config);
-      const gateway = serve(config);
+      const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/failover`, { method: 'POST', body: '{}' });
       await response.text();
       await waitForLogs(accessLogWriter, '/failover', 2);
@@ -192,7 +191,7 @@ async function main(): Promise<void> {
         : { routes: [{ path: '/finite', endpoints }] }) as AppConfig;
       initializeRuntimeState(config);
       if (scenario === 'finite-recovery') runtimeState.get('recovery')!.upstreams[0].status = 'HALF_OPEN';
-      const gateway = serve(config);
+      const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/finite`);
       const bytes = [...new Uint8Array(await response.arrayBuffer())];
       await waitForLogs(accessLogWriter, '/finite', 1);
@@ -206,6 +205,9 @@ async function main(): Promise<void> {
       let interval: Timer | undefined;
       let upstreamHits = 0;
       const path = `/${scenario}`;
+      let resolveDiscarded!: () => void;
+      const discarded = new Promise<void>(resolve => { resolveDiscarded = resolve; });
+      cleanups.push(() => { if (interval) clearInterval(interval); });
       const payload = scenario === 'terminal-chat' ? 'data: [DONE]\n\n'
         : scenario === 'terminal-anthropic' ? 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
         : scenario === 'terminal-incomplete' ? 'data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\n'
@@ -217,7 +219,10 @@ async function main(): Promise<void> {
         hostname: '127.0.0.1', port: 0,
         fetch: () => {
           upstreamHits++;
-          if (scenario === 'terminal-failover' && upstreamHits === 1) return new Response('retry', { status: 503 });
+          if (scenario === 'terminal-failover' && upstreamHits === 1) return new Response(new ReadableStream<Uint8Array>({
+            start(controller) { controller.enqueue(new TextEncoder().encode('retry')); },
+            cancel() { resolveDiscarded(); },
+          }), { status: 503 });
           return new Response(new ReadableStream<Uint8Array>({
           start(controller) {
             // No protocolCompletion plugin: these terminal-shaped bytes remain opaque.
@@ -245,8 +250,9 @@ async function main(): Promise<void> {
         routes: [{ path, service_references:[{id:'ref-'+('sse'),service_id:'sse',position:0,weight:100,priority:1,is_disabled:false}], ...(scenario === 'timed-out' ? { timeouts: { request_ms: 500 } } : {}) }],
       } as any;
       initializeRuntimeState(config);
-      const gateway = serve(config);
+      const gateway = await serve(config);
       const controller = new AbortController();
+      cleanups.push(() => controller.abort('fixture cleanup'));
       const response = await fetch(`http://127.0.0.1:${gateway.port}${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -272,6 +278,15 @@ async function main(): Promise<void> {
         return;
       }
       let readFailed = false;
+      let beforeAbort;
+      if (scenario === 'terminal-failover') {
+        await discarded;
+        await accessLogWriter.flush();
+        beforeAbort = {
+          attempts: accessLogWriter.getDatabase().query("SELECT access_id,parent_request_id,status,request_type,transport_outcome FROM access_logs WHERE path=? AND main_request=0 AND record_kind='attempt' AND request_type='retry' AND attempt_number=1 ORDER BY id").all(path),
+          request: (await new LogQueryService(accessLogWriter.getDatabase()).query({ path })).data[0],
+        };
+      }
       if (scenario === 'timed-out') {
         try { while (!(await reader.read()).done) {} }
         catch { readFailed = true; }
@@ -286,11 +301,17 @@ async function main(): Promise<void> {
       const upstreamStats = await query.getUnifiedUpstreamStats(0, Date.now(), 'all');
       const { StatsHandler } = await import('../../src/api/handlers/stats');
       const dashboard = await (await new StatsHandler(query).getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'))).json();
-      console.log(`RESULT:${JSON.stringify({ status: response.status, stats, upstreamStats, upstreamHits, dashboard, readFailed, payloadReceived: received.includes(payload) })}`);
+      console.log(`RESULT:${JSON.stringify({ status: response.status, stats, upstreamStats, upstreamHits, dashboard, readFailed, beforeAbort, request: (await query.query({ path })).data[0], payloadReceived: received.includes(payload) })}`);
       return;
     }
 
     if (scenario === 'aborted') {
+      const projected = Promise.withResolvers<{requestId:string;writing:Promise<void>}>();
+      accessLogWriter.setProjectionSink(entry=>{
+        const writing=fileLogWriter.write(entry);
+        void writing.catch(()=>{});
+        if(entry.path==='/aborted')projected.resolve({requestId:entry.requestId,writing});
+      });
       let fallbackHits = 0;
       const pending = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Promise<Response>(() => {}) });
       const fallback = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => { fallbackHits++; return new Response('unexpected'); } });
@@ -303,13 +324,24 @@ async function main(): Promise<void> {
         routes: [{ path: '/aborted', service_references:[{id:'ref-'+('aborted'),service_id:'aborted',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
       initializeRuntimeState(config);
-      const gateway = serve(config);
+      const gateway = await serve(config);
       const controller = new AbortController();
       const request = fetch(`http://127.0.0.1:${gateway.port}/aborted`, { method: 'POST', body: '{}', signal: controller.signal });
       await sleep(100);
       controller.abort('test abort');
       await request.catch(() => undefined);
       await waitForLogs(accessLogWriter, '/aborted', 1);
+      const main = accessLogWriter.getDatabase().prepare<{request_id:string},[string]>(
+        'SELECT request_id FROM access_logs WHERE path=? AND main_request=1').get('/aborted');
+      let projectionTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([projected.promise.then(async projection=>{
+          if(projection.requestId!==main?.request_id)throw new Error('aborted projection did not match the main request');
+          await projection.writing;
+        }),new Promise<never>((_,reject)=>{
+          projectionTimer=setTimeout(()=>reject(new Error('aborted main JSONL write did not complete')),3000);
+        })]);
+      } finally { clearTimeout(projectionTimer); }
       const stats = await new LogQueryService(accessLogWriter.getDatabase()).getStats();
       console.log(`RESULT:${JSON.stringify({ fallbackHits, stats, fileLogs: await fileLogs() })}`);
       return;
@@ -334,7 +366,7 @@ async function main(): Promise<void> {
       ],
     } as any;
     initializeRuntimeState(config);
-    const gateway = serve(config);
+    const gateway = await serve(config);
     const before = await fetch(`http://127.0.0.1:${gateway.port}/before-attempt`);
     const after = await fetch(`http://127.0.0.1:${gateway.port}/after-attempt`);
     await before.text();
@@ -344,13 +376,16 @@ async function main(): Promise<void> {
     const stats = await new LogQueryService(accessLogWriter.getDatabase()).getStats();
     console.log(`RESULT:${JSON.stringify({ before: before.status, after: after.status, stats })}`);
   } finally {
+    for (const cleanup of cleanups) cleanup();
     setPluginRegistry(null);
     setBoundControlClientProvider(null);
     runtimeState.clear();
+    for(const gateway of gateways)await gateway.stop();
+    await closeAdmission?.();
     for (const server of servers) {
       try { server.stop(true); } catch { /* best-effort fixture teardown */ }
     }
-    await Promise.all([closeWithin(() => accessLogWriter.close()), closeWithin(() => fileLogWriter.close())]);
+    await accessLogWriter.close();await fileLogWriter.close();
   }
 }
 

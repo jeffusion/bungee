@@ -78,6 +78,7 @@ export interface OutboundValidationContext extends RequestContext {
  * 响应上下文
  */
 export interface ResponseContext extends RequestContext {
+  responseOrigin: 'upstream' | 'gateway';
   readonly bodyHandle?: BodyHandle;
   /** 响应对象 */
   response: Response;
@@ -87,6 +88,13 @@ export interface ResponseContext extends RequestContext {
 
 /** Strict raw response boundary. Unlike legacy response hooks, failures propagate. */
 export interface RawResponseContext extends RequestContext {
+  /** Facts decoded from this attempt's original upstream body, never execution completion. */
+  readonly reportUpstreamProtocol?: (proof: {
+    readonly kind: 'terminal' | 'protocol_error' | 'http_error';
+    readonly outcome: 'completed' | 'failed' | 'incomplete' | 'cancelled';
+    readonly code?: string;
+  }) => void;
+  responseOrigin: 'upstream' | 'gateway';
   /** Actual selected upstream URL after request hooks and rewrites. */
   readonly upstreamUrl?: string;
   readonly bodyHandle?: BodyHandle;

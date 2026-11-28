@@ -4,6 +4,7 @@ import type {
 import { object, type HttpProtocol } from './contracts';
 import { gemini } from './gemini';
 import { responses } from './responses';
+import { geminiIncremental, projectGemini, projectResponses, responsesIncremental } from './content';
 
 const protocols = [responses, gemini];
 
@@ -25,16 +26,48 @@ export function streamBodyParser(context: RequestLogBodyContext): RequestLogBody
     async *stream(body) {
       const candidates = httpCandidates(context, true);
       let decoder: HttpProtocol | undefined;
+      let protocol: string | undefined;
       let first = true;
       for await (const frame of body.events()) {
-        if (frame.truncated || frame.hasData === false) continue;
+        if (frame.hasData === false) continue;
+        if (frame.truncated) {
+          body.discardNative();
+          body.project('output', [], 'partial');
+          continue;
+        }
         const value = object(frame.json);
-        if (!value) continue;
+        if (!value) {
+          if (frame.data.trim() !== '[DONE]') {
+            body.discardNative();
+            body.project('output', [], 'partial');
+          }
+          continue;
+        }
         if (decoder) {
-          if (!decoder.matches(value, frame.event, true)) continue;
+          const classification = decoder.matches(value, frame.event, true);
+          if (classification === 'foreign-terminal') continue;
+          if (classification === 'invalid') {
+            body.discardNative();
+            body.project('output', [], 'partial');
+            continue;
+          }
         } else {
-          decoder = candidates.find(candidate => candidate.decoder.matches(value, frame.event, false))?.decoder;
-          if (!decoder) continue;
+          const candidate = candidates.find(candidate => candidate.decoder.matches(value, frame.event, false) === 'accepted');
+          decoder = candidate?.decoder;
+          protocol = candidate?.name;
+          if (!decoder) {
+            body.discardNative();
+            body.project('output', [], 'partial');
+            continue;
+          }
+        }
+        if (protocol === 'responses') {
+          const event = { ...value, type: value.type ?? frame.event };
+          if (responsesIncremental(event)) body.discardNative();
+          projectResponses(body, 'output', event);
+        } else if (protocol === 'gemini') {
+          if (geminiIncremental(value)) body.discardNative();
+          projectGemini(body, 'output', value, true);
         }
         yield (first ? '[' : ',') + JSON.stringify({ event: frame.event || 'message', data: value });
         first = false;
@@ -47,6 +80,7 @@ export function streamBodyParser(context: RequestLogBodyContext): RequestLogBody
 async function observeHttp(
   context: RequestLogContext, event: Extract<RequestLogEvent, { kind: 'http' }>, records: RequestLogRecords,
 ): Promise<void> {
+  if (event.responseOrigin !== 'upstream') return;
   const type = mediaType(event.contentType);
   const streaming = type === 'text/event-stream';
   if (!streaming && !isJson(type)) return;
@@ -54,13 +88,16 @@ async function observeHttp(
   const consumer = { id: 'request-log-protocol', mandatory: false, signal: event.signal };
   if (!streaming) {
     const bodyHandle: BodyHandle = event.body;
-    const body = object(await bodyHandle.json(consumer));
+    const body = object(await bodyHandle.json(consumer).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'invalid_json_body') return undefined;
+      throw error;
+    }));
     if (!body) return;
-    const candidate = candidates.find(({ decoder }) => decoder.matches(body, undefined, false));
+    const candidate = candidates.find(({ decoder }) => decoder.matches(body, undefined, false) === 'accepted');
     if (!candidate) return;
-    const id = await records.start({ protocol: candidate.name, operation: candidate.decoder.operation });
+    const id = await records.start({ protocol: candidate.name, operation: candidate.decoder.operation, requireTerminal: true });
     const result = candidate.decoder.observe(body, undefined) ?? candidate.decoder.end?.();
-    if (id && result) records.finish(id, result);
+    if (id) records.finish(id, result);
     return;
   }
   let decoder: HttpProtocol | undefined;
@@ -70,20 +107,20 @@ async function observeHttp(
     const body = object(frame.json);
     if (!body) continue;
     if (!decoder) {
-      const candidate = candidates.find(candidate => candidate.decoder.matches(body, frame.event, false));
+      const candidate = candidates.find(candidate => candidate.decoder.matches(body, frame.event, false) === 'accepted');
       if (!candidate) continue;
       decoder = candidate.decoder;
-      id = await records.start({ protocol: candidate.name, operation: decoder.operation });
+      id = await records.start({ protocol: candidate.name, operation: decoder.operation, requireTerminal: true });
       if (!id) return;
-    } else if (!decoder.matches(body, frame.event, true)) continue;
+    } else if (decoder.matches(body, frame.event, true) !== 'accepted') continue;
     const result = decoder.observe(body, frame.event);
     if (result && id) {
-      records.finish(id, result);
+      records.finish(id, result, frame);
       return;
     }
   }
   const result = decoder?.end?.();
-  if (id && result) records.finish(id, result);
+  if (id) records.finish(id, result);
 }
 
 export function applicationObserver(context: RequestLogContext): RequestLogObserver | undefined {
@@ -112,6 +149,18 @@ export function applicationObserver(context: RequestLogContext): RequestLogObser
     }
   };
   return {
+    ...(context.webSocketMode && observers.length > 0
+      && observers.every(observer => typeof observer.abandonWebSocketOperation === 'function') ? {
+        abandonWebSocketOperation(operationId: string): undefined {
+          for (const observer of observers) {
+            const result = observer.abandonWebSocketOperation!(operationId);
+            if (result !== undefined) {
+              void Promise.resolve(result).catch(() => {});
+              throw new Error('request_log_abandon_must_be_synchronous');
+            }
+          }
+        },
+      } : {}),
     observe() {},
     prepareWebSocket(event, bodies) {
       const deliveries = (selected ? [selected] : observers).flatMap(observer => {

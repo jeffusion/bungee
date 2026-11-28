@@ -32,10 +32,11 @@ export function observeBodyStream(source:ReadableStream<Uint8Array>,observer:Byt
 export function observeTransportResponse(
   response: Response,
   signal: AbortSignal,
-  record: (outcome: TransportOutcome, code?: string) => void,
+  record: (outcome: TransportOutcome, code?: string, committedBodyBytes?: number) => void,
   failureCode: () => string | undefined = () => undefined,
 ): Response {
   let settled = false;
+  let committedBodyBytes: number | undefined;
   const observedFailureCode = () => {
     try { return failureCode(); } catch { return undefined; }
   };
@@ -44,7 +45,7 @@ export function observeTransportResponse(
     settled = true;
     signal.removeEventListener('abort', onAbort);
     // Diagnostics must not change the response lifecycle.
-    try { record(outcome, code); } catch { /* log sink failure is independent */ }
+    try { record(outcome, code, committedBodyBytes); } catch { /* log sink failure is independent */ }
   };
   const onAbort = () => {
     const code = observedFailureCode();
@@ -55,6 +56,9 @@ export function observeTransportResponse(
     return response;
   }
   const reader = response.body.getReader();
+  const mediaType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+  const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+  if (mediaType === 'text/event-stream' && (!contentEncoding || contentEncoding === 'identity')) committedBodyBytes = 0;
   let cancelling = false;
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
@@ -64,7 +68,13 @@ export function observeTransportResponse(
         const part = await reader.read();
         if (cancelling) return;
         if (part.done) { finish('completed'); controller.close(); reader.releaseLock(); }
-        else controller.enqueue(part.value);
+        else {
+          controller.enqueue(part.value);
+          // Controller commitment does not imply a network ACK or client consumption.
+          if (!settled && !signal.aborted && !cancelling && committedBodyBytes !== undefined) {
+            committedBodyBytes += part.value.byteLength;
+          }
+        }
       } catch (error) {
         if (cancelling) return;
         const code = observedFailureCode();

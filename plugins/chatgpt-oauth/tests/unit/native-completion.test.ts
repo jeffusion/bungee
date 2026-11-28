@@ -13,7 +13,7 @@ async function nativeResponse(payload: string | Uint8Array, headers: HeadersInit
   };
   const signal = new AbortController().signal;
   const context: RawResponseContext = { method: 'POST', originalUrl: request.originalUrl, upstreamUrl: request.url.href,
-    clientIP: request.clientIP, requestId: request.requestId, attemptId: crypto.randomUUID(), signal };
+    clientIP: request.clientIP, requestId: request.requestId, attemptId: crypto.randomUUID(), signal, responseOrigin: 'upstream' };
   const response = new Response(new ReadableStream<Uint8Array>({
     start(controller) { controller.enqueue(typeof payload === 'string' ? new TextEncoder().encode(payload) : payload); if (!open) controller.close(); },
   }), { headers });
@@ -78,7 +78,7 @@ test('native HTTP errors preserve quota fields, status and request correlation h
     plan_type: 'pro', resets_at: 12345, resets_in_seconds: 60 } });
   const response = new Response(payload, { status: 429, headers: { 'content-type': 'application/json', 'x-request-id': 'provider-error', 'retry-after': '60' } });
   const input = { response, completion: Promise.resolve({ status: 'completed' as const }) };
-  const result = await adapter.rawResponse(input, { ...request, upstreamUrl: request.url.href, signal: new AbortController().signal, attemptId: 'error-attempt' });
+  const result = await adapter.rawResponse(input, { ...request, upstreamUrl: request.url.href, signal: new AbortController().signal, attemptId: 'error-attempt', responseOrigin: 'upstream' });
   expect(result).toBe(input);
   expect(await result.response.text()).toBe(payload);
   expect(result.response.status).toBe(429);
@@ -114,7 +114,7 @@ test('raw native recognition is restricted to the actual Codex upstream endpoint
   for (const upstreamUrl of ['https://other.example/backend-api/codex/responses', 'https://chatgpt.com/other']) {
     const input = { response: new Response('opaque'), completion: Promise.resolve({ status: 'completed' as const }) };
     const output = await adapter.rawResponse(input, { method: 'POST', originalUrl: new URL('http://local/chatgpt/responses'),
-      upstreamUrl, requestId: crypto.randomUUID(), clientIP: '127.0.0.1', attemptId: 'raw', signal: new AbortController().signal });
+      upstreamUrl, requestId: crypto.randomUUID(), clientIP: '127.0.0.1', attemptId: 'raw', signal: new AbortController().signal, responseOrigin: 'upstream' });
     expect(output).toBe(input);
   }
 });

@@ -37,13 +37,14 @@ export function servingWorker(slot: number, privatePort: number): ServingConfigW
     content_hash: CONTENT_HASH,
     plugin_catalog_hash: CATALOG_HASH,
     private_port: privatePort,
+    boot_nonce: `92000000-0000-4000-8000-${String(slot + 1).padStart(12, '0')}`,
     publication: null,
   };
 }
 
 /** Adapter for tests of the master-side admission projection; production H lives in IngressAdmissionRegistry. */
 export function localAdmissionSelector(
-  select: () => Pick<ServingConfigWorker, 'private_port'> | null,
+  select: () => ServingConfigWorker | null,
 ): AdmittedWorkerSelector {
   return {
     acquire: () => ({ worker: select(), release() {} }),

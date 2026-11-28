@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_WEBSOCKET_MAX_CONNECTIONS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES } from '@jeffusion/bungee-types';
 import { createWebSocketBridge, isWebSocketUpgradeRequest, type WebSocketBridgeData } from '../websocket';
-import type { AccessLogEntry } from '../logger/access-log-writer';
 import { observeTransportResponse, type TransportOutcome } from '../logger/transport-outcome';
 import { forwardPublicWebSocket } from './websocket';
 import type { DataPrincipal } from '../plugin-extensions';
-import { createPublicRequestForwarder, type AdmittedWorkerSelector } from './forwarding';
+import { createPublicRequestForwarder, type AdmittedWorkerSelector, type ForwardPublicRequestOptions } from './forwarding';
 
 export interface PublicListener {
   readonly port: number | null;
@@ -23,7 +22,8 @@ export type IngressPublicListenerOptions = {
   readonly authenticate?: (request: Request) => DataPrincipal | null;
   readonly hostname: string;
   readonly port: number;
-  readonly recordAccess?: (entry: AccessLogEntry) => void;
+  readonly ownerId?: string;
+  readonly requestLogWriter?: ForwardPublicRequestOptions['requestLogWriter'];
 };
 
 /** Ingress has no control/API routing: every request is passed to the current worker set. */
@@ -45,24 +45,23 @@ export function createIngressPublicListener(options: IngressPublicListenerOption
   async function handleRequest(request: Request, currentServer: Bun.Server<WebSocketBridgeData>): Promise<Response | undefined> {
     const accessId = randomUUID();
     const websocket = isWebSocketUpgradeRequest(request);
-    const recordAccess = options.recordAccess;
-    const collector = !websocket && recordAccess && options.admission.requestLogCollector;
+    const writer = !websocket && options.admission.requestLoggingEnabled && options.ownerId ? options.requestLogWriter : undefined;
     const timestamp = Date.now();
-    const startedAt = performance.now();
-    const path = collector ? new URL(request.url).pathname : '';
+    const url = new URL(request.url);
+    try { writer?.beginRequest({ scope: 'request', requestId: accessId, accessId, ownerId: options.ownerId!, transportType: 'http',
+      startedAt: timestamp, method: request.method, path: url.pathname, query: url.search || undefined,
+      input: { capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' } },
+      output: { capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' } },
+    }); } catch { /* logging cannot own ingress */ }
     let settled = false;
-    const record = (status: number, transportOutcome: TransportOutcome, transportCode?: string) => {
-      if (!collector || !recordAccess || settled) return;
+    let transportRevision = 0;
+    const record = (status: number | null, transportOutcome: TransportOutcome, transportCode?: string, committedBodyBytes?: number) => {
+      if (!writer || settled) return;
       settled = transportOutcome !== 'pending';
       try {
-        const entry = collector(Object.freeze({
-          accessId, timestamp, method: request.method, path, status,
-          durationMs: Math.round(performance.now() - startedAt),
-          transportType: 'http', transportOutcome, transportCode,
-        }));
-        if (entry?.recordKind === 'access' && entry.accessId === accessId && entry.requestId === accessId) {
-          recordAccess(entry);
-        }
+        writer.patchTransport({ revision: ++transportRevision, requestId: accessId, ownerId: options.ownerId!, transport: {
+          transportType: 'http', httpStatus: status, outcome: transportOutcome, observedAt: Date.now(), code: transportCode,
+        }, ...(committedBodyBytes === undefined ? {} : { committedBodyBytes }) });
       } catch { /* logging does not own transport */ }
     };
     const peer = currentServer.requestIP(request)?.address;
@@ -74,16 +73,16 @@ export function createIngressPublicListener(options: IngressPublicListenerOption
     } catch {
       response = Response.json({ error: 'internal_server_error' }, { status: 500 });
     }
-    if (!collector || !response) return response;
+    if (!writer || !response) return response;
+    const status = request.signal.aborted ? null : response.status;
     // Bun omits the body of HEAD responses, including rejections created here.
     if (request.method === 'HEAD' || response.headers.get('content-length') === '0') {
-      record(response.status, request.signal.aborted ? 'cancelled' : 'completed', request.signal.aborted ? 'client_cancelled' : undefined);
+      record(status, request.signal.aborted ? 'cancelled' : 'completed', request.signal.aborted ? 'client_cancelled' : undefined);
       return response;
     }
-    const status = response.status;
     if (response.body) record(status, 'pending');
-    return observeTransportResponse(response, request.signal, (outcome, code) => {
-      record(status, outcome, code ?? (outcome === 'cancelled' ? 'client_cancelled' : undefined));
+    return observeTransportResponse(response, request.signal, (outcome, code, committedBodyBytes) => {
+      record(status, outcome, code ?? (outcome === 'cancelled' ? 'client_cancelled' : undefined), committedBodyBytes);
     });
   }
   return {

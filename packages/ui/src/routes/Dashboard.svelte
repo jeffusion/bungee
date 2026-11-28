@@ -104,6 +104,8 @@
   }> = $state([]);
 
   let calculatedStats: ReturnType<typeof dashboardMetrics> | null = $state(null);
+  let totalConnections: number | null = $state(null);
+  let connectionCounts: RequestCounts | null = $state(null);
 
   let servicesStats: {
     totalServices: number;
@@ -133,6 +135,8 @@
       history = snapshot.history;
       calculatedStats = dashboardMetrics(snapshot);
       upstreamStats = snapshot.upstreams;
+      totalConnections = snapshot.totalConnections ?? null;
+      connectionCounts = snapshot.connectionCounts ?? null;
       lastUpdated = snapshot.endTime;
       statsStartTime = snapshot.startTime;
       statsError = false;
@@ -140,6 +144,7 @@
       if (version !== requestVersion || disposed || layoutEditing) return;
       statsError = true;
       history = null; calculatedStats = null; upstreamStats = [];
+      totalConnections = null; connectionCounts = null;
     }
     refreshing = false;
   }
@@ -412,9 +417,12 @@
     const isNew = !needsRequests && pair[0] === 0 && Number.isFinite(pair[1]) && pair[1] > 0;
     const formatTime = (timestamp: number) => new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const currentStart = comparison && history ? Date.parse(history.timestamps[comparison.current]) : null;
-    const trendTitle = comparison && history && currentStart != null
+    const compText = comparison && history && currentStart != null
       ? `${$_('dashboardLayout.bucketComparison')} ${formatTime(Date.parse(history.timestamps[comparison.previous]))}–${formatTime(currentStart)} → ${formatTime(currentStart)}–${formatTime(currentStart + comparison.intervalMs)} · ${selectedRange}`
       : '';
+    const trendTitle = definition.id === 'kpi.requests' && totalConnections != null
+      ? `${$_('dashboardLayout.connections')} ${totalConnections.toLocaleString()}${compText ? ` · ${compText}` : ''}`
+      : compText;
     return {
       value: value == null ? null : definition.id === 'kpi.requests' ? formatCompactNumber(value) : success ? value.toFixed(1) : definition.id === 'kpi.rpm' ? value.toFixed(2) : value.toFixed(0),
       unit: success ? '%' : definition.id === 'kpi.latency' ? 'MS' : definition.id === 'kpi.rpm' ? 'REQ/M' : 'REQ',
@@ -444,8 +452,8 @@
 
 {#snippet outcomeSummary(row: UpstreamOutcomeStats)}
   <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] leading-relaxed">
-    <span class="text-zinc-300">{$_('dashboardLayout.successfulRequests')} {row.requestCounts?.success ?? '—'} · {successRate(row.requestCounts)?.toFixed(2) ?? '—'}%</span>
-    <span class:text-red-300={(row.requestCounts?.failed ?? 0) > 0} class="text-zinc-400">{$_('dashboardLayout.failedRequests')} {row.requestCounts?.failed ?? '—'} · {failureRate(row.requestCounts)?.toFixed(2) ?? '—'}%</span>
+    <span class="text-zinc-300">{$_('dashboardLayout.successfulRequests')} {row.successRequests ?? '—'} · {row.successRate != null ? `${row.successRate.toFixed(2)}%` : '—'}</span>
+    <span class:text-red-300={(row.failedRequests ?? 0) > 0} class="text-zinc-400">{$_('dashboardLayout.failedRequests')} {row.failedRequests ?? '—'} · {row.failureRate != null ? `${row.failureRate.toFixed(2)}%` : '—'}</span>
   </div>
 {/snippet}
 
@@ -551,7 +559,12 @@
           <div class="dashboard-chart-summary flex max-h-[22px] flex-wrap items-baseline gap-x-[18px] gap-y-1.5 overflow-hidden">
             <span class="flex items-baseline gap-1.5 font-display text-lg font-bold leading-none text-zinc-100">{values.length ? definition.id === 'chart.latency' ? Math.round(calculatedStats?.avgResponseTime ?? 0).toLocaleString() : definition.id === 'chart.success' ? calculatedStats?.successRate?.toFixed(2) ?? '—' : total.toLocaleString() : '—'}<small class="font-mono text-[10px] font-normal tracking-chiseled text-zinc-500">{unit}</small></span>
             <span class="dashboard-stat">{$_('dashboardLayout.peak')} <b>{samples.length ? Math.max(...samples).toLocaleString() : '—'}</b></span>
-            <span class="dashboard-stat">{definition.id === 'chart.errors' ? $_('dashboardLayout.errorRate') : $_('dashboardLayout.average')} <b>{values.length ? definition.id === 'chart.errors' ? calculatedStats?.failureRate == null ? '—' : `${calculatedStats.failureRate.toFixed(2)}%` : samples.length ? (total / samples.length).toFixed(1) : '—' : '—'}</b></span>
+            {#if definition.id !== 'chart.latency'}
+              <span class="dashboard-stat">{definition.id === 'chart.errors' ? $_('dashboardLayout.errorRate') : $_('dashboardLayout.average')} <b>{values.length ? definition.id === 'chart.errors' ? calculatedStats?.failureRate == null ? '—' : `${calculatedStats.failureRate.toFixed(2)}%` : samples.length ? (total / samples.length).toFixed(1) : '—' : '—'}</b></span>
+            {/if}
+            {#if definition.id === 'chart.requests' && totalConnections != null}
+              <span class="dashboard-stat">{$_('dashboardLayout.connections')} <b>{totalConnections.toLocaleString()}</b></span>
+            {/if}
           </div>
           <div class="min-h-0 flex-1">
             {#if refreshing && !history}<LoadingIndicator height="sm" />
@@ -583,21 +596,21 @@
             {@const failure = definition.id === 'chart.failures'}
             {@const rows = failure ? rankFailures(upstreamStats) : upstreamStats}
             {@const total = upstreamStats.reduce((sum, row) => sum + row.totalRequests, 0)}
-            {@const maximum = Math.max(1, ...rows.map(row => failure ? (row.requestCounts?.failed ?? 0) : row.totalRequests))}
+            {@const maximum = Math.max(1, ...rows.map(row => failure ? row.failedRequests : row.totalRequests))}
             <div class="flex shrink-0 flex-wrap justify-between gap-2">
               {#if failure}
-                <span class="dashboard-stat">{$_('dashboardLayout.failedRequests')} <b>{upstreamStats.some(row => !row.requestCounts) ? '—' : upstreamStats.reduce((sum, row) => sum + (row.requestCounts?.failed ?? 0), 0)}</b></span>
+                <span class="dashboard-stat">{$_('dashboardLayout.failedRequests')} <b>{upstreamStats.reduce((sum, row) => sum + row.failedRequests, 0)}</b></span>
               {:else}<span class="dashboard-stat">{$_('dashboardLayout.total')} <b>{total.toLocaleString()}</b></span>{/if}
             </div>
             {#snippet distributionRow(row: UpstreamOutcomeStats, measuring = false)}
               <div class="space-y-1.5" data-testid={measuring ? undefined : failure ? 'upstream-failure-row' : 'upstream-distribution-row'}>
-                <MetricBar label={upstreamHost(row.upstream)} value={failure ? (row.requestCounts?.failed ?? 0) : row.totalRequests} max={failure ? row.totalRequests : maximum} tone="neutral"
+                <MetricBar label={upstreamHost(row.upstream)} value={failure ? row.failedRequests : row.totalRequests} max={failure ? row.totalRequests : maximum} tone="neutral"
                   valueLabel={failure ? $_('dashboardLayout.attemptCount', { values: { count: row.totalRequests } }) : `${row.totalRequests.toLocaleString()} · ${$_('dashboardLayout.trafficShare')} ${row.percentage.toFixed(1)}%`}
                   segments={failure ? [
-                    { label: $_('dashboardLayout.failedRequests'), value: (row.requestCounts?.failed ?? 0), tone: 'danger' },
+                    { label: $_('dashboardLayout.failedRequests'), value: row.failedRequests, tone: 'danger' },
                   ] : [
-                    { label: $_('dashboardLayout.successfulRequests'), value: row.requestCounts?.success ?? 0, tone: 'ok' },
-                    { label: $_('dashboardLayout.failedRequests'), value: row.requestCounts?.failed ?? 0, tone: 'danger' },
+                    { label: $_('dashboardLayout.successfulRequests'), value: row.successRequests ?? 0, tone: 'ok' },
+                    { label: $_('dashboardLayout.failedRequests'), value: row.failedRequests ?? 0, tone: 'danger' },
                   ]} />
                 {@render outcomeSummary(row)}
               </div>

@@ -24,6 +24,7 @@
     "dotenv": "^17.2.2",
     "eventsource-parser": "3.0.6",
     "lodash-es": "^4.17.21",
+    "stream-json": "1.9.1",
     "typescript": "^5.7.2",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "^5.0.0"

@@ -3,6 +3,7 @@ import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 const { dataPlaneTestRoot } = dataPlaneRuntime;
 import { registerRequestLogs } from '../helpers/request-log';
+import { createLogGateway } from '../helpers/request-log-facts';
 import {startAnonymousAdmission} from '../helpers/anonymous-admission';
 import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import type { AppConfig } from '@jeffusion/bungee-types';
@@ -18,7 +19,7 @@ import type { PublicListener } from '../../src/public-listener';
 const { createIngressPublicListener } = await import('../../src/public-listener');
 const { restoreWorkerTransportRequest } = await import('../../src/config-worker/private-transport');
 import { TEST_WORKER_TRANSPORT_SECRET } from '../fixtures/config-worker-private-transport';
-import { localAdmissionSelector } from '../fixtures/public-listener';
+import { localAdmissionSelector, servingWorker } from '../fixtures/public-listener';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 
 const { handleRequest: requestHandler } = await import('../../src/worker/request/handler');
@@ -88,24 +89,34 @@ describe('request body limits and error records', () => {
           controller.enqueue(new TextEncoder().encode(body)); controller.close();
         } }),
       });
-      const response = await handleRequest(req, config, { logging: logging() });
+      const completed = Promise.withResolvers<void>();
+      const gateway = await createLogGateway({...accessLogWriter,patchTransport(patch){
+        accessLogWriter.patchTransport(patch);
+        if(patch.transport.transportType==='http' && patch.transport.outcome!=='pending')completed.resolve();
+      }},(request,ownerId)=>handleRequest(request,config,{logging:{...logging(),ownerId}}));
+      try {
+      const response = await fetch(new Request(`http://127.0.0.1:${gateway.port}${path}`, req));
       expect(response.status).toBe(413);
       const responseBody = await response.json();
       expect(responseBody).toMatchObject({ code: 'request_body_too_large', limit_bytes: 1024, received_bytes: body.length });
+      await completed.promise;
       await flushBodyCaptures();
       await accessLogWriter.flush();
-      const rows = accessLogWriter.getDatabase().query('SELECT * FROM access_logs WHERE path=?').all(path) as Record<string, any>[];
+      const rows = accessLogWriter.getDatabase().query("SELECT * FROM access_logs WHERE path=? AND main_request=1").all(path) as Record<string, any>[];
       expect(rows).toHaveLength(1);
       const row = rows[0]!;
-      expect(row).toMatchObject({ status: 413, success: 0, upstream: null, request_type: 'final',
-        protocol_outcome: 'failed', protocol_code: 'request_body_too_large', error_message: responseBody.message,
+      expect(row).toMatchObject({ status: 413, record_kind: 'access', upstream: null,
         original_req_body_id: null, req_body_id: null });
+      const record = JSON.parse(row.record_json);
+      expect(record.result).toMatchObject({state:'failed',code:'request_body_too_large'});
+      expect(record.transport).toMatchObject({transportType:'http',httpStatus:413,outcome:'completed'});
       expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'request_body_rejected' }));
       // Error responses are saved even when the independent log size limit is smaller.
-      expect(await bodyStorage.load(row.resp_body_id)).toEqual(responseBody);
-      const responseHeaders = await headerStorage.load(row.resp_header_id);
+      expect(await bodyStorage.load(record.output.nativeRef.ref)).toEqual({found:true,value:responseBody});
+      const responseHeaders = await headerStorage.load(record.respHeaderId);
       expect(responseHeaders).not.toBeNull();
       expect(responseHeaders!['content-type']).toStartWith('application/json');
+      } finally { await gateway.stop(); }
     }
   }, 15_000);
 
@@ -118,17 +129,29 @@ describe('request body limits and error records', () => {
       return Response.json({ bytes: value.data.length });
     } });
     servers.push(upstream);
-    const resources = await loadProductionResources();
+    const resources = await loadProductionResources('00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000002');
     const config: AppConfig = { body_parser_limit: '25mb', logging: { body: { enabled: true, max_size: 16, retention_days: 1 } },
       routes: [{ path, endpoints: [{ target: `http://127.0.0.1:${upstream.port}` }] }] };
     const worker = resources.serve(async request => {
       const restored = restoreWorkerTransportRequest(request, TEST_WORKER_TRANSPORT_SECRET);
       if (!restored.ok) return new Response(null, { status: restored.status });
-      return handleRequest(restored.request, config, { logging: logging() });
+      return handleRequest(restored.request, config, { logging: {...logging(),
+        ownerId:`${selected.process.identity.worker_instance_id}:${selected.boot_nonce}`} });
     });
     servers.push(worker);
+    const selected = servingWorker(0,worker.port!);
+    const completed = Promise.withResolvers<void>();
+    const rejectedRequests = new Set<string>();
     const listener: PublicListener = createIngressPublicListener({
-      admission: localAdmissionSelector(() => ({ private_port: worker.port! })),
+      admission: {...localAdmissionSelector(() => selected),requestLoggingEnabled:true},
+      ownerId:`${crypto.randomUUID()}:${crypto.randomUUID()}`,
+      requestLogWriter:{...accessLogWriter,patchTransport(patch){
+        accessLogWriter.patchTransport(patch);
+        if(patch.transport.transportType==='http' && patch.transport.httpStatus===413 && patch.transport.outcome!=='pending'){
+          rejectedRequests.add(patch.requestId);
+          if(rejectedRequests.size===3)completed.resolve();
+        }
+      }},
       transportSecret: TEST_WORKER_TRANSPORT_SECRET, hostname: '127.0.0.1', port: 0,
     });
     const stopAdmission = await startAnonymousAdmission();
@@ -143,7 +166,7 @@ describe('request body limits and error records', () => {
       expect(await response.json()).toEqual({ bytes: 20 * 1024 * 1024 });
       expect(upstreamCalls).toBe(1);
       await accessLogWriter.flush();
-      const row = accessLogWriter.getDatabase().query('SELECT status,req_body_id,original_req_body_id FROM access_logs WHERE path=?').get(path);
+      const row = accessLogWriter.getDatabase().query("SELECT status,req_body_id,original_req_body_id FROM access_logs WHERE path=? AND record_kind='attempt'").get(path);
       expect(row).toEqual({ status: 200, req_body_id: null, original_req_body_id: null });
 
       // Lowering the global limit must return a logged 413 through the same
@@ -183,18 +206,20 @@ describe('request body limits and error records', () => {
       // Declared oversize is rejected before dispatch; chunked oversize can
       // reach the upstream before the streaming counter rejects its body.
       expect(upstreamCalls).toBe(2);
+      await completed.promise;
       await flushBodyCaptures();
       await accessLogWriter.flush();
-      const failures = accessLogWriter.getDatabase().query('SELECT resp_body_id,error_message FROM access_logs WHERE path=? AND status=413').all(path) as Record<string, any>[];
+      const failures = accessLogWriter.getDatabase().query("SELECT record_json FROM access_logs WHERE path=? AND status=413 AND main_request=1").all(path) as Record<string, any>[];
       expect(failures).toHaveLength(3);
       for (const failure of failures) {
-        expect(failure.error_message).toBe('request_body_too_large');
-        expect(await bodyStorage.load(failure.resp_body_id)).toMatchObject({ code: 'request_body_too_large' });
+        const record = JSON.parse(failure.record_json);
+        expect(record.result).toMatchObject({state:'failed',code:'request_body_too_large'});
+        expect(record.transport).toMatchObject({transportType:'http',httpStatus:413,outcome:'completed'});
+        expect(await bodyStorage.load(record.output.nativeRef.ref)).toMatchObject({found:true,value:{ code: 'request_body_too_large' }});
       }
     } finally {
       await stopAdmission();
       await resources.closeAccessLog();
-      await resources.closeFileLog();
     }
   }, 30_000);
 

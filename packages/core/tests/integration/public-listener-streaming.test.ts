@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { restoreWorkerTransportRequest, generateWorkerTransportSecret } from '../../src/config-worker/private-transport';
+import { restoreWorkerTransportRequest, generateWorkerTransportSecret, getTrustedDataIdentity } from '../../src/config-worker/private-transport';
+import type { LogObservationBinding, LogRequestInit, LogTransportPatch, LogSemanticFact } from '../../src/gateway/request-log-contracts';
 import { createIngressPublicListener, createPublicRequestForwarder, WorkerAdmissionRegistry } from '../../src/public-listener';
 import { startIngressProcess } from '../../src/ingress/runtime';
 import { MasterIngressController } from '../../src/ingress/master-controller';
@@ -72,6 +73,67 @@ function startPublic(registry: WorkerAdmissionRegistry): { readonly url: string;
 }
 
 describe('public listener streaming and admission snapshots', () => {
+  test('begins one HTTP main row and pins its signed observation owner to the acquired worker until body completion', async () => {
+    const init: LogRequestInit[] = [], bindings: LogObservationBinding[] = [], transport: LogTransportPatch[] = [], semantic: LogSemanticFact[] = [];
+    let reached!: () => void, releaseHeaders!: () => void;
+    const reachedWorker = new Promise<void>(resolve => { reached = resolve; });
+    const headerGate = new Promise<void>(resolve => { releaseHeaders = resolve; });
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    let signed: ReturnType<typeof getTrustedDataIdentity>;
+    const upstream = privateServer(async request => {
+      signed = getTrustedDataIdentity(request);
+      reached();
+      await headerGate;
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        body = controller;
+        controller.enqueue(new TextEncoder().encode('first'));
+      } }), { status: 418 });
+    });
+    let selected: ReturnType<typeof servingWorker> | null = servingWorker(0, serverPort(upstream));
+    const acquired = selected;
+    let releases = 0;
+    const ownerId = `${randomUUID()}:${randomUUID()}`;
+    const contents: unknown[] = [];
+    const listener = createIngressPublicListener({ hostname: '127.0.0.1', port: 0, transportSecret: TEST_WORKER_TRANSPORT_SECRET, ownerId,
+      admission: { requestLoggingEnabled: true, acquire: () => ({ worker: selected, release: () => { releases++; } }) },
+      requestLogWriter: { beginRequest(value) { init.push(value); }, bindObservation(value) { bindings.push(value); },
+        patchTransport(value) { transport.push(value); }, writeSemantic(value) { semantic.push(value); },
+        patchContent(value) { contents.push(value); } },
+    });
+    listener.start();
+    servers.push({ stop: () => listener.stop() });
+    const fetching = fetch(`http://127.0.0.1:${listener.port}/pinned?input=1`);
+    await reachedWorker;
+    expect(init).toHaveLength(1);
+    expect(init[0]).toMatchObject({ requestId: init[0]!.accessId, ownerId, path: '/pinned', query: '?input=1', transportType: 'http' });
+    for (const direction of ['input', 'output'] as const) expect(init[0]![direction]).toEqual({
+      capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' },
+    });
+    selected = servingWorker(1, serverPort(upstream));
+    const observationOwnerId = `${acquired.process.identity.worker_instance_id}:${acquired.boot_nonce}`;
+    expect(bindings).toEqual([{ requestId: init[0]!.requestId, ownerId, observationOwnerId }]);
+    expect(signed!.requestLog).toEqual({ ownerId, observationOwnerId });
+    expect(releases).toBe(0);
+    releaseHeaders();
+    const response = await fetching;
+    expect(releases).toBe(1);
+    expect(semantic).toEqual([]);
+    body.close();
+    expect(await response.text()).toBe('first');
+    expect(init).toHaveLength(1);
+    expect(transport.at(-1)).toMatchObject({ requestId: init[0]!.requestId, ownerId,
+      transport: { transportType: 'http', httpStatus: 418, outcome: 'completed' } });
+    expect(contents).toEqual([]);
+    selected = null;
+    const denied = await fetch(`http://127.0.0.1:${listener.port}/denied`, { method: 'POST', body: 'not collected' });
+    expect(denied.status).toBe(503);
+    expect(await denied.json()).toEqual({ error: 'service_unavailable' });
+    expect(contents).toEqual(['input', 'output'].map(direction => ({ requestId: init[1]!.requestId, direction, content: {
+      capture: { state: 'unavailable', reason: 'not_captured' }, projection: 'partial',
+      contentRef: { state: 'unavailable', reason: 'not_captured' }, nativeRef: { state: 'unavailable', reason: 'not_captured' },
+    } })));
+  });
+
   test('releases the acquired admission exactly once after a private connection failure', async () => {
     const unused = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('unused') });
     const privatePort = serverPort(unused);
@@ -79,7 +141,7 @@ describe('public listener streaming and admission snapshots', () => {
     let releaseCount = 0;
     const forward = createPublicRequestForwarder({
       admission: {
-        acquire: () => ({ worker: { private_port: privatePort }, release: () => { releaseCount += 1; } }),
+        acquire: () => ({ worker: servingWorker(0, privatePort), release: () => { releaseCount += 1; } }),
       },
       transportSecret: TEST_WORKER_TRANSPORT_SECRET,
     });

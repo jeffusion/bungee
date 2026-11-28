@@ -1,45 +1,16 @@
 import fs from 'fs';
 import path from 'path';
-import type { TransportOutcome, TransportType } from './transport-outcome';
-import type { AccessLogIdentity } from './access-log-writer';
+import { finished } from 'node:stream/promises';
+import type { LogEntry } from '../api/logs';
+import type { AccessLogEntry } from './access-log-writer';
 
-export interface FileLogEntry extends AccessLogIdentity {
-  requestId: string;
-  timestamp: number;
-  method: string;
-  transportType?: TransportType | null;
-  path: string;
-  query?: string;
-  status: number;
-  duration: number;
-  routePath?: string;
-  upstream?: string;
-  transformer?: string;
-  transformedPath?: string;  // 转换后的路径（经过 pathRewrite）
-  authSuccess?: boolean;
-  authLevel?: string;
-  errorMessage?: string;
-  // Body 引用 ID
-  reqBodyId?: string;
-  respBodyId?: string;
-  // Header 引用 ID
-  reqHeaderId?: string;
-  respHeaderId?: string;
-  // 原始请求引用 ID
-  originalReqHeaderId?: string;
-  originalReqBodyId?: string;
-  // 故障转移相关字段
-  isFailoverAttempt?: boolean;   // 是否是故障转移尝试
-  parentRequestId?: string;      // 关联到主请求 ID
-  attemptNumber?: number;        // 尝试序号
-  attemptUpstream?: string;      // 此次尝试的上游地址
-  // 请求类型分类（互斥）
-  requestType?: 'final' | 'retry' | 'recovery';  // final=返回客户端, retry=重试尝试, recovery=故障恢复测试
-  protocolOutcome?: 'completed' | 'failed' | 'incomplete' | 'cancelled';
-  protocolCode?: string;
-  transportOutcome?: TransportOutcome;
-  transportCode?: string;
-  success?: boolean;
+export type FileLogEntry = LogEntry | (AccessLogEntry & { recordKind: 'attempt' });
+type QueuedLine = { line: string; bytes: number };
+const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
+
+const releasedDataLoss = new WeakSet<object>();
+export function isReleasedFileLogDataLoss(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && releasedDataLoss.has(error);
 }
 
 /**
@@ -52,15 +23,21 @@ export interface FileLogEntry extends AccessLogIdentity {
  * - 不阻塞请求处理
  */
 export class FileLogWriter {
-  private writeQueue: FileLogEntry[] = [];
+  private writeQueue: QueuedLine[] = [];
+  private retainedBytes = 0;
   private inFlightFlush: Promise<void> | null = null;
   private flushInterval: Timer | null = null;
   private currentDate: string;
   private currentStream: fs.WriteStream | null = null;
   private readonly logsDir: string;
   private droppedEntries = 0;
+  private closePromise: Promise<void> | null = null;
+  private readonly streams = new Map<fs.WriteStream, Promise<void>>();
+  private streamCloseFailure: unknown;
+  private streamDataFailure: Error | undefined;
+  private readonly streamDataErrors = new WeakSet<Error>();
 
-  constructor(logsDir: string = path.resolve(process.cwd(), 'logs'), private readonly maxQueuedEntries = Infinity) {
+  constructor(logsDir: string = path.resolve(process.cwd(), 'logs'), private readonly maxQueuedEntries = 4096) {
     this.logsDir = logsDir;
     this.currentDate = this.getDateString();
     this.ensureLogsDir();
@@ -72,12 +49,18 @@ export class FileLogWriter {
    * 异步写入日志（入队）
    */
   async write(entry: FileLogEntry): Promise<void> {
+    if(this.closePromise)throw new Error('request_log_file_closed');
+    if (entry.recordKind==='attempt' ? 'result' in entry : !('result' in entry) || entry.result.state==='running') throw new Error('request_log_file_record_invalid');
     if (this.writeQueue.length >= this.maxQueuedEntries) { this.droppedEntries++; return; }
-    this.writeQueue.push(entry);
+    const line = JSON.stringify(entry) + '\n';
+    const bytes = Buffer.byteLength(line);
+    if (this.retainedBytes + bytes > MAX_RETAINED_BYTES) { this.droppedEntries++; return; }
+    this.writeQueue.push({ line, bytes });
+    this.retainedBytes += bytes;
 
     // 队列超过 100 条立即刷新
     if (this.writeQueue.length >= 100) {
-      await this.flush();
+      return this.flush();
     }
   }
 
@@ -85,6 +68,11 @@ export class FileLogWriter {
    * 批量刷新到文件
    */
   async flush(): Promise<void> {
+    if(this.closePromise)return this.closePromise;
+    return this.flushPending();
+  }
+
+  private async flushPending(): Promise<void> {
     if (this.inFlightFlush) return this.inFlightFlush;
     if (this.writeQueue.length === 0) return;
     this.inFlightFlush = this.flushBatch(this.writeQueue.splice(0));
@@ -95,7 +83,8 @@ export class FileLogWriter {
     }
   }
 
-  private async flushBatch(batch: FileLogEntry[]): Promise<void> {
+  private async flushBatch(batch: QueuedLine[]): Promise<void> {
+    let stream:fs.WriteStream|undefined;
     try {
       // 检查是否需要 rotate
       const currentDate = this.getDateString();
@@ -104,22 +93,39 @@ export class FileLogWriter {
       }
 
       // 批量写入
-      const lines = batch.map(entry => JSON.stringify(entry)).join('\n') + '\n';
+      const lines = batch.map(entry => entry.line).join('');
 
-      const stream = this.currentStream ?? this.openLogFile();
+      stream = this.currentStream ?? this.openLogFile();
       await new Promise<void>((resolve, reject) => {
-        stream.write(lines, (err) => {
+        stream!.write(lines, (err) => {
           if (err) reject(err);
           else resolve();
         });
       });
+      // Keep credit across splice and native write; only its callback confirms success.
+      this.retainedBytes -= batch.reduce((sum, entry) => sum + entry.bytes, 0);
     } catch (error) {
       console.error('Failed to write file logs:', error);
       // 失败的日志重新入队
       const pending = batch.concat(this.writeQueue);
       this.droppedEntries += Math.max(0, pending.length - this.maxQueuedEntries);
+      this.retainedBytes -= pending.slice(this.maxQueuedEntries).reduce((sum, entry) => sum + entry.bytes, 0);
       this.writeQueue = pending.slice(0, this.maxQueuedEntries);
+      if(stream){
+        const closed=stream.closed?Promise.resolve():new Promise<void>(resolve=>stream!.once('close',resolve));
+        stream.destroy();
+        await closed;
+      }
+      throw error;
     }
+  }
+
+  private reportDroppedEntries(): void {
+    if (!this.droppedEntries) return;
+    const dropped = this.droppedEntries;
+    this.droppedEntries = 0;
+    try { console.error('File access log queue lost entries:', dropped); }
+    catch { /* reporting cannot alter flush or resource release */ }
   }
 
   /**
@@ -127,10 +133,7 @@ export class FileLogWriter {
    */
   private startFlushInterval() {
     this.flushInterval = setInterval(() => {
-      if (this.droppedEntries) {
-        console.error('File access log queue lost entries:', this.droppedEntries);
-        this.droppedEntries = 0;
-      }
+      this.reportDroppedEntries();
       this.flush().catch((error) => console.error('Background file log flush failed:', error));
     }, 5000);
   }
@@ -139,17 +142,35 @@ export class FileLogWriter {
    * 日志文件 rotate
    */
   private async rotateLogFile(): Promise<void> {
-    // 关闭当前文件流
-    if (this.currentStream) {
-      await new Promise<void>((resolve) => {
-        this.currentStream!.end(() => resolve());
-      });
-      this.currentStream = null;
-    }
+    await this.endStream();
 
     // 更新日期并打开新文件
     this.currentDate = this.getDateString();
     this.openLogFile();
+  }
+
+  private async endStream():Promise<void>{
+    const stream=this.currentStream;this.currentStream=null;
+    if(!stream)return;
+    const closed=stream.closed?Promise.resolve():new Promise<void>(resolve=>stream.once('close',resolve));
+    const completion=finished(stream,{cleanup:true});
+    let failure: unknown;
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        completion.then(resolve,reject);
+        try{stream.end((error?:Error|null)=>{if(error)reject(error);});}catch(error){this.streamCloseFailure??=error;reject(error);}
+      });
+    }catch(error){
+      failure=error;
+    }finally{
+      if(!stream.closed)stream.destroy();
+      await closed;
+      await completion.catch(()=>{});
+    }
+    if(failure!==undefined){
+      if(!(failure instanceof Error) || !this.streamDataErrors.has(failure))this.streamCloseFailure??=failure;
+      throw failure;
+    }
   }
 
   /**
@@ -158,7 +179,16 @@ export class FileLogWriter {
   private openLogFile(): fs.WriteStream {
     const logFilePath = path.join(this.logsDir, `access-${this.currentDate}.log`);
     const stream = fs.createWriteStream(logFilePath, { flags: 'a' });
-    stream.once('error', () => {
+    this.streams.set(stream, new Promise<void>(resolve => stream.once('close', () => {
+      this.streams.delete(stream);
+      resolve();
+    })));
+    stream.on('error', (error: NodeJS.ErrnoException) => {
+      // Only errors originating in file open/write are data failures; unknown sources remain fatal.
+      if (error.syscall === 'open' || error.syscall === 'write') {
+        this.streamDataErrors.add(error);
+        this.streamDataFailure ??= error;
+      } else this.streamCloseFailure ??= error;
       if (this.currentStream === stream) this.currentStream = null;
       console.error('File access log stream unavailable');
     });
@@ -185,21 +215,31 @@ export class FileLogWriter {
   /**
    * 优雅关闭
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if(this.closePromise)return this.closePromise;
     if (this.flushInterval) {
       clearInterval(this.flushInterval);
       this.flushInterval = null;
     }
 
-    await this.inFlightFlush;
-    await this.flush();
-
-    if (this.currentStream) {
-      await new Promise<void>((resolve) => {
-        this.currentStream!.end(() => resolve());
-      });
-      this.currentStream = null;
-    }
+    this.closePromise=(async()=>{
+      let failure:unknown;
+      try{await this.inFlightFlush;await this.flushPending();}catch(error){failure=error;}
+      try{await this.endStream();}catch(error){failure=failure===undefined?error:new AggregateError([failure,error],'File log flush and stream close failed');}
+      // Error listeners may detach a stream before its asynchronous close event.
+      const closingStreams = [...this.streams];
+      for(const [stream] of closingStreams)if(!stream.closed)stream.destroy();
+      await Promise.all(closingStreams.map(([,closed])=>closed));
+      if(this.streamCloseFailure!==undefined){
+        if(failure===undefined)failure=this.streamCloseFailure;
+        else if(failure!==this.streamCloseFailure)failure=new AggregateError([failure,this.streamCloseFailure],'File log data and stream close failed');
+      }else{
+        failure??=this.streamDataFailure;
+        if(failure instanceof Error && this.streamDataErrors.has(failure) && this.flushInterval===null && this.streams.size===0)releasedDataLoss.add(failure);
+      }
+      if(failure!==undefined)throw failure;
+    })().finally(() => this.reportDroppedEntries());
+    return this.closePromise;
   }
 
   /**

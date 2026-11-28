@@ -20,7 +20,7 @@ test('disables body storage when a later production config removes logging.body'
   };
   const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
   Object.assign(process.env, environment);
-  const resources = await loadProductionResources();
+  const resources = await loadProductionResources('00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000002');
   try {
     expect(resources.requestLogging).toBeUndefined();
     setPluginRegistry({
@@ -28,6 +28,7 @@ test('disables body storage when a later production config removes logging.body'
         ['request-logs', { persistedEnabled: 'enabled', manifest: requestLogsManifest }],
       ]),
     } as unknown as PluginRegistry);
+    await resources.initializeRequestLogging!();
     const bodyStorage = resources.requestLogging?.bodyStorage as BodyStorageManager;
     const enabledConfig: AppConfig = {
       ...config,
@@ -50,7 +51,6 @@ test('disables body storage when a later production config removes logging.body'
       else process.env[key] = value;
     }
     await resources.closeAccessLog();
-    await resources.closeFileLog();
     await runtime.close();
   }
 });

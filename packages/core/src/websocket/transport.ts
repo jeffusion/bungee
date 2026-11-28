@@ -2,9 +2,13 @@
 import WebSocket from '@bungee/ws-client';
 import { DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES, MAX_WEBSOCKET_MAX_MESSAGE_BYTES } from '@jeffusion/bungee-types';
 import type { IncomingMessage } from 'node:http';
+import { createHash } from 'node:crypto';
+import type { RawResponseCompletion } from '../plugin-control/contracts';
 import type { WebSocketMessageView, WebSocketSessionMetrics } from '../gateway/websocket-contracts';
+import type { LogExecutionCause, RequestLogTransportFacts } from '../gateway/request-log-contracts';
 import { downstreamHeaders, isWebSocketUpgradeRequest, offeredProtocols, upstreamHeaders, validateWebSocketRequest } from './headers';
 import { createWebSocketMessageView } from './message';
+import { DataAdmissionError } from '../data-admission/errors';
 
 export const WEBSOCKET_BRIDGE_DEFAULTS = Object.freeze({
   maxMessageBytes: DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES,
@@ -44,8 +48,13 @@ export interface WebSocketUpgradeOptions {
   /** Ingress admission retirement ends pending handshakes and established connections. */
   readonly retirementSignal?: AbortSignal;
   readonly onOpen?: () => unknown;
-  readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView) => unknown;
-  readonly onDownstreamMessage?: (message: WebSocketMessageView) => unknown;
+  readonly onExecution?: () => unknown;
+  readonly onExecutionCause?: (cause: LogExecutionCause) => unknown;
+  readonly onUpstreamResponse?: (httpStatus: number) => unknown;
+  readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, messageSequence: number) => unknown;
+  readonly onDownstreamMessage?: (message: WebSocketMessageView, messageSequence: number) => unknown;
+  readonly onDownstreamTransport?: (facts: Extract<RequestLogTransportFacts, { transportType: 'websocket' }>) => unknown;
+  readonly onDispatch?: (message: WebSocketMessageView, outcome: 'dispatching' | 'queued' | 'dropped' | 'failed') => unknown;
   /** Runs once after both native close callbacks, for committed sessions only. */
   readonly onClose?: (code: number, reason: string, metrics: WebSocketSessionMetrics) => unknown;
 }
@@ -54,7 +63,7 @@ export interface WebSocketUpgradeOptions {
 export interface ManagedWebSocketSession {
   readonly signal: AbortSignal;
   /** Resolves after native drain when Bun has queued the frame. Never resends it. */
-  send(message: string, onSent?: () => void): Promise<void>;
+  send(message: string, onSent?: (messageSequence: number) => void): Promise<void>;
   close(code: number, reason: string): void;
 }
 
@@ -64,7 +73,7 @@ export interface ManagedWebSocketSessionOptions {
   readonly signal?: AbortSignal;
   readonly onOpen?: (session: ManagedWebSocketSession) => void | Promise<void>;
   /** Invoked synchronously; returned jobs retain admission until they settle. */
-  readonly onMessage: (session: ManagedWebSocketSession, message: WebSocketMessageView) => void | Promise<void>;
+  readonly onMessage: (session: ManagedWebSocketSession, message: WebSocketMessageView, messageSequence: number) => void | Promise<void>;
   readonly onClose?: (code: number, reason: string, metrics: WebSocketSessionMetrics) => unknown;
 }
 
@@ -73,6 +82,9 @@ export interface WebSocketResponsesRequestOptions {
   readonly headers: Headers;
   readonly body: Record<string, unknown>;
   readonly signal: AbortSignal;
+  readonly onExecution?: () => void;
+  readonly onDispatch?: () => void;
+  readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status']) => void;
 }
 
 export interface WebSocketBridgeStats {
@@ -94,7 +106,7 @@ interface TransportSession {
   readonly processLimit: number;
   readonly maxMessageBytes: number;
   refreshBuffered(): void;
-  cancelHandshake(status: number, reason: string): void;
+  cancelHandshake(status: number, reason: string, cause?: LogExecutionCause): void;
   downstreamOpen(socket: Bun.ServerWebSocket<WebSocketBridgeData>): void;
   fromClient(message: Message): void;
   downstreamDrain(): void;
@@ -288,7 +300,13 @@ export class WebSocketBridge {
     if (!this.#accepting) return Promise.resolve(new Response('WebSocket bridge is stopping', { status: 503 }));
     const capacityRejection = this.#capacityRejection('upgrade');
     if (capacityRejection) return Promise.resolve(capacityRejection);
-    if (options.signal?.aborted) return Promise.resolve(new Response('WebSocket handshake cancelled', { status: 499 }));
+    if (options.signal?.aborted) {
+      const cause: LogExecutionCause = options.signal.reason instanceof DOMException && options.signal.reason.name === 'TimeoutError'
+        ? { kind: 'timeout', code: 'websocket_handshake_timeout' }
+        : { kind: 'cancelled', source: 'unknown', code: 'websocket_handshake_cancelled' };
+      observe(options.onExecutionCause && (() => options.onExecutionCause!(cause)));
+      return Promise.resolve(new Response('WebSocket handshake cancelled', { status: 499 }));
+    }
     if (options.retirementSignal?.aborted) return Promise.resolve(new Response('Worker admission retired', { status: 503 }));
     let url: URL;
     try {
@@ -339,10 +357,18 @@ export class WebSocketBridge {
 
   /** One native Responses generation, exposed to the normal HTTP body pipeline as SSE. */
   requestResponses(options: WebSocketResponsesRequestOptions): Promise<Response> {
-    if (!this.#accepting) return Promise.resolve(new Response('WebSocket bridge is stopping', { status: 503 }));
+    const session = this.openResponses(options);
+    if (session instanceof Response) return Promise.resolve(session);
+    session.start();
+    return session.response;
+  }
+
+  /** @internal Core-owned lifetime; ordinary callers still get one-shot sessions. */
+  openResponses(options: WebSocketResponsesRequestOptions, persistent = false): ResponsesSession | Response {
+    if (!this.#accepting) return new Response('WebSocket bridge is stopping', { status: 503 });
     const capacityRejection = this.#capacityRejection('requestResponses');
-    if (capacityRejection) return Promise.resolve(capacityRejection);
-    if (options.signal.aborted) return Promise.resolve(new Response('WebSocket request cancelled', { status: 499 }));
+    if (capacityRejection) return capacityRejection;
+    if (options.signal.aborted) return new Response('WebSocket request cancelled', { status: 499 });
     let url: URL;
     let message: string;
     try {
@@ -351,24 +377,24 @@ export class WebSocketBridge {
       if (url.protocol === 'https:') url.protocol = 'wss:';
       if (!['ws:', 'wss:'].includes(url.protocol) || url.hash) throw new Error('Invalid URL');
       message = JSON.stringify({ ...options.body, type: 'response.create' });
-    } catch { return Promise.resolve(new Response('Invalid WebSocket Responses request', { status: 502 })); }
+    } catch { return new Response('Invalid WebSocket Responses request', { status: 502 }); }
     const messageBytes = Buffer.byteLength(message);
     const maxMessageBytes = this.sessionLimits().maxMessageBytes;
     if (messageBytes > maxMessageBytes) {
       transportDiagnostic('websocket_message_too_large', 'upstream-send', maxMessageBytes, messageBytes);
-      return Promise.resolve(new Response('WebSocket Responses request too large', { status: 413 }));
+      return new Response('WebSocket Responses request too large', { status: 413 });
     }
     this.refreshMessagePolicy();
-    const session = new ResponsesSession(this, options, url, message);
+    const session = new ResponsesSession(this, options, url, message, persistent);
     this.#sessions.set(session.token, session); PROCESS_SESSIONS.add(session); this.#handshakes++;
-    session.start();
-    return session.response;
+    return session;
   }
 
   stopAccepting(): void {
     if (!this.#accepting) return;
     this.#accepting = false;
-    for (const session of this.#sessions.values()) session.cancelHandshake(503, 'WebSocket bridge is stopping');
+    for (const session of this.#sessions.values()) session.cancelHandshake(503, 'WebSocket bridge is stopping',
+      { kind: 'cancelled', source: 'gateway', code: 'websocket_bridge_stopping' });
   }
 
   /** 1012 close, bounded grace, then terminate, and require actual native close confirmation. */
@@ -419,12 +445,134 @@ export class WebSocketBridge {
 
 type Message = string | Buffer;
 
+/** Core-private capability. Neither references nor handshake profiles cross the plugin SDK. */
+export interface NativeResponsesTurn {
+  readonly connection: NativeResponsesConnection;
+  readonly turnId: string;
+  readonly sourceModel: string;
+  readonly previousId?: string;
+  readonly reference?: object;
+  readonly inboundHeaders: Headers;
+}
+
+export class NativeResponsesConnection {
+  #session: ResponsesSession | undefined;
+  #profile: string | undefined;
+  #references = new Map<string, { token: object; model: string; session: ResponsesSession }>();
+  #turn: string | undefined;
+  #disposed = false;
+  #sourceModel: string | undefined;
+  #unchanged = true;
+  #hostCompleted = false;
+
+  constructor(private readonly bridge: WebSocketBridge) {}
+  ownsTurn(turnId: string): boolean { return this.#turn === turnId; }
+  disqualify(turnId: string): void { if (this.ownsTurn(turnId)) this.#unchanged = false; }
+  hasReference(id: string): boolean { return this.#references.has(id); }
+  markHostCompleted(turnId: string): boolean {
+    if (!this.ownsTurn(turnId) || this.#disposed || !this.#unchanged) return false;
+    this.#hostCompleted = true;
+    return true;
+  }
+  hostCompleted(turnId: string): boolean {
+    return this.ownsTurn(turnId) && !this.#disposed && this.#unchanged && this.#hostCompleted;
+  }
+
+  reference(id: string, model: string): object | undefined {
+    const reference = this.#references.get(id);
+    return !this.#disposed && this.#session?.live && reference?.session === this.#session && reference.model === model
+      ? reference.token : undefined;
+  }
+
+  request(options: WebSocketResponsesRequestOptions, scope: string, turn: NativeResponsesTurn): Promise<Response> {
+    const url = new URL(options.url);
+    if (url.protocol === 'http:') url.protocol = 'ws:';
+    if (url.protocol === 'https:') url.protocol = 'wss:';
+    const headers = upstreamHeaders(options.headers, []);
+    const profile = JSON.stringify([scope, url.href, Object.entries(headers).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      options.body.model, turn.sourceModel, 'GET', 'ws-client/no-protocol/no-compression/tls-verified']);
+    const id = options.body.previous_response_id;
+    const owned = typeof id === 'string' ? this.#references.get(id) : undefined;
+    if (this.#disposed || this.#turn || id !== turn.previousId || (id !== undefined && (!turn.reference || owned?.token !== turn.reference
+      || owned.model !== turn.sourceModel || owned.session !== this.#session || !this.#session?.live || this.#profile !== profile))) {
+      throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+    }
+    this.#turn = turn.turnId; this.#sourceModel = turn.sourceModel; this.#unchanged = true; this.#hostCompleted = false;
+    const onDispatch = options.onDispatch;
+    const model = options.body.model;
+    options = { ...options, url, headers: new Headers(options.headers), onDispatch: () => {
+      if (this.#disposed || this.#turn !== turn.turnId || options.signal.aborted || !this.#session?.live
+        || options.body.previous_response_id !== turn.previousId || options.body.model !== model
+        || (turn.reference && (this.#profile !== profile || this.#references.get(turn.previousId!)?.token !== turn.reference
+          || this.#references.get(turn.previousId!)?.session !== this.#session))) {
+        throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+      }
+      onDispatch?.();
+    } };
+    if (this.#session && (!this.#session.live || this.#profile !== profile)) {
+      const previous = this.#session;
+      this.#references.clear(); this.#profile = undefined;
+      previous.close(1000, 'Responses admission scope changed');
+      return previous.closed.then(() => {
+        if (this.#session === previous) this.#session = undefined;
+        if (this.#disposed || options.signal.aborted) throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+        return this.#start(options, profile);
+      });
+    }
+    if (this.#session) return this.#session.next(options);
+    return this.#start(options, profile);
+  }
+
+  #start(options: WebSocketResponsesRequestOptions, profile: string): Promise<Response> {
+    const session = this.bridge.openResponses(options, true);
+    if (session instanceof Response) return Promise.resolve(session);
+    this.#session = session; this.#profile = profile;
+    session.start();
+    return session.response;
+  }
+
+  async finish(turn: string, successful: boolean, delivered?: string): Promise<void> {
+    if (this.#turn !== turn) {
+      if (!this.#turn && !successful) await this.reset();
+      return;
+    }
+    this.#turn = undefined;
+    const session = this.#session;
+    const proof = session?.proof;
+    if (successful && this.#hostCompleted && this.#unchanged && delivered && proof?.digest === delivered && session?.finish(delivered)) {
+      const model = this.#sourceModel;
+      if (typeof model === 'string' && !this.#references.has(proof.id)) {
+        while (this.#references.size >= 32) this.#references.delete(this.#references.keys().next().value!);
+        this.#references.set(proof.id, { token: Object.freeze({}), model, session });
+        return;
+      }
+    }
+    // A delivered completion releases the turn, not the still-tracked closing socket.
+    const closed = this.reset();
+    if (!delivered) await closed;
+  }
+
+  async reset(): Promise<void> {
+    this.#references.clear(); this.#profile = undefined;
+    const session = this.#session;
+    if (!session) return;
+    session.close(1000, 'Responses connection disposed');
+    await session.closed;
+    if (this.#session === session) this.#session = undefined;
+  }
+
+  async dispose(): Promise<void> {
+    this.#disposed = true;
+    await this.reset();
+  }
+}
+
 class ResponsesSession implements TransportSession {
   readonly token = Object.freeze({});
-  readonly response: Promise<Response>;
+  response: Promise<Response>;
   readonly #bridge: WebSocketBridge;
   readonly #limits: Readonly<Limits>;
-  readonly #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal'>;
+  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage'>;
   readonly #url: URL;
   #message: string | undefined;
   #pendingBytes: number;
@@ -440,26 +588,68 @@ class ResponsesSession implements TransportSession {
   #demand = false;
   #terminal = false;
   #terminalError = false;
+  #responseId: string | undefined;
+  readonly #responseIds = new Set<string>();
+  #responseIdBytes = 0;
   #closing = false;
   #gone = true;
   #finished = false;
+  #consumed = false;
+  #reused = false;
+  #proof: { id: string; digest: string } | undefined;
+  #resolveClosed!: () => void;
+  readonly closed = new Promise<void>(resolve => { this.#resolveClosed = resolve; });
   #handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   #closeTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #abort: () => void;
 
-  constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string) {
-    this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal };
+  constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string, private readonly persistent = false) {
+    this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal,
+      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage };
     this.#url = url; this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.response = new Promise((resolve) => { this.#resolve = resolve; });
     this.#abort = () => {
       if (!this.#handshakeFinished) this.cancelHandshake(499, 'WebSocket request cancelled');
-      else this.#fail('WebSocket request cancelled');
+      else {
+        if (this.persistent) this.#resolve(new Response('WebSocket request cancelled', { status: 499 }));
+        this.#fail('WebSocket request cancelled');
+      }
     };
   }
 
   get bufferedBytes(): number { return this.#bufferedBytes; }
   get processLimit(): number { return this.#bridge.processBufferLimit; }
   get maxMessageBytes(): number { return this.#limits.maxMessageBytes; }
+  get live(): boolean { return !this.#closing && !this.#gone && this.#socket?.readyState === WebSocket.OPEN; }
+  get proof(): { id: string; digest: string } | undefined { return this.live && this.#consumed ? this.#proof : undefined; }
+
+  /** Detach the completed turn's cancellation before retaining an idle socket. */
+  finish(proof: string): boolean {
+    if (!this.persistent || this.proof?.digest !== proof) return false;
+    this.#options.signal.removeEventListener('abort', this.#abort);
+    this.#options = { headers: new Headers(), signal: this.#options.signal };
+    this.#controller = undefined;
+    this.#resolve = () => {};
+    this.#socket?.resume();
+    return true;
+  }
+
+  next(options: WebSocketResponsesRequestOptions): Promise<Response> {
+    if (!this.live || !this.#consumed || !this.#proof || options.signal.aborted) throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+    const message = JSON.stringify({ ...options.body, type: 'response.create' });
+    if (Buffer.byteLength(message) > this.#limits.maxMessageBytes) throw new DataAdmissionError(413, 'request_body_too_large');
+    this.#options = options;
+    this.#reused = true;
+    this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
+    this.#terminal = false; this.#terminalError = false; this.#responseId = undefined;
+    this.#proof = undefined; this.#consumed = false; this.#demand = false;
+    this.#controller = undefined;
+    this.response = new Promise(resolve => { this.#resolve = resolve; });
+    this.#options.signal.addEventListener('abort', this.#abort, { once: true });
+    observe(this.#options.onExecution);
+    this.#open();
+    return this.response;
+  }
 
   start(): void {
     this.refreshBuffered();
@@ -469,6 +659,7 @@ class ResponsesSession implements TransportSession {
     this.#handshakeTimer.unref?.();
     this.#options.signal.addEventListener('abort', this.#abort, { once: true });
     try {
+      observe(this.#options.onExecution);
       const socket = this.#socket = createUpstream(this.#url, this.#options.headers, [], this.#limits);
       this.#gone = false;
       socket.on('upgrade', (response) => {
@@ -505,7 +696,7 @@ class ResponsesSession implements TransportSession {
   }
 
   #open(): void {
-    if (this.#handshakeFinished) return;
+    if (this.#handshakeFinished && !this.persistent) return;
     if (this.#options.signal.aborted) { this.#abort(); return; }
     if (!this.#bridge.accepting) { this.cancelHandshake(503, 'WebSocket bridge is stopping'); return; }
     const socket = this.#socket!;
@@ -515,21 +706,30 @@ class ResponsesSession implements TransportSession {
       // Exactly one request; send callbacks report completion, never retry.
       const message = this.#message!;
       this.#message = undefined; this.#pendingBytes = 0;
+      observe(this.#options.onMessage && (() => this.#options.onMessage!('client', createWebSocketMessageView(message))));
+      if (this.persistent) this.#options.onDispatch?.();
+      else observe(this.#options.onDispatch);
       socket.send(message, { binary: false, compress: false }, (error) => {
         this.refreshBuffered();
         if (error) this.#fail('WebSocket Responses request send failed');
       });
       this.refreshBuffered();
       if (!this.#canBuffer(0)) { this.cancelHandshake(503, 'WebSocket send budget exceeded'); return; }
-    } catch { this.cancelHandshake(502, 'WebSocket Responses request send failed'); return; }
-    if (this.#handshakeFinished) return;
+    } catch (error) {
+      this.cancelHandshake(error instanceof DataAdmissionError ? error.status : 502,
+        error instanceof DataAdmissionError ? error.code : 'WebSocket Responses request send failed');
+      return;
+    }
+    if (this.#closing) return;
     this.#streamDone = false;
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => { this.#controller = controller; },
       pull: () => this.#pull(),
       cancel: () => { this.#streamDone = true; this.#discard(); this.#beginClose(1000, 'Response consumer cancelled'); this.#maybeFinish(); },
     }, { highWaterMark: 0 });
-    this.#finishHandshake(new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } }));
+    const response = new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } });
+    if (this.#handshakeFinished) this.#resolve(response);
+    else this.#finishHandshake(response);
   }
 
   #messageReceived(buffer: Buffer): void {
@@ -544,6 +744,81 @@ class ResponsesSession implements TransportSession {
       event = value as Record<string, unknown>;
       if (typeof event.type !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(event.type)) throw new Error('Invalid type');
     } catch { this.#fail('Invalid JSON WebSocket Responses event'); return; }
+    const response = event.response && typeof event.response === 'object' && !Array.isArray(event.response)
+      ? event.response as Record<string, unknown> : undefined;
+    const declaredResponseId = response?.id ?? event.response_id;
+    if (this.persistent && response?.id !== undefined && event.response_id !== undefined && response.id !== event.response_id) {
+      this.#fail('Invalid Responses event'); return;
+    }
+    const responseId = typeof declaredResponseId === 'string' && declaredResponseId.length > 0 && declaredResponseId.length <= 256
+      ? declaredResponseId : undefined;
+    const type = event.type as string;
+    const status = type.slice('response.'.length);
+    const opening = type === 'response.created' || type === 'response.in_progress';
+    const terminal = status === 'completed' || status === 'failed' || status === 'incomplete' || status === 'cancelled';
+    const associated = this.#responseId !== undefined && responseId === this.#responseId;
+    const initialTerminal = !this.#reused && this.#responseId === undefined;
+    const metadata = type === 'codex.response.metadata' || type === 'codex.rate_limits';
+    const notification = !type.startsWith('response.') && type !== 'error' && response === undefined
+      && declaredResponseId === undefined && event.item === undefined && event.delta === undefined
+      && event.output_index === undefined && event.content_index === undefined && event.error === undefined && event.status === undefined
+      && !/(?:^|\.)(?:created|in_progress|completed|failed|incomplete|cancelled|delta|done|error)$/.test(type);
+    if (this.persistent) {
+      if ((declaredResponseId !== undefined && responseId === undefined)
+        || (responseId !== undefined && this.#responseId !== undefined && !associated)
+        || (metadata && responseId !== undefined && !associated)) {
+        this.#fail('Invalid Responses event'); return;
+      }
+      // There is no idle SSE consumer: connection metadata must not spill into the next turn.
+      if (this.#terminal && metadata) return;
+      if (this.#terminal) {
+        this.#proof = undefined;
+        this.#beginClose(1011, 'Responses event after terminal');
+        return;
+      }
+      if (opening && responseId && this.#responseIds.has(responseId) && !associated) {
+        this.#fail('Invalid Responses event'); return;
+      }
+    }
+    let observed = false;
+    let protocolOutcome: RawResponseCompletion['status'] | undefined;
+    if (type === 'error') {
+      const errorResponseId = typeof event.response_id === 'string' && event.response_id.length > 0 && event.response_id.length <= 256
+        ? event.response_id : undefined;
+      const error = event.error && typeof event.error === 'object' && !Array.isArray(event.error)
+        ? event.error as Record<string, unknown> : undefined;
+      const envelope = typeof error?.message === 'string' && (typeof error.type === 'string' || typeof error.code === 'string');
+      const openAIError = typeof event.message === 'string' && Number.isInteger(event.sequence_number)
+        && (event.code === null || typeof event.code === 'string') && (event.param === null || typeof event.param === 'string');
+      observed = (!this.#responseId || !errorResponseId || errorResponseId === this.#responseId)
+        && (openAIError || Boolean(this.#responseId && envelope));
+      if (observed) protocolOutcome = 'failed';
+    } else if (type.startsWith('response.') && (!this.#responseId || !responseId || responseId === this.#responseId)) {
+      if (opening || terminal) {
+        observed = response?.object === 'response' && responseId !== undefined
+          && (!terminal || response.status === undefined || response.status === status);
+        if (observed) {
+          if (this.persistent && opening && !this.#responseIds.has(responseId!)) {
+            const bytes = Buffer.byteLength(responseId!) * 2 + 64;
+            if (!this.#canBuffer(bytes)) { this.#fail('WebSocket Responses receive budget exceeded'); return; }
+            this.#responseIds.add(responseId!); this.#responseIdBytes += bytes; this.refreshBuffered();
+          }
+          this.#responseId ??= responseId;
+          if (terminal) protocolOutcome = status;
+        }
+      } else observed = Boolean(this.#responseId);
+    }
+    if (observed) {
+      observe(this.#options.onMessage && (() => this.#options.onMessage!('upstream', createWebSocketMessageView(buffer.toString('utf8')), protocolOutcome)));
+    }
+    if (this.persistent && !observed && !metadata && !notification) { this.#fail('Invalid Responses event'); return; }
+    if (this.persistent && terminal && !(observed && (associated || initialTerminal) && type.startsWith('response.')
+      && (response?.status === status || (initialTerminal && response?.status === undefined)))) {
+      this.#fail('WebSocket Responses upstream failed'); return;
+    }
+    if (this.persistent && type === 'response.completed' && observed && associated && response?.status === 'completed') {
+      this.#proof = { id: responseId!, digest: createHash('sha256').update(JSON.stringify(event)).digest('hex') };
+    }
     const chunk = new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     // Account for SSE expansion, not just the incoming JSON payload. pause()
     // cannot retract other frames already decoded from the same native chunk.
@@ -560,9 +835,10 @@ class ResponsesSession implements TransportSession {
     this.#queue.push(chunk); this.#queueBytes += chunk.byteLength; this.refreshBuffered();
     this.#socket?.pause();
     this.#terminalError = event.type === 'error';
-    this.#terminal = this.#terminalError || ['response.completed', 'response.incomplete', 'response.failed'].includes(event.type as string);
+    this.#terminal = this.#terminalError || ['response.completed', 'response.incomplete', 'response.failed'].includes(event.type as string)
+      || (this.persistent && type === 'response.cancelled');
     if (this.#demand) this.#pull();
-    if (this.#terminal) this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
+    if (this.#terminal && (!this.persistent || !this.#proof)) this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
   }
 
   #pull(): void {
@@ -573,6 +849,12 @@ class ResponsesSession implements TransportSession {
       this.#controller!.enqueue(chunk);
       if (this.#terminal && this.#queue.length === 0) {
         this.#streamDone = true;
+        this.#consumed = true;
+        // Normal attempt cleanup aborts its signal; it no longer owns this socket.
+        if (this.persistent && this.#proof) {
+          this.#options.signal.removeEventListener('abort', this.#abort);
+          this.#socket?.resume();
+        }
         if (this.#terminalError) this.#controller!.error(new Error('WebSocket Responses upstream error event'));
         else this.#controller!.close();
         this.#maybeFinish();
@@ -607,9 +889,16 @@ class ResponsesSession implements TransportSession {
   }
 
   cancelHandshake(status: number, reason: string): void {
-    if (this.#handshakeFinished) return;
+    const response = () => this.persistent && status === 422 ? Response.json({ error: reason }, { status }) : new Response(reason, { status });
+    if (this.#handshakeFinished) {
+      if (this.persistent) {
+        this.#resolve(response());
+        this.#fail(reason);
+      }
+      return;
+    }
     this.#rejectionBytes = 0; this.#message = undefined; this.#pendingBytes = 0; this.refreshBuffered();
-    this.#finishHandshake(new Response(reason, { status })); this.#beginClose(1011, reason);
+    this.#finishHandshake(response()); this.#beginClose(1011, reason);
   }
 
   #finishHandshake(response: Response): void {
@@ -627,7 +916,7 @@ class ResponsesSession implements TransportSession {
 
   refreshBuffered(): void {
     const native = !this.#gone ? this.#socket?.bufferedAmount ?? 0 : 0;
-    const bytes = native + this.#queueBytes + this.#rejectionBytes + this.#pendingBytes;
+    const bytes = native + this.#queueBytes + this.#rejectionBytes + this.#pendingBytes + this.#responseIdBytes;
     processBufferedBytes += bytes - this.#bufferedBytes; this.#bufferedBytes = bytes;
   }
 
@@ -668,7 +957,9 @@ class ResponsesSession implements TransportSession {
     this.#finished = true;
     if (this.#closeTimer) clearTimeout(this.#closeTimer);
     this.#options.signal.removeEventListener('abort', this.#abort);
+    this.#responseIds.clear(); this.#responseIdBytes = 0;
     this.#discard(); this.#bridge.confirmGone(this);
+    this.#resolveClosed();
   }
 }
 
@@ -706,7 +997,7 @@ class ManagedSession implements TransportSession {
     this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = options;
     this.#session = Object.freeze({
       signal: this.#controller.signal,
-      send: (message: string, onSent?: () => void) => this.#send(message, onSent),
+      send: (message: string, onSent?: (messageSequence: number) => void) => this.#send(message, onSent),
       close: (code: number, reason: string) => this.close(code, reason),
     });
   }
@@ -767,7 +1058,8 @@ class ManagedSession implements TransportSession {
     this.#clientMessages++; this.#clientBytes += bytes;
     const view = createWebSocketMessageView(message);
     // No promise chain or input queue: busy/cancel commands enter immediately.
-    this.#run(() => this.#options.onMessage(this.#session, view), bytes + 14);
+    const sequence = this.#clientMessages;
+    this.#run(() => this.#options.onMessage(this.#session, view, sequence), bytes + 14);
   }
 
   #run(callback: () => void | Promise<void>, bytes: number): void {
@@ -782,7 +1074,7 @@ class ManagedSession implements TransportSession {
     } catch { this.close(1011, 'WebSocket message handler failed'); finish(); }
   }
 
-  async #send(message: string, onSent?: () => void): Promise<void> {
+  async #send(message: string, onSent?: (messageSequence: number) => void): Promise<void> {
     if (this.#closing || !this.#socket || this.#socket.readyState !== 1) throw new Error('WebSocket session closed');
     if (typeof message !== 'string') throw new TypeError('Managed WebSocket messages must be strings');
     const bytes = Buffer.byteLength(message);
@@ -805,7 +1097,8 @@ class ManagedSession implements TransportSession {
       this.refreshBuffered();
       if (status === 0 && bytes !== 0) throw new Error('WebSocket downstream send failed');
       this.#sentMessages++; this.#sentBytes += bytes;
-      observe(onSent);
+      const sequence = this.#sentMessages;
+      observe(onSent && (() => onSent(sequence)));
       if (!this.#canBuffer(0)) {
         this.close(1013, 'WebSocket send budget exceeded'); throw new Error('WebSocket send budget exceeded');
       }
@@ -905,7 +1198,7 @@ class BridgeSession {
   readonly #options: WebSocketUpgradeOptions;
   readonly #url: URL;
   readonly #protocols: string[];
-  readonly #early: Message[] = [];
+  readonly #early: Array<{ message: Message; sequence: number }> = [];
   #earlyBytes = 0;
   #bufferedBytes = 0;
   #upstream: WebSocket | undefined;
@@ -931,8 +1224,16 @@ class BridgeSession {
   #upstreamMessages = 0;
   #clientBytes = 0;
   #upstreamBytes = 0;
+  #outputSequence = 0;
+  #deliveredThrough = 0;
+  #uncertainOutput = false;
+  #delivery: 'pending' | 'accepted' | 'failed' | 'cancelled' = 'pending';
+  #deliveryCode: string | undefined;
+  #publicCloseCode: number | undefined;
+  #executionCause: LogExecutionCause | undefined;
   readonly #retire = (): void => {
-    this.cancelHandshake(503, 'Worker admission retired');
+    this.#reportExecutionCause({ kind: 'cancelled', source: 'gateway', code: 'worker_admission_retired' });
+    this.cancelHandshake(503, 'Worker admission retired', { kind: 'cancelled', source: 'gateway', code: 'worker_admission_retired' });
     this.terminate();
   };
 
@@ -947,12 +1248,14 @@ class BridgeSession {
   get maxMessageBytes(): number { return this.#limits.maxMessageBytes; }
 
   start(): void {
-    this.#handshakeTimer = setTimeout(() => this.cancelHandshake(504, 'WebSocket upstream handshake timed out'), this.#limits.handshakeTimeoutMs);
+    this.#handshakeTimer = setTimeout(() => this.cancelHandshake(504, 'WebSocket upstream handshake timed out',
+      { kind: 'timeout', code: 'websocket_handshake_timeout' }), this.#limits.handshakeTimeoutMs);
     this.#handshakeTimer.unref?.();
-    this.#abort = () => this.cancelHandshake(499, 'WebSocket handshake cancelled');
+    this.#abort = () => this.cancelHandshake(499, 'WebSocket handshake cancelled', this.#abortCause());
     this.#options.signal?.addEventListener('abort', this.#abort, { once: true });
     this.#options.retirementSignal?.addEventListener('abort', this.#retire, { once: true });
     try {
+      observe(this.#options.onExecution);
       const socket = this.#upstream = createUpstream(this.#url, this.#options.headers, this.#protocols, this.#limits);
       socket.on('upgrade', (response) => this.#upgraded(response));
       socket.on('unexpected-response', (_request, response) => this.#rejected(response));
@@ -962,6 +1265,7 @@ class BridgeSession {
         this.#fromUpstream(binary ? buffer : buffer.toString('utf8'));
       });
       socket.on('error', (error: Error & { code?: string }) => {
+        this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_upstream_error' });
         if (error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') transportDiagnostic('websocket_message_too_large', 'upstream', this.#limits.maxMessageBytes);
         if (!this.#handshakeFinished) this.cancelHandshake(502, 'WebSocket upstream handshake failed');
         else this.close(error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH' ? 1009
@@ -969,9 +1273,10 @@ class BridgeSession {
       });
       socket.on('close', (code, reason) => this.#upstreamClose(code, reason.toString('utf8')));
       // Abort may have happened while constructing the socket.
-      if (this.#options.signal?.aborted) this.cancelHandshake(499, 'WebSocket handshake cancelled');
+      if (this.#options.signal?.aborted) this.cancelHandshake(499, 'WebSocket handshake cancelled', this.#abortCause());
       if (this.#options.retirementSignal?.aborted) this.#retire();
     } catch {
+      this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_handshake_failed' });
       this.#upstreamGone = true;
       this.#finishHandshake(new Response('WebSocket upstream handshake failed', { status: 502 }));
       this.#maybeFinish();
@@ -979,11 +1284,12 @@ class BridgeSession {
   }
 
   #upgraded(response: IncomingMessage): void {
+    if (response.statusCode !== undefined) observe(this.#options.onUpstreamResponse && (() => this.#options.onUpstreamResponse!(response.statusCode!)));
     if (this.#handshakeFinished) return;
     this.#responseHeaders = downstreamHeaders(response);
     const protocol = response.headers['sec-websocket-protocol'];
     if (!validateUpstreamHandshake(response, this.#protocols)) {
-      this.cancelHandshake(502, 'Invalid WebSocket upstream handshake');
+      this.cancelHandshake(502, 'Invalid WebSocket upstream handshake', { kind: 'transport_error', code: 'invalid_websocket_upstream_handshake' });
       return;
     }
     this.#selectedProtocol = protocol;
@@ -991,7 +1297,8 @@ class BridgeSession {
 
   #upstreamOpen(): void {
     if (this.#handshakeFinished || !this.#bridge.accepting || this.#options.signal?.aborted) {
-      this.cancelHandshake(this.#options.signal?.aborted ? 499 : 503, 'WebSocket handshake cancelled');
+      this.cancelHandshake(this.#options.signal?.aborted ? 499 : 503, 'WebSocket handshake cancelled',
+        this.#options.signal?.aborted ? this.#abortCause() : { kind: 'cancelled', source: 'gateway', code: 'websocket_bridge_stopping' });
       this.close(1012, 'Service restarting');
       return;
     }
@@ -1009,6 +1316,7 @@ class BridgeSession {
       upgraded = this.#server.upgrade(this.#request, { data: { connection: this.token }, headers: this.#responseHeaders });
     } catch { /* response below; the upstream is always closed */ }
     if (!upgraded) {
+      this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_downstream_upgrade_failed' });
       this.#committed = false;
       this.#downstreamGone = true;
       this.#finishHandshake(new Response('WebSocket downstream upgrade failed', { status: 502 }));
@@ -1019,18 +1327,20 @@ class BridgeSession {
   }
 
   #rejected(response: IncomingMessage): void {
+    if (response.statusCode !== undefined) observe(this.#options.onUpstreamResponse && (() => this.#options.onUpstreamResponse!(response.statusCode!)));
     if (this.#handshakeFinished) { response.destroy(); return; }
     const chunks: Buffer[] = [];
     let bytes = 0;
     response.on('data', (chunk: Buffer) => {
       bytes += chunk.byteLength;
       if (bytes > this.#limits.maxRejectedBodyBytes) {
+        this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_rejection_body_limit' });
         response.destroy();
-        this.cancelHandshake(502, 'WebSocket upstream rejection body exceeded limit');
+        this.cancelHandshake(502, 'WebSocket upstream rejection body exceeded limit', { kind: 'transport_error', code: 'websocket_rejection_body_limit' });
       } else chunks.push(chunk);
     });
-    response.on('error', () => this.cancelHandshake(502, 'WebSocket upstream rejection failed'));
-    response.on('aborted', () => this.cancelHandshake(502, 'WebSocket upstream rejection aborted'));
+    response.on('error', () => this.cancelHandshake(502, 'WebSocket upstream rejection failed', { kind: 'transport_error', code: 'websocket_rejection_failed' }));
+    response.on('aborted', () => this.cancelHandshake(502, 'WebSocket upstream rejection aborted', { kind: 'transport_error', code: 'websocket_rejection_aborted' }));
     response.on('end', () => {
       if (this.#handshakeFinished) return;
       const status = response.statusCode ?? 502;
@@ -1043,10 +1353,23 @@ class BridgeSession {
     });
   }
 
-  cancelHandshake(status: number, reason: string): void {
+  cancelHandshake(status: number, reason: string, cause?: LogExecutionCause): void {
     if (this.#handshakeFinished) return;
+    if (cause) this.#reportExecutionCause(cause);
     this.#finishHandshake(new Response(reason, { status }));
     this.close(1011, reason);
+  }
+
+  #abortCause(): LogExecutionCause {
+    return this.#options.signal?.reason instanceof DOMException && this.#options.signal.reason.name === 'TimeoutError'
+      ? { kind: 'timeout', code: 'websocket_handshake_timeout' }
+      : { kind: 'cancelled', source: 'unknown', code: 'websocket_handshake_cancelled' };
+  }
+
+  #reportExecutionCause(cause: LogExecutionCause): void {
+    if (this.#executionCause || this.#closing || this.#finished) return;
+    this.#executionCause = cause;
+    observe(this.#options.onExecutionCause && (() => this.#options.onExecutionCause!(cause)));
   }
 
   #finishHandshake(response: Response | undefined): void {
@@ -1065,15 +1388,16 @@ class BridgeSession {
     if (this.#closing) { socket.close(wireCloseCode(this.#code), this.#reason); return; }
     if (!this.#bridge.accepting) { this.close(1012, 'Service restarting'); return; }
     this.#openedAt = performance.now();
+    this.#publishTransport();
     observe(this.#options.onOpen);
     // Preserve observation order: open precedes buffered early upstream messages.
     while (this.#early.length > 0 && !this.#closing) {
-      const message = this.#early.shift()!;
+      const { message, sequence } = this.#early.shift()!;
       this.#earlyBytes -= this.#messageBytes(message) + 14;
       this.refreshBuffered();
       const view = createWebSocketMessageView(message);
-      observe(this.#options.onMessage ? () => this.#options.onMessage!('upstream', view) : undefined);
-      this.#sendDownstream(message);
+      observe(this.#options.onMessage ? () => this.#options.onMessage!('upstream', view, sequence) : undefined);
+      this.#sendDownstream(message, view);
     }
     if (!this.#blocked && !this.#closing) this.#upstream?.resume();
   }
@@ -1087,19 +1411,25 @@ class BridgeSession {
     }
     this.#clientMessages++; this.#clientBytes += bytes;
     const view = createWebSocketMessageView(message);
-    observe(this.#options.onMessage ? () => this.#options.onMessage!('client', view) : undefined);
+    const sequence = this.#clientMessages;
+    observe(this.#options.onMessage ? () => this.#options.onMessage!('client', view, sequence) : undefined);
     const upstream = this.#upstream;
-    if (!upstream || upstream.readyState !== WebSocket.OPEN) { this.close(1011, 'Upstream unavailable'); return; }
+    const dispatch = (outcome: 'dispatching' | 'queued' | 'dropped' | 'failed') =>
+      observe(this.#options.onDispatch && (() => this.#options.onDispatch!(view, outcome)));
+    if (!upstream || upstream.readyState !== WebSocket.OPEN) { dispatch('dropped'); this.close(1011, 'Upstream unavailable'); return; }
     // Bun exposes no receive pause. A slow upstream cannot grow an unlimited
     // send queue: refuse this session with 1013 before enqueueing excess bytes.
-    if (!this.#canBuffer(bytes + 14)) { this.close(1013, 'WebSocket send budget exceeded'); return; }
+    if (!this.#canBuffer(bytes + 14)) { dispatch('dropped'); this.close(1013, 'WebSocket send budget exceeded'); return; }
     try {
+      dispatch('dispatching');
+      let failed = false;
       upstream.send(message, { binary: typeof message !== 'string', compress: false }, (error) => {
         this.refreshBuffered();
-        if (error) this.close(1011, 'WebSocket upstream send failed');
+        if (error) { failed = true; this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_upstream_send_failed' }); dispatch('failed'); this.close(1011, 'WebSocket upstream send failed'); }
       });
+      if (!failed) dispatch('queued');
       this.refreshBuffered();
-    } catch { this.close(1011, 'WebSocket upstream send failed'); }
+    } catch { this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_upstream_send_failed' }); dispatch('failed'); this.close(1011, 'WebSocket upstream send failed'); }
   }
 
   #fromUpstream(message: Message): void {
@@ -1114,13 +1444,14 @@ class BridgeSession {
       if (this.#early.length >= this.#limits.maxEarlyMessages || !this.#canBuffer(bytes + 14)) {
         this.close(1013, 'WebSocket early-message budget exceeded'); return;
       }
-      this.#early.push(message); this.#earlyBytes += bytes + 14;
+      this.#early.push({ message, sequence: this.#upstreamMessages }); this.#earlyBytes += bytes + 14;
       this.refreshBuffered();
       this.#upstream?.pause();
       return;
     }
     const view = createWebSocketMessageView(message);
-    observe(this.#options.onMessage ? () => this.#options.onMessage!('upstream', view) : undefined);
+    const sequence = this.#upstreamMessages;
+    observe(this.#options.onMessage ? () => this.#options.onMessage!('upstream', view, sequence) : undefined);
     this.#sendDownstream(message, view);
   }
 
@@ -1129,28 +1460,59 @@ class BridgeSession {
     if (!socket || socket.readyState !== 1) { this.close(1011, 'Downstream unavailable'); return; }
     if (!this.#canBuffer(this.#messageBytes(message) + 14)) { this.close(1013, 'WebSocket send budget exceeded'); return; }
     try {
+      const empty = this.#messageBytes(message) === 0;
+      let emptyBufferedBefore: number | undefined;
+      if (empty && !this.#closing && !this.#downstreamGone && socket.readyState === 1) {
+        try { emptyBufferedBefore = socket.getBufferedAmount(); } catch { /* observation must not prevent send */ }
+      }
       const status = socket.send(message, false);
+      // Bun's native empty success is 0; an empty pre-send queue excludes its drop gate.
+      const emptyAccepted = empty && status === 0 && emptyBufferedBefore === 0
+        && socket.readyState === 1 && !this.#closing && !this.#downstreamGone;
+      let emptyBufferedAfter: number | undefined;
+      if (emptyAccepted) {
+        try { emptyBufferedAfter = socket.getBufferedAmount(); } catch { /* require a live drain instead */ }
+      }
       this.refreshBuffered();
       if (status === -1) {
         // -1 means queued, not refused: never resend this message on drain.
         this.#blocked = true; this.#bridge.backpressure(); this.#upstream?.pause();
       } else if (status === 0 && this.#messageBytes(message) !== 0) {
-        // Bun 1.4.2 returns the payload length for an immediately sent frame;
-        // zero is therefore also the successful status of an empty message.
+        this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_send_failed' });
+        this.#delivery = 'failed'; this.#deliveryCode = 'websocket_send_failed'; this.#publishTransport();
         this.close(1011, 'WebSocket downstream send failed');
         return;
       }
+      const sequence = ++this.#outputSequence;
+      this.#delivery = 'accepted';
+      if (status === 0 && !emptyAccepted) this.#uncertainOutput = true;
+      if (emptyAccepted && emptyBufferedAfter !== 0) this.#blocked = true;
+      if ((status > 0 || emptyAccepted && emptyBufferedAfter === 0) && !this.#blocked && !this.#uncertainOutput) this.#deliveredThrough = sequence;
+      this.#publishTransport();
       observe(this.#options.onDownstreamMessage
-        ? () => this.#options.onDownstreamMessage!(view ?? createWebSocketMessageView(message))
+        ? () => this.#options.onDownstreamMessage!(view ?? createWebSocketMessageView(message), sequence)
         : undefined);
-    } catch { this.close(1011, 'WebSocket downstream send failed'); }
+    } catch {
+      this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_send_failed' });
+      this.#delivery = 'failed'; this.#deliveryCode = 'websocket_send_failed'; this.#publishTransport();
+      this.close(1011, 'WebSocket downstream send failed');
+    }
   }
 
   downstreamDrain(): void {
     this.refreshBuffered();
-    if (this.#closing) return;
+    if (this.#closing || this.#downstreamGone || this.#downstream?.readyState !== 1) return;
+    try { if (this.#downstream.getBufferedAmount() !== 0) return; } catch { return; }
+    if (this.#blocked && !this.#uncertainOutput) this.#deliveredThrough = this.#outputSequence;
     this.#blocked = false;
+    this.#publishTransport();
     this.#upstream?.resume();
+  }
+
+  #publishTransport(): void {
+    const facts = { transportType: 'websocket' as const, httpStatus: null, delivery: this.#delivery,
+      deliveredThrough: this.#deliveredThrough || undefined, observedAt: Date.now(), code: this.#deliveryCode, closeCode: this.#publicCloseCode };
+    observe(this.#options.onDownstreamTransport && (() => this.#options.onDownstreamTransport!(facts)));
   }
 
   #canBuffer(bytes: number): boolean {
@@ -1194,7 +1556,8 @@ class BridgeSession {
 
   terminate(): void {
     if (this.#finished) return;
-    if (!this.#handshakeFinished) this.cancelHandshake(503, 'WebSocket bridge is stopping');
+    if (!this.#handshakeFinished) this.cancelHandshake(503, 'WebSocket bridge is stopping',
+      { kind: 'cancelled', source: 'gateway', code: 'websocket_bridge_stopping' });
     this.#closing = true;
     try { this.#upstream?.terminate(); } catch { /* retain slot until real close */ }
     try { this.#downstream?.terminate(); } catch { /* retain slot until real close */ }
@@ -1203,7 +1566,8 @@ class BridgeSession {
   #upstreamClose(code: number, reason: string): void {
     if (code === 1006 && !this.#closing) transportDiagnostic('websocket_abnormal_close', 'upstream', this.#limits.maxMessageBytes);
     this.#upstreamGone = true;
-    if (!this.#handshakeFinished) this.cancelHandshake(502, 'WebSocket upstream closed before upgrade');
+    if (!this.#handshakeFinished) this.cancelHandshake(502, 'WebSocket upstream closed before upgrade',
+      { kind: 'transport_error', code: 'websocket_upstream_closed_before_upgrade' });
     this.close(code, reason);
     this.refreshBuffered(); this.#maybeFinish();
   }
@@ -1218,6 +1582,8 @@ class BridgeSession {
     // Report the actual downstream native close, including 1006 after a forced
     // termination; a requested close frame alone is not confirmation.
     this.#code = code; this.#reason = reason;
+    this.#publicCloseCode = code;
+    this.#publishTransport();
     this.refreshBuffered(); this.#maybeFinish();
   }
 

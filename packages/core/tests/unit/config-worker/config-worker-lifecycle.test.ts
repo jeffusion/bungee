@@ -39,6 +39,7 @@ function fixture(options: {
   let fetchHandler: ((request: Request) => Response | Promise<Response>) | undefined;
   let requestHandlerCalls = 0;
   let requestServingRevision: number | undefined;
+  let observationEnded: boolean | undefined;
   const drain = new Promise<void>((resolve) => { resolveDrain = resolve; });
   const resources: ProductionResources = {
     configureBodyStorage() { calls.push('body'); },
@@ -75,8 +76,7 @@ function fixture(options: {
         },
       };
     },
-    async closeAccessLog() { calls.push('cleanup-access-log'); },
-    async closeFileLog() { calls.push('cleanup-file-log'); },
+    async closeAccessLog(ended) { observationEnded = ended; calls.push('cleanup-access-log'); },
   };
   return {
     calls,
@@ -84,6 +84,7 @@ function fixture(options: {
     resolveDrain: () => resolveDrain?.(),
     requestHandlerCalls: () => requestHandlerCalls,
     requestServingRevision: () => requestServingRevision,
+    observationEnded: () => observationEnded,
     async dispatch(request: Request) {
       if (fetchHandler === undefined) throw new Error('server fetch handler is unavailable');
       return fetchHandler(request);
@@ -134,6 +135,7 @@ describe('config worker Bun lifecycle', () => {
     await drainResult;
     await lifecycle.stop(started.handle);
     expect(testFixture.calls).not.toContain('stop:true');
+    expect(testFixture.observationEnded()).toBe(true);
   });
 
   test('D force path explicitly stops HTTP and completes resource cleanup', async () => {
@@ -150,6 +152,7 @@ describe('config worker Bun lifecycle', () => {
     expect(testFixture.calls.filter((call) => call === 'cleanup-plugins')).toHaveLength(1);
     expect(testFixture.calls.filter((call) => call === 'cleanup-runtime')).toHaveLength(1);
     expect(testFixture.calls.filter((call) => call === 'cleanup-context')).toHaveLength(1);
+    expect(testFixture.observationEnded()).toBe(true);
   });
 
   test('force stops and cleans resources idempotently', async () => {
@@ -165,7 +168,6 @@ describe('config worker Bun lifecycle', () => {
     expect(testFixture.calls.filter((call) => call === 'cleanup-runtime')).toHaveLength(1);
     expect(testFixture.calls.filter((call) => call === 'cleanup-context')).toHaveLength(1);
     expect(testFixture.calls.filter((call) => call === 'cleanup-access-log')).toHaveLength(1);
-    expect(testFixture.calls.filter((call) => call === 'cleanup-file-log')).toHaveLength(1);
   });
 
   test('cleans resources when force stop rejects', async () => {
@@ -180,7 +182,7 @@ describe('config worker Bun lifecycle', () => {
 
     expect(testFixture.calls).toContain('cleanup-plugins');
     expect(testFixture.calls).toContain('cleanup-access-log');
-    expect(testFixture.calls).toContain('cleanup-file-log');
+    expect(testFixture.observationEnded()).toBe(false);
   });
 
   test('cleans every partially initialized resource when start fails', async () => {
@@ -196,7 +198,6 @@ describe('config worker Bun lifecycle', () => {
     expect(testFixture.calls).toContain('cleanup-runtime');
     expect(testFixture.calls).toContain('cleanup-context');
     expect(testFixture.calls).toContain('cleanup-access-log');
-    expect(testFixture.calls).toContain('cleanup-file-log');
     expect(testFixture.calls).not.toContain('serve');
   });
 
@@ -220,6 +221,21 @@ describe('config worker Bun lifecycle', () => {
     ]);
     expect(testFixture.calls.filter((call) => call === 'cleanup-plugins')).toHaveLength(1);
     expect(testFixture.calls.filter((call) => call === 'cleanup-context')).toHaveLength(1);
+  });
+
+  test('does not downgrade injected file or access close failures to optional data loss', async () => {
+    const testFixture = fixture();
+    const accessFailure = Object.assign(new Error('access close failed'), { resourceUnreleased: true });
+    const fileFailure = Object.assign(new Error('file close failed'), { code: 'EISDIR', resourcesReleased: true });
+    const closeFailure = new AggregateError([accessFailure, fileFailure], 'access and file close failed');
+    testFixture.resources.closeAccessLog = async () => { throw closeFailure; };
+    const lifecycle = createTestLifecycle(async () => testFixture.resources);
+    const started = await lifecycle.start(config, startCurrentMessage());
+    const failure = await lifecycle.stop(started.handle).catch(error => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure.errors).toEqual([closeFailure]);
+    expect(started.handle.stopped).toBe(false);
+    expect(await lifecycle.stop(started.handle).catch(error => error)).toBe(failure);
   });
 
   test('propagates loadResources failure before resource ownership begins', async () => {

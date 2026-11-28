@@ -1,4 +1,5 @@
 import {afterAll,expect,test} from 'bun:test';
+import { requestLogWriter } from '../helpers/request-log';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
 const runtime=await createDataPlaneRuntime();
 const {gatewayPreparationFixture}=await import('../helpers/gateway-preparation');
@@ -177,7 +178,7 @@ test.each([undefined,'websocket'] as const)('only the client entry writes logs w
         return serialized ? this.save(requestId,JSON.parse(serialized),type) : null;
       },
     },
-    accessLogWriter:{write(value:any){access.push(structuredClone(value));},updateResponseBodyId(){},updateProtocolOutcome(){},updateTransportOutcome(){}},
+    accessLogWriter:{...requestLogWriter,writeAttempt(value:any){access.push(structuredClone(value));}},
     fileLogWriter:{write(value:any){files.push(structuredClone(value));}}};
   const env=gatewayPreparationFixture({bodyLogging:true,logging,upstream:()=>env.calls.at(-1)?.body.model==='relay-model'
     ? Response.json({output:[{type:'function_call',arguments:payload}],usage:{input_tokens:2,output_tokens:3}}):Response.json({ordinary:'public response'}),prepare:async input=>{

@@ -4,10 +4,12 @@ import { readControlledBody } from './controlled-views';
 import { ResponseViews } from './response-views';
 import { observeBodyStream } from './body-observation-stream';
 import { RequestRetryAction } from './retry-action';
+import { RequestLogSession, type RequestLogApplicationFactory } from './request-log';
 import type { GatewayRequestOverride } from './contracts';
 import { gatewayHooks, requireGatewayResult } from './runtime';
 import { DataAdmissionError } from '../data-admission/host';
 import { normalizeAdmissionError } from '../data-admission/errors';
+import { upstreamHeaders } from '../websocket/headers';
 /**
  * Request proxy module
  * Core logic for proxying requests to upstream servers
@@ -16,10 +18,11 @@ import { normalizeAdmissionError } from '../data-admission/errors';
 import { logger } from '../logger';
 import type { AppConfig, PluginConfigOptions, ResponseModificationRules } from '@jeffusion/bungee-types';
 import type { PluginManifest } from '../plugin.types';
-import type { RequestLogger } from '../logger/request-logger';
+import { requestLogNow, type RequestLogger } from '../logger/request-logger';
+import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import type { EffectiveRouteConfig, RuntimeUpstream, RequestSnapshot } from '../worker/types';
 import type { PhaseAwareHooks } from '../scoped-plugin-registry';
-import type { AttemptObservationEvent } from '../hooks/plugin-hooks';
+import type { AttemptObservationEvent, RawResponseContext, ResponseContext } from '../hooks/plugin-hooks';
 import { readSnapshotJson } from '../worker/request/snapshot';
 import { BodySource, bodySourceFor, bindBodySource, cancelBodyReader, BodyBufferLease, BodyProcessingError, isJsonMediaType, isObjectBody, reconcileEntityHeaders } from '../worker/request/body-source';
 import { analyzeExpressionDependencies, hasBodyModification } from '../utils/expression-dependencies';
@@ -49,6 +52,7 @@ type ExtendedRequestInit = RequestInit & { verbose?: boolean; timeout?: number |
 type NetworkError = { message?: unknown; code?: unknown };
 
 export interface ProxyRequestResult {
+  responseOrigin: 'upstream' | 'gateway';
   repairRetry?: {readonly action:RequestRetryAction;readonly request:GatewayRequestOverride};
   repairFallback?:boolean;
   attemptLogger?:RequestLogger;
@@ -70,8 +74,11 @@ export interface ProxyRequestResult {
 }
 
 export interface ProxyAttemptOptions {
+  readonly requestLogApplicationFactory?: RequestLogApplicationFactory;
   readonly nativeWebSocket?: boolean;
   readonly websocketBridge?: import('../websocket').WebSocketBridge;
+  readonly nativeResponses?: import('../websocket/transport').NativeResponsesTurn;
+  readonly nativeResponsesScope?: string;
   readonly requestOverride?:GatewayRequestOverride;
   readonly servingRevision?: number;
   readonly attemptId: string;
@@ -477,6 +484,8 @@ export async function executeForward(
   requestSignal?: AbortSignal,
   attemptOptions?: ProxyAttemptOptions,
 ): Promise<ProxyRequestResult> {
+  reqLogger?.configureExecutionTransport(attemptOptions?.nativeWebSocket ? 'websocket' : 'http');
+  if (!attemptOptions?.nativeWebSocket) reqLogger?.useAttemptProtocolObservation();
   // Record start time for latency calculation
   const requestStartTime = Date.now();
   const requestOverride=attemptOptions?.requestOverride;
@@ -683,7 +692,6 @@ export async function executeForward(
   }
 
   // ===== 6. Plugin onBeforeRequest (upstream phase) =====
-  let pluginBeforeRequestDuration = 0;
   if (upstreamPhase && !requestOverride) {
     const headersObj = headersToRecord(hookHeaders);
 
@@ -701,9 +709,9 @@ export async function executeForward(
       upstreamId: upstream_id,
     };
 
-    const beforeRequestStartTime = performance.now();
+    const beforeRequestStartTime = requestLogNow();
     const result = await upstreamPhase.hooks.onBeforeRequest.promise(ctx);
-    pluginBeforeRequestDuration = performance.now() - beforeRequestStartTime;
+    const beforeRequestEndedAt = requestLogNow();
 
     // Apply modifications from plugins
     targetUrlForRequest.href = result.url.href;
@@ -723,7 +731,7 @@ export async function executeForward(
 
     // 记录 plugin onBeforeRequest 执行（带耗时）
     if (reqLogger && upstreamPhase.metadata.pluginCount > 0) {
-      reqLogger.addStepWithDuration('plugin_before_request', pluginBeforeRequestDuration, {
+      reqLogger.addStepWithDuration('plugin_before_request', beforeRequestStartTime, beforeRequestEndedAt, {
         count: upstreamPhase.metadata.pluginCount,
         plugins: upstreamPhase.metadata.pluginNames
       });
@@ -757,21 +765,23 @@ export async function executeForward(
       upstreamId: upstream_id,
     };
 
-    const interceptStartTime = performance.now();
+    const interceptStartTime = requestLogNow();
     const interceptResult = await upstreamPhase.hooks.onInterceptRequest.promise(ctx);
-    const interceptDuration = performance.now() - interceptStartTime;
+    const interceptEndedAt = requestLogNow();
     attemptContext.annotations = ctx.annotations;
 
     if (interceptResult?.action === 'respond') {
+      reqLogger?.endPhase(undefined, interceptEndedAt);
       // 记录 plugin 拦截（带耗时）
       if (reqLogger) {
-        reqLogger.addStepWithDuration('plugin_intercepted', interceptDuration, {
+        reqLogger.addStepWithDuration('plugin_intercepted', interceptStartTime, interceptEndedAt, {
           message: 'Request intercepted by plugin'
         });
       }
       completion.settle({ status: 'completed' });
       return {
         response: interceptResult.response,
+        responseOrigin: 'gateway',
         completion: completion.promise,
         upstreamId: upstream_id,
         shortCircuitedByPlugin: true,
@@ -836,6 +846,12 @@ export async function executeForward(
   let rawResponse: RawResponseResult | undefined;
   let observedRawBodyCompleted = false;
   const observationCompletions: Promise<void>[] = [];
+  let attemptLogObservation: ReturnType<typeof RequestLogSession.observeAttempt> | undefined;
+  let attemptLogOwner: BodySource | undefined;
+  let attemptLogEOF = false;
+  let acceptsUpstreamProtocol = true;
+  let releaseProtocolFileLog: (() => void) | undefined;
+  let attemptLogResponse: Response | undefined;
   let observationEndedAtMonotonicMs:(() => number | undefined) | undefined;
   const wireTeardowns: Promise<void>[] = [];
   const ownedWireStreams: ReadableStream<Uint8Array>[] = [];
@@ -866,11 +882,13 @@ export async function executeForward(
   type TimeoutReason = 'first_response_timeout' | 'request_timeout';
   type AbortSource = TimeoutReason | 'client_cancelled';
   let abortSource: AbortSource | null = null;
+  let upstreamTransportCompleted = false;
   void transportCompletion.promise.then((outcome) => {
+    if (outcome.status === 'completed') { upstreamTransportCompleted = true; return; }
     const timedOut = abortSource === 'first_response_timeout' || abortSource === 'request_timeout';
-    const status = timedOut && outcome.status !== 'completed' ? 'failed' : outcome.status;
+    const status = timedOut ? 'failed' : outcome.status;
     reqLogger?.updateUpstreamTransportOutcome?.(status === 'incomplete' ? 'unknown' : status,
-      timedOut && outcome.status !== 'completed' ? abortSource! : 'code' in outcome ? outcome.code : undefined);
+      timedOut ? abortSource! : 'code' in outcome ? outcome.code : undefined);
   }).catch(() => undefined);
   let responseHeadersReceived = false;
   let deadlineStartedAt = 0;
@@ -894,14 +912,21 @@ export async function executeForward(
       && firstResponseTimeoutMs <= timeoutMs
       ? 'first_response_timeout'
       : 'request_timeout';
+    reqLogger?.recordExecutionCause({ kind: 'timeout', code: abortSource });
     deadlineController.abort(abortSource);
   };
   const captureClientAbort = () => {
     if (abortSource) return;
     const elapsedTimeout = elapsedDeadlineReason();
     if (elapsedTimeout) abortWithReason(elapsedTimeout);
-    else if(requestSignal?.reason instanceof DOMException && requestSignal.reason.name==='TimeoutError')abortWithReason('request_timeout');
-    else abortSource = 'client_cancelled';
+    else if(requestSignal?.reason instanceof DOMException && requestSignal.reason.name==='TimeoutError') {
+      reqLogger?.recordExecutionCause({ kind: 'timeout', code: 'request_timeout' });
+      abortWithReason('request_timeout');
+    }
+    else {
+      abortSource = 'client_cancelled';
+      reqLogger?.recordExecutionCause({ kind: 'cancelled', source: 'unknown', code: 'request_aborted' });
+    }
   };
   let cleanupPromise: Promise<void> | null = null;
   const clearRequestTimeout = () => {
@@ -918,11 +943,15 @@ export async function executeForward(
   };
   const cleanup = async (): Promise<void> => {
     if (cleanupPromise) return cleanupPromise;
+    const cleanupPhase = reqLogger?.startPhase('attempt_cleanup');
     cleanupPromise = (async () => {
       clearRequestTimeout();
       clearFirstResponseTimeout();
+      attemptLogObservation?.finish();
       const ownerStops=responseBodyOwners.splice(0).map(owner=>owner instanceof BodySource
-        ? owner.cancelReading('attempt cleanup').finally(()=>owner.dispose()) : Promise.resolve().then(()=>owner.dispose()));
+        ? owner === attemptLogOwner && attemptLogEOF
+          ? attemptLogObservation!.completion.then(()=>owner.dispose())
+          : owner.cancelReading('attempt cleanup').finally(()=>owner.dispose()) : Promise.resolve().then(()=>owner.dispose()));
       requestSignal?.removeEventListener('abort', captureClientAbort);
       const bodies = [upstreamResponse, rawResponse?.response]
         .filter((response): response is Response => response !== undefined && !response.bodyUsed)
@@ -958,6 +987,7 @@ export async function executeForward(
             ...ownedWireStreams.filter(stream=>!stream.locked).map(stream=>secondaryWireCancellation(stream.cancel('attempt cleanup'))),
             ...wireTeardowns.map(secondaryWireCancellation),
             ...ownerStops,
+            attemptLogObservation?.completion,
             streamTeardown ?? Promise.resolve(),
           ]),
           deadline,
@@ -969,9 +999,11 @@ export async function executeForward(
         logger.warn({requestId,...(cause && {error:cause.message})},'Attempt resource cancellation failed');
         throw new AttemptCleanupError('upstream attempt cleanup failed', cause && {cause});
       } finally {
+        acceptsUpstreamProtocol = false;
+        releaseProtocolFileLog?.();
         if (timer) clearTimeout(timer);
       }
-    })();
+    })().finally(() => { if (cleanupPhase) reqLogger?.endPhase(cleanupPhase); });
     return cleanupPromise;
   };
 
@@ -1077,6 +1109,7 @@ export async function executeForward(
     );
 
     let proxyRes: Response;
+    let responsePhase: ReturnType<RequestLogger['startPhase']> | undefined;
     try {
       throwIfAttemptCannotDispatch();
       if(attemptOptions?.beforeReuse){
@@ -1086,7 +1119,7 @@ export async function executeForward(
         throwIfAttemptCannotDispatch();
         if(reused){
           await cleanup();completion.settle({status:'completed'});transportCompletion.settle({status:'completed'});
-          return {response:new Response(null,{status:204}),completion:completion.promise,upstreamId:upstream_id,shortCircuitedByPlugin:true};
+          return {response:new Response(null,{status:204}),responseOrigin:'gateway',completion:completion.promise,upstreamId:upstream_id,shortCircuitedByPlugin:true};
         }
       }
       await attemptOptions?.beforeSend?.({ url: finalTargetUrl.href,
@@ -1134,13 +1167,55 @@ export async function executeForward(
         void transportCompletion.promise.then(() => observer.finish());
       }
       throwIfAttemptCannotDispatch();
-      attemptOptions?.takePhysicalBudget?.();
-      attemptOptions?.onRequestDispatch?.();
+      let persistentNative = false;
+      const nativeTurn = attemptOptions?.nativeWebSocket ? attemptOptions.nativeResponses : undefined;
+      if (nativeTurn) {
+        // Unknown injected handshake headers are not assumed credential-free.
+        const canonical = (headers: Headers) => JSON.stringify(Object.entries(upstreamHeaders(headers, []))
+          .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+        persistentNative = !managedCredential && canonical(fetchHeaders) === canonical(nativeTurn.inboundHeaders);
+        if (!persistentNative) {
+          if (nativeTurn.reference) throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+          await nativeTurn.connection.reset();
+          throwIfAttemptCannotDispatch();
+        }
+      }
+      if (!persistentNative) {
+        attemptOptions?.takePhysicalBudget?.();
+        attemptOptions?.onRequestDispatch?.();
+      }
       if (attemptOptions?.nativeWebSocket) {
         if (!attemptOptions.websocketBridge || !isObjectBody(finalBody)) throw new DataAdmissionError(422,'websocket_generation_body_required');
         for (const name of ['content-length','content-encoding','transfer-encoding','sec-websocket-key','sec-websocket-version','sec-websocket-protocol']) fetchHeaders.delete(name);
-        proxyRes = await abortable(attemptOptions.websocketBridge.requestResponses({url:finalTargetUrl,headers:fetchHeaders,body:finalBody,signal:attemptSignal}),attemptSignal);
-      } else proxyRes = await abortable(fetch(finalTargetUrl.href, fetchOptions), attemptSignal);
+        let upstreamWaitPhase: ReturnType<RequestLogger['startPhase']> | undefined;
+        const nativeOptions = {url:finalTargetUrl,headers:fetchHeaders,body:finalBody,signal:attemptSignal,
+          onExecution: () => reqLogger?.beginExecution('websocket'),
+          onDispatch: () => {
+            if (persistentNative) {
+              throwIfAttemptCannotDispatch();
+              attemptOptions.takePhysicalBudget?.();
+              attemptOptions.onRequestDispatch?.();
+            }
+            upstreamWaitPhase = reqLogger?.startPhase('upstream_response_wait');
+          },
+          onMessage: (direction: 'client' | 'upstream', message: import('./websocket-contracts').WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status']) => {
+            if (direction === 'upstream' && !responsePhase) responsePhase = reqLogger?.transitionPhase(upstreamWaitPhase, 'response_processing');
+            if (protocolOutcome) reqLogger?.recordWebSocketProtocol(protocolOutcome);
+            if (config.logging?.body?.enabled) reqLogger?.observeWebSocketMessage(direction, message, config.logging.body.max_size ?? DEFAULT_BODY_LOG_MAX_BYTES);
+          },
+        };
+        proxyRes = await abortable(persistentNative
+          ? nativeTurn!.connection.request(nativeOptions, attemptOptions.nativeResponsesScope!, nativeTurn!)
+          : attemptOptions.websocketBridge.requestResponses(nativeOptions),attemptSignal);
+      } else {
+        reqLogger?.startPhase('upstream_response_wait');
+        reqLogger?.beginExecution('http');
+        proxyRes = await abortable(fetch(finalTargetUrl.href, fetchOptions).then(response => {
+          reqLogger?.recordUpstreamResponse(response.status);
+          return response;
+        }), attemptSignal);
+      }
+      if (!attemptOptions?.nativeWebSocket) responsePhase = reqLogger?.startPhase('response_processing');
       upstreamResponse = proxyRes;
       if (!abortSource) {
         const elapsedTimeout = elapsedDeadlineReason();
@@ -1152,6 +1227,7 @@ export async function executeForward(
       responseHeadersReceived = true;
       clearFirstResponseTimeout();
     } catch (error) {
+      reqLogger?.endPhase();
       clearFirstResponseTimeout();
       clearRequestTimeout();
       if (abortSource === 'first_response_timeout' || abortSource === 'request_timeout') {
@@ -1235,6 +1311,35 @@ export async function executeForward(
       proxyRes=tracked;
     }
 
+    const applicationContentType = proxyRes.headers.get('content-type') ?? '';
+    if (!attemptOptions?.nativeWebSocket && attemptOptions?.requestLogApplicationFactory && reqLogger && proxyRes.body
+      && (/^text\/event-stream(?:\s*;|$)/i.test(applicationContentType.trim()) || isJsonMediaType(applicationContentType))) {
+      let applicationObserver;
+      try { applicationObserver = attemptOptions.requestLogApplicationFactory(Object.freeze({
+        method: requestSnapshot.method, path: finalTargetUrl.pathname, transportType: 'http',
+      })); } catch { /* optional application selection cannot own traffic */ }
+      if (applicationObserver) {
+        const view = { requestId, attemptId: attemptOptions.attemptId, direction: 'response' as const, stage: 'upstream-response' as const,
+          version: 0, contentType: proxyRes.headers.get('content-type') ?? '', contentEncoding: proxyRes.headers.get('content-encoding') ?? '' };
+        const existingOwner = bodySourceFor(proxyRes.body);
+        const owner = existingOwner ?? createBodySource(proxyRes.body, requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024, view.contentEncoding, attemptSignal, view);
+        if (!existingOwner) {
+          responseBodyOwners.push(owner);
+          const owned = new Response(owner.take(), { status: proxyRes.status, statusText: proxyRes.statusText, headers: proxyRes.headers });
+          for (const key of ['url', 'redirected', 'type'] as const) Object.defineProperty(owned, key, { value: proxyRes[key] });
+          proxyRes = owned;
+        }
+        attemptLogOwner = owner;
+        void owner.completion.then(() => { attemptLogEOF = true; }, () => {});
+        attemptLogObservation = RequestLogSession.observeAttempt(proxyRes, applicationObserver, reqLogger,
+          requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024);
+        const releaseFileLog = reqLogger.deferFileLog();
+        void attemptLogObservation.completion.then(releaseFileLog, releaseFileLog);
+        observationCompletions.push(attemptLogObservation.completion);
+        attemptLogResponse = proxyRes;
+      }
+    }
+
     if (attemptOptions?.observeResponse && proxyRes.body && ![204, 205, 304].includes(proxyRes.status)) {
       const contentType = proxyRes.headers.get('content-type')?.toLowerCase() ?? '';
       // Some upstreams omit Content-Type or use binary media for explicitly requested SSE.
@@ -1260,14 +1365,15 @@ export async function executeForward(
 
           const sourceResponse = proxyRes;
           const view={requestId,attemptId:attemptOptions.attemptId,direction:'response' as const,stage:'upstream-response' as const,version:0,contentType:sourceResponse.headers.get('content-type') ?? '',contentEncoding:sourceResponse.headers.get('content-encoding') ?? ''};
-          const wireOwner=createBodySource(trackResponseWire(sourceResponse.body!),requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,view.contentEncoding,attemptSignal,view);
-          responseBodyOwners.push(wireOwner);
+          const existingOwner=bodySourceFor(sourceResponse.body!);
+          const wireOwner=existingOwner ?? createBodySource(trackResponseWire(sourceResponse.body!),requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,view.contentEncoding,attemptSignal,view);
+          if (!existingOwner) responseBodyOwners.push(wireOwner);
           const handle=wireOwner.handle(view);
+          const wireSource=(existingOwner ? sourceResponse.body : wireOwner.take()) as ReadableStream<Uint8Array>;
           const observer = createAttemptResponseObserver(protocol,{requestId,routeId,attemptId:attemptOptions.attemptId,upstreamId:upstream_id,status:proxyRes.status},
             event=>attemptOptions.observeResponse!(Object.freeze({...event,direction:'response',representation:protocol === 'sse' ? 'sse':'json',view:{requestId,attemptId:attemptOptions.attemptId,direction:'response',stage:'upstream-response',version:0,contentType:sourceResponse.headers.get('content-type') ?? '',contentEncoding:sourceResponse.headers.get('content-encoding') ?? ''}})),()=>{observedRawBodyCompleted=true;},proxyRes.headers.get('content-encoding') ?? '', 'response','',attemptSignal,{maxBytes:requestSnapshot.bodySource?.maxBytes,bodyHandle:handle});
           observationEndedAtMonotonicMs=()=>observer.endedAtMonotonicMs;
           observationCompletions.push(observer.completion);
-          const wireSource=wireOwner.take() as ReadableStream<Uint8Array>;
           const observedBody=observeBodyStream(wireSource,observer);
           bindBodySource(observedBody,wireOwner);
           const observedResponse = new Response(observedBody, {
@@ -1309,6 +1415,7 @@ export async function executeForward(
       requestId,method:requestSnapshot.method,url:finalTargetUrl,routeId,serviceId:phase1and2Context?.serviceId,upstreamId:upstream_id,stage:'selected',
     });
     // Strict raw response hooks run before all legacy response processing.
+    let responseOrigin: 'upstream' | 'gateway' = 'upstream';
     rawResponse = { response: proxyRes, completion: transportCompletion.promise };
     const hasRawResponseCallbacks = Boolean(phaseAwareHooks && (
       phaseAwareHooks.upstreamPhase.hasRawResponseCallbacks
@@ -1335,8 +1442,26 @@ export async function executeForward(
         proxyRes=ownedResponse;rawResponse={...rawResponse,response:ownedResponse};
       }
       const rawViews=new ResponseViews(proxyRes,rawView,requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,attemptSignal,responseBodyOwners,true,rawBodyOwner);
-      const rawContext=rawViews.context({method:requestSnapshot.method,originalUrl,upstreamUrl:finalTargetUrl.href,clientIP,requestId,routeId,upstreamId:upstream_id,
+      if (!attemptOptions?.nativeWebSocket) releaseProtocolFileLog = reqLogger?.deferFileLog();
+      const rawContext:RawResponseContext=rawViews.context({responseOrigin,method:requestSnapshot.method,originalUrl,upstreamUrl:finalTargetUrl.href,clientIP,requestId,routeId,upstreamId:upstream_id,
         attemptId:attemptOptions?.attemptId ?? requestId,signal:attemptSignal,redactDiagnostic:(message:string)=>sanitizeMessage(message,credentialSecrets)});
+      const reportUpstreamProtocol: NonNullable<RawResponseContext['reportUpstreamProtocol']> = proof => {
+        try {
+          if (!proof || !acceptsUpstreamProtocol || attemptOptions?.nativeWebSocket) return;
+          const { kind, outcome, code } = proof;
+          if (!['terminal', 'protocol_error', 'http_error'].includes(kind)
+            || !['completed', 'failed', 'incomplete', 'cancelled'].includes(outcome)
+            || (kind !== 'terminal' && outcome !== 'failed')
+            || (code !== undefined && (typeof code !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(code)))) return;
+          reqLogger?.recordAttemptProtocol(outcome, code, kind);
+        } catch { /* optional protocol diagnostics cannot affect execution */ }
+      };
+      Object.defineProperty(rawContext, 'reportUpstreamProtocol', {
+        get: () => acceptsUpstreamProtocol && !attemptOptions?.nativeWebSocket
+          && rawContext.responseOrigin === 'upstream' && rawViews.versionNumber() === rawView.version
+          && rawContext.bodyHandle?.identity.stage === 'upstream-response'
+          && rawContext.bodyHandle.identity.version === rawView.version ? reportUpstreamProtocol : undefined,
+      });
       rawResponse = await abortable(phaseAwareHooks.inbound.onRawResponse!({...rawResponse,response:rawViews.input()},rawContext),attemptSignal,
         lateResult=>{if(lateResult.response.body)void lateResult.response.body.cancel('request aborted').catch(()=>undefined);});
       if (!(rawResponse.response instanceof Response) || typeof rawResponse.completion?.then !== 'function')
@@ -1344,22 +1469,24 @@ export async function executeForward(
       try{proxyRes=rawViews.materialize(rawViews.accept(rawResponse.response));}
       catch(error){if(error instanceof TypeError)throw new UpstreamResponseValidationError('upstream_response_body_unavailable');throw error;}
       rawRepresentationChanged=rawViews.changed;
+      responseOrigin=rawContext.responseOrigin;
       finalResponseVersion=rawViews.versionNumber();
       rawResponse={...rawResponse,response:proxyRes};
     }
 
-    const rawBodyWasLeftUnconsumed = instrumentedRawResponse
+    const observedRawResponse = instrumentedRawResponse ?? attemptLogResponse;
+    const rawBodyWasLeftUnconsumed = observedRawResponse
       && rawRepresentationChanged
-      && rawResponse.response !== instrumentedRawResponse
-      && !instrumentedRawResponse.bodyUsed;
+      && rawResponse.response !== observedRawResponse
+      && !observedRawResponse.bodyUsed;
     const rawObservationCompletion = rawBodyWasLeftUnconsumed
       ? transportCompletion.promise.then(async () => {
         if (observedRawBodyCompleted) return;
         await attemptOptions?.observeIncomplete?.('raw-response-incomplete', {
           direction:'response',representation:'wire',view:{requestId,attemptId:attemptOptions.attemptId,direction:'response',stage:'upstream-response',version:0,
-            contentType:instrumentedRawResponse?.headers.get('content-type') ?? '',contentEncoding:instrumentedRawResponse?.headers.get('content-encoding') ?? ''},
+            contentType:observedRawResponse?.headers.get('content-type') ?? '',contentEncoding:observedRawResponse?.headers.get('content-encoding') ?? ''},
         });
-        const bodyToCancel = instrumentedRawResponse?.body;
+        const bodyToCancel = observedRawResponse?.body;
         if (!bodyToCancel) return;
         let cancelTimer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -1374,6 +1501,14 @@ export async function executeForward(
         }
       })
       : Promise.resolve();
+    const rawResponseOrigin = responseOrigin;
+    const recordRawCompletionFailure = (outcome: RawResponseCompletion): void => {
+      if ('error' in outcome && outcome.error?.source === 'transport') {
+        reqLogger?.recordExecutionCause({kind:'transport_error',code:outcome.error.code ?? 'upstream_stream_failed'});
+      } else if (rawResponseOrigin === 'gateway' && outcome.status === 'failed' && outcome.error?.source !== 'upstream') {
+        reqLogger?.recordExecutionCause({kind:'rejected',code:outcome.code ?? 'response_processing_failed'});
+      }
+    };
     const strictCompletion = abortable(
       Promise.all([
         combineCompletions(rawResponse.completion, transportCompletion.promise),
@@ -1390,7 +1525,23 @@ export async function executeForward(
         : { status: 'failed' as const, code: abortSource ?? 'attempt_aborted' },
     );
 
+    if (attemptLogObservation && attemptLogOwner) {
+      const observation = attemptLogObservation;
+      const owner = attemptLogOwner;
+      const finishLogObservation = () => {
+        observation.finish();
+        if (!attemptLogEOF && !owner.hasMandatoryConsumers) {
+          void owner.cancelReading('response settled before raw observation EOF').catch(() => undefined);
+        }
+      };
+      void strictCompletion.then(finishLogObservation, finishLogObservation);
+    }
+
     void strictCompletion.then(clearRequestTimeout,clearRequestTimeout);
+    void strictCompletion.then(outcome => {
+      recordRawCompletionFailure(outcome);
+      if (upstreamTransportCompleted) reqLogger?.updateUpstreamTransportOutcome('completed');
+    }).catch(() => undefined);
 
     let pluginBodyOwner:BodySource|undefined;
     let restoredPluginWire=false;
@@ -1409,8 +1560,8 @@ export async function executeForward(
         }
       }
       const views=new ResponseViews(proxyRes,pluginView,requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,attemptSignal,responseBodyOwners,false,pluginBodyOwner);
-      const ctx=views.context({method:requestSnapshot.method,originalUrl,latencyMs:Date.now()-requestStartTime,clientIP,requestId,routeId,upstreamId:upstream_id});
-      const responseStartTime=performance.now();
+      const ctx:ResponseContext=views.context({responseOrigin,response:views.input(),method:requestSnapshot.method,originalUrl,latencyMs:Date.now()-requestStartTime,clientIP,requestId,routeId,upstreamId:upstream_id});
+      const responseStartTime=requestLogNow();
       let transformed:Response;
       try {
         transformed=await abortable(Promise.resolve().then(()=>phaseAwareHooks.inbound.onResponse(views.input(),ctx)),attemptSignal,
@@ -1423,10 +1574,12 @@ export async function executeForward(
         repairRetry={action:error,request:{url:finalTargetUrl.href,headers,body:error.body,annotations:validation.annotations !== undefined ? structuredClone(validation.annotations) : undefined}};
         transformed=views.input();
       }
+      const responseEndedAt=requestLogNow();
       proxyRes=views.materialize(views.accept(transformed));pluginBodyOwner=views.source();restoredPluginWire=true;pluginRepresentationChanged=views.changed;
       finalResponseVersion=views.versionNumber();
+      responseOrigin=ctx.responseOrigin;
       if(reqLogger && upstreamPhase && upstreamPhase.metadata.pluginCount>0)
-        reqLogger.addStepWithDuration('plugin_response',performance.now()-responseStartTime,{count:upstreamPhase.metadata.pluginCount,plugins:upstreamPhase.metadata.pluginNames});
+        reqLogger.addStepWithDuration('plugin_response',responseStartTime,responseEndedAt,{count:upstreamPhase.metadata.pluginCount,plugins:upstreamPhase.metadata.pluginNames});
     }
     // ===== 10. Prepare the response =====
     const finalResponseRules = responseRules;
@@ -1451,11 +1604,11 @@ export async function executeForward(
       throw new UpstreamResponseValidationError('streaming raw HTTP error replacement requires strict failure');
     }
 
-    // A finite raw error replacement must prove its origin before any headers
+    // A finite raw error or gateway replacement must prove its origin before any headers
     // escape. Stream ownership does not weaken the adapter's error contract.
     if (hasRawResponseCallbacks && !isStreamingResponse(proxyRes)
       && rawResponse.completion !== transportCompletion.promise
-      && (rawResponse.response.status >= 400 || proxyRes.status >= 400)) {
+      && (rawResponseOrigin === 'gateway' || rawResponse.response.status >= 400 || proxyRes.status >= 400)) {
       // Error replacements are deliberately finite. Consume only this bounded
       // representation to settle the transport half of joined raw proofs.
       const errorBody = createBodySource(proxyRes.body, requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024, '', attemptSignal,{requestId,attemptId:attemptOptions?.attemptId ?? requestId,direction:'response',stage:'client-response',version:1,contentType:proxyRes.headers.get('content-type') ?? '',contentEncoding:''});
@@ -1469,7 +1622,8 @@ export async function executeForward(
         logger.warn({requestId,originalStatus,rawStatus:rawResponse.response.status,finalStatus:proxyRes.status,
           completionStatus:outcome.status,completionCode:'code' in outcome?outcome.code:undefined,hasError:'error' in outcome&&outcome.error!==undefined,
           originalBodyUsed:originalResponse.bodyUsed,originalConsumed,representationChanged:rawRepresentationChanged,
-          sameResponse:rawResponse.response===originalResponse,contentType:rawResponse.response.headers.get('content-type')},'Raw response error proof rejected');
+           sameResponse:rawResponse.response===originalResponse,contentType:rawResponse.response.headers.get('content-type')},'Raw response error proof rejected');
+        recordRawCompletionFailure(outcome);
         throw new UpstreamResponseValidationError('raw response error replacement failed validation');
       }
     }
@@ -1526,10 +1680,12 @@ export async function executeForward(
         proxyRes,
         outcome,originalConsumed,rawRepresentationChanged,
       ) && !isSafeAdaptedErrorResponse(originalResponse, rawResponse, proxyRes, outcome,originalConsumed,rawRepresentationChanged)) {
+        recordRawCompletionFailure(outcome);
         throw new UpstreamResponseValidationError(`raw response completed with ${outcome.status}:${'code' in outcome ? outcome.code : ''}`);
       }
     }
     const result: ProxyRequestResult = {
+      responseOrigin,
       repairRetry,
       upstreamConnected:attemptOptions?.nativeWebSocket === true && upstreamResponse?.ok === true,
       response: new Response(responseBody, {
@@ -1559,6 +1715,14 @@ export async function executeForward(
       rejectAccess,
       transportFailureCode: () => abortSource === 'first_response_timeout' || abortSource === 'request_timeout' ? abortSource : undefined,
     };
+    const nativeTurn = attemptOptions?.nativeResponses;
+    if (nativeTurn && (responseOrigin !== 'upstream' || rawRepresentationChanged || pluginRepresentationChanged
+      || hasBodyModification(finalResponseRules?.body)
+      || Boolean(phaseAwareHooks && (
+        phaseAwareHooks.globalPrecompiled?.hasStreamCallbacks || phaseAwareHooks.upstreamPhase.hasStreamCallbacks
+        || (phaseAwareHooks.servicePhases ?? [phaseAwareHooks.servicePhase]).some(phase => phase?.hasStreamCallbacks)
+        || phaseAwareHooks.routePhase.hasStreamCallbacks || phaseAwareHooks.dispatchAdapter?.hasStreamCallbacks
+      )))) nativeTurn.connection.disqualify(nativeTurn.turnId);
     const completionState = streamCompletionState;
     if (completionState) {
       Object.defineProperty(result, 'completion', {
@@ -1566,8 +1730,20 @@ export async function executeForward(
         get: () => completionState.finalCompletion ?? strictCompletion,
       });
     }
+    const finishResponsePhase = () => { if (responsePhase) reqLogger?.endPhase(responsePhase); };
+    void Promise.allSettled([result.completion, result.observationCompletion]).then(finishResponsePhase);
     return result;
   } catch (error) {
+    reqLogger?.endPhase();
+    if (!(error instanceof UpstreamPhaseFailoverSignal)) {
+      const rejection = normalizeAdmissionError(error);
+      if (rejection) reqLogger?.recordExecutionCause({ kind: 'rejected', code: rejection.code });
+      else if (!abortSource && error instanceof BodyProcessingError) reqLogger?.recordExecutionCause({ kind: 'rejected', code: error.code });
+      else if (!abortSource) reqLogger?.recordExecutionCause({
+        kind: 'transport_error',
+        code: error instanceof UpstreamNetworkError ? error.code : 'attempt_failed',
+      });
+    }
     if(attemptOptions?.nativeWebSocket && upstreamResponse?.ok && error instanceof UpstreamResponseValidationError)error=new DataAdmissionError(502,'upstream_websocket_response_failed');
     if (normalizeAdmissionError(error)) error = sanitizeError(error, credentialSecrets);
     const timeoutReason = abortSource === 'first_response_timeout' || abortSource === 'request_timeout'
@@ -1582,7 +1758,7 @@ export async function executeForward(
       ? { status: 'failed' as const, code: timeoutReason! }
       : clientCancelled
         ? { status: 'cancelled' as const }
-        : { status: 'failed' as const, code: 'attempt_failed' };
+        : { status: 'failed' as const, code: error instanceof BodyProcessingError ? error.code : 'attempt_failed' };
     completion.settle(completionFailure);
     transportCompletion.settle(completionFailure);
     let cleanupError: unknown;
@@ -1590,6 +1766,7 @@ export async function executeForward(
       await cleanup();
     } catch (errorDuringCleanup) {
       cleanupError = errorDuringCleanup;
+      reqLogger?.addStep('attempt_cleanup_error', { message: 'upstream attempt cleanup failed' });
     }
     const cleanupFailure = cleanupError && deadlineError
       ? new AttemptCleanupError('upstream attempt cleanup failed after request deadline', {
@@ -1603,7 +1780,6 @@ export async function executeForward(
 
     attemptOptions?.onErrorNotified?.();
     // ===== 11. Plugin onError (inbound chain) =====
-    let errorDuration = 0;
     let hookError: Error | undefined;
     if (phaseAwareHooks) {
       const headersObj = headersToRecord(hookHeaders);
@@ -1619,7 +1795,7 @@ export async function executeForward(
         routeId,
         upstreamId: upstream_id,
       };
-      const errorStartTime = performance.now();
+      const errorStartTime = requestLogNow();
       try {
         await bounded(
           Promise.resolve().then(() => attemptOptions?.managesRequestLifecycle ? phaseAwareHooks.upstreamPhase.hooks.onError.promise(ctx) : phaseAwareHooks.inbound.onError(ctx)),
@@ -1631,11 +1807,11 @@ export async function executeForward(
           hookError = sanitizeError(hookThrown, credentialSecrets);
         }
       }
-      errorDuration = performance.now() - errorStartTime;
+      const errorEndedAt = requestLogNow();
 
       // 记录 plugin onError 执行（带耗时）
       if (reqLogger && upstreamPhase && upstreamPhase.metadata.pluginCount > 0) {
-        reqLogger.addStepWithDuration('plugin_error', errorDuration, {
+        reqLogger.addStepWithDuration('plugin_error', errorStartTime, errorEndedAt, {
           count: upstreamPhase.metadata.pluginCount,
           plugins: upstreamPhase.metadata.pluginNames,
           error: safeError.message

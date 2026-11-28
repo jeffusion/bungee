@@ -1,4 +1,4 @@
-import {expect,test} from 'bun:test';
+import {expect,spyOn,test} from 'bun:test';
 import {conversionService} from '../../../llm-protocol-adapter/server/service';
 import {CodexRouterPlugin} from '../../server/index';
 import {HistoryCache,HistoryTransport} from '../../../llm-protocol-adapter/server/history';
@@ -10,8 +10,8 @@ async function router(protocol:string,alias='m',principal:any={domain:'data',key
   const binding={provider:'p',model:'m',alias,target:{type:'route',id:protocol,protocol},allowLossyContinuation};
   const handler=new CodexRouterPlugin({models:[binding]});await handler.init( {scope:{type:'route',routeId:'/codex'},services:{consume:(provider:string)=>provider==='llm-protocol-adapter'?conversionService(catalog as any,true):catalog,rpc:{consume:()=>({get:async(input:any)=>transport.get(input),put:async(input:any)=>transport.put(input)})}}} as any);
   const hooks=createPluginHooks();handler.register(hooks);
-  const prepare=async(body:any)=>{
-    const context={method:'POST',originalUrl:new URL('http://local/codex/responses'),url:new URL('http://local/codex/responses'),routeId:'/codex',headers:{},body,requestId:crypto.randomUUID(),clientIP:'local'};
+  const prepare=async(body:any,requestId=crypto.randomUUID())=>{
+    const context={method:'POST',originalUrl:new URL('http://local/codex/responses'),url:new URL('http://local/codex/responses'),routeId:'/codex',headers:{},body,requestId,clientIP:'local'};
     const decision=await dispatchPrepared(hooks,{context,targets:[{type:'route',id:protocol}],signal:new AbortController().signal,principal,servingRevision:1});
     return {decision,body:context.body};
   };
@@ -34,7 +34,17 @@ test('Chat opt-in continues opaque Codex history while native Responses receives
   ];
   const request={model:'m',input,reasoning,tools};
   const original=structuredClone(request);
-  await expect(strict.prepare(request)).rejects.toMatchObject({code:'codex_router_unrestorable_history_start_new_conversation'});
+   const diagnostics=spyOn(console,'error').mockImplementation(()=>{});
+   const requestId=crypto.randomUUID();
+   try {
+     await expect(strict.prepare(request,requestId)).rejects.toMatchObject({status:422,code:'codex_router_unrestorable_history_start_new_conversation'});
+     expect(diagnostics.mock.calls).toEqual([[JSON.stringify({
+       event:'codex_router_history_rejected',code:'codex_router_unrestorable_history_start_new_conversation',
+       requestId,branch:'target_history_protocol',reason:'opaque_history_unsupported',
+     })]]);
+     diagnostics.mockImplementation(()=>{throw new Error('diagnostic write failed');});
+     await expect(strict.prepare(request,requestId)).rejects.toMatchObject({status:422,code:'codex_router_unrestorable_history_start_new_conversation'});
+   } finally {diagnostics.mockRestore();}
   const converted=await chat.prepare(request);
   expect(converted.body.reasoning_effort).toBe('max');
   expect(converted.body.messages).toMatchObject([
@@ -143,11 +153,19 @@ test('opaque native references pin provider/model and actual upstream',async()=>
   cache.clear();const models=[{provider:'a',model:'one',target:{type:'route',id:'native',protocol:'responses'}},{provider:'b',model:'two',target:{type:'route',id:'native',protocol:'responses'}}];
   const plugin=new CodexRouterPlugin({models});await plugin.init({scope:{type:'route',routeId:'/codex'},services:{consume:(provider:string)=>provider==='llm-protocol-adapter'?conversionService(caps as any,true):caps,rpc:{consume:()=>({get:async(input:any)=>transport.get(input),put:async(input:any)=>transport.put(input)})}}} as any);
   const hooks=createPluginHooks();plugin.register(hooks);
-  const run=(body:any)=>dispatchPrepared(hooks,{context:{method:'POST',originalUrl:new URL('http://local/codex/responses'),url:new URL('http://local/codex/responses'),routeId:'/codex',headers:{},body,requestId:crypto.randomUUID(),clientIP:'local'},targets:[{type:'route',id:'native'}],signal:new AbortController().signal,principal:{domain:'data',keyId:'opaque',credentialVersion:1},servingRevision:9});
+  const run=(body:any,requestId=crypto.randomUUID())=>dispatchPrepared(hooks,{context:{method:'POST',originalUrl:new URL('http://local/codex/responses'),url:new URL('http://local/codex/responses'),routeId:'/codex',headers:{},body,requestId,clientIP:'local'},targets:[{type:'route',id:'native'}],signal:new AbortController().signal,principal:{domain:'data',keyId:'opaque',credentialVersion:1},servingRevision:9});
   const decision=await run({model:'one',input:'hello'});const resultHooks=createPluginHooks();decision!.adapter!.register(resultHooks);
   const response=await resultHooks.onResponse.promise(Response.json({}),{upstreamId:'actual-endpoint',bodyHandle:{json:async()=>({id:'opaque-id',status:'completed',output:[{type:'reasoning',encrypted_content:'private'}]})}} as any);expect((await response.json() as any).id).toBe('opaque-id');
   expect((await run({model:'one',previous_response_id:'opaque-id',input:'next'}))!.requiredUpstreamId).toBe('actual-endpoint');
-  await expect(run({model:'two',previous_response_id:'opaque-id',input:'next'})).rejects.toThrow('unrestorable_history');
+  const diagnostics=spyOn(console,'error').mockImplementation(()=>{});
+  const requestId=crypto.randomUUID();
+  try {
+    await expect(run({model:'two',previous_response_id:'opaque-id',input:'next'},requestId)).rejects.toThrow('unrestorable_history');
+    expect(diagnostics.mock.calls).toEqual([[JSON.stringify({
+      event:'codex_router_history_rejected',code:'codex_router_unrestorable_history_start_new_conversation',
+      requestId,branch:'native_history_origin',reason:'provider_mismatch',
+    })]]);
+  } finally {diagnostics.mockRestore();}
   expect(await run({model:'one',input:[{type:'reasoning',encrypted_content:'private'}]})).toBeDefined();
 });
 test('removed Anthropic budget override fails binding admission',()=>{expect(()=>new CodexRouterPlugin({models:[{provider:'p',model:'m',target:{type:'route',id:'a',protocol:'anthropic_messages'},capabilityOverrides:{anthropicThinkingBudget:1024}}]})).toThrow('invalid_capabilities');});

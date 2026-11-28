@@ -10,7 +10,7 @@ import {expect, test} from 'bun:test';
 import {createHash, randomUUID} from 'node:crypto';
 import type { AdmissionPluginPublication } from '../../src/data-admission/host';
 const { DataAdmissionHost } = await import('../../src/data-admission/host');
-const { createDataAdmissionRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
+const { createDataAdmissionRpcServer, createSignedWorkerRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
 const { WorkerRequestAdmission, setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
 const { generateWorkerTransportSecret, restoreWorkerTransportRequest, getTrustedDataIdentity } = await import('../../src/config-worker/private-transport');
 const { privateRequestHeaders } = await import('../../src/public-listener/headers');
@@ -196,6 +196,42 @@ test('lost final-decision ACK replays exact signed operation without duplicate p
   }});
   try {const t = target(), preview = await client('preview', t) as {version: number}; await client('admit', {target: t, version: preview.version}); expect(lost).toBe(true); expect(plans).toBe(2);}
   finally {await server.stop(true);}
+});
+test.each([false, true])('throwing request-log trace preserves signed result, errors and attempts (retry=%s)', async retry => {
+  const secret = generateWorkerTransportSecret(), identity = {role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID()};
+  let authorized = 0, calls = 0;
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: createSignedWorkerRpcServer({
+    transportSecret: secret, identity, authorizeWorker() { authorized++; return 'active'; },
+    handle(operation) { expect(operation).toBe('request-log-active'); return true; },
+  })});
+  const failure = new Error('original transport failure');
+  let mode: 'success' | 'transport' | 'identity' = 'success';
+  const traceStages: string[] = [];
+  const trace = (stage: string) => { traceStages.push(stage); throw new Error('diagnostic failure'); };
+  const client = createSignedWorkerRpcClient({transportSecret: secret, worker, expectedServer: identity,
+    url: `http://127.0.0.1:${server.port}${DATA_ADMISSION_RPC_PATH}`, retry, fetch: async (input, init) => {
+      calls++;
+      if (mode === 'transport') throw failure;
+      const response = await fetch(input, init);
+      if (mode === 'identity') {
+        const envelope = await response.json() as { mac: string };
+        envelope.mac = '';
+        return Response.json(envelope);
+      }
+      return response;
+    }});
+  try {
+    expect(await client('request-log-active', null, undefined, trace)).toBe(true);
+    expect(calls).toBe(1); expect(authorized).toBe(1);
+    expect(traceStages).toContain('rpc-verify-end');
+    expect(traceStages.at(-1)).toBe('rpc-end');
+    calls = 0; mode = 'transport';
+    await expect(client('request-log-active', null, undefined, trace)).rejects.toBe(failure);
+    expect(calls).toBe(retry ? 2 : 1); expect(authorized).toBe(1);
+    calls = 0; mode = 'identity';
+    await expect(client('request-log-active', null, undefined, trace)).rejects.toThrow('RPC response identity mismatch');
+    expect(calls).toBe(retry ? 2 : 1); expect(authorized).toBe(retry ? 3 : 2);
+  } finally { await server.stop(true); }
 });
 test('worker-set changes gate new requests and existing grants retain retired plugin snapshots', async () => {
   let sequence = 1, currentWorker = worker;

@@ -22,7 +22,7 @@ import { STRIPPED_ROOT_ENV_NAMES, SupervisedConfigWorkerFactory, SupervisedConfi
 import type { ProcessIdentityControl } from '../../../src/master-runtime/supervised-worker-process-adapter';
 import { ProcessIdentityUnavailableError, type CapturedProcessIdentity, type ProcessIdentityProbe } from '../../../src/master-runtime/process-identity';
 import type { AdmissionRegistryStatus, AdmissionSet } from '../../../src/ingress';
-import type { ConfigProcessIdentity, ServingConfigWorker } from '../../../src/config-publication';
+import type { ConfigProcessIdentity, ServingConfigWorker, WorkerExitEvidence } from '../../../src/config-publication';
 import type { SupervisedWorkerRateLimitSession } from '../../../src/config-worker/process-environment';
 
 // Simulated processes must not start native OS probes, including kernel boot queries.
@@ -149,10 +149,11 @@ function factory(
   kernelBootId: () => Promise<string> = async () => TEST_KERNEL_BOOT_ID,
   retirementRepository?: import('../../../src/master-runtime/supervised-worker-factory').SupervisedConfigWorkerFactoryOptions['retirementRepository'],
   launchRepository?: import('../../../src/master-runtime/supervised-worker-factory').WorkerLaunchRepository,
+  onRequestLogOwnerEnd?: import('../../../src/master-runtime/supervised-worker-factory').SupervisedConfigWorkerFactoryOptions['onRequestLogOwnerEnd'],
 ) {
   const byPort = new Map(workers.map((worker) => [worker.descriptor.control_port, worker]));
   return new SupervisedConfigWorkerFactory({
-    kernelBootId, retirementRepository, launchRepository,
+    kernelBootId, retirementRepository, launchRepository, onRequestLogOwnerEnd,
     launch: { source: 'compiled', executable: process.execPath, args: [] }, rootKey: ROOT,
     runtimeWorkersDirectory: directory, authority: AUTHORITY, masterControlPort: 3011,
     accessLogDbPath: join(directory, 'access.db'),
@@ -252,10 +253,42 @@ test('recovery uses durable members, separates exit/cleanup and ignores unrelate
 
 test('reclaims an expired completed terminal descriptor only after the signed registry no longer protects it', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'factory-reclaim-terminal-'));
-  const completed = await completedWorker(onlineWorker('40000000-0000-4000-8000-000000000045',
+  let completed = await completedWorker(onlineWorker('40000000-0000-4000-8000-000000000045',
     '50000000-0000-4000-8000-000000000045', 43245, 44245));
   const identity: ProcessIdentityControl = { ...fakeIdentityControl().control, probeInstance: async () => 'dead' };
-  const workerFactory = factory(directory, [completed], undefined, identity);
+  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const fixture = launchRepositoryFixture(repository);
+  const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: completed.identity.worker_instance_id });
+  const publication = { mutation_id: 'completed-launch-cleanup', attempt_no: 1, drain_recovery_generation: 0 };
+  repository.commit({ mutation_id: publication.mutation_id, expected_revision: 1, kind: 'config', created_at: 1,
+    target_worker_slots: [0],
+    aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+  repository.claimPublicationTarget(CATALOG, 2);
+  repository.beginPublication(publication.mutation_id, 3);
+  repository.beginWorkerAttempt(publication.mutation_id, 0, 0, 'initial', 4);
+  repository.registerWorkerLaunch(completed.identity, guard.facts,
+    { mutation_id: publication.mutation_id, worker_slot: 0, attempt_no: 1 }, 4);
+  const { descriptor_mac: _mac, ...body } = completed.descriptor;
+  const terminal = body.evidence.message as import('../../../src/config-publication').WorkerDrainedMessage;
+  completed = { ...completed, descriptor: signWorkerDescriptor({ ...body, lifetime_guard: { ...guard.facts, held: true },
+    evidence: { kind: 'drained', message: { ...terminal, publication } } }, completed.credential.process_key) };
+  repository.recordWorkerLaunchExit(completed.identity.worker_instance_id, { kind: 'exited', cleanup: 'unknown' }, 5);
+  guard.closeAfterChildExit();
+  let writeSeen!: () => void;
+  const writeStarted = new Promise<void>((resolve) => { writeSeen = resolve; });
+  let rejectWrite!: (error: Error) => void;
+  const writeGate = new Promise<void>((_resolve, reject) => { rejectWrite = reject; });
+  const endedOwners: string[] = [];
+  const onOwnerEnd = (fact: { readonly ownerId: string }) => { endedOwners.push(fact.ownerId); };
+  const ownerId = `${completed.identity.worker_instance_id}:${completed.descriptor.boot_nonce}`;
+  let workerFactory = factory(directory, [completed], undefined, identity, async () => TEST_KERNEL_BOOT_ID, undefined, {
+    ...fixture,
+    recordWorkerLaunchExit: async (...args) => {
+      writeSeen();
+      await writeGate;
+      return fixture.recordWorkerLaunchExit(...args);
+    },
+  }, onOwnerEnd);
   const path = join(directory, `${completed.identity.worker_instance_id}.json`);
   try {
     await writeWorkers(directory, [completed]);
@@ -265,10 +298,55 @@ test('reclaims an expired completed terminal descriptor only after the signed re
     expect(await workerFactory.confirmPreviousWorkersExited({ active: null, prepared: null,
       retired: [admission(completed)] }, [])).toBe(false);
 
+    const { descriptor_mac: _signedMac, ...matchingBody } = completed.descriptor;
+    const matchingTerminal = matchingBody.evidence.message as import('../../../src/config-publication').WorkerDrainedMessage;
+    for (const invalidBody of [
+      { ...matchingBody, evidence: { kind: 'drained' as const, message: { ...matchingTerminal,
+        publication: { ...publication, attempt_no: 2 } } } },
+      { ...matchingBody, lifetime_guard: { ...guard.facts, inode: (BigInt(guard.facts.inode) + 1n).toString(), held: true } },
+    ]) {
+      const invalid = signWorkerDescriptor(invalidBody, completed.credential.process_key);
+      await writeFile(path, JSON.stringify(invalid));
+      const rejected = await workerFactory.cleanupAuthenticatedOrphans({ active: null, prepared: null, retired: [] });
+      expect(rejected.cleaned).toEqual([]);
+      expect(rejected.issues).toContainEqual(expect.objectContaining({ detail: 'completed worker descriptor does not match original launch' }));
+      expect(repository.getWorkerLaunch(completed.identity.worker_instance_id)?.cleanup_released).toBe(false);
+      expect(await readFile(path, 'utf8')).toBe(JSON.stringify(invalid));
+      expect(endedOwners).toEqual([]);
+    }
+    const conflicting = signWorkerDescriptor({ ...matchingBody,
+      cleanup: { cleanup_state: 'failed', revision: matchingTerminal.revision, content_hash: matchingTerminal.content_hash,
+        plugin_catalog_hash: matchingTerminal.plugin_catalog_hash, publication: { ...publication } } }, completed.credential.process_key);
+    await writeFile(path, JSON.stringify(conflicting));
+    const conflictFactory = factory(directory, [completed], undefined, identity, async () => TEST_KERNEL_BOOT_ID, undefined, fixture, onOwnerEnd);
+    try {
+      expect((await conflictFactory.cleanupAuthenticatedOrphans({ active: null, prepared: null, retired: [] })).cleaned).toEqual([]);
+      expect(repository.getWorkerLaunch(completed.identity.worker_instance_id)?.cleanup_released).toBe(false);
+      expect(await readFile(path, 'utf8')).toBe(JSON.stringify(conflicting));
+      expect(endedOwners).toEqual([ownerId]);
+    } finally { conflictFactory.disconnect(); }
+    endedOwners.length = 0;
+    await writeWorkers(directory, [completed]);
+    const cleanup = workerFactory.cleanupAuthenticatedOrphans({ active: null, prepared: null, retired: [] });
+    await writeStarted;
+    expect(endedOwners).toEqual([ownerId]);
+    expect(await readFile(path, 'utf8')).toBe(JSON.stringify(completed.descriptor));
+    expect(repository.getWorkerLaunch(completed.identity.worker_instance_id)?.cleanup_released).toBe(false);
+    rejectWrite(new Error('launch cleanup ACK failed'));
+    expect((await cleanup).issues).toContainEqual(expect.objectContaining({ detail: 'launch cleanup ACK failed' }));
+    expect(await readFile(path, 'utf8')).toBe(JSON.stringify(completed.descriptor));
+    expect(repository.getWorkerLaunch(completed.identity.worker_instance_id)?.cleanup_released).toBe(false);
+    // A fresh master retries the retained signed proof; the failed master's error stays sticky.
+    workerFactory.disconnect();
+    endedOwners.length = 0;
+    workerFactory = factory(directory, [completed], undefined, identity, async () => TEST_KERNEL_BOOT_ID, undefined, fixture, onOwnerEnd);
     const releasedCleanup = await workerFactory.cleanupAuthenticatedOrphans({ active: null, prepared: null, retired: [] });
     expect(releasedCleanup.cleaned).toContainEqual(completed.identity);
+    expect(endedOwners).toEqual([ownerId]);
+    expect(repository.getWorkerLaunch(completed.identity.worker_instance_id)).toMatchObject({ exited: true, cleanup_released: true });
+    expect(repository.getWorkerLaunchInventory()).toEqual([]);
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
-  } finally { workerFactory.disconnect(); await rm(directory, { recursive: true, force: true }); }
+  } finally { guard.closeAfterChildExit(); workerFactory.disconnect(); repository.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 function cleanupProcess(worker: OnlineWorker, origin: 'spawned' | 'adopted', emitOnForce = false) {
@@ -519,6 +597,14 @@ test('prepared and retired identities are protected, while tampered descriptors 
   const d = onlineWorker('40000000-0000-4000-8000-000000000006', '50000000-0000-4000-8000-000000000006', 43206, 44206);
   const e = onlineWorker('40000000-0000-4000-8000-000000000007', '50000000-0000-4000-8000-000000000007', 43207, 44207);
   e.fetch = async () => { throw new Error('worker unreachable'); };
+  let leaseUpdates = 0;
+  for (const worker of [a, b, c, d, e]) {
+    const fetch = worker.fetch;
+    worker.fetch = async (input, init) => {
+      if (new URL(String(input)).pathname === '/__supervision/lease') leaseUpdates++;
+      return fetch(input, init);
+    };
+  }
   await writeWorkers(directory, [a, b, c, d, e]);
   const tamperedPath = join(directory, `${d.identity.worker_instance_id}.json`);
   await writeFile(tamperedPath, JSON.stringify({ ...d.descriptor, pid: d.descriptor.pid + 1 }));
@@ -531,6 +617,16 @@ test('prepared and retired identities are protected, while tampered descriptors 
     expect(result.issues.some((issue) => issue.kind === 'tampered')).toBe(true);
     expect(result.issues.some((issue) => issue.kind === 'unreachable')).toBe(true);
     expect(e.shutdowns).toBe(0);
+    expect(workerFactory.snapshot()).toEqual([]);
+    const cache = (workerFactory as unknown as { clients: Map<string, { client: import('../../../src/master-runtime/supervised-worker-client').WorkerControllerClient }> }).clients;
+    const attached = [...cache.values()].map(entry => entry.client).filter(client => client.state === 'attached');
+    expect(attached).toHaveLength(3);
+    const leasesBeforeShutdown = leaseUpdates;
+    expect(await workerFactory.shutdownAll()).toEqual([]);
+    expect(attached.map(client => client.state)).toEqual(['disconnected', 'disconnected', 'disconnected']);
+    expect(cache.size).toBe(0);
+    expect(a.shutdowns + b.shutdowns + c.shutdowns + d.shutdowns + e.shutdowns).toBe(0);
+    expect(leaseUpdates).toBe(leasesBeforeShutdown);
   } finally { workerFactory.disconnect(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -764,6 +860,11 @@ test('unknown exit state after adopted shutdown keeps ownership and reports clea
     const cleanup = await workerFactory.retireForIngressBootChange({ registry, getFreshRegistry: async () => registry });
     expect(cleanup).toMatchObject({ kind: 'cleanup_debt', adoptedExitUnknown: [adopted.identity], exited: [] });
     expect(workerFactory.snapshot()).toHaveLength(1);
+    const owned = workerFactory.snapshot()[0]!;
+    expect(await workerFactory.shutdownAll()).toEqual([{ process: owned, exitEvidence: null }]);
+    expect(workerFactory.owns(owned)).toBe(true);
+    expect(workerFactory.snapshot()).toEqual([owned]);
+    expect((workerFactory as unknown as { clients: Map<string, unknown> }).clients.size).toBe(0);
   } finally { workerFactory.disconnect(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -1392,8 +1493,10 @@ test.each([false, true])('an admitted startup with frozen=%s reclaims only capac
   const repository = ConfigRepository.open(join(directory, 'config.db'));
   const worker = onlineWorker(randomUUID(), randomUUID(), 45107, 46107);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
+  const endedOwners: string[] = [];
   const workers = factory(directory, [], undefined, fakeIdentityControl().control,
-    async () => TEST_KERNEL_BOOT_ID, configurationRepositoryFixture(repository), launchRepositoryFixture(repository));
+    async () => TEST_KERNEL_BOOT_ID, configurationRepositoryFixture(repository), launchRepositoryFixture(repository),
+    fact => endedOwners.push(fact.ownerId));
   const registry = { active: null, prepared: null, retired: [] };
   const path = join(directory, `${worker.identity.worker_instance_id}.json`);
   const { descriptor_mac: _mac, ...body } = worker.descriptor;
@@ -1404,18 +1507,21 @@ test.each([false, true])('an admitted startup with frozen=%s reclaims only capac
     repository.registerWorkerLaunch(worker.identity, guard.facts, null, 1);
     repository.recordWorkerLaunchAdmitted(worker.identity.worker_instance_id, 2);
     expect((await workers.settleWorkerLaunchDebt(registry)).released).toEqual([]);
+    expect(endedOwners).toEqual([]);
     expect(repository.getWorkerLaunch(worker.identity.worker_instance_id))
       .toMatchObject({ exited: false, cleanup_released: false, capacity_reclaimed: false });
 
     guard.closeAfterChildExit();
     await rename(guard.facts.path, `${guard.facts.path}.moved`);
     expect((await workers.settleWorkerLaunchDebt(registry)).unknown).toHaveLength(1);
+    expect(endedOwners).toEqual([]);
     expect(repository.getWorkerLaunch(worker.identity.worker_instance_id))
       .toMatchObject({ exited: false, cleanup_released: false, capacity_reclaimed: false });
     await rename(`${guard.facts.path}.moved`, guard.facts.path);
 
     const result = await workers.settleWorkerLaunchDebt(registry);
     expect(result).toMatchObject({ released: [], fenced: [], unknown: [expect.anything()] });
+    expect(endedOwners).toEqual([`${worker.identity.worker_instance_id}:${worker.descriptor.boot_nonce}`]);
     expect(repository.getWorkerLaunch(worker.identity.worker_instance_id))
       .toMatchObject({ admitted: true, exited: true, cleanup_released: false, capacity_reclaimed: true });
     expect(await readFile(path, 'utf8')).toBe(descriptor);
@@ -1425,6 +1531,51 @@ test.each([false, true])('an admitted startup with frozen=%s reclaims only capac
       exited: true, cleanup_released: false, capacity_reclaimed: true,
     }) }]);
   } finally { guard.closeAfterChildExit(); workers.disconnect(); repository.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('adoption probes every signed member despite an earlier retired, live, unknown or dead member', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-adoption-owners-'));
+  const members = [onlineWorker(randomUUID(), randomUUID(), 45109, 46109), onlineWorker(randomUUID(), randomUUID(), 45110, 46110, 1)];
+  const guards = members.map(worker => armProcessLifetimeGuard({directory:join(directory,'guards'),processInstanceId:worker.identity.worker_instance_id}));
+  const endedOwners: string[] = [];
+  let requests = 0;
+  const workers = new SupervisedConfigWorkerFactory({
+    launch:{source:'compiled',executable:process.execPath,args:[]},rootKey:ROOT,runtimeWorkersDirectory:directory,
+    authority:AUTHORITY,masterControlPort:3011,accessLogDbPath:join(directory,'access.db'),transportSecret:'secret',shutdownTimeoutMs:25,
+    retirementRepository:{getRetiredWorkerInstanceIds:async()=>[members[0]!.identity.worker_instance_id]} as unknown as
+      import('../../../src/master-runtime/supervised-worker-factory').SupervisedConfigWorkerFactoryOptions['retirementRepository'],
+    onRequestLogOwnerEnd:fact=>{endedOwners.push(fact.ownerId);},
+    client:{fetch:(async()=>{requests++;throw new Error('blocked adoption must not attach');}) as typeof fetch},
+  });
+  const expected = {...admission(members[0]!),workers:members.flatMap(worker=>admission(worker).workers)};
+  try {
+    for (let index=0;index<members.length;index++) {
+      const worker=members[index]!,{descriptor_mac:_mac,...body}=worker.descriptor;
+      await writeFile(join(directory,`${worker.identity.worker_instance_id}.json`),JSON.stringify(signWorkerDescriptor({
+        ...body,lifetime_guard:{...guards[index]!.facts,held:true},
+      },worker.credential.process_key)));
+    }
+    guards[1]!.closeAfterChildExit();
+    expect((await workers.discoverAndAdopt(expected)).kind).toBe('recovering');
+    expect(endedOwners).toEqual([`${members[1]!.identity.worker_instance_id}:${members[1]!.descriptor.boot_nonce}`]);
+    expect(requests).toBe(0);
+
+    endedOwners.length=0;
+    guards[0]!.closeAfterChildExit();
+    await rename(guards[0]!.facts.path,`${guards[0]!.facts.path}.moved`);
+    expect((await workers.discoverAndAdopt(expected)).kind).toBe('recovering');
+    expect(endedOwners).toEqual([`${members[1]!.identity.worker_instance_id}:${members[1]!.descriptor.boot_nonce}`]);
+    expect(requests).toBe(0);
+
+    endedOwners.length=0;
+    await rename(`${guards[0]!.facts.path}.moved`,guards[0]!.facts.path);
+    expect((await workers.discoverAndAdopt(expected)).kind).toBe('recovering');
+    expect(endedOwners).toEqual(members.map(worker=>`${worker.identity.worker_instance_id}:${worker.descriptor.boot_nonce}`));
+    expect(requests).toBe(0);
+  } finally {
+    for(const guard of guards)guard.closeAfterChildExit();
+    workers.disconnect();await rm(directory,{recursive:true,force:true});
+  }
 });
 
 test('startup capacity recovery resumes after an interruption between durable exit and capacity writes', async () => {
@@ -1578,15 +1729,43 @@ test('adopted shutdown waits for delayed exact proof and the durable launch-exit
 test('adopted shutdown reports a rejected durable launch-exit write', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-adopted-write-failure-'));
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000d2', '50000000-0000-4000-8000-0000000000d2', 43253, 44253);
-  await writeWorkers(directory, [worker]);
+  const survivor = onlineWorker(randomUUID(), randomUUID(), 43254, 44254);
+  let survivorLeases = 0;
+  const survivorFetch = survivor.fetch;
+  survivor.fetch = async (input, init) => {
+    if (new URL(String(input)).pathname === '/__supervision/lease') survivorLeases++;
+    return survivorFetch(input, init);
+  };
+  await writeWorkers(directory, [worker, survivor]);
   const launchRepository = {
     recordWorkerLaunchExit: async () => { throw new Error('launch ledger write failed'); },
   } as unknown as WorkerLaunchRepository;
-  const workerFactory = factory(directory, [worker], undefined, fakeIdentityControl(() => 'dead').control,
+  const workerFactory = factory(directory, [worker, survivor], undefined, fakeIdentityControl(() => 'dead').control,
     async () => TEST_KERNEL_BOOT_ID, undefined, launchRepository);
   try {
     expect((await workerFactory.discoverAndAdopt(admission(worker))).kind).toBe('adopted');
-    await expect(workerFactory.shutdownAll()).rejects.toMatchObject({ name: 'AggregateError' });
+    await workerFactory.cleanupAuthenticatedOrphans({active:admission(worker),prepared:admission(survivor),retired:[]});
+    const cache = (workerFactory as unknown as {clients:Map<string,{port:number;client:import('../../../src/master-runtime/supervised-worker-client').WorkerControllerClient}>}).clients;
+    const client = [...cache.values()].find(entry=>entry.port===survivor.descriptor.control_port)!.client;
+    expect(client.state).toBe('attached');
+    const leases = survivorLeases;
+    await expect(workerFactory.shutdownAll()).rejects.toMatchObject({ name: 'AggregateError', message:'worker launch exit fact write failed' });
+    expect(client.state).toBe('disconnected');
+    expect(cache.size).toBe(0);
+    expect(survivor.shutdowns).toBe(0);
+    expect(survivorLeases).toBe(leases);
+    await expect(workerFactory.shutdownAll()).rejects.toMatchObject({ name:'AggregateError',message:'worker launch exit fact write failed' });
+    const cleanupError = new Error('local disconnect failed');
+    const disconnect = workerFactory.disconnectProcesses.bind(workerFactory);
+    workerFactory.disconnectProcesses = () => { throw cleanupError; };
+    const owned = cleanupProcess(survivor, 'adopted');
+    putOwned(workerFactory, owned);
+    const failure = await workerFactory.shutdownAll().catch(error=>error);
+    expect(failure).toMatchObject({name:'AggregateError',message:'worker shutdown cleanup failed'});
+    expect(failure.errors[0]).toMatchObject({message:'worker launch exit fact write failed'});
+    expect(failure.errors[1]).toBe(cleanupError);
+    expect(workerFactory.owns(owned as never)).toBe(true);
+    workerFactory.disconnectProcesses = disconnect;
   } finally {
     workerFactory.disconnect();
     await rm(directory, { recursive: true, force: true });
@@ -1616,13 +1795,23 @@ test('unknown durable exit failure survives a queued released write', async () =
   const workerFactory = factory(directory, [], undefined, fakeIdentityControl().control,
     async () => TEST_KERNEL_BOOT_ID, undefined, launchRepository);
   const record = (workerFactory as unknown as {
-    recordLaunchExit(id: string, evidence: { readonly exited: true; readonly pid: number; readonly cleanup_state?: 'success' | 'failed' }): Promise<void>;
+    recordLaunchExit(id: string, evidence: WorkerExitEvidence): Promise<void>;
   }).recordLaunchExit.bind(workerFactory);
   const workerInstanceId = '40000000-0000-4000-8000-0000000000d3';
+  const terminalWorker = await completedWorker(onlineWorker(workerInstanceId, '50000000-0000-4000-8000-0000000000d3', 43254, 44254));
+  const terminal = terminalWorker.descriptor.evidence.message as import('../../../src/config-publication').WorkerDrainedMessage;
   try {
     const unknown = record(workerInstanceId, { exited: true, pid: 1 });
     await unknownStartedGate;
-    const released = record(workerInstanceId, { exited: true, pid: 1, cleanup_state: 'success' });
+    expect(record(workerInstanceId, { exited: true, pid: 1, terminalDrain: { ...terminal, cleanup_state: 'pending' } })).toBe(unknown);
+    expect(record(workerInstanceId, { exited: true, pid: 1, terminalDrain: { ...terminal, cleanup_state: 'failed' } })).toBe(unknown);
+    expect(record(workerInstanceId, { exited: true, pid: 1, cleanup_state: 'success',
+      terminalDrain: { ...terminal, cleanup_state: 'failed' } })).toBe(unknown);
+    expect(record(workerInstanceId, { exited: true, pid: 1, cleanup_state: 'failed', terminalDrain: terminal })).toBe(unknown);
+    expect(record(workerInstanceId, { exited: true, pid: 1, cleanup_state: 'success',
+      terminalDrain: { ...terminal, cleanup_state: 'pending' } })).toBe(unknown);
+    expect(calls).toEqual(['unknown']);
+    const released = record(workerInstanceId, { exited: true, pid: 1, terminalDrain: terminal });
     rejectUnknown(new Error('unknown launch write failed'));
     await expect(unknown).rejects.toThrow('unknown launch write failed');
     await releasedStartedGate;

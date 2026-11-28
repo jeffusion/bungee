@@ -9,6 +9,20 @@ const { setBoundControlClientProvider } = await import('../../../../packages/cor
 const { setPluginRegistry } = await import('../../../../packages/core/src/worker/state/plugin-manager');
 const { RESPONSES_PATH, CHAT_COMPLETIONS_PATH, CODEX_RESPONSES_PATH, CODEX_SEARCH_PATH, CODEX_RESPONSES_USER_AGENT } = await import('../../server/adapter');
 const originalFetch = global.fetch;
+async function waitForCompletion(completion: Promise<unknown> | undefined, label: string) {
+  expect(completion).toBeDefined();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      completion!,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} completion did not settle`)), 1500);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 const searchBody = JSON.stringify({
   id: 'search-session', model: 'search-model',
   input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read the Keycloak docs' }],
@@ -153,7 +167,7 @@ describe('ChatGPT OAuth request handler integration', () => {
     for (const scope of scopes) {
     for (const media of native ? ['text/event-stream', '', 'application/octet-stream'] : ['text/event-stream']) {
     for (const terminal of native ? ['completed', 'incomplete', 'failed', 'cancelled'] as const : ['completed', 'incomplete'] as const) {
-      test(`real adapter and handler separate ${terminal} protocol from cancelled transport at ${routeId} (${scope}, ${media || 'headerless'})`, async () => {
+      test(`real adapter and handler separate ${terminal === 'cancelled' ? 'no protocol terminal after response.created' : `${terminal} protocol`} from cancelled transport at ${routeId} (${scope}, ${media || 'headerless'})`, async () => {
         const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
           import('../../../../packages/core/src/worker/request/handler'),
           import('../../../../packages/core/src/worker/state/runtime-state'),
@@ -202,9 +216,9 @@ describe('ChatGPT OAuth request handler integration', () => {
           await reader.cancel('closed after terminal');
           await accessLogWriter.flush();
           const row = accessLogWriter.getDatabase().query(
-            'SELECT status, success, protocol_outcome, transport_outcome, transport_code FROM access_logs WHERE path = ? AND record_kind IS NULL ORDER BY id DESC LIMIT 1',
+            "SELECT status, protocol_outcome, transport_outcome, transport_code FROM access_logs WHERE path = ? AND record_kind = 'attempt' ORDER BY id DESC LIMIT 1",
           ).get(routeId);
-          expect(row).toEqual({ status: 200, success: terminal === 'completed' ? 1 : 0, protocol_outcome: terminal,
+          expect(row).toEqual({ status: 200, protocol_outcome: terminal === 'cancelled' ? null : terminal,
             transport_outcome: 'cancelled', transport_code: 'client_cancelled' });
           expect(sourceCancelled).toBe(true);
           expect(runtime.getActiveRequestCount('terminal', 'primary')).toBe(0);
@@ -239,16 +253,20 @@ describe('ChatGPT OAuth request handler integration', () => {
     const config = { services: [{ id:'terminal', name: 'terminal', endpoints: [{ id: 'primary', target: routeId === '/chat/completions' ? 'https://chatgpt.com/v1' : 'https://chatgpt.com' }] }],
       routes: [{ path: routeId, service_references:[{id:'ref-'+('terminal'),service_id:'terminal',position:0,weight:100,priority:1,is_disabled:false}] }] } as any;
     runtime.initializeRuntimeState(config);
+    let completion: Promise<unknown> | undefined;
     try {
       const response = await handleRequest(new Request(`http://localhost${routeId}`, { method: 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'codex', stream: false,
-          ...(routeId === RESPONSES_PATH ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }) }) }), config, { logging: { accessLogWriter } });
+          ...(routeId === RESPONSES_PATH ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }) }) }), config, { logging: { accessLogWriter },
+          onCompletion(value) { completion = value; },
+        });
       expect(response.status).toBe(200);
       expect(response.headers.get('content-type')).toContain('application/json');
       const payload = await response.json() as any;
       expect(routeId === RESPONSES_PATH ? payload.status : payload.object).toBe(routeId === RESPONSES_PATH ? 'completed' : 'chat.completion');
+      await waitForCompletion(completion, 'converted JSON');
       await accessLogWriter.flush();
-      expect(accessLogWriter.getDatabase().query('SELECT protocol_outcome, transport_outcome FROM access_logs WHERE path = ? AND record_kind IS NULL ORDER BY id DESC LIMIT 1').get(routeId))
+      expect(accessLogWriter.getDatabase().query("SELECT protocol_outcome, transport_outcome FROM access_logs WHERE path = ? AND record_kind = 'attempt' ORDER BY id DESC LIMIT 1").get(routeId))
         .toEqual({ protocol_outcome: 'completed', transport_outcome: 'completed' });
     } finally {
       accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path = ?').run(routeId);
@@ -292,18 +310,22 @@ describe('ChatGPT OAuth request handler integration', () => {
       routes: [{ path: routeId, service_references:[{id:'ref-'+('chatgpt-integration-service'),service_id:'chatgpt-integration-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
     runtime.initializeRuntimeState(config);
+    let completion: Promise<unknown> | undefined;
 
     try {
       const response = await handleRequest(new Request(`http://localhost${routeId}`, {
         method: 'POST',
         body: JSON.stringify({ model: 'codex', messages: [{ role: 'user', content: 'hello' }] }),
         headers: { 'content-type': 'application/json' },
-      }), config, { logging: { accessLogWriter } });
+      }), config, { logging: { accessLogWriter },
+        onCompletion(value) { completion = value; },
+      });
       const body = await response.text();
+      await waitForCompletion(completion, 'safe upstream 400');
       await accessLogWriter.flush();
       const row = accessLogWriter.getDatabase().prepare(
-        'SELECT status, success, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind IS NULL ORDER BY timestamp DESC LIMIT 1',
-      ).get(routeId) as { status: number; success: number; protocol_outcome: string; protocol_code: string } | null;
+        "SELECT status, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind = 'attempt' ORDER BY timestamp DESC LIMIT 1",
+      ).get(routeId) as { status: number; protocol_outcome: string; protocol_code: string } | null;
 
       expect(response.status).toBe(400);
       expect(response.headers.get('content-type')).toContain('application/json');
@@ -313,7 +335,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       expect(runtime.runtimeState.get('chatgpt-integration-service')?.upstreams).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: 'primary', status: 'HEALTHY', consecutive_failures: 0 }),
       ]));
-      expect(row).toEqual({ status: 400, success: 0, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
+      expect(row).toEqual({ status: 400, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
       accessLogWriter.getDatabase().prepare('DELETE FROM access_logs WHERE path = ?').run(routeId);
     } finally {
       runtime.runtimeState.clear();
@@ -389,18 +411,22 @@ describe('ChatGPT OAuth request handler integration', () => {
       routes: [{ path: routeId, service_references:[{id:'ref-'+('managed-chatgpt-401'),service_id:'managed-chatgpt-401',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
     runtime.initializeRuntimeState(config);
+    let completion: Promise<unknown> | undefined;
 
     try {
       const response = await handleRequest(new Request(`http://localhost${routeId}`, {
         method: 'POST',
         body: JSON.stringify({ model: 'codex', messages: [{ role: 'user', content: 'hello' }] }),
         headers: { 'content-type': 'application/json' },
-      }), config, { servingRevision: 26, logging: { accessLogWriter } });
+      }), config, { servingRevision: 26, logging: { accessLogWriter },
+        onCompletion(value) { completion = value; },
+      });
       const body = await response.text();
+      await waitForCompletion(completion, 'managed 401');
       await accessLogWriter.flush();
       const row = accessLogWriter.getDatabase().prepare(
-        'SELECT status, success, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind IS NULL ORDER BY timestamp DESC LIMIT 1',
-      ).get(routeId) as { status: number; success: number; protocol_outcome: string; protocol_code: string } | null;
+        "SELECT status, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind = 'attempt' ORDER BY timestamp DESC LIMIT 1",
+      ).get(routeId) as { status: number; protocol_outcome: string; protocol_code: string } | null;
       const selected = runtime.runtimeState.get('managed-chatgpt-401')?.upstreams[0];
 
       expect(response.status).toBe(401);
@@ -414,7 +440,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       expect(controlCalls.map(({ method }) => method)).toEqual(['getCredential', 'rejectAccess']);
       expect(controlCalls[0]?.attempt).toMatchObject({ revision: 26, endpointId, attemptId: controlCalls[1]?.attempt?.attemptId });
       expect(selected).toMatchObject({ status: 'HEALTHY', consecutive_failures: 1 });
-      expect(row).toEqual({ status: 401, success: 0, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
+      expect(row).toEqual({ status: 401, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
       accessLogWriter.getDatabase().prepare('DELETE FROM access_logs WHERE path = ?').run(routeId);
     } finally {
       runtime.runtimeState.clear();

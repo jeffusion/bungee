@@ -99,6 +99,7 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
   let management = '', proxy = '', revision = 0, aggregate: any;
   let token = '', otherToken = '', firstId = '', firstPid = 0;
   let workers: Worker[] = [];
+  let preserveFixture = false;
 
   function capture(headers: Headers, path: string, body: any, transport: Call['transport']): Call {
     const call = {pid: Number(headers.get('x-codex-fixture-pid')), requestId: headers.get('x-codex-fixture-request-id') ?? '', path, body, transport};
@@ -507,14 +508,40 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
   }
   async function assertMetered(selected: Call[], completed = true) {
     let rows: Attempt[] = [];
-    await waitUntil(() => {
-      rows = attempts().filter(row => selected.some(call => call.requestId === row.request_id));
-      return selected.every(call => rows.some(row => row.request_id === call.requestId));
-    }, 'per-generation token-stats observations did not settle', 12000);
-    expect(rows).toHaveLength(selected.length);
-    expect(new Set(selected.map(call => call.requestId)).size).toBe(selected.length);
-    expect(new Set(rows.map(row => row.attempt_id)).size).toBe(selected.length);
-    if (completed) for (const row of rows) expect(row).toMatchObject({input_tokens: 4, output_tokens: 2, outcome: 'completed'});
+    let allRows: Attempt[] = [];
+    let sampledAt: number | null = null, totalRows = 0;
+    try {
+      await waitUntil(() => {
+        const all = attempts();
+        allRows = all;
+        sampledAt = Date.now(); totalRows = all.length;
+        rows = all.filter(row => selected.some(call => call.requestId === row.request_id));
+        return selected.every(call => rows.some(row => row.request_id === call.requestId));
+      }, 'per-generation token-stats observations did not settle', 12000);
+      expect(rows).toHaveLength(selected.length);
+      expect(new Set(selected.map(call => call.requestId)).size).toBe(selected.length);
+      expect(new Set(rows.map(row => row.attempt_id)).size).toBe(selected.length);
+      if (completed) for (const row of rows) expect(row).toMatchObject({input_tokens: 4, output_tokens: 2, outcome: 'completed'});
+    } catch (cause) {
+      preserveFixture = true;
+      const expectedIds = selected.map(call => call.requestId);
+      const missingIds = expectedIds.filter(id => !rows.some(row => row.request_id === id));
+      // Bound public evidence; the complete database remains in the private fixture.
+      const evidence = {
+        sampledAt, failedAt: Date.now(), expectedCount: expectedIds.length, totalRows, matchedCount: rows.length,
+        expectedIds: expectedIds.slice(0, 64).map(id => id.slice(0, 128)),
+        missingCount: missingIds.length, missingIds: missingIds.slice(0, 64).map(id => id.slice(0, 128)),
+        rows: rows.slice(0, 64).map(row => ({
+          request_id: row.request_id.slice(0, 128), attempt_id: row.attempt_id.slice(0, 128),
+          outcome: row.outcome.slice(0, 64), input_tokens: row.input_tokens, output_tokens: row.output_tokens,
+        })),
+        unmatchedRows: allRows.filter(row => !expectedIds.includes(row.request_id)).slice(0, 64).map(row => ({
+          request_id: row.request_id.slice(0, 128), attempt_id: row.attempt_id.slice(0, 128),
+          outcome: row.outcome.slice(0, 64), input_tokens: row.input_tokens, output_tokens: row.output_tokens,
+        })),
+      };
+      throw new Error(`per-generation token-stats assertion failed: ${JSON.stringify(evidence)}`, {cause});
+    }
   }
   async function assertHttpConversionDiagnostic(requestId: string, matches: (item: { param: string; reason?: string; action?: string }) => boolean) {
     await waitUntil(() => {
@@ -1517,8 +1544,11 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     if (upstream) try {await upstream.stop(true);} catch (error) {upstreamClosed = false; errors.push(error);}
     if (lease) try {await releasePortBlock(lease); portsVerifiedClosed = upstreamClosed;} catch (error) {quarantinePortBlock(lease); errors.push(error);}
     if (fixture) try {
-      const removed = await cleanupGatewayFixture(fixture, {startupAttempted: startup.attempted, master, shutdownVerified, portsVerifiedClosed});
-      if (!removed) errors.push(new Error(`unverified cleanup; preserving private fixture ${fixture.root}`));
+      if (preserveFixture) console.error(`codex_router_metering_failure: preserving private fixture ${fixture.root}`);
+      else {
+        const removed = await cleanupGatewayFixture(fixture, {startupAttempted: startup.attempted, master, shutdownVerified, portsVerifiedClosed});
+        if (!removed) errors.push(new Error(`unverified cleanup; preserving private fixture ${fixture.root}`));
+      }
     } catch (error) {errors.push(error);}
     if (errors.length) throw new Error(errors.map(error => evidence ? safeGatewayError(error, evidence, 8192) : String(error)).join('\n'));
   }, 45000);

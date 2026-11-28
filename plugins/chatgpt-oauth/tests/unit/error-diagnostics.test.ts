@@ -14,7 +14,7 @@ function setup(path = RESPONSES_PATH, stream = true) {
   adapter.beforeRequest(request);
   const context: RawResponseContext = {
     method: 'POST', originalUrl: request.originalUrl, requestId: request.requestId,
-    clientIP: request.clientIP, attemptId: 'error-test', signal: new AbortController().signal,
+    clientIP: request.clientIP, attemptId: 'error-test', signal: new AbortController().signal, responseOrigin: 'upstream',
     redactDiagnostic: value => value.replaceAll('opaque-managed-secret', '[REDACTED]'),
   };
   const adapt = (response: Response) => adapter.rawResponse({ response, completion: Promise.resolve({ status: 'completed' }) }, context);
@@ -24,13 +24,14 @@ function setup(path = RESPONSES_PATH, stream = true) {
 for (const path of [RESPONSES_PATH, CHAT_COMPLETIONS_PATH]) {
   for (const shape of ['response.failed', 'error']) {
     test(`${path} delivers ${shape} diagnostics without forwarding the failed response payload`, async () => {
-      const { adapt } = setup(path);
+      const { adapt, context } = setup(path);
       const error = { code: 'server_error', type: 'upstream_failure', message: 'Please retry opaque-managed-secret Bearer bearer-secret', private: 'private-error-field' };
       const event = shape === 'response.failed'
         ? { type: shape, response: { status: 'failed', error, input: 'private-input', output: 'private-output' } }
         : { type: shape, error };
       const result = await adapt(new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }));
       const text = await result.response.text();
+      expect(context.responseOrigin).toBe('upstream');
       expect(result.response.status).toBe(200);
       expect(text).toContain('server_error');
       expect(text).toContain('Please retry');
@@ -48,12 +49,13 @@ for (const path of [RESPONSES_PATH, CHAT_COMPLETIONS_PATH]) {
 }
 
 test('HTTP errors retain structured diagnostics, original status and retry-after', async () => {
-  const { adapt } = setup(RESPONSES_PATH, false);
+  const { adapt, context } = setup(RESPONSES_PATH, false);
   const result = await adapt(new Response(JSON.stringify({ error: {
     code: 'usage_limit_reached', type: 'rate_limit_error', message: 'Quota exhausted; access_token=opaque-managed-secret',
     request: { input: 'private-request' },
   } }), { status: 429, headers: { 'retry-after': '7' } }));
   expect(result.response.status).toBe(429);
+  expect(context.responseOrigin).toBe('upstream');
   expect(result.response.headers.get('retry-after')).toBe('7');
   expect(await result.response.json()).toEqual({ error: {
     code: 'usage_limit_reached', type: 'rate_limit_error', message: 'Quota exhausted; access_token=[REDACTED]',
@@ -62,9 +64,10 @@ test('HTTP errors retain structured diagnostics, original status and retry-after
 });
 
 test('nonstream SSE failures retain provider diagnostics in the JSON error', async () => {
-  const { adapt } = setup(RESPONSES_PATH, false);
+  const { adapt, context } = setup(RESPONSES_PATH, false);
   const result = await adapt(new Response('data: {"type":"error","code":"invalid_model","message":"Model unavailable"}\n\n', { headers: { 'content-type': 'text/event-stream' } }));
   expect(result.response.status).toBe(502);
+  expect(context.responseOrigin).toBe('upstream');
   expect(await result.response.json()).toMatchObject({ error: { code: 'invalid_model', message: 'Model unavailable' } });
   await expect(result.completion).resolves.toMatchObject({ status: 'failed', code: 'failed', error: { code: 'invalid_model' } });
 });
@@ -97,10 +100,11 @@ test('diagnostics are bounded and strip token patterns, controls and non-scalar 
 });
 
 test('an unfinished HTTP error body has a bounded diagnostic read and is cancelled', async () => {
-  const { adapt } = setup();
+  const { adapt, context } = setup();
   let cancelled = 0;
   const result = await adapt(new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 503 }));
   expect(result.response.status).toBe(503);
+  expect(context.responseOrigin).toBe('gateway');
   expect(cancelled).toBe(1);
   await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'upstream_http_error' });
 }, 3000);

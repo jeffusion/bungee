@@ -10,6 +10,17 @@ import { catalogValidatorsClient } from '../contract';
 import { catalogKeys } from './catalog-validators';
 import { applyToolAllowlist } from './tool-allowlist';
 
+function recordHistoryRejection(requestId: string, branch: 'native_history_origin' | 'target_history_protocol',
+  reason: 'target_mismatch' | 'provider_mismatch' | 'model_mismatch' | 'upstream_missing' | 'opaque_history_unsupported'): void {
+  try {
+    console.error(JSON.stringify({
+      event: 'codex_router_history_rejected', code: 'codex_router_unrestorable_history_start_new_conversation',
+      ...(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) ? {requestId} : {}),
+      branch, reason,
+    }));
+  } catch { /* Diagnostics must not change admission. */ }
+}
+
 export const CodexRouterPlugin = definePlugin(class implements Plugin {
   static readonly name = 'codex-router';
   static readonly version = '1.0.0';
@@ -66,7 +77,14 @@ export const CodexRouterPlugin = definePlugin(class implements Plugin {
         const delta=typeof input.input === 'string' ? [{role:'user',content:input.input}] : input.input;
         if(!Array.isArray(delta))throw new DataAdmissionError(422,'codex_router_invalid_history');
         if(protocol==='responses' && prior.items.some((item:any)=>item.encrypted_content || item.type==='compaction')){
-          if(JSON.stringify(prior.target)!==JSON.stringify(binding.target) || prior.origin?.provider!==binding.provider || prior.origin?.model!==binding.model || !prior.origin?.upstreamId)throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+          const reason = JSON.stringify(prior.target)!==JSON.stringify(binding.target) ? 'target_mismatch'
+            : prior.origin?.provider!==binding.provider ? 'provider_mismatch'
+            : prior.origin?.model!==binding.model ? 'model_mismatch'
+            : !prior.origin?.upstreamId ? 'upstream_missing' : undefined;
+          if(reason) {
+            recordHistoryRejection(context.requestId, 'native_history_origin', reason);
+            throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+          }
           requiredUpstreamId=prior.origin.upstreamId;
         }
         input.input=[...prior.items,...delta];delete input.previous_response_id;
@@ -82,7 +100,10 @@ export const CodexRouterPlugin = definePlugin(class implements Plugin {
           message:'This Chat target cannot restore a native compaction item. Switch back to the original Responses route, or start a new conversation with a readable summary.',
         });
       }
-      if(protocol!=='responses' && protocol!=='gemini_generate_content' && !allowLossyContinuation && logicalInput.some((item:any)=>item?.encrypted_content || item?.type==='compaction'))throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+      if(protocol!=='responses' && protocol!=='gemini_generate_content' && !allowLossyContinuation && logicalInput.some((item:any)=>item?.encrypted_content || item?.type==='compaction')) {
+        recordHistoryRejection(context.requestId, 'target_history_protocol', 'opaque_history_unsupported');
+        throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
+      }
       const hasTools=input.tools?.length || logicalInput.some((item:any)=>(item?.type==='additional_tools' || item?.type==='tool_search_output') && item.tools?.length);
       if(hasTools && (!capabilities.toolCall || binding.capabilityOverrides?.tools===false))throw new DataAdmissionError(422,'codex_router_tools_unsupported');
       const allowedTools=binding.capabilityOverrides?.tools===false ? undefined : binding.capabilityOverrides?.allowedTools?.trim();
@@ -151,6 +172,7 @@ export const CodexRouterPlugin = definePlugin(class implements Plugin {
           for (const key of ['content-length', 'content-encoding', 'transfer-encoding']) headers.delete(key);
           headers.set('content-type', 'application/json');
           headers.set('etag', headers.get('etag') ?? record.snapshot.upstreamEtag);
+          context.responseOrigin = 'gateway';
           return {...result, response: new Response(JSON.stringify(record.snapshot.native), {headers})};
         }
       }
@@ -165,6 +187,7 @@ export const CodexRouterPlugin = definePlugin(class implements Plugin {
       const native = await context.bodyHandle!.json({id:'codex-router.catalog',mandatory:true});
       const merged = await this.catalogResponse(native, response.headers, record, response.status);
       if (record && !record.signal.aborted) this.snapshots.put(record.snapshotKey, native, response.headers.get('etag'));
+      context.responseOrigin = 'gateway';
       return merged;
     });
     hooks.onFinally.tap('codex-router.catalog-cleanup', context => { this.catalogRequests.delete(context.requestId); });

@@ -1,4 +1,4 @@
-import { registerRequestLogs } from '../helpers/request-log';
+import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
@@ -11,6 +11,7 @@ const { generateWorkerTransportSecret, restoreWorkerTransportRequest } = await i
 const { privateRequestHeaders } = await import('../../src/public-listener/headers');
 const { setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
 const { bodyMetrics } = await import('../../src/gateway/body-resources');
+const { flushBodyCaptures } = await import('../../src/logger/body-capture');
 const { getPluginRegistry, setPluginRegistry } = await import('../../src/worker/state/plugin-manager');
 const { setBoundControlClientProvider } = await import('../../src/config-worker/runtime-dependencies');
 const previous=getScopedPluginRegistry();const originalFetch=globalThis.fetch;
@@ -39,10 +40,11 @@ test.each(['success','credential','http-error','network-error','cancel','deadlin
   setWorkerAdmissionSession({async admission(operation){admissionOps.push(operation);return operation==='inspect'?{policyVersion:1,requirements:{}}:grant;}});
   const entries:any[]=[];
   const transports=new Map<string,{outcome:string;code?:string}>();const fileEntries:any[]=[];
-  const logging={accessLogWriter:{write(entry:any){
+  const logging={accessLogWriter:{...requestLogWriter,writeAttempt(entry:any){
     const index=entries.findIndex(existing=>existing.requestId===entry.requestId);
-    if(index<0)entries.push(entry);else if(entry.replacePendingTransport)entries[index]=entry;
-  },updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){},updateTransportOutcome(id:string,outcome:string,code?:string){transports.set(id,{outcome,code});}},
+    if(index<0)entries.push(entry);else entries[index]=entry;
+    transports.set(entry.requestId,{outcome:entry.transportOutcome,code:entry.transportCode});
+  }},
     fileLogWriter:{async write(entry:any){fileEntries.push(structuredClone(entry));}}};
   const controller=new AbortController();const sent:any[]=[];
   let secondStarted!:()=>void;const secondReady=new Promise<void>(resolve=>{secondStarted=resolve;});
@@ -70,6 +72,7 @@ test.each(['success','credential','http-error','network-error','cancel','deadlin
       expect(body).toEqual(success?{ok:true,usage:{output_tokens:9}}:{error:{code:'signature',message:'original-error'},usage:{output_tokens:7}});
     }
     const until=Date.now()+1000;while(!state.events.some(event=>event.phase==='request-end')&&Date.now()<until)await Bun.sleep(1);
+    await flushBodyCaptures();
     expect(sent).toHaveLength(2);expect(state.conversions).toBe(1);
     expect(state.validations).toHaveLength(2);
     for(const context of state.validations){
@@ -92,12 +95,17 @@ test.each(['success','credential','http-error','network-error','cancel','deadlin
     expect(admissionOps.filter(operation=>operation==='attempt')).toHaveLength(1);expect(admissionOps.filter(operation=>operation==='release')).toHaveLength(1);
     expect(state.events.filter(event=>event.phase==='end')).toHaveLength(2);expect(state.admissionResults).toHaveLength(2);
     expect(state.events.filter(event=>event.phase==='response').map(event=>event.body.usage.output_tokens)).toEqual(success||mode==='http-error'?[7,9]:[7]);
-    expect(entries.map(entry=>entry.status)).toEqual([400,success?200:mode==='http-error'?502:503]);
+    const attempts=entries.toSorted((a,b)=>a.attemptNumber-b.attemptNumber);
+    expect(attempts.map(entry=>entry.status)).toEqual([400,success?200:mode==='http-error'?502:null]);
+    expect(attempts.map(entry=>({attemptNumber:entry.attemptNumber,requestType:entry.requestType}))).toEqual([
+      {attemptNumber:1,requestType:success||mode==='cancel'?'retry':'final'},
+      {attemptNumber:2,requestType:success?'final':'retry'},
+    ]);
     for(const entry of [...entries,...fileEntries])expect(entry.transportType).toBe('http');
     if(mode!=='cancel'){
       const returned=entries.find(entry=>entry.status===(success?200:400));
       expect(transports.get(returned.requestId)?.outcome).toBe('completed');
-      const repaired=entries[1];
+      const repaired=attempts[1];
       if(mode==='network-error'||mode==='deadline')expect(transports.get(repaired.requestId)?.outcome ?? repaired.transportOutcome).toBe('failed');
       expect(fileEntries.find(entry=>entry.requestId===returned.requestId)?.transportOutcome).toBe('completed');
     }

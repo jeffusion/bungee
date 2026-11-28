@@ -361,7 +361,7 @@ export class BodySource {
         if(!source.bytes){
           if(!source.eventSession){
             source.eventSession=new BodyEventSession(source.coding,source.maxBytes===Number.MAX_SAFE_INTEGER?DEFAULT_BODY_PARSER_BYTES:source.maxBytes,
-              chunk=>source.receiveEventDecoded(chunk),()=>source.finishEventDecoded());
+              chunk=>source.receiveEventDecoded(chunk),()=>source.finishEventDecoded(),source.size===0);
             if(source.wireError)source.eventSession.cancel(source.wireError);
           }
           const events=source.eventSession.events(consumer,drainEventsOnCancel);

@@ -3,6 +3,7 @@ import { createRateLimitCredential, deriveRateLimitDomainKey, signRateLimitDebit
   type RateLimitWorkerIdentity, type RateLimitIngressIdentity } from '../rate-limit';
 import type { AdmissionTarget } from '../plugin-extensions';
 import { DataAdmissionError, type AdmissionGrant, type DataAdmissionHost } from './host';
+import { emitRequestLogAdmissionTrace, type RequestLogAdmissionTrace } from './worker';
 
 export const PLUGIN_STORAGE_RPC_PATH = '/__bungee/internal/plugin-storage/v1';
 export const DATA_ADMISSION_RPC_PATH = '/__bungee/internal/data-admission/v1';
@@ -102,27 +103,38 @@ export function createSignedWorkerRpcClient(options: {
 }) {
   const credential = createRateLimitCredential(options.transportSecret, options.worker);
   const key=deriveRateLimitDomainKey(options.transportSecret);
-  return async (operation: string,payload: unknown,signal?: AbortSignal): Promise<unknown> => {
-    const requestId=randomUUID(); const debitId=randomUUID();
-    const proof=signRateLimitDebitRequest({request_id:requestId,debit_id:debitId,deadline_at:Date.now()+2000,
-      body:{bucket_id:digest(payload),policy_id:operation,revision:1,rps:1,burst:1}},credential);
-    const wire=JSON.stringify({proof,payload}); if(Buffer.byteLength(wire)>MAX_BYTES) throw new Error('RPC payload too large');
-    // Retry the exact operation identity after an uncertain ACK; server returns its original decision.
-    for(let attempt=0;attempt<(options.retry === false ? 1 : 2);attempt++) {
-      try {
-        const response=await (options.fetch ?? fetch)(options.url,{method:'POST',headers:{'content-type':'application/json'},body:wire,
-          signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(1000)]) : AbortSignal.timeout(1000)});
-        const text=await response.text(); if(Buffer.byteLength(text)>MAX_BYTES) throw new Error('RPC response too large');
-        const envelope=object(JSON.parse(text));
-        if(!response.ok) throw new DataAdmissionError(response.status,String(envelope.error));
-        exact(envelope,['body','mac']); const body=object(envelope.body); exact(body,['requestId','worker','server','result']);
-        const expected=Buffer.from(mac(key,body),'hex'); const actual=typeof envelope.mac==='string' ? Buffer.from(envelope.mac,'hex') : Buffer.alloc(0);
-        if(expected.length!==actual.length || !timingSafeEqual(expected,actual) || body.requestId!==requestId
-          || Object.entries(options.worker).some(([name,value]) => object(body.worker)[name] !== value)
-          || Object.entries(options.expectedServer).some(([name,value]) => object(body.server)[name] !== value)) throw new Error('RPC response identity mismatch');
-        return body.result;
-      } catch(error) { if(error instanceof DataAdmissionError || signal?.aborted || attempt===(options.retry === false ? 0 : 1)) throw error; }
-    }
+  return async (operation: string,payload: unknown,signal?: AbortSignal, requestLogTrace?: RequestLogAdmissionTrace): Promise<unknown> => {
+    const trace = operation === 'request-log-active' ? requestLogTrace : undefined;
+    try {
+      emitRequestLogAdmissionTrace(trace, 'rpc-sign-begin');
+      const requestId=randomUUID(); const debitId=randomUUID();
+      const proof=signRateLimitDebitRequest({request_id:requestId,debit_id:debitId,deadline_at:Date.now()+2000,
+        body:{bucket_id:digest(payload),policy_id:operation,revision:1,rps:1,burst:1}},credential);
+      const wire=JSON.stringify({proof,payload}); if(Buffer.byteLength(wire)>MAX_BYTES) throw new Error('RPC payload too large');
+      emitRequestLogAdmissionTrace(trace, 'rpc-sign-end');
+      // Retry the exact operation identity after an uncertain ACK; server returns its original decision.
+      for(let attempt=0;attempt<(options.retry === false ? 1 : 2);attempt++) {
+        try {
+          emitRequestLogAdmissionTrace(trace, 'rpc-fetch-begin');
+          const response=await (options.fetch ?? fetch)(options.url,{method:'POST',headers:{'content-type':'application/json'},body:wire,
+            signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(1000)]) : AbortSignal.timeout(1000)});
+          emitRequestLogAdmissionTrace(trace, 'rpc-fetch-end');
+          emitRequestLogAdmissionTrace(trace, 'rpc-body-begin');
+          const text=await response.text(); if(Buffer.byteLength(text)>MAX_BYTES) throw new Error('RPC response too large');
+          emitRequestLogAdmissionTrace(trace, 'rpc-body-end');
+          emitRequestLogAdmissionTrace(trace, 'rpc-verify-begin');
+          const envelope=object(JSON.parse(text));
+          if(!response.ok) throw new DataAdmissionError(response.status,String(envelope.error));
+          exact(envelope,['body','mac']); const body=object(envelope.body); exact(body,['requestId','worker','server','result']);
+          const expected=Buffer.from(mac(key,body),'hex'); const actual=typeof envelope.mac==='string' ? Buffer.from(envelope.mac,'hex') : Buffer.alloc(0);
+          if(expected.length!==actual.length || !timingSafeEqual(expected,actual) || body.requestId!==requestId
+            || Object.entries(options.worker).some(([name,value]) => object(body.worker)[name] !== value)
+            || Object.entries(options.expectedServer).some(([name,value]) => object(body.server)[name] !== value)) throw new Error('RPC response identity mismatch');
+          emitRequestLogAdmissionTrace(trace, 'rpc-verify-end');
+          return body.result;
+        } catch(error) { if(error instanceof DataAdmissionError || signal?.aborted || attempt===(options.retry === false ? 0 : 1)) throw error; }
+      }
+    } finally { emitRequestLogAdmissionTrace(trace, 'rpc-end'); }
   };
 }
 export type DataAdmissionRpc = (operation: 'inspect'|'authorize'|'preview'|'admit'|'attempt'|'release',payload: AdmissionTarget|{requestId:string}|{target:AdmissionTarget;version:number},signal?:AbortSignal)=>Promise<AdmissionGrant|unknown>;

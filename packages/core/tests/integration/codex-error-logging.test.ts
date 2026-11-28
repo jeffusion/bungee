@@ -14,7 +14,7 @@ const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../sr
 const { createIngressPublicListener } = await import('../../src/public-listener');
 const { restoreWorkerTransportRequest } = await import('../../src/config-worker/private-transport');
 import { TEST_WORKER_TRANSPORT_SECRET } from '../fixtures/config-worker-private-transport';
-import { localAdmissionSelector } from '../fixtures/public-listener';
+import { localAdmissionSelector, servingWorker } from '../fixtures/public-listener';
 
 test('OAuth HTTP and SSE diagnostics reach clients and durable logs with independent body logging', async () => {
 
@@ -49,7 +49,7 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
     return restored.ok ? handleRequest(restored.request, config, { logging: { accessLogWriter, fileLogWriter, bodyStorage } })
       : new Response(null, { status: restored.status });
   } });
-  const listener = createIngressPublicListener({ admission: localAdmissionSelector(() => ({ private_port: worker.port! })),
+  const listener = createIngressPublicListener({ admission: localAdmissionSelector(() => servingWorker(0, worker.port!)),
     transportSecret: TEST_WORKER_TRANSPORT_SECRET, hostname: '127.0.0.1', port: 0 });
   const stopAdmission = await startAnonymousAdmission();
   listener.start();
@@ -79,14 +79,16 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
       const { flushBodyCaptures } = await import('../../src/logger/body-capture');
       await flushBodyCaptures();
       await accessLogWriter.flush();
-      const row = accessLogWriter.getDatabase().query("SELECT * FROM access_logs WHERE path=? AND record_kind IS NULL ORDER BY id DESC LIMIT 1").get(routeId) as Record<string, any>;
-      expect(row).toMatchObject({ status: expectedStatus, success: 0, protocol_outcome: 'failed', protocol_code: httpError ? 'upstream_http_error' : 'failed' });
+      const row = accessLogWriter.getDatabase().query("SELECT * FROM access_logs WHERE path=? AND record_kind = 'attempt' ORDER BY id DESC LIMIT 1").get(routeId) as Record<string, any>;
+      expect(row).toMatchObject({ record_kind: 'attempt', status: httpError ? 429 : 200, protocol_outcome: 'failed', protocol_code: httpError ? 'upstream_http_error' : 'failed' });
       expect(row.error_message).toContain(code);
       expect(row.error_message).toContain('Retry later');
       expect(row.error_message).not.toContain('private-token');
       expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'response_error', detail: expect.objectContaining({ source: 'upstream', code }) }));
       expect(row.resp_body_id).toBeString();
-      const recorded = await bodyStorage.load(row.resp_body_id);
+      const loaded = await bodyStorage.load(row.resp_body_id);
+      expect(loaded.found).toBeTrue();if(!loaded.found)throw new Error('expected persisted body');
+      const recorded=loaded.value;
       if (response.headers.get('content-type')?.includes('text/event-stream')) {
         expect(recorded).toEqual(text.trim().split('\n\n').map(frame => ({
           event: frame.match(/^event: (.*)$/m)?.[1] ?? 'message',
@@ -98,7 +100,8 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
       await fileLogWriter.flush();
       const lines = (await Bun.file(join(dataPlaneFileLogDir, `access-${new Date().toISOString().slice(0, 10)}.log`)).text()).trim().split('\n');
       const entry = lines.map(line => JSON.parse(line)).find(entry => entry.requestId === row.request_id);
-      expect(entry).toMatchObject({ success: false, protocolOutcome: 'failed', errorMessage: row.error_message });
+      expect(entry).toMatchObject({ recordKind: 'attempt', status: httpError ? 429 : 200, protocolOutcome: 'failed', protocolCode: row.protocol_code, errorMessage: row.error_message });
+      expect(entry).not.toHaveProperty('success');
       expect(runtime.getActiveRequestCount('diagnostics', 'primary')).toBe(0);
     }
   } finally {

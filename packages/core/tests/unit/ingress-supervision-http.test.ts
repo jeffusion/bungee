@@ -429,6 +429,19 @@ describe('ingress supervision HTTP', () => {
     expect(frozen).toMatchObject({ code: 'ingress_frozen' });
   });
 
+  test('loads only the explicit ingress request logging signal and rejects an artifact without it', async () => {
+    const server = serverAt(() => 100);
+    const controller = client(server);
+    await controller.attach(await controller.challenge(authority), authority, 1);
+    await controller.lease(authority, 200, 2);
+    const invalid = { ...admission(1), request_log_collector_entry: new URL('../fixtures/public-listener.ts', import.meta.url).pathname };
+    await expect(controller.command(authority, 3, '/prepare', prepareBody(invalid))).rejects.toThrow();
+    expect((await controller.status(authority)).registry.prepared).toBeNull();
+    const enabled = { ...admission(1), request_log_collector_entry: new URL('../../../../plugins/request-logs/ingress/index.ts', import.meta.url).pathname };
+    await controller.command(authority, 4, '/prepare', prepareBody(enabled));
+    expect((await controller.status(authority)).registry.prepared).toEqual(enabled);
+  });
+
   test('fences delayed admission commands with a signed correlated no-op', async () => {
     const server = serverAt(() => 100);
     const controller = client(server);

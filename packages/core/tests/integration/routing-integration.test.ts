@@ -1,4 +1,5 @@
 import {afterAll as afterDataPlaneTests} from 'bun:test';
+import { requestLogWriter } from '../helpers/request-log';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
 import {relayServiceHost} from '../../../../tests/helpers/llm-protocol-adapter-service-host';
 const dataPlaneRuntime=await createDataPlaneRuntime();
@@ -11,7 +12,7 @@ import {CatalogView,capabilitiesServiceOf} from '../../../../plugins/models-dev/
 let serviceHost:ReturnType<typeof relayServiceHost>,host:PluginServiceHost,registry:ScopedPluginRegistry,previous:ReturnType<typeof getScopedPluginRegistry>;
 const originalFetch=globalThis.fetch;
 const calls:{url:string;body:any}[]=[];
-const logging={accessLogWriter:{write(){},updateBodyId(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{async write(){}}};
+const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 beforeEach(()=>{
   calls.length=0;previous=getScopedPluginRegistry();serviceHost=relayServiceHost(capabilitiesServiceOf(new CatalogView()));host=serviceHost.worker;
   registry=new ScopedPluginRegistry(import.meta.dir,host);registry.setServiceDependencies(new Map([['llm-protocol-adapter',{'models-dev':'^1.0.0'}]]));

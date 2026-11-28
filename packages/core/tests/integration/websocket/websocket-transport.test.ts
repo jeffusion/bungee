@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 import { createHash } from 'node:crypto';
 import type { WebSocketMessageView, WebSocketSessionMetrics } from '../../../src/gateway/websocket-contracts';
+import type { LogExecutionCause, RequestLogTransportFacts } from '../../../src/gateway/request-log-contracts';
 import {
   createWebSocketBridge, createWebSocketMessageView, isWebSocketUpgradeRequest, validateWebSocketRequest,
   type WebSocketBridge, type WebSocketBridgeOptions, type WebSocketUpgradeOptions,
@@ -212,40 +213,53 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
   });
 
   test('text/binary message types, order and message boundaries survive both directions; observer errors are isolated', async () => {
-    const observed: { direction: string; view: WebSocketMessageView }[] = [];
+    const observed: { direction: string; view: WebSocketMessageView; sequence: number }[] = [];
+    const transport: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
+    const dispatches: { view: WebSocketMessageView; outcome: string }[] = [];
     let metrics: WebSocketSessionMetrics | undefined;
     const up = await upstream(); const gate = gateway(up.url, {}, {
-      onMessage(direction, view) { observed.push({ direction, view }); if (direction === 'client') throw new Error('observer only'); },
+      onMessage(direction, view, sequence) { observed.push({ direction, view, sequence }); if (direction === 'client') throw new Error('observer only'); },
+      onDownstreamTransport(facts) { transport.push(facts); },
+      onDispatch(view, outcome) { dispatches.push({view,outcome}); if(outcome==='queued')throw new Error('diagnostic only'); },
       onClose(_code, _reason, value) { metrics = value; },
     });
     const socket = await client(gate.url);
     const received: { text: string; binary: boolean }[] = [];
     socket.on('message', (data, binary) => received.push({ text: data.toString(), binary }));
     socket.send('{"nested":{"value":1}}'); socket.send(Buffer.from([0, 1, 2])); socket.send('last');
-    socket.send(''); socket.send(Buffer.alloc(0));
-    await until(() => received.length === 5);
+    socket.send(''); socket.send(Buffer.alloc(0)); socket.send('after');
+    await until(() => received.length === 6);
     expect(received).toEqual([
       { text: '{"nested":{"value":1}}', binary: false }, { text: '\0\x01\x02', binary: true }, { text: 'last', binary: false },
-      { text: '', binary: false }, { text: '', binary: true },
+      { text: '', binary: false }, { text: '', binary: true }, { text: 'after', binary: false },
     ]);
-    expect(observed.filter((item) => item.direction === 'client').map((item) => item.view.kind)).toEqual(['text', 'binary', 'text', 'text', 'binary']);
+    expect(observed.filter((item) => item.direction === 'client').map((item) => item.view.kind)).toEqual(['text', 'binary', 'text', 'text', 'binary', 'text']);
+    for (const direction of ['client', 'upstream']) expect(observed.filter(item => item.direction === direction).map(item => item.sequence)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(dispatches.map(item=>item.outcome)).toEqual(Array.from({length:6},()=>['dispatching','queued']).flat());
+    expect(transport.at(-1)?.deliveredThrough).toBe(6);
+    for (const [index, item] of observed.filter(item=>item.direction==='client').entries()) {
+      expect(dispatches[index*2]!.view).toBe(item.view);
+      expect(dispatches[index*2+1]!.view).toBe(item.view);
+    }
     const json = observed[0]!.view.json() as { nested: { value: number } };
     expect(observed[0]!.view.json()).toBe(json); expect(Object.isFrozen(json.nested)).toBe(true);
     expect(observed[1]!.view.json()).toBeUndefined();
     const done = closed(socket); socket.close(1000, 'finished'); expect((await done).code).toBe(1000);
     await until(() => metrics !== undefined);
-    expect(metrics?.clientMessages).toBe(5); expect(metrics?.upstreamMessages).toBe(5);
-    expect(metrics?.clientBytes).toBe(Buffer.byteLength('{"nested":{"value":1}}') + 3 + 4);
+    expect(metrics?.clientMessages).toBe(6); expect(metrics?.upstreamMessages).toBe(6);
+    expect(metrics?.clientBytes).toBe(Buffer.byteLength('{"nested":{"value":1}}') + 3 + 4 + 5);
   });
 
   test('a message sent immediately with upstream 101 is retained for the downstream open', async () => {
     const up = await upstream({ connected: (socket) => { socket.send('first'); socket.send(Buffer.from([8, 9])); } });
-    const gate = gateway(up.url);
+    const sequences: number[] = [];
+    const gate = gateway(up.url, {}, { onMessage(direction, _message, sequence) { if (direction === 'upstream') sequences.push(sequence); } });
     const socket = new WebSocket(gate.url); cleanups.push(() => socket.terminate()); socket.on('error', () => undefined);
     const messages: { data: string; binary: boolean }[] = [];
     socket.on('message', (data, binary) => messages.push({ data: data.toString(), binary }));
     await until(() => messages.length === 2);
     expect(messages).toEqual([{ data: 'first', binary: false }, { data: '\x08\t', binary: true }]);
+    expect(sequences).toEqual([1, 2]);
   });
 
   test('handshake cancellation and timeout close upstream; the signal has no effect after upgrade', async () => {
@@ -255,16 +269,33 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     } });
     // Stalled TCP peers are outside wss's client tracking.
     cleanups.push(() => { for (const socket of stalled) socket.destroy(); });
-    const controller = new AbortController(); const gate = gateway(up.url, {}, { signal: controller.signal });
+    const cancelled: LogExecutionCause[] = [];
+    const controller = new AbortController(); const gate = gateway(up.url, {}, {
+      signal: controller.signal, onExecutionCause(cause) { cancelled.push(cause); throw new Error('diagnostic only'); },
+    });
     const pending = rejected(gate.url); await until(() => stalled.size === 1); controller.abort();
     expect((await pending).status).toBe(499);
     await until(() => gate.bridge.stats.connections === 0 && stalled.size === 0);
-    const timeoutGate = gateway(up.url, { handshakeTimeoutMs: 30 });
+    expect(cancelled).toEqual([{ kind: 'cancelled', source: 'unknown', code: 'websocket_handshake_cancelled' }]);
+    const preAborted: LogExecutionCause[] = [];
+    const preAbortedGate = gateway(up.url, {}, {
+      signal: controller.signal, onExecutionCause(cause) { preAborted.push(cause); },
+    });
+    expect((await rejected(preAbortedGate.url)).status).toBe(499);
+    expect(preAborted).toEqual([{ kind: 'cancelled', source: 'unknown', code: 'websocket_handshake_cancelled' }]);
+    expect(preAbortedGate.bridge.stats.connections).toBe(0);
+    const timeouts: LogExecutionCause[] = [];
+    const timeoutGate = gateway(up.url, { handshakeTimeoutMs: 30 }, { onExecutionCause(cause) { timeouts.push(cause); } });
     expect((await rejected(timeoutGate.url)).status).toBe(504);
     await until(() => timeoutGate.bridge.stats.connections === 0);
-    const normal = await upstream(); const signal = new AbortController(); const normalGate = gateway(normal.url, {}, { signal: signal.signal });
+    expect(timeouts).toEqual([{ kind: 'timeout', code: 'websocket_handshake_timeout' }]);
+    const secondary: LogExecutionCause[] = [];
+    const normal = await upstream(); const signal = new AbortController(); const normalGate = gateway(normal.url, {}, {
+      signal: signal.signal, onExecutionCause(cause) { secondary.push(cause); },
+    });
     const socket = await client(normalGate.url); signal.abort();
     const echo = nextMessage(socket); socket.send('still open'); expect((await echo).data.toString()).toBe('still open');
+    expect(secondary).toEqual([]);
   });
 
   test('message caps: real ws upstream reports 1009; Bun native downstream rejects before callback with 1006', async () => {
@@ -361,7 +392,12 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
   test('slow downstream pauses upstream and resumes on native drain without resending -1 queued messages', async () => {
     let producer: WebSocket | undefined;
     const up = await upstream({ connected: (socket) => { producer = socket; } });
-    const gate = gateway(up.url); const socket = await client(gate.url);
+    const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
+    const sent: number[] = [];
+    const gate = gateway(up.url, {}, {
+      onDownstreamMessage(_message, sequence) { sent.push(sequence); },
+      onDownstreamTransport(value) { facts.push(value); },
+    }); const socket = await client(gate.url);
     const received: number[] = [];
     socket.on('message', (data) => received.push(Buffer.from(data as Buffer).readUInt32BE(0)));
     socket.pause();
@@ -371,10 +407,17 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
       payload.writeUInt32BE(index, 0); producer!.send(Buffer.from(payload));
     }
     await until(() => gate.bridge.stats.downstreamBackpressureEvents > 0);
+    expect(facts.at(-1)?.deliveredThrough ?? 0).toBeLessThan(sent.length);
     expect(gate.bridge.stats.bufferedBytes).toBeLessThanOrEqual(gate.bridge.limits.maxBufferedBytes);
     socket.resume(); await until(() => received.length === 8, 5000);
     expect(received).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     expect(gate.bridge.stats.downstreamDrainEvents).toBeGreaterThan(0);
+    await until(() => facts.at(-1)?.deliveredThrough === 8);
+    expect(sent).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    const deliveredThrough = facts.at(-1)!.deliveredThrough;
+    const done = closed(socket); socket.close(1000); await done;
+    await until(() => facts.at(-1)?.closeCode === 1000);
+    expect(facts.at(-1)?.deliveredThrough).toBe(deliveredThrough);
   }, 10_000);
 
   test('a slow upstream cannot pause Bun input: excess queued client messages close with 1013', async () => {

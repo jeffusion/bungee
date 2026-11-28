@@ -94,6 +94,12 @@ worker 初始化的 `PluginInitContext.signal?` 传递宿主关闭／候选取�
 
 请求顺序为 Global → Route → 外层 Service → 内层 Service → Endpoint。同层 stage 与同名覆盖保持各自作用域语义。每个响应 Hook 家族按 Endpoint → 内层 Service → 外层 Service → Route → Global → dispatch adapter 运行。Service 请求 Hook 每个调用帧执行一次，Endpoint 请求 Hook 每次物理尝试执行；Service 切换不重跑祖先请求 Hook。
 
+`RawResponseContext` 与 `ResponseContext` 的必填可写字段 `responseOrigin` 标识当前响应结果的语义来源（`upstream` 或 `gateway`）。解码、脱敏和保留原结果含义的协议转换继承来源；插件提供独立的本地结果时，必须在返回前设为 `gateway`。来源跨响应 Hook 与作用域继承，不能因创建 `new Response`、状态码变化或正文表示变化自行推断，也不能将网关结果重新标为上游结果。
+
+本地适配或视图校验失败应通过既有结构化 completion 报告失败及原因；包装成协议错误 JSON 不会使其成为上游协议终态。真实上游响应码仍属于对应 attempt，不因本地替换而修改。
+
+支持上游协议解析的原始响应适配器可通过 `RawResponseContext.reportUpstreamProtocol` 报告已确认的终态或错误。宿主将证据记入当前上游尝试，不据此改写主请求结果、健康状态或重试决策。不要把 EOF、客户端断开、本地超限或转换后的响应当作上游协议证据，也不要在诊断码中包含正文或凭据。
+
 失败分支及时运行自身 `onError`、`onFinally` 并释放请求态，最终响应仅经过当前分支的 Service 栈。共享子 Service 经不同路径串行重入前，前一次调用帧已经结束；`requestId` 保持不变，`attemptId` 标识物理尝试。观察者按当前 Endpoint、由内向外的 Service、Route、Global 保留最具体的同名实例；实际执行的 Hook 实例分别保有租约。
 
 路由或服务阶段 `onInterceptRequest` 返回成功响应时，宿主仍执行当前访问权限的只读检查，再返回本地响应；不连接上游或预留上游预算。拦截响应不执行上游响应 Hook。
@@ -140,23 +146,65 @@ hooks.onStreamChunk.tap('example', envelope => {
 
 ## 请求日志扩展
 
-`requestLogging` 能力要求全局 worker Hook 和 ingress 入口。宿主每个生效修订装配至多一个采集插件。Ingress 入口导出 `createIngressRequestLogCollector`，从客户端 HTTP 访问事实生成记录。Worker 注册 `onRequestLog` 启用本修订的客户端请求观察和入口 HTTP 尝试采集。历史查询与采集启停独立。
+`requestLogging` 能力要求全局 worker Hook 和 ingress 入口。宿主每个生效修订装配至多一个采集插件。Ingress 入口导出 `requestLogging = true`，由宿主验证并启用入站采集；Worker 注册 `onRequestLog` 启用采集。插件不构造主记录或自行判断请求结果。历史查询与采集启停独立。
 
-启用正文记录时，`onRequestLogBody` 依据入口方法、路径、传输类型、正文阶段和媒体类型选取解析函数。入口 Route 扩展先匹配，未匹配再调用全局默认解析器。解析函数取得有界共享 `BodyHandle` 和可选消费者租约，返回可序列化值或 `undefined`。流式解析器从 `textChunks()` 或 `events()` 选择一种共享视图，逐块输出一个合法 JSON 值。返回 `format: "text"` 时逐块输出原始文本，由宿主负责 JSON 转义。未输出内容时跳过存储。解析失败、超限或不识别时保留访问和执行元数据。普通 HTTP 的默认解析见[请求日志插件](../../plugins/request-logs/README.md)。
+### 记录单位与请求结果
 
-`onRequestLogApplication` 先从入口 Route 选取第一个匹配的观察器，再尝试全局观察器，可以与正文解析同时运行。HTTP 观察器读取最终响应的共享 `BodyHandle`。WebSocket 观察器接收客户端侧的只读消息，直通和托管会话使用同一接口。会话上下文可提供托管模式，托管消息可附带宿主关联 ID 和取消标记。需读取二进制 UTF-8 JSON 时，显式调用 `message.json({ binary: true })`。
+主记录通过 `scope` 区分请求与连接。HTTP/SSE 从入站建立请求记录，协议观察只补充同一 `requestId = accessId`；WebSocket 连接为 `scope='connection'`，其上可靠识别的应用操作为 `scope='request'`。操作使用独立 requestId，通过 connectionId 关联接入。共享握手只属于连接，物理尝试不增加请求数。
 
-WebSocket 观察器可提供同步的 `shouldObserveWebSocket(direction, message)`。仅当确定消息无需参与日志识别或结算时返回 `false`，宿主在日志入队前跳过该消息。回调需快速完成，且不能依赖队列中尚未处理的消息。未提供回调、回调抛错或消息超过 64 KiB 时，宿主按正常观察流程入队。
+`RequestResult.state` 是列表、筛选和统计使用的唯一请求结果：
 
-需要按操作采集 WebSocket 正文的观察器使用同步的 `prepareWebSocket(event, bodies)`。该方法按客户端侧的消息顺序执行，代替 WebSocket 的 `shouldObserveWebSocket` 和 `observe`。只有返回的结算函数进入观察队列。结算函数只保留所需的小型元数据，原始消息和解析结果在回调中处理。单条消息超过 Worker 日志内存预算时标记为 `oversized`，此时消息视图不提供 JSON。观察器可据此停止受影响的正文采集或放弃无法确认的归属。转发继续按传输限额处理。消息携带入口观察时间，托管响应还可通过 `hostedErrorOutcome` 标记网关发出的最终拒绝。
+| 状态 | 含义 |
+| --- | --- |
+| `running` | 请求仍在进行，或必要的结算事实尚未闭合 |
+| `succeeded` | 已完成公共交付并满足适用协议条件，不保证客户端应用读取或实际业务成功 |
+| `failed` | 已确认 HTTP、协议、网关或传输失败 |
+| `cancelled` | 有明确取消证据 |
+| `incomplete` | 协议明确报告部分完成，不用于表示缺少终态 |
+| `unconfirmed` | 宿主已停止等待确认，但证据不足，附带 `reason` |
 
-正文开启且宿主有流式存储时提供 `bodies`。用 `bodies.start(message)` 暂存客户端 JSON 请求，再通过 `records.start({ protocol, operation, body })` 认领。未接纳的候选用 `body.discard()` 释放。对明确属于该操作的客户端可见 JSON 响应逐条调用 `body.append(message)`。归属不明确时调用 `body.discardRequest()` 或 `body.discardResponse()`，由宿主记录原因。宿主使用有界缓冲分块存储原始请求与有序响应数组，并对常见凭据字段和值脱敏。容量、消息解析、文件写入失败和缺少终态可各自使正文缺失，应用操作结果仍按观察结果结算。
+确认结果携带 `basis`（`http`、`protocol`、`gateway` 或 `transport`）和可选 `code`。主记录的 HTTP 状态码描述公共客户端响应，尝试的状态码描述真实上游响应；未确认时为空，不从内部错误数字补值。WebSocket 操作的 `httpStatus` 为 `null`，不能用握手 101 或连接关闭码表示操作结果；连接尝试的 `status` 则保留真实上游握手响应码，以 `scope='connection'` 区分。协议终态、语义观察完整度和正文捕获状态相互独立。
 
-插件通过 `await records.start({ protocol, operation })` 登记应用请求，未接纳时返回 `undefined`。HTTP 每次访问最多登记一次。WebSocket 以客户端业务请求为记录单位，可在后续消息确认归属时传入首帧的 `startedAt`。返回的操作 ID 由宿主分配，`records.finish(id, { outcome, code })` 只能结算当前观察器内已经登记的操作。连接关闭时仍缺少可确认终态的操作标记为观察不完整。
+### 应用协议观察
 
-HTTP 流式协议允许客户端在收到成功终态后直接断开时，观察器可在 `records.finish` 的成功结果中设置 `acceptClientDisconnect: true`。日志查询按访问 ID 关联操作与入口传输事实，符合条件的客户端断开显示并计为成功。WebSocket 操作在确认客户端侧终态后结算。实时日志流和 JSONL 提供各写入方的原始观察记录。
+`onRequestLogApplication` 先从入口 Route 选取第一个匹配观察器，再尝试全局观察器。识别独立于正文记录开关。HTTP 读取最终响应的共享 `BodyHandle`；直通和托管 WebSocket 使用同一个客户端侧只读消息接口。需读取二进制 UTF-8 JSON 时，显式调用 `message.json({ binary: true })`。
 
-解析、观察限额和写入异常均按诊断收尾。日志观察器的结果只进入日志，转发校验、准入和重试各自使用原有契约。协议扩展可通过已声明的插件服务依赖复用解析能力。见[公开类型](../../packages/core/src/gateway/request-log-contracts.ts)和 [请求日志插件](../../plugins/request-logs/README.md)。
+观察器通过 `await records.start({ protocol, operation, requireTerminal, body?, startedAt?, requestToken? })` 认领请求，未接纳时返回 `undefined`。HTTP 复用入站主记录；WebSocket 可在后续帧确认归属后传入客户端首帧的 `startedAt`，并传回该帧的宿主 requestToken 关联真实执行。Token 不包含消息内容，不应为延迟认领保留原始大消息。`requireTerminal` 声明该协议是否必须观察到明确终态。
+
+`records.finish(id, { state, code? }, frame?)` 上报标准终态候选，`state` 为 `succeeded`、`failed`、`cancelled` 或 `incomplete`。省略候选表示没有可确认终态。宿主根据可信响应来源确定候选依据：上游终态为 `protocol`，独立本地终态为 `gateway`；插件不自行声明依据或直接改写主结果。对于 HTTP SSE 的显式成功终态，可传回本次最终响应 `BodyHandle.events()` 返回的完整终态帧原对象，由宿主独立核对公共交付；不要为 EOF 推断的结果传帧。托管 WebSocket 在最终 `settled` 前保留候选，后续网关拒绝可以否定候选成功。候选在原消息的交付回调内报告，不能延迟到 `settled` 才补报而丢失终态时点。
+
+HTTP 应用协议观察排除 `responseOrigin='gateway'` 的响应，避免把本地错误信封当成上游协议失败。托管 WebSocket 的本地完成须有实际完成终态；宿主仅为维持业务输出而合成的完成帧不能补足上游缺失的终态证据。
+
+可信协议完成不能豁免未完成的公共交付。上游已完成、但必要输出交付前明确取消时，请求仍为已取消，并保留上游终态；超时或明确交付故障另行分类，不伪装成协议取消。正文捕获失败不改变这些事实。各传输的完成证据见[请求统计口径](statistics.md#请求结果与原生事实)。
+
+WebSocket 可提供同步 `shouldObserveWebSocket(direction, message)`，仅在确定无需识别或结算时返回 `false`。需要按操作采集正文时，使用同步 `prepareWebSocket(event, bodies)` 代替该方法和 WebSocket `observe`。它按客户端侧消息顺序完成关联，只有返回的生命周期回调进入有界队列；回调不得保留大消息或整个解析对象。消息超过日志观察预算时标记 `oversized`，此时消息视图不提供 JSON；转发仍按原有传输限额执行。`hostedErrorOutcome` 标记托管网关发出的最终拒绝。
+
+托管 WebSocket 观察器可提供同步、幂等的 `abandonWebSocketOperation(operationId)`，放弃该操作尚未交付的 prepare 状态和正文捕获；迟到的认领回调不得恢复或关联已放弃操作，其他操作和协议选择不变。返回值必须为 `undefined`，Promise、thenable 或其他返回值均视为清理失败，不等待异步清理。聚合观察器仅在所有可能被 prepare 触及的子观察器均支持时暴露此能力。缺少能力或调用抛错时，宿主保守停止，不能据此继续后续操作。此接口不适用于直通 WebSocket 或 HTTP。
+
+### 输入输出与原生证据
+
+每条记录通过相同的 `input`、`output` 两个 `ContentView` 提供内容：
+
+- `capture.state` 为 `pending`、`available`、`empty` 或 `unavailable`；不可用附带原因，不能当作实际为空。
+- `projection` 为 `complete` 或 `partial`，表示规范内容的投影完整度，不是请求结果。
+- `contentRef` 与 `nativeRef` 各自记录可用性和引用。新保存的正文在落盘前按已知敏感字段及凭据文本规则脱敏；这不保证识别任意秘密，也不改写已保存的历史正文。一份不可用不代表另一份也不可用。
+- 有序 `ContentPart` 使用 `type: text | json | blob`。`group` 区分候选、输出项和 part；工具、推理、多模态不得混入最终回答文本。无法确定逻辑边界并安全保存的增量不进入证据，投影标为 `partial`。
+
+启用正文采集时，`onRequestLogBody` 按方法、路径、传输类型、正文阶段和媒体类型选择解析器，入口 Route 优先。非流式解析函数取得 `(body, consumer, content)`，通过 `content.project(...)` 提供规范投影，返回 `{ native: JsonValue }` 或 `undefined`。流式解析器从 `textChunks()` 或 `events()` 选择一种共享视图，逐块输出一个原生 JSON 值；`format: "text"` 表示原始文本片段，由宿主在预算内收齐后脱敏和转义。JSON 在有界预算内按完整字段和标量流式脱敏。
+
+流式解析器通过 `body.project(direction, contributions, projection)` 提供规范内容。每项贡献为 `{ mode: "append" | "replace", part }`；最终快照用 `replace` 替换同组增量，不能重复追加。`body.projectionByteLimit` 是宿主从既有日志预算授予的 UTF-8 投影暂存上限，不是正文保存上限。解析器检测到无法可靠脱敏的跨事件增量时，在输出前调用 `body.discardNative()`，仍可继续规范投影。任一表示超限或拒绝保存，不要求停止另一表示；普通 JSON 仅可复用已脱敏且成功保存的原生引用。
+
+WebSocket 正文开启且宿主有流式存储时提供 `bodies`。`bodies.start(message)` 已包含首个输入帧；后续已归属帧用 `body.append("input" | "output", message)` 分方向追加，不能重复首帧。`body.project(...)` 使用同一规范投影接口。可可靠脱敏的原生消息按方向和观察顺序保存为 JSON 数组；跨消息分片无法安全保存时调用 `body.discardNative(direction, message)` 而不追加该帧。宿主只用可选的 `message` 判定是否超限，不读取该帧正文，也不丢弃可用的规范内容。未认领候选调用 `discard()`；归属不明确时调用 `discardRequest()` 或 `discardResponse()`。归属可靠但缺少业务终态，不等于正文不可用。
+
+### 宿主事实合并与故障边界
+
+宿主分离入站 `ownerId` 和语义 `observationOwnerId`，使用确切进程 UUID 与启动 nonce，不能用 PID、配置修订或 master 代次替代。HTTP 公共响应流事实来自 ingress，语义闭合事实来自实际接收请求的 worker；没有收到协议认领不等于已经确认无协议。宿主在同一事务中合并初始化、绑定、语义、传输和内容事实，并唯一投影请求结果。
+
+事实可以先于初始化到达，入口身份未完整前不计入主请求。公共传输结束后仍缺必要事实时，宿主按持久化的有界收尾期限处理。同一可信生产者的更高 `revision` 可以更正已有结果，重复或更低修订不覆盖较新事实；更正更新原请求及其 `changeId`，不新增请求计数。只有确切进程退出或观察流已排空关闭才产生 owner 结束围栏，master 重启或接管存活进程不代表请求结束。
+
+请求结果结算不关闭独立的语义观察或正文捕获。观察所有者确证结束时，未结束的观察标记为丢失，正文保留已有证据，仅将缺失的捕获证据标记为不可用；迟到的真实正文仍可补齐，不重新结算请求结果。
+
+正文解析、脱敏、限额和写入异常只影响日志捕获；日志队列与持久化保持有界、异步、best-effort，不改变代理准入、转发、重试或超时决策。第三方协议通过公开 Hook 扩展，不向内置协议数组动态注册。完整签名见[公开类型](../../packages/core/src/gateway/request-log-contracts.ts)，内置协议和设置见[请求日志插件](../../plugins/request-logs/README.md)。
 
 ## 内部调度与准备
 

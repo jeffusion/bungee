@@ -77,6 +77,7 @@ test('production config worker uses signed isolated storage while model-mapping 
 
       const lifecycle = createConfigWorkerLifecycle({
         transportSecret: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        ownerId: ${JSON.stringify(`${workerIdentity.process_instance_id}:${workerIdentity.boot_nonce}`)},
         services: emptyCatalogServiceHost(),
       });
       const started = await lifecycle.start(

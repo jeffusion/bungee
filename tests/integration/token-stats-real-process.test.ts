@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -23,7 +23,7 @@ interface RunningProcess {
 
 function startProcess(source: string, args: string[]): RunningProcess {
   const child = spawn(process.execPath, ['-e', source, ...args], {
-    cwd: resolve(import.meta.dir, '..'), env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: resolve(import.meta.dir, '..'), env: { ...process.env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const result: RunningProcess = {
     child,
@@ -125,6 +125,7 @@ describe('token-stats independent-process storage integration', () => {
   test('independent OS writers persist attempt rows, time windows, and first-write-wins duplicate IDs', async () => {
     const root = await mkdtemp(join(tmpdir(), 'bungee-token-stats-real-process-'));
     const databasePath = join(root, 'access.db');
+    let lockHolder: RunningProcess | undefined;
     try {
       await initializeDatabase(databasePath);
       const now = Date.now();
@@ -173,8 +174,96 @@ describe('token-stats independent-process storage integration', () => {
         expect(snapshot.all.upstreamAttempts).toBe(concurrentRows.length + 1);
         expect(snapshot.all.logicalRequests).toBe((concurrentRows.length > 0 ? 1 : 0) + 1);
         expect(snapshot.all.inputTokens).toBe(concurrentRows.reduce((sum, row) => sum + row.input_tokens, 13));
+
+        lockHolder = startProcess(`
+          import { Database } from 'bun:sqlite';
+          const db = new Database(process.argv[1], { create: false, readwrite: true, strict: true });
+          try {
+            db.run('BEGIN IMMEDIATE');
+            console.log('WRITE_LOCK_HELD');
+            await new Promise(resolve => process.stdin.once('data', resolve));
+            db.run('ROLLBACK');
+            console.log('WRITE_LOCK_RELEASED');
+          } finally { db.close(); }
+        `, [databasePath]);
+        await lockHolder.waitForText('WRITE_LOCK_HELD');
+        const recovered = makeAttempt({ attempt_id: 'released-lock-attempt', request_id: 'released-lock-request', input_tokens: 17 });
+        const original = { ...recovered };
+        const nativeSetTimeout = globalThis.setTimeout;
+        let guard: ReturnType<typeof setTimeout> | undefined;
+        let failRelease!: (error: unknown) => void;
+        const deadline = new Promise<never>((_, reject) => {
+          failRelease = reject;
+          guard = nativeSetTimeout(() => reject(new Error('short-lock recovery did not settle')), TIMEOUT_MS);
+        });
+        const errors: unknown[] = [];
+        const recordFailure = (error: unknown) => {
+          if (!errors.includes(error)) errors.push(error);
+          failRelease(error);
+        };
+        const childObserved = lockHolder.exit.catch(recordFailure);
+        let closing = false;
+        let resume = () => {};
+        let controlObserved: Promise<void> | undefined;
+        let ticks = 0, yields = 0;
+        const clock = spyOn(performance, 'now').mockImplementation(() => ticks++);
+        const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => {
+          if (delay !== 0) return nativeSetTimeout(callback, delay, ...args);
+          if (closing) return nativeSetTimeout(callback, 0);
+          let resumed = false;
+          resume = () => { if (!resumed) { resumed = true; callback(); } };
+          yields++;
+          expect(yields).toBe(1);
+          expect(getBusyTimeout(db)).toBe(5000);
+          expect(db.inTransaction).toBe(false);
+          expect(lockHolder!.child.exitCode).toBeNull();
+          lockHolder!.child.stdin!.end('release\n');
+          controlObserved = lockHolder!.exit.then(() => {
+            expect(lockHolder!.stdout).toContain('WRITE_LOCK_RELEASED');
+            Object.assign(recovered, { attempt_id: 'mutated', input_tokens: 999 });
+            resume();
+          }).catch(recordFailure);
+          return 0;
+        }) as typeof setTimeout);
+        const write = storage.metering!.recordAttempt(recovered);
+        const writeObserved = write.catch(recordFailure);
+        try {
+          await Promise.race([write, deadline]);
+          expect(yields).toBe(1);
+          expect(getBusyTimeout(db)).toBe(5000);
+          expect(db.inTransaction).toBe(false);
+        } catch (error) { recordFailure(error); }
+        finally {
+          try {
+            closing = true;
+            resume();
+            await writeObserved;
+            if (lockHolder.child.exitCode === null) lockHolder.child.kill('SIGKILL');
+            await childObserved;
+            await controlObserved;
+          } finally {
+            timer.mockRestore();
+            clock.mockRestore();
+            clearTimeout(guard);
+          }
+        }
+        if (errors.length) throw new AggregateError(errors, 'short-lock recovery failed');
+        await storage.metering!.recordAttempt({ ...original, request_id: 'conflicting-request', input_tokens: 99 });
+        expect(db.query<{ request_id: string; finished_at_ms: number; input_tokens: number }, [string]>(
+          'SELECT request_id, finished_at_ms, input_tokens FROM token_stats_attempts WHERE attempt_id = ?',
+        ).all(original.attempt_id)).toEqual([{
+          request_id: original.request_id, finished_at_ms: original.finished_at_ms, input_tokens: original.input_tokens!,
+        }]);
+        expect(db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM token_stats_attempts WHERE attempt_id = ?')
+          .get('mutated')?.count).toBe(0);
       } finally { db.close(); }
-    } finally { await rm(root, { recursive: true, force: true }); }
+    } finally {
+      if (lockHolder?.child.exitCode === null) {
+        lockHolder.child.kill('SIGKILL');
+        await lockHolder.exit.catch(() => {});
+      }
+      await rm(root, { recursive: true, force: true });
+    }
   }, TIMEOUT_MS * 2);
 
   test('a separate process write lock fails within the short timeout and leaves the loopback event loop responsive', async () => {

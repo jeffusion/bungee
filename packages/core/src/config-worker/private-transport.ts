@@ -15,7 +15,11 @@ export type WorkerTransportRestoreResult =
   | { readonly ok: false; readonly status: 400 | 403 };
 
 const trustedPeers = new WeakMap<Request, string>();
-export interface TrustedDataIdentity { readonly principal: DataPrincipal; readonly requestId: string }
+export interface TrustedDataIdentity {
+  readonly principal: DataPrincipal;
+  readonly requestId: string;
+  requestLog?: { readonly ownerId: string; readonly observationOwnerId: string };
+}
 const dataIdentities = new WeakMap<Request, TrustedDataIdentity>();
 export const INTERNAL_DATA_IDENTITY_HEADER = 'x-bungee-internal-data-identity';
 export const INTERNAL_DATA_IDENTITY_MAC_HEADER = 'x-bungee-internal-data-identity-mac';
@@ -23,7 +27,8 @@ export function getTrustedDataIdentity(request: Request): TrustedDataIdentity | 
 /** Core-only derivation: external headers cannot mint a logical generation identity. */
 export function deriveWorkerRequestIdentity(source: Request, derived: Request, requestId: string): void {
   const identity = dataIdentities.get(source);
-  if (identity) dataIdentities.set(derived, Object.freeze({principal:identity.principal,requestId}));
+  if (identity) dataIdentities.set(derived, Object.freeze({principal:identity.principal,requestId,
+    ...(identity.requestLog ? {requestLog:identity.requestLog} : {})}));
   const peer = trustedPeers.get(source);
   if (peer) trustedPeers.set(derived,peer);
 }
@@ -118,14 +123,22 @@ export function restoreWorkerTransportRequest(
     if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) return { ok: false, status: 403 };
     try {
       const parsed = JSON.parse(identityWire);
-      if (Object.keys(parsed).sort().join() !== 'principal,requestId' || !/^[0-9a-f-]{36}$/.test(parsed.requestId)
+      const fields = Object.keys(parsed).sort().join();
+      const log = parsed.requestLog;
+      const owner = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+      if ((fields !== 'principal,requestId' && fields !== 'principal,requestId,requestLog')
+        || (log !== undefined && (Object.keys(log).sort().join() !== 'observationOwnerId,ownerId'
+          || typeof log.ownerId !== 'string' || !owner.test(log.ownerId)
+          || typeof log.observationOwnerId !== 'string' || !owner.test(log.observationOwnerId)))
+        || !/^[0-9a-f-]{36}$/.test(parsed.requestId)
         || Object.keys(parsed.principal).sort().join() !== 'credentialVersion,domain,keyId'
         || typeof parsed.principal.domain !== 'string' || !parsed.principal.domain || parsed.principal.domain.length > 128
         || typeof parsed.principal.keyId !== 'string' || parsed.principal.keyId.length > 128
         || !Number.isSafeInteger(parsed.principal.credentialVersion)
         || (parsed.principal.domain === 'anonymous' ? parsed.principal.keyId !== '' || parsed.principal.credentialVersion !== 0
           : !parsed.principal.keyId || parsed.principal.credentialVersion < 1)) return { ok: false, status: 403 };
-      identity = Object.freeze({ requestId: parsed.requestId, principal: Object.freeze(parsed.principal) });
+      identity = Object.freeze({ requestId: parsed.requestId, principal: Object.freeze(parsed.principal),
+        ...(log === undefined ? {} : { requestLog: Object.freeze(log) }) });
     } catch { return { ok: false, status: 403 }; }
   }
   const headers = new Headers(request.headers);

@@ -20,6 +20,8 @@ const SENSITIVE_HEADERS = new Set([
   'proxy-authorization',
   'cookie',
   'set-cookie',
+  'api-key',
+  'x-api-key',
 ]);
 
 /**
@@ -56,9 +58,10 @@ export class HeaderStorageManager {
     }
 
     try {
-      // 序列化 headers
       const persistedHeaders = Object.fromEntries(
-        Object.entries(headers).filter(([name]) => !SENSITIVE_HEADERS.has(name.toLowerCase()))
+        Object.entries(headers).map(([name, value]) => [
+          name, SENSITIVE_HEADERS.has(name.toLowerCase()) ? '[REDACTED]' : value,
+        ])
       );
       const headersStr = JSON.stringify(persistedHeaders, null, 2);
 

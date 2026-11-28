@@ -1,11 +1,12 @@
-import type { TransportOutcome, TransportType } from '../../../api/logs';
+import type { RequestLogScope, ResultState, TransportType } from '../../../api/logs';
 
 export interface LogFilters {
   searchTerm: string;
   method: string;
   statusFilter: string;
-  transportFilter?: TransportOutcome;
+  resultStateFilter?: ResultState;
   transportTypeFilter?: TransportType;
+  scopeFilter?: RequestLogScope;
   requestTypeFilter: string;
   hasRetryFilter?: boolean;
   timeRangeType: 'all' | 'recent' | 'custom';
@@ -18,16 +19,51 @@ export interface LogFilters {
 }
 
 export function defaultLogFilters(): LogFilters {
-  return { searchTerm: '', method: '', statusFilter: '', transportFilter: undefined, transportTypeFilter: undefined,
-    requestTypeFilter: '', hasRetryFilter: undefined, timeRangeType: 'recent', recentHours: 1,
-    customStartTime: '', customEndTime: '', sortBy: 'timestamp', sortOrder: 'desc', page: 1 };
+  return {
+    searchTerm: '',
+    method: '',
+    statusFilter: '',
+    resultStateFilter: undefined,
+    transportTypeFilter: undefined,
+    scopeFilter: undefined,
+    requestTypeFilter: '',
+    hasRetryFilter: undefined,
+    timeRangeType: 'recent',
+    recentHours: 1,
+    customStartTime: '',
+    customEndTime: '',
+    sortBy: 'timestamp',
+    sortOrder: 'desc',
+    page: 1,
+  };
 }
 
 export function countLogFilters(filters: LogFilters): number {
-  const { searchTerm, method, statusFilter, transportFilter, transportTypeFilter, requestTypeFilter,
-    hasRetryFilter, timeRangeType, recentHours, sortBy, sortOrder } = filters;
-  return [searchTerm.trim(), method, statusFilter, transportFilter !== undefined, transportTypeFilter !== undefined,
-    requestTypeFilter, hasRetryFilter !== undefined,
-    timeRangeType !== 'all' && timeRangeType !== 'recent' || recentHours !== 1,
-    sortBy !== 'timestamp' || sortOrder !== 'desc'].filter(Boolean).length;
+  const {
+    searchTerm,
+    method,
+    statusFilter,
+    resultStateFilter,
+    transportTypeFilter,
+    scopeFilter,
+    requestTypeFilter,
+    hasRetryFilter,
+    timeRangeType,
+    recentHours,
+    sortBy,
+    sortOrder,
+  } = filters;
+
+  return [
+    searchTerm.trim(),
+    method,
+    statusFilter,
+    resultStateFilter !== undefined,
+    transportTypeFilter !== undefined,
+    scopeFilter !== undefined,
+    requestTypeFilter,
+    hasRetryFilter !== undefined,
+    (timeRangeType !== 'all' && timeRangeType !== 'recent') || recentHours !== 1,
+    sortBy !== 'timestamp' || sortOrder !== 'desc',
+  ].filter(Boolean).length;
 }

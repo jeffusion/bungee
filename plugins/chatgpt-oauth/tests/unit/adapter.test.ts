@@ -65,7 +65,7 @@ function modelsRequest(): MutableRequestContext {
 function rawContext(context: MutableRequestContext, attemptId = 'attempt'): RawResponseContext {
   return {
     method: context.method, originalUrl: context.originalUrl, clientIP: context.clientIP,
-    requestId: context.requestId, signal: new AbortController().signal, attemptId,
+    requestId: context.requestId, signal: new AbortController().signal, attemptId, responseOrigin: 'upstream',
   };
 }
 
@@ -544,7 +544,10 @@ describe('ChatGPT OAuth adapter', () => {
     const adapter = new ChatgptOauthAdapter();
     const chat = request(CHAT_COMPLETIONS_PATH, false);
     adapter.beforeRequest(chat);
-    const result = await adapter.rawResponse({ response: responseStream(toolUsageSse), completion: completion() }, rawContext(chat));
+    const context = rawContext(chat);
+    const result = await adapter.rawResponse({ response: responseStream(toolUsageSse), completion: completion() }, context);
+    expect(context.responseOrigin).toBe('upstream');
+    await expect(result.completion).resolves.toEqual({ status: 'completed' });
     expect(await result.response.json()).toMatchObject({
       choices: [{ message: { tool_calls: [{ function: { name: 'lookup' } }] } }],
       usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
@@ -622,9 +625,11 @@ describe('ChatGPT OAuth adapter', () => {
     const adapter = new ChatgptOauthAdapter();
     const context = modelsRequest();
     adapter.beforeRequest(context);
+    const responseContext = rawContext(context);
     const result = await adapter.rawResponse({
       response: responseWithoutContentType(JSON.stringify({ models: [] })), completion: completion(),
-    }, rawContext(context));
+    }, responseContext);
+    expect(responseContext.responseOrigin).toBe('gateway');
     expect(result.response.status).toBe(502);
     expect(await result.response.text()).not.toContain('models');
     await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'invalid_content_type' });

@@ -3,7 +3,10 @@ import fs from 'fs';
 import path from 'path';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import { logger } from '../logger';
-import { BodyProcessingError } from '../gateway/body-service';
+import { BodyBufferLease, BodyProcessingError } from '../gateway/body-service';
+import type { JsonValue } from '../gateway/request-log-contracts';
+import { bodyResources } from '../gateway/body-resources';
+import { isLogJson, redactBodyStream, retainedLogContentSize, serializeLogContent } from './body-log-redaction';
 
 export interface BodyStorageConfig {
   enabled: boolean;
@@ -58,18 +61,32 @@ export class BodyStorageManager {
       return null;
     }
 
+    const lease = new BodyBufferLease(true, true);
     try {
-      // 序列化 body
-      const bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+      if (typeof body === 'string') lease.add(body.length * 4 + 64);
+      else lease.add(retainedLogContentSize(body, bodyResources.loggerMemoryBytes));
+      const raw = typeof body === 'string' ? body : serializeLogContent(body);
 
       // 检查大小（错误响应不受大小限制）
-      if (!isErrorResponse && Buffer.byteLength(bodyStr) > this.config.maxSize) {
+      if (!isErrorResponse && Buffer.byteLength(raw) > this.config.maxSize) {
         logger.debug(
-          { requestId, size: bodyStr.length, maxSize: this.config.maxSize },
+          { requestId, size: raw.length, maxSize: this.config.maxSize },
           'Body exceeds max size, skipping storage'
         );
         return null;
       }
+      const format = typeof body === 'string' && !await isLogJson(body) ? 'text' : undefined;
+      const parts: string[] = [];
+      let length = 0;
+      const maxBytes = isErrorResponse ? Number.MAX_SAFE_INTEGER : this.config.maxSize;
+      for await (const part of redactBodyStream([raw], maxBytes, new AbortController().signal, format)) {
+        lease.add(part.length * 2 + 64);
+        parts.push(part);
+        length += part.length;
+      }
+      lease.add(length * 2 + 64);
+      const bodyStr = parts.join('');
+      if (!isErrorResponse && Buffer.byteLength(bodyStr) > this.config.maxSize) return null;
 
       // 生成 body ID
       const dateStr = this.getDateString();
@@ -85,10 +102,10 @@ export class BodyStorageManager {
       await fs.promises.writeFile(filePath, bodyStr, 'utf-8');
 
       return bodyId;
-    } catch (error) {
-      logger.error({ error, requestId }, 'Failed to save body');
+    } catch {
+      logger.error({ requestId }, 'Failed to save body');
       return null;
-    }
+    } finally { lease.dispose(); }
   }
 
   /** Persist an JSON or text value without retaining it in memory. */
@@ -110,7 +127,7 @@ export class BodyStorageManager {
       catch { throw new Error('body_log_storage_failed'); }
     };
     try {
-      for await (const chunk of chunks) {
+      for await (const chunk of redactBodyStream(chunks, maxBytes, signal, format)) {
         signal.throwIfAborted();
         bytes += Buffer.byteLength(chunk);
         if (bytes > maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
@@ -163,28 +180,32 @@ export class BodyStorageManager {
   /**
    * 读取 body 内容
    */
-  async load(bodyId: string): Promise<any | null> {
+  async load(bodyId: string): Promise<{ found: true; value: JsonValue } | { found: false }> {
     try {
       const filePath = this.getBodyFilePath(bodyId);
-      if (filePath === null || !(await this.isSafePath(filePath))) return null;
+      if (filePath === null || !(await this.isSafePath(filePath))) return { found: false };
 
       if (!fs.existsSync(filePath)) {
-        return null;
+        return { found: false };
       }
 
       const content = await fs.promises.readFile(filePath, 'utf-8');
-      if (bodyId.endsWith('.stream')) return JSON.parse(content).content;
+      if (bodyId.endsWith('.stream')) {
+        const envelope=JSON.parse(content);
+        if (!envelope || !Object.hasOwn(envelope,'content')) throw new Error('body_storage_content_missing');
+        return { found: true, value: envelope.content };
+      }
 
       // 尝试解析为 JSON
       try {
-        return JSON.parse(content);
+        return { found: true, value: JSON.parse(content) };
       } catch {
         // 如果不是 JSON，返回原始字符串
-        return content;
+        return { found: true, value: content };
       }
     } catch (error) {
       logger.error({ error, bodyId }, 'Failed to load body');
-      return null;
+      return { found: false };
     }
   }
 

@@ -22,7 +22,7 @@ export interface MigrationResult {
   success: boolean;
 
   /** Fallback mode if migration failed */
-  fallback?: 'readonly';
+  fallback?: 'unavailable';
 
   /** User-friendly error message (for display in UI/console) */
   userMessage?: string;

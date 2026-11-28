@@ -1,0 +1,246 @@
+import { afterEach, expect, test } from 'bun:test';
+import { rm } from 'node:fs/promises';
+import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
+import { BodyStorageManager } from '../../../src/logger/body-storage';
+import { CanonicalContentCapture } from '../../../src/logger/content-capture';
+import { captureBody } from '../../../src/logger/body-capture';
+import { bodyResources, snapshotBodyResources } from '../../../src/gateway/body-resources';
+
+const directories: string[] = [];
+afterEach(async () => { await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
+async function storage() {
+  const directory = makeCanonicalTempDir('bungee-content');
+  directories.push(directory);
+  return new BodyStorageManager({ maxSize: 65536 }, directory);
+}
+
+test('canonical spool saves redacted contributions and partial never returns to complete', async () => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('output', 65536);
+  capture.attach('canonical', store);
+  capture.project('output', [{ mode: 'append', part: { type: 'json', group: 'tool', value: { password: 'secret', token: 'Bearer secret' } } }], 'partial');
+  capture.project('output', [{ mode: 'append', part: { type: 'text', group: 'answer', text: '你' } }], 'complete');
+  capture.project('output', [{ mode: 'replace', part: { type: 'text', group: 'answer', text: '你好' } }], 'complete');
+  const result = await capture.finish();
+  expect(result.projection).toBe('partial');
+  expect(result.contentRef?.state).toBe('available');
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  expect(await store.load(result.contentRef.ref)).toEqual({found:true,value:[
+    { mode: 'append', part: { type: 'json', group: 'tool', value: { password: '[REDACTED]', token: 'Bearer [REDACTED]' } } },
+    { mode: 'append', part: { type: 'text', group: 'answer', text: '你' } },
+    { mode: 'replace', part: { type: 'text', group: 'answer', text: '你好' } },
+  ]});
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('canonical size failure cannot stop native streaming and projection budget is reserved/released', async () => {
+  const store = await storage();
+  const canonical = new CanonicalContentCapture('output', 8);
+  canonical.attach('limited', store);
+  const before = snapshotBodyResources().loggerBytes;
+  let native = '';
+  let grant = 0;
+  const capture = captureBody(new Response('{"ok":true}').body!, 65536, '', {
+    async *stream(body) {
+      grant = body.projectionByteLimit;
+      body.project('output', [{ mode: 'append', part: { type: 'text', text: 'larger than canonical limit' } }], 'complete');
+      yield* body.textChunks();
+    },
+  }, async () => { throw new Error('stream parser must not call save'); }, reason => { throw new Error(reason); }, undefined, { content: canonical }, async (chunks, completed) => {
+    for await (const chunk of chunks) native += chunk;
+    await completed;
+  });
+  await new Response(capture.body).text();
+  await capture.completion;
+  expect(native).toBe('{"ok":true}');
+  expect(grant).toBeGreaterThan(0);
+  expect((await canonical.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'size_limit' });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test.each(['rejected', 'storage-failed'] as const)('native %s leaves later canonical projection complete', async mode => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const canonical = new CanonicalContentCapture('output', 65536);
+  canonical.attach('native-rejected', store);
+  const reasons: string[] = [];
+  const nativeReasons: string[] = [];
+  let nativeId: string | null = null;
+  let cleaned = false;
+  let nativeSignal: AbortSignal | undefined;
+  const capture = captureBody(new Response('wire').body!, 65536, '', {
+    async *stream(body) {
+      try {
+        for await (const text of body.textChunks()) {
+          if (!text) continue;
+          yield '{"unsafe":"';
+          if (mode === 'rejected') {
+            body.discardNative();
+            expect(nativeSignal?.aborted).toBe(true);
+          }
+          yield 'Bearer secret"}';
+          body.project('output', [{ mode: 'append', part: { type: 'text', text } }], 'complete');
+        }
+      } finally { cleaned = true; }
+    },
+  }, async () => { throw new Error('stream parser must not call save'); }, reason => reasons.push(reason),
+  undefined, { content: canonical, nativeUnavailable: reason => nativeReasons.push(reason) },
+  async (chunks, completed, signal) => {
+    nativeSignal = signal;
+    const failing = async function* () {
+      for await (const chunk of chunks) {
+        yield chunk;
+        throw new Error('body_log_storage_failed');
+      }
+    };
+    nativeId = await store.saveStream('rejected-native', mode === 'rejected' ? chunks : failing(),
+      'response', 65536, completed, signal);
+  });
+  expect(await new Response(capture.body).text()).toBe('wire');
+  await capture.completion;
+  const result = await canonical.finish();
+  expect(reasons).toEqual([]);
+  expect(nativeReasons).toEqual([mode === 'rejected' ? 'capture_failed' : 'storage_failed']);
+  expect(nativeId).toBeNull();
+  expect(cleaned).toBe(true);
+  expect(result.projection).toBe('complete');
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: [
+    { mode: 'append', part: { type: 'text', text: 'wire' } },
+  ] });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('canonical storage redacts credentials across every text split and replace boundary', async () => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('output', 65536);
+  capture.attach('split-credentials', store);
+  const credentials = [
+    ['Bearer secret', 'Bearer [REDACTED]'],
+    ['Basic proxy-secret', 'Basic [REDACTED]'],
+    ['api_key="secret"', 'api_key=[REDACTED]'],
+  ] as const;
+  const expected: unknown[] = [];
+  for (const [index, [credential, redacted]] of credentials.entries()) {
+    for (let split = 1; split < credential.length; split++) {
+      const group = `${index}-${split}`;
+      capture.project('output', [{ mode: 'append', part: { type: 'text', group, text: credential.slice(0, split) } }], 'complete');
+      // Other groups and event-loop turns must not terminate the logical text segment.
+      capture.project('output', [{ mode: 'append', part: { type: 'json', group, value: { password: 'secret', ok: true } } }], 'complete');
+      await Promise.resolve();
+      capture.project('output', [{ mode: 'append', part: { type: 'text', group, text: credential.slice(split) } }], 'complete');
+      capture.project('output', [{ mode: 'replace', part: { type: 'text', group, text: 'safe ' } }], 'complete');
+      capture.project('output', [{ mode: 'append', part: { type: 'text', group, text: 'answer' } }], 'complete');
+      expected.push(
+        { mode: 'append', part: { type: 'text', group, text: redacted } },
+        { mode: 'append', part: { type: 'json', group, value: { password: '[REDACTED]', ok: true } } },
+        { mode: 'replace', part: { type: 'text', group, text: 'safe answer' } },
+      );
+    }
+  }
+  const result = await capture.finish();
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  const loaded = await store.load(result.contentRef.ref);
+  expect(loaded).toEqual({ found: true, value: expected });
+  expect(JSON.stringify(loaded)).not.toContain('secret');
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('nonstream parser receives sink while only native is saved', async () => {
+  let saved: unknown;
+  let projected = false;
+  const capture = captureBody(new Response('{"ok":true}').body!, 65536, '', async (body, consumer, content) => {
+    content.project('input', [], 'partial');
+    return { native: await body.json(consumer) as { ok: boolean } };
+  }, async native => { saved = native; }, () => {}, undefined, { content: { project() { projected = true; } } });
+  await new Response(capture.body).text();
+  await capture.completion;
+  expect(projected).toBe(true);
+  expect(saved).toEqual({ ok: true });
+});
+
+test('canonical queued events are bounded before attachment and released on saturation', async () => {
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('input', Number.MAX_SAFE_INTEGER);
+  for (let index = 0; index <= bodyResources.observerBacklogEvents; index++) {
+    capture.project('input', [{ mode: 'append', part: { type: 'text', text: 'x' } }], 'complete');
+  }
+  expect((await capture.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'buffer_capacity' });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('attached canonical text and retained parts exceed the backlog count without losing the tail and release on cancellation', async () => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('input', 1024 * 1024);
+  capture.attach('long-text', store);
+  const count = bodyResources.observerBacklogEvents * 2 + 1;
+  const expected: unknown[] = [
+    { mode: 'append', part: { type: 'text', text: 'x'.repeat(count) } },
+  ];
+  for (let index = 0; index < count; index++) {
+    capture.project('input', [{ mode: 'append', part: { type: 'text', text: 'x' } }], 'complete');
+    const contribution = index % 3 === 0
+      ? { mode: 'append', part: { type: 'json', value: index } } as const
+      : index % 3 === 1
+        ? { mode: 'append', part: { type: 'text', group: `part-${index}`, text: String(index) } } as const
+        : { mode: 'replace', part: { type: 'text', group: 'snapshot', text: String(index) } } as const;
+    capture.project('input', [contribution], 'complete');
+    expected.push(contribution);
+    await Promise.resolve();
+  }
+  const result = await capture.finish();
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: expected });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+  const cancelled = new CanonicalContentCapture('input', 65536);
+  cancelled.attach('pending-cancel', store);
+  cancelled.project('input', [{ mode: 'append', part: { type: 'text', text: 'Bearer sec' } }], 'complete');
+  cancelled.abort('cancelled');
+  expect((await cancelled.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'cancelled' });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('canonical text uses the stored redacted group identity before merging and replacing', async () => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('output', 65536);
+  capture.attach('group-identity', store);
+  capture.project('output', [
+    { mode: 'append', part: { type: 'text', group: 'Bearer secret', text: 'Bear' } },
+    { mode: 'append', part: { type: 'json', group: 'other', value: { password: 'secret' } } },
+    { mode: 'append', part: { type: 'text', group: 'Bearer proxy-secret', text: 'er secret' } },
+    { mode: 'replace', part: { type: 'text', group: 'Bearer proxy-secret', text: 'api_' } },
+    { mode: 'append', part: { type: 'text', group: 'Bearer secret', text: 'key=secret' } },
+  ], 'complete');
+  const result = await capture.finish();
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: [
+    { mode: 'append', part: { type: 'text', group: 'Bearer [REDACTED]', text: 'Bearer [REDACTED]' } },
+    { mode: 'append', part: { type: 'json', group: 'other', value: { password: '[REDACTED]' } } },
+    { mode: 'replace', part: { type: 'text', group: 'Bearer [REDACTED]', text: 'api_key=[REDACTED]' } },
+  ] });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('canonical attached text fails explicitly when retained byte capacity is exhausted', async () => {
+  const store = await storage();
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('input', Number.MAX_SAFE_INTEGER);
+  capture.attach('text-capacity', store);
+  capture.project('input', [{ mode: 'append', part: { type: 'text',
+    text: 'x'.repeat(Math.ceil(Math.min(bodyResources.loggerMemoryBytes, bodyResources.observerBacklogBytes) / 12)),
+  } }], 'complete');
+  expect((await capture.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'buffer_capacity' });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('canonical invalid JSON fails explicitly instead of coercing nonfinite numbers to null', async () => {
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('input', 65536);
+  capture.project('input', [{ mode: 'append', part: { type: 'json', value: Number.NaN } }], 'partial');
+  expect((await capture.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'capture_failed' });
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});

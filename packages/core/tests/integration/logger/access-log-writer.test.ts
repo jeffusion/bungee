@@ -1,283 +1,331 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { rm } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { MigrationManager } from '../../../src/migrations';
-import { AccessLogWriter, type AccessLogEntry } from '../../../src/logger/access-log-writer';
+import { AccessLogWriter } from '../../../src/logger/access-log-writer';
+import { RequestLogger } from '../../../src/logger/request-logger';
+import { deriveWorkerRequestIdentity, generateWorkerTransportSecret, getTrustedDataIdentity, restoreWorkerTransportRequest } from '../../../src/config-worker/private-transport';
+import { privateRequestHeaders } from '../../../src/public-listener/headers';
+import { LogQueryService } from '../../../src/api/logs';
 import { readSqliteVersion, selectAccessJournalMode } from '../../../src/config-storage/sqlite-version';
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
-import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets';
+import { logInit, logBinding, httpTransport, closedObservation,logOwner } from '../../helpers/request-log-facts';
 
-const sqliteProbe = new Database(':memory:');
-const sqliteVersion = readSqliteVersion(sqliteProbe);
-const accessJournalMode = selectAccessJournalMode(sqliteVersion);
-sqliteProbe.close(true);
-
-describe('AccessLogWriter', () => {
-  test('detailed protocol errors replace generic messages before enqueue, in queue and after flush', async () => {
-    const root = makeCanonicalTempDir('bungee-access-diagnostics');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | undefined;
+const roots: string[] = [], writers: AccessLogWriter[] = [];
+afterEach(async () => { for (const writer of writers.splice(0)) await writer.close(); for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}); });
+async function fixture() {
+  const root=makeCanonicalTempDir('bungee-access-writer'); roots.push(root); const dbPath=join(root,'access.db');
+  expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
+  const writer=new AccessLogWriter(dbPath); writers.push(writer);
+  return {writer,dbPath,db:writer.getDatabase(),query:new LogQueryService(writer.getDatabase())};
+}
+describe('AccessLogWriter persistent fact reducer', () => {
+  test.each([true, false])('hosted operation metadata preserves ingress ownership across init order (metadata first=%s)', async metadataFirst => {
+    const {writer,db,query}=await fixture();
+    const connectionId=crypto.randomUUID(), operationId=crypto.randomUUID();
+    const ownerId=logOwner(1), observationOwnerId=logOwner(2);
+    const secret=generateWorkerTransportSecret();
+    const source=new Request('http://localhost/responses');
+    const restored=restoreWorkerTransportRequest(new Request('http://127.0.0.1/private',{
+      headers:privateRequestHeaders(source,secret,undefined,{requestId:connectionId,
+        principal:{domain:'anonymous',keyId:'',credentialVersion:0},requestLog:{ownerId,observationOwnerId}}),
+    }),secret);
+    if(!restored.ok)throw new Error('signed fixture rejected');
+    const request=new Request(source.url,{method:'POST'});
+    deriveWorkerRequestIdentity(restored.request,request,operationId);
+    expect(getTrustedDataIdentity(request)).toMatchObject({requestId:operationId,requestLog:{ownerId,observationOwnerId}});
+    const initialize=()=>{
+      writer.beginRequest(logInit(operationId,{accessId:connectionId,connectionId,transportType:'websocket'}));
+      writer.bindObservation(logBinding(operationId));
+    };
+    const errors=spyOn(console,'error').mockImplementation(()=>{});
     try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      writer = new AccessLogWriter(dbPath);
-      for (const phase of ['before', 'queued', 'flushed']) {
-        const message = '[upstream] server_error: Please retry';
-        if (phase === 'before') writer.updateProtocolOutcome(phase, 'failed', false, 'failed', message);
-        writer.write({ requestId: phase, timestamp: Date.now(), method: 'POST', path: '/responses', status: 200,
-          duration: 1, errorMessage: 'Response stream failed (failed)' });
-        if (phase === 'flushed') await writer.flush();
-        if (phase !== 'before') writer.updateProtocolOutcome(phase, 'failed', false, 'failed', message);
-        await writer.flush();
-        expect(writer.getDatabase().query('SELECT error_message,success FROM access_logs WHERE request_id=?').get(phase))
-          .toEqual({ error_message: message, success: 0 });
+      if(!metadataFirst)initialize();
+      const dependencies={ownerId:observationOwnerId,captureBody:false as const,accessLogWriter:writer};
+      const options={accessId:connectionId,operationId,transportType:'websocket' as const};
+      const root=new RequestLogger(request,options,dependencies);
+      root.startRequestPreparation();
+      root.addStep('route');
+      await writer.flush();
+      if(metadataFirst)initialize();
+      const attemptIds:string[]=[];
+      for(const attemptNumber of [1,2]){
+        const attempt=new RequestLogger(request,{...options,attemptNumber,isFailoverAttempt:attemptNumber===2},dependencies);
+        attemptIds.push(attempt.getRequestId());
+        await attempt.complete(200);
       }
-    } finally {
-      await writer?.close(); await rm(root, { recursive: true, force: true });
+      await writer.flush();
+      expect(await query.getById(operationId)).toMatchObject({ownerId,observationOwnerId,accessId:connectionId,
+        processingSteps:[{step:'route'}]});
+      for(const id of attemptIds){
+        expect(await query.getById(id)).toMatchObject({accessId:connectionId,operationId,recordKind:'attempt'});
+      }
+      expect(db.query('SELECT request_id FROM access_logs WHERE main_request=1').all()).toEqual([{request_id:operationId}]);
+      expect(errors).not.toHaveBeenCalled();
+    }finally{errors.mockRestore();}
+  });
+  test('HTTP uses the final public response and an unclosed cancelled or unknown 499 is not an HTTP failure',async()=>{
+    const {writer,query}=await fixture();let now=100000;const clock=spyOn(Date,'now').mockImplementation(()=>now);
+    try{
+      writer.beginRequest(logInit('gateway-response'));writer.patchTransport(httpTransport('gateway-response'));
+      writer.writeSemantic({...closedObservation('gateway-response'),finalUpstreamResponse:{attemptId:'discarded-attempt',httpStatus:503}});
+      for(const outcome of ['cancelled','unknown'] as const){
+        writer.beginRequest(logInit(outcome));writer.patchTransport(httpTransport(outcome,outcome,499));
+      }
+      await writer.flush();
+      expect(await query.getById('gateway-response')).toMatchObject({status:200,result:{state:'succeeded'}});
+      for(const id of ['cancelled','unknown'])expect(await query.getById(id)).toMatchObject({result:{state:'running'}});
+      now+=1000;await writer.flush();
+      for(const id of ['cancelled','unknown'])expect(await query.getById(id)).toMatchObject({result:{state:'unconfirmed',reason:'settlement_deadline'}});
+    }finally{clock.mockRestore();}
+  });
+  test('newer owner revisions reproject closed facts and stale attempt snapshots cannot undo diagnostics',async()=>{
+    const {writer,dbPath,query}=await fixture();
+    writer.beginRequest(logInit('revised'));
+    writer.patchTransport(httpTransport('revised','failed',503));
+    writer.writeSemantic(closedObservation('revised',{state:'succeeded',basis:'protocol',observedAt:60010}));
+    const attempt={scope:'request' as const,revision:2,requestId:'attempt',timestamp:60000,method:'POST',path:'/test',status:200,duration:20,transportType:'http' as const,transportOutcome:'completed' as const};
+    writer.writeAttempt(attempt);await writer.flush();
+    const second=new AccessLogWriter(dbPath);writers.push(second);
+    second.writeSemantic({...closedObservation('revised'),revision:3,executionCause:{kind:'cancelled',source:'caller',code:'caller_cancelled'}});
+    second.writeAttempt({...attempt,revision:1,status:503,duration:1,transportOutcome:'pending'});
+    second.writeSemantic(closedObservation('revised',{state:'succeeded',basis:'protocol',observedAt:60010}));
+    await second.flush();
+    expect(await query.getById('revised')).toMatchObject({result:{state:'cancelled',code:'caller_cancelled'},transport:{outcome:'failed'}});
+    expect(await query.getById('attempt')).toMatchObject({revision:2,status:200,duration:20,transportOutcome:'completed'});
+  });
+  test('WS success requires public output sequence proof and connection detail excludes operation attempts',async()=>{
+    const {writer,query}=await fixture();
+    writer.beginRequest(logInit('connection',{scope:'connection',transportType:'websocket',connectionId:'connection'}));
+    writer.beginRequest(logInit('operation',{accessId:'connection',transportType:'websocket',connectionId:'connection'}));
+    writer.writeSemantic({...closedObservation('operation',{state:'succeeded',basis:'protocol',observedAt:60010}),requiredOutputSequence:7});
+    const patch={requestId:'connection',ownerId:logOwner(1),revision:1,transport:{transportType:'websocket' as const,httpStatus:null,delivery:'accepted' as const,observedAt:60020}};
+    writer.patchTransport(patch);
+    for(const [id,scope,operationId] of [['connection-attempt','connection',undefined],['operation-attempt','request','operation']] as const)
+      writer.writeAttempt({scope,revision:1,requestId:id,accessId:'connection',operationId,timestamp:60000,method:'WS',path:'/test',status:null,duration:1,recordKind:'attempt'});
+    await writer.flush();
+    expect(await query.getById('operation')).toMatchObject({result:{state:'unconfirmed'},observationOwnerId:logOwner(2),ownerId:logOwner(1)});
+    writer.patchTransport({...patch,revision:2,transport:{...patch.transport,deliveredThrough:6}});await writer.flush();
+    expect(await query.getById('operation')).toMatchObject({result:{state:'unconfirmed'}});
+    writer.patchTransport({...patch,revision:3,transport:{...patch.transport,deliveredThrough:7}});await writer.flush();
+    expect(await query.getById('operation')).toMatchObject({result:{state:'succeeded'}});
+    const delivered=await query.getById('operation');
+    writer.patchTransport({...patch,revision:4,transport:{...patch.transport,deliveredThrough:8}});await writer.flush();
+    expect(await query.getById('operation')).toEqual(delivered);
+    expect((await query.getChainDetail('connection'))?.attempts.map(entry=>entry.requestId)).toEqual(['connection-attempt']);
+    expect((await query.query({scope:'request'})).total).toBe(1);
+    expect((await query.query({scope:'connection'})).total).toBe(1);
+    expect((await query.getStats()).totalRequests).toBe(1);
+    writer.patchTransport({...patch,revision:5,transport:{...patch.transport,deliveredThrough:8,closeCode:1000}});await writer.flush();
+    expect(await query.getById('connection')).toMatchObject({result:{state:'succeeded'},observation:'complete'});
+    expect(await query.getById('operation')).toEqual(delivered);
+    writer.writeSemantic({...closedObservation('operation',{state:'succeeded',basis:'protocol',observedAt:60010}),revision:3,requiredOutputSequence:9});
+    await writer.flush();expect(await query.getById('operation')).toMatchObject({result:{state:'unconfirmed'}});
+  });
+  test('attempt diagnostics survive insertion and same-ID updates without defaulting failover or retaining the initial classification',async()=>{
+    const {writer,db,query}=await fixture();
+    const entry={scope:'request' as const,revision:1,requestId:'diagnostic',timestamp:Date.now(),method:'POST',path:'/entry',status:503,duration:10,
+      query:'page=1',routePath:'/route',transformedPath:'/upstream',isFailoverAttempt:true,requestType:'final' as const};
+    const stored=()=>db.query(`SELECT main_request,record_kind,query,route_path,transformed_path,is_failover_attempt,request_type
+      FROM access_logs WHERE request_id='diagnostic'`).all();
+    writer.writeAttempt(entry);await writer.flush();
+    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:'page=1',route_path:'/route',
+      transformed_path:'/upstream',is_failover_attempt:1,request_type:'final'}]);
+    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:'page=1',routePath:'/route',transformedPath:'/upstream'});
+    writer.writeAttempt({...entry,revision:2,query:'page=2',routePath:'/updated-route',transformedPath:'/updated-upstream',
+      isFailoverAttempt:false,requestType:'retry'});await writer.flush();
+    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:'page=2',route_path:'/updated-route',
+      transformed_path:'/updated-upstream',is_failover_attempt:0,request_type:'retry'}]);
+    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:'page=2',routePath:'/updated-route',transformedPath:'/updated-upstream'});
+  });
+  test('metadata and content before init survive another connection and merge fields without changing identity',async()=>{
+    const {writer,dbPath,query}=await fixture();
+    writer.patchMetadata({...logBinding('ordered'),metadata:{errorMessage:'Specific upstream error',reqHeaderId:'header'}});
+    writer.patchContent({requestId:'ordered',direction:'output',content:{nativeRef:{state:'available',ref:'body'}}});
+    writer.writeSemantic(closedObservation('ordered',{state:'failed',basis:'protocol',observedAt:60010,code:'upstream_error'}));
+    await writer.flush(); expect((await query.query()).total).toBe(0);
+    const second=new AccessLogWriter(dbPath); writers.push(second);
+    second.beginRequest(logInit('ordered')); second.patchTransport(httpTransport('ordered')); await second.flush();
+    expect(await query.getById('ordered')).toMatchObject({requestId:'ordered',errorMessage:'Specific upstream error',reqHeaderId:'header',
+      result:{state:'failed',basis:'protocol',code:'upstream_error'},output:{nativeRef:{state:'available',ref:'body'}}});
+    second.patchMetadata({...logBinding('ordered'),metadata:{upstream:'http://upstream'}}); await second.flush();
+    expect(await query.getById('ordered')).toMatchObject({errorMessage:'Specific upstream error',upstream:'http://upstream'});
+  });
+  test('duplicate init validates identity and never overwrites terminal facts or later body fields',async()=>{
+    const {writer,query}=await fixture(); writer.beginRequest(logInit('duplicate'));
+    writer.patchTransport(httpTransport('duplicate')); writer.writeSemantic(closedObservation('duplicate')); await writer.flush();
+    writer.patchContent({requestId:'duplicate',direction:'output',content:{nativeRef:{state:'available',ref:'body'},projection:'partial'}});
+    writer.beginRequest(logInit('duplicate')); writer.patchTransport(httpTransport('duplicate','pending'));
+    writer.patchContent({requestId:'duplicate',direction:'output',content:{nativeRef:{state:'pending'},projection:'complete'}});
+    writer.beginRequest(logInit('innocent')); await writer.flush();
+    expect((await query.query()).total).toBe(2);
+    expect(await query.getById('duplicate')).toMatchObject({result:{state:'succeeded'},transport:{outcome:'completed'},output:{projection:'partial',nativeRef:{ref:'body'}}});
+    const errors=spyOn(console,'error').mockImplementation(()=>{});
+    try { writer.beginRequest(logInit('duplicate',{path:'/conflict'})); await writer.flush(); }
+    finally { errors.mockRestore(); }
+    expect(await query.getById('duplicate')).toMatchObject({path:'/test',result:{state:'succeeded'}});
+  });
+  test('an active flush drains concurrently queued facts and close waits for it',async()=>{
+    const {writer,dbPath,db}=await fixture(); const run=db.run.bind(db); let inserted=false; let closing: Promise<void> | undefined;
+    db.run=((sql:string,...args:any[])=>{const value=run(sql,...args); if(sql==='COMMIT'&&!inserted){inserted=true;writer.beginRequest(logInit('second'));closing=writer.close();} return value;}) as typeof db.run;
+    writer.beginRequest(logInit('first')); await writer.flush(); await closing; writers.splice(writers.indexOf(writer),1);
+    const reader=new Database(dbPath,{readonly:true});
+    try { expect(reader.query('SELECT request_id FROM access_logs ORDER BY request_id').all()).toEqual([{request_id:'first'},{request_id:'second'}]); }
+    finally {reader.close();}
+  });
+  test('a transient BEGIN failure retains its bounded batch for explicit retry',async()=>{
+    const {writer,db,query}=await fixture(); const run=db.run.bind(db); let failed=false;
+    db.run=((sql:string,...args:any[])=>{if(sql==='BEGIN IMMEDIATE'&&!failed){failed=true;throw new Error('database is locked');} return run(sql,...args);}) as typeof db.run;
+    writer.beginRequest(logInit('retry')); await expect(writer.flush()).rejects.toThrow('database is locked');
+    expect(await query.getById('retry')).toBeNull(); await writer.flush(); expect(await query.getById('retry')).toMatchObject({requestId:'retry'});
+  });
+  test('failed final flush is reported and always releases the connection',async()=>{
+    const {writer,db}=await fixture(); const run=db.run.bind(db);
+    db.run=((sql:string,...args:any[])=>{if(sql==='BEGIN IMMEDIATE')throw new Error('database is locked');return run(sql,...args);}) as typeof db.run;
+    writer.beginRequest(logInit('close'));await expect(writer.close()).rejects.toThrow('database is locked');writers.splice(writers.indexOf(writer),1);
+    expect(()=>db.query('SELECT 1').get()).toThrow();
+  });
+  test('reopening restores pending deadlines and late semantic evidence reprojects an unconfirmed result',async()=>{
+    const {writer,dbPath,db}=await fixture(); let now=100000; const clock=spyOn(Date,'now').mockImplementation(()=>now);
+    try {
+      writer.beginRequest(logInit('deadline'));writer.patchTransport(httpTransport('deadline')); await writer.flush();
+      const pending=db.query<any,[]>('SELECT deadline FROM request_log_facts').get();expect(pending.deadline).toBe(101000);
+      await writer.close();writers.splice(writers.indexOf(writer),1);
+      const reopened=new AccessLogWriter(dbPath);writers.push(reopened);const query=new LogQueryService(reopened.getDatabase());
+      now=100999;await reopened.flush();expect(await query.getById('deadline')).toMatchObject({result:{state:'running'}});
+      now=101000;await reopened.flush();expect(await query.getById('deadline')).toMatchObject({result:{state:'unconfirmed',reason:'settlement_deadline'}});
+      reopened.writeSemantic(closedObservation('deadline'));await reopened.flush();expect(await query.getById('deadline')).toMatchObject({result:{state:'succeeded'}});
+    } finally {clock.mockRestore();}
+  });
+  test('owner end fences late init/binding and does not degrade already confirmed or unrelated requests',async()=>{
+    const {writer,dbPath,query}=await fixture();writer.beginRequest(logInit('done'));writer.patchTransport(httpTransport('done'));writer.writeSemantic(closedObservation('done'));
+    const empty={capture:{state:'empty'},projection:'complete',nativeRef:{state:'empty'},contentRef:{state:'empty'}} as const;
+    for(const direction of ['input','output'] as const)writer.patchContent({requestId:'done',direction,content:empty});
+    writer.beginRequest(logInit('unrelated',{ownerId:logOwner(3)}));writer.bindObservation(logBinding('late'));await writer.flush();
+    const done=await query.getById('done'),unrelated=await query.getById('unrelated');
+    writer.endOwner({ownerId:logOwner(2),endedAt:60030,reason:'process_exit'});await writer.flush();
+    const second=new AccessLogWriter(dbPath);writers.push(second);second.beginRequest(logInit('late'));await second.flush();
+    expect(await query.getById('late')).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'}});
+    expect(await query.getById('done')).toMatchObject({result:{state:'succeeded'}});expect(await query.getById('unrelated')).toMatchObject({result:{state:'running'}});
+    second.beginRequest(logInit('after'));second.bindObservation(logBinding('after'));await second.flush();expect(await query.getById('after')).toMatchObject({result:{state:'unconfirmed'}});
+    expect(await query.getById('done')).toEqual(done);expect(await query.getById('unrelated')).toEqual(unrelated);
+    for(const id of ['late','after'])expect(await query.getById(id)).toMatchObject({observation:'lost',observationEndedAt:60030,input:{capture:{state:'unavailable'},nativeRef:{state:'unavailable'},contentRef:{state:'unavailable'}},output:{capture:{state:'unavailable'},nativeRef:{state:'unavailable'},contentRef:{state:'unavailable'}}});
+  });
+  test('WS owner death derives ended observation and content without poisoning late complete content or reopening result',async()=>{
+    const {writer,db,query}=await fixture();writer.beginRequest(logInit('ws-death',{ownerId:logOwner(2),transportType:'websocket'}));await writer.flush();
+    const emptyCases=[['canonical-empty','empty','pending','unavailable'],['native-empty','pending','empty','unavailable'],['both-empty','empty','empty','empty']] as const;
+    for(const [id,contentState,nativeState] of emptyCases){
+      writer.beginRequest(logInit(id,{ownerId:logOwner(2),transportType:'websocket'}));
+      writer.patchContent({requestId:id,direction:'input',content:{contentRef:{state:contentState},nativeRef:{state:nativeState}}});
+    }
+    writer.endOwner({ownerId:logOwner(2),endedAt:60030,reason:'process_exit'});await writer.flush();
+    const ended=await query.getById('ws-death');expect(ended).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost',observationEndedAt:60030,duration:30});
+    if(!ended||'diagnostic' in ended)throw new Error('main WS record missing');
+    for(const direction of ['input','output'] as const)expect(ended![direction]).toEqual({capture:{state:'unavailable',reason:'owner_ended'},projection:'complete',nativeRef:{state:'unavailable',reason:'owner_ended'},contentRef:{state:'unavailable',reason:'owner_ended'}});
+    const stored=db.query<any,[string]>('SELECT facts,settled,owner_pending FROM request_log_facts WHERE request_id=?').get('ws-death');const facts=JSON.parse(stored.facts);
+    expect(stored).toMatchObject({settled:1,owner_pending:0});expect(facts.semantic).toBeUndefined();expect(facts.input).toBeUndefined();expect(facts.output).toBeUndefined();expect(facts.init.input.capture.state).toBe('pending');expect(facts.init.output.contentRef.state).toBe('pending');
+    for(const [id,,,capture] of emptyCases){
+      const before=await query.getById(id);expect(before).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'},input:{capture:{state:capture},projection:'complete'}});
+      if(!before||'diagnostic' in before)throw new Error('main empty-reference record missing');
+      if(id==='both-empty')continue;
+      writer.patchContent({requestId:id,direction:'input',content:id==='canonical-empty'
+        ?{nativeRef:{state:'available',ref:'late-native'}}:{contentRef:{state:'available',ref:'late-canonical'}}});
+      await writer.flush();expect(await query.getById(id)).toMatchObject({result:before.result,settledAt:before.settledAt,input:{capture:{state:'available'},projection:'complete'}});
+    }
+    for(const direction of ['input','output'] as const)writer.patchContent({requestId:'ws-death',direction,content:{capture:{state:'available'},projection:'complete',contentRef:{state:'available',ref:`${direction}-canonical`},nativeRef:{state:'available',ref:`${direction}-native`}}});
+    await writer.flush();const restored=await query.getById('ws-death');expect(restored).toMatchObject({result:ended.result,settledAt:ended.settledAt,observation:'lost',observationEndedAt:60030,duration:30});
+    if(!restored||'diagnostic' in restored)throw new Error('main WS record missing after content');
+    for(const direction of ['input','output'] as const)expect(restored![direction]).toMatchObject({capture:{state:'available'},projection:'complete',contentRef:{state:'available'},nativeRef:{state:'available'}});
+    writer.endOwner({ownerId:logOwner(2),endedAt:60040,reason:'process_exit'});await writer.flush();expect(await query.getById('ws-death')).toEqual(restored);
+  });
+  test('worker death closes pending storage after HTTP failure or normal semantic close but preserves known evidence and terminal times',async()=>{
+    const {writer,db,query}=await fixture();
+    for(const id of ['http-failure','closed-storage']){
+      writer.beginRequest(logInit(id));writer.bindObservation(logBinding(id));writer.patchTransport(httpTransport(id,'completed',id==='http-failure'?500:200));
+      writer.patchContent({requestId:id,direction:'input',content:{nativeRef:{state:'available',ref:'input-native'}}});
+      writer.patchContent({requestId:id,direction:'output',content:{capture:{state:'available'},projection:'partial',contentRef:{state:'available',ref:'output-canonical'}}});
+      if(id==='closed-storage')writer.writeSemantic(closedObservation(id));
+    }await writer.flush();const failure=await query.getById('http-failure'),closed=await query.getById('closed-storage');
+    writer.endOwner({ownerId:logOwner(2),endedAt:60030,reason:'process_exit'});await writer.flush();
+    for(const [id,before] of [['http-failure',failure],['closed-storage',closed]] as const){
+      if(!before||'diagnostic' in before)throw new Error('main HTTP record missing');
+      expect(await query.getById(id)).toMatchObject({result:before!.result,settledAt:before!.settledAt,duration:20,
+        observation:id==='http-failure'?'lost':'complete',observationEndedAt:id==='http-failure'?60030:60015,
+        input:{capture:{state:'available'},nativeRef:{state:'available',ref:'input-native'},contentRef:{state:'unavailable',reason:'owner_ended'},projection:'complete'},
+        output:{capture:{state:'available'},contentRef:{state:'available',ref:'output-canonical'},nativeRef:{state:'unavailable',reason:'owner_ended'},projection:'partial'}});
+      const raw=JSON.parse(db.query<any,[string]>('SELECT facts FROM request_log_facts WHERE request_id=?').get(id).facts);expect(raw.output.projection).toBe('partial');expect(raw.init.output.nativeRef.state).toBe('pending');
     }
   });
-
-  test('skips duplicate request IDs without blocking later batches', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | null = null;
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      writer = new AccessLogWriter(dbPath);
-      const entry = (requestId: string, path: string) => ({
-        requestId, timestamp: Date.now(), method: 'GET', path, status: 200, duration: 1,
-      });
-
-      writer.write(entry('duplicate', '/first'));
-      await writer.flush();
-      writer.write(entry('duplicate', '/duplicate'));
-      writer.write(entry('innocent', '/innocent'));
-      await writer.flush();
-
-      const rows = writer.getDatabase().query<{ readonly request_id: string }, []>(
-        'SELECT request_id FROM access_logs ORDER BY request_id',
-      ).all();
-      expect(rows).toEqual([{ request_id: 'duplicate' }, { request_id: 'innocent' }]);
-    } finally {
-      if (writer !== null) await writer.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
-
-  test('waits for an active flush and drains entries queued during it', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | null = null;
-    let firstFlush: Promise<void> | null = null;
-    let closePromise: Promise<void> | null = null;
-    let dbClosed = false;
-    // 门闩在 try 外创建：构造函数同步执行，任何失败路径下 finally 都能放行。
-    let releaseFirst!: () => void;
-    const firstReleased = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      writer = new AccessLogWriter(dbPath);
-      const entry = (requestId: string, path: string) => ({
-        requestId, timestamp: Date.now(), method: 'GET', path, status: 200, duration: 1,
-      });
-
-      // 显式信号：started（首批 flushBatch 进入）/ release（放行首批）/
-      // settled+error（首批完成或失败），任何断言失败后 finally 仍能释放并 await。
-      let signalFirstStarted!: () => void;
-      let signalFirstBatchSettled!: () => void;
-      let firstBatchError: unknown;
-      const firstStarted = new Promise<void>((resolve) => { signalFirstStarted = resolve; });
-      const firstBatchSettled = new Promise<void>((resolve) => { signalFirstBatchSettled = resolve; });
-      let flushCount = 0;
-      const testWriter = writer as unknown as {
-        flushBatch(batch: AccessLogEntry[]): Promise<void>;
-      };
-      const originalFlushBatch = testWriter.flushBatch.bind(writer);
-      testWriter.flushBatch = async (batch) => {
-        flushCount += 1;
-        const gateFirst = flushCount === 1;
-        if (gateFirst) signalFirstStarted();
-        try {
-          if (gateFirst) await firstReleased;
-          await originalFlushBatch(batch);
-        } catch (error) {
-          if (gateFirst) firstBatchError = error;
-          throw error;
-        } finally {
-          if (gateFirst) signalFirstBatchSettled();
-        }
-      };
-
-      writer.write(entry('first', '/first'));
-      firstFlush = writer.flush();
-      await firstStarted;
-
-      // active flush 期间入队：应被同一 drain 循环吸收。
-      writer.write(entry('second', '/second'));
-      writer.updateResponseBodyId('second', 'body-second');
-
-      // close() 是并发等待方：首批被门住时它绝不能落定。
-      let closeSettled = false;
-      closePromise = writer.close().then(() => { dbClosed = true; });
-      void closePromise.then(() => { closeSettled = true; }, () => { closeSettled = true; });
-      await Promise.resolve();
-      expect(closeSettled).toBeFalse();
-
-      releaseFirst();
-      await firstBatchSettled;
-      expect(firstBatchError).toBeUndefined();
-      // 首批已完成，但 'second' 尚在排空，close 仍在等待整个 drain。
-      expect(closeSettled).toBeFalse();
-
-      await Promise.all([firstFlush, closePromise]);
-      expect(dbClosed).toBeTrue();
-      expect(flushCount).toBe(2);
-
-      const reader = new Database(dbPath, { readonly: true, strict: true });
-      try {
-        expect(reader.query<{ readonly request_id: string }, [string]>(
-          'SELECT request_id FROM access_logs WHERE request_id = ?',
-        ).get('first')).toEqual({ request_id: 'first' });
-        expect(reader.query<{ readonly request_id: string; readonly resp_body_id: string }, [string]>(
-          'SELECT request_id, resp_body_id FROM access_logs WHERE request_id = ?',
-        ).get('second')).toEqual({
-          request_id: 'second',
-          resp_body_id: 'body-second',
-        });
-      } finally {
-        reader.close(true);
-      }
-    } finally {
-      releaseFirst();
-      if (firstFlush !== null) await firstFlush.then(() => {}, () => {});
-      if (closePromise !== null) await closePromise.then(() => {}, () => {});
-      if (writer !== null && !dbClosed) await writer.close().then(() => { dbClosed = true; }, () => {});
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
-
-  test('retries a transient flush failure without losing its batch', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | null = null;
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      writer = new AccessLogWriter(dbPath);
-      const operation = {
-        requestId: 'retry', timestamp: Date.now(), method: 'response.create', path: '/retry', status: 0, duration: 1,
-        recordKind: 'operation', protocolOutcome: 'completed', replacePendingTransport: true,
-      } as const;
-      writer.write(operation);
-      await writer.flush();
-      const processingSteps = [{ step: 'body_logging_incomplete', timestamp: Date.now(), detail: { direction: 'response', reason: 'size_limit' } }];
-      writer.write({ ...operation, originalReqBodyId: 'saved-client-request', processingSteps });
-      const db = writer.getDatabase();
-      const originalRun = (db as unknown as { run: (...args: any[]) => unknown }).run.bind(db);
-      let fail = true;
-      (db as unknown as { run: (...args: any[]) => unknown }).run = (...args) => {
-        if (fail && args[0] === 'BEGIN TRANSACTION') {
-          fail = false;
-          throw new Error('database is locked');
-        }
-        return originalRun(...args);
-      };
-
-      let flushError: unknown;
-      try {
-        await writer.flush();
-      } catch (error) {
-        flushError = error;
-      }
-      expect(flushError).toBeInstanceOf(Error);
-      expect((flushError as Error).message).toContain('database is locked');
-      const result = writer.getDatabase().query<{
-        protocol_outcome: string; original_req_body_id: string | null; processing_steps: string | null;
-      }, [string]>('SELECT protocol_outcome, original_req_body_id, processing_steps FROM access_logs WHERE request_id = ?');
-      expect(result.get('retry')).toMatchObject({ protocol_outcome: 'completed', original_req_body_id: null });
-      await writer.flush();
-      expect(result.get('retry')).toEqual({
-        protocol_outcome: 'completed', original_req_body_id: 'saved-client-request', processing_steps: JSON.stringify(processingSteps),
-      });
-    } finally {
-      if (writer !== null) await writer.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
-
-  test('reports a failed final flush and releases the database connection', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | null = null;
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      writer = new AccessLogWriter(dbPath);
-      writer.write({ requestId: 'close-retry', timestamp: Date.now(), method: 'GET', path: '/close-retry', status: 200, duration: 1 });
-      const db = writer.getDatabase();
-      const originalRun = (db as unknown as { run: (...args: any[]) => unknown }).run.bind(db);
-      let fail = true;
-      (db as unknown as { run: (...args: any[]) => unknown }).run = (...args) => {
-        if (fail && args[0] === 'BEGIN TRANSACTION') {
-          fail = false;
-          throw new Error('database is locked');
-        }
-        return originalRun(...args);
-      };
-
-      const errors = spyOn(console, 'error').mockImplementation(() => {});
-      try {
-        await writer.close();
-        writer = null;
-        expect(errors).toHaveBeenCalledWith('Failed to flush access logs during close:', expect.any(Error));
-        expect(() => db.query('SELECT 1').get()).toThrow();
-      } finally { errors.mockRestore(); }
-    } finally {
-      if (writer !== null) await writer.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
-
-  test('does not transition the journal mode on a migrated access database', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let reader: Database | null = null;
-    let writer: AccessLogWriter | null = null;
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-
-      reader = new Database(dbPath, { readonly: true, strict: true });
-      reader.run('BEGIN');
-      expect(reader.query<{ readonly count: number }, []>('SELECT COUNT(*) AS count FROM access_logs').get()?.count).toBe(0);
-      expect(reader.query<{ readonly journal_mode: unknown }, []>('PRAGMA journal_mode').get()?.journal_mode).toBe('delete');
-
-      writer = new AccessLogWriter(dbPath);
-      expect(writer.getDatabase().query<{ readonly journal_mode: unknown }, []>('PRAGMA journal_mode').get()?.journal_mode).toBe('delete');
-      expect(writer.getDatabase().query<{ readonly synchronous: unknown }, []>('PRAGMA synchronous').get()?.synchronous).toBe(2);
-    } finally {
-      if (writer !== null) await writer.close();
-      if (reader !== null) {
-        if (reader.inTransaction) reader.run('ROLLBACK');
-        reader.close(true);
-      }
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
-
-  test.skipIf(accessJournalMode !== 'wal')('preserves a safe WAL database and applies NORMAL synchronous mode', async () => {
-    const root = makeCanonicalTempDir('bungee-access-writer');
-    const dbPath = join(root, 'access.db');
-    let writer: AccessLogWriter | null = null;
-    try {
-      expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-      const setup = new Database(dbPath);
-      expect(setup.query<{ readonly journal_mode: string }, []>('PRAGMA journal_mode = WAL').get()?.journal_mode).toBe('wal');
-      setup.close(true);
-
-      writer = new AccessLogWriter(dbPath);
-      expect(writer.getDatabase().query<{ readonly journal_mode: unknown }, []>('PRAGMA journal_mode').get()?.journal_mode).toBe('wal');
-      expect(writer.getDatabase().query<{ readonly synchronous: unknown }, []>('PRAGMA synchronous').get()?.synchronous).toBe(1);
-    } finally {
-      if (writer !== null) await writer.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
+  test('ingress death does not end a live bound observer or its storage and late binding rederives from untouched facts',async()=>{
+    const {writer,query}=await fixture();writer.beginRequest(logInit('bound-worker'));writer.bindObservation(logBinding('bound-worker'));writer.patchTransport(httpTransport('bound-worker','completed',500));await writer.flush();
+    const bound=await query.getById('bound-worker');writer.endOwner({ownerId:logOwner(1),endedAt:60030,reason:'process_exit'});await writer.flush();expect(await query.getById('bound-worker')).toEqual(bound);
+    writer.beginRequest(logInit('late-bound'));await writer.flush();writer.bindObservation(logBinding('late-bound'));await writer.flush();
+    expect(await query.getById('late-bound')).toMatchObject({result:{state:'unconfirmed'},observation:'active',input:{capture:{state:'pending'},nativeRef:{state:'pending'},contentRef:{state:'pending'}},output:{capture:{state:'pending'},nativeRef:{state:'pending'},contentRef:{state:'pending'}}});
+  });
+  test('JSONL result revisions are claimed once across writers while late content does not append a duplicate',async()=>{
+    const {writer,dbPath}=await fixture();const second=new AccessLogWriter(dbPath);writers.push(second);const output:any[]=[];
+    writer.setProjectionSink(entry=>{output.push(entry);});second.setProjectionSink(entry=>{output.push(entry);});
+    const empty={capture:{state:'empty' as const},projection:'complete' as const,contentRef:{state:'empty' as const},nativeRef:{state:'empty' as const}};
+    writer.beginRequest(logInit('once',{input:empty,output:empty}));await writer.flush();expect(output).toHaveLength(0);
+    second.writeSemantic(closedObservation('once'));second.patchTransport(httpTransport('once'));await second.flush();await Promise.resolve();
+    writer.patchContent({requestId:'once',direction:'output',content:{nativeRef:{state:'available',ref:'late'}}});await writer.flush();await Promise.resolve();
+    expect(output).toHaveLength(1);expect(output[0].result.state).toBe('succeeded');
+    const correction={...closedObservation('once',{state:'failed',basis:'protocol' as const,observedAt:60010}),revision:3} as const;
+    writer.writeSemantic(correction);await writer.flush();await Promise.resolve();
+    expect(output).toHaveLength(2);expect(output[1]).toMatchObject({requestId:'once',result:{state:'failed'}});
+    expect(output[1].changeId).toBeGreaterThan(output[0].changeId);
+    const reopened=new AccessLogWriter(dbPath);writers.push(reopened);reopened.setProjectionSink(entry=>{output.push(entry);});
+    reopened.writeSemantic(correction);reopened.patchMetadata({...logBinding('once'),metadata:{errorMessage:'late metadata'}});
+    await reopened.flush();await Promise.resolve();expect(output).toHaveLength(2);
+  });
+  test('ready HTTP failure publishes once while its bound observation remains active',async()=>{
+    const {writer,db,query}=await fixture();const output:any[]=[];
+    const empty={capture:{state:'empty' as const},projection:'complete' as const,contentRef:{state:'empty' as const},nativeRef:{state:'empty' as const}};
+    writer.setProjectionSink(entry=>{output.push(entry);});
+    writer.beginRequest(logInit('active-failure',{input:empty,output:empty}));
+    writer.bindObservation(logBinding('active-failure'));
+    writer.patchTransport(httpTransport('active-failure','failed',503));
+    await writer.flush();await Promise.resolve();
+    expect(db.query("SELECT owner_pending,deadline,json_extract(facts,'$.semantic.kind') AS semantic_kind FROM request_log_facts WHERE request_id=?").get('active-failure'))
+      .toEqual({owner_pending:1,deadline:null,semantic_kind:null});
+    expect(await query.getById('active-failure')).toMatchObject({observation:'active',result:{state:'failed',basis:'transport'}});
+    expect(output).toHaveLength(1);
+    expect(output[0]).toMatchObject({requestId:'active-failure',observation:'active',result:{state:'failed',basis:'transport'},
+      input:empty,output:empty});
+    await writer.flush();await Promise.resolve();expect(output).toHaveLength(1);
+  });
+  test('normal owner drain does not close the other live side of either HTTP settlement barrier',async()=>{
+    const {writer,dbPath,query}=await fixture();const second=new AccessLogWriter(dbPath);writers.push(second);
+    let now=100000;const clock=spyOn(Date,'now').mockImplementation(()=>now);
+    try{
+    writer.beginRequest(logInit('observer-drain'));writer.writeSemantic(closedObservation('observer-drain'));await writer.flush();
+    expect(writer.getDatabase().query('SELECT deadline FROM request_log_facts WHERE request_id=?').get('observer-drain')).toEqual({deadline:null});
+    now=110000;await writer.flush();expect(await query.getById('observer-drain')).toMatchObject({result:{state:'running'}});
+    writer.endOwner({ownerId:logOwner(2),endedAt:60030,reason:'observation_ended'});await writer.flush();
+    expect(await query.getById('observer-drain')).toMatchObject({result:{state:'running'}});
+    second.patchTransport(httpTransport('observer-drain'));await second.flush();expect(await query.getById('observer-drain')).toMatchObject({result:{state:'succeeded'}});
+    writer.beginRequest(logInit('ingress-drain'));writer.bindObservation(logBinding('ingress-drain',logOwner(1),logOwner(3)));
+    writer.patchTransport(httpTransport('ingress-drain'));await writer.flush();
+    writer.endOwner({ownerId:logOwner(1),endedAt:60030,reason:'process_exit'});await writer.flush();
+    expect(await query.getById('ingress-drain')).toMatchObject({result:{state:'running'}});
+    second.writeSemantic({...closedObservation('ingress-drain'),observationOwnerId:logOwner(3)});await second.flush();
+    expect(await query.getById('ingress-drain')).toMatchObject({result:{state:'succeeded'}});
+    }finally{clock.mockRestore();}
+  });
+  test('does not transition journal mode while a migrated database has an active reader',async()=>{
+    const {dbPath}=await fixture();const reader=new Database(dbPath,{readonly:true,strict:true});reader.run('BEGIN');reader.query('SELECT COUNT(*) FROM access_logs').get();
+    const mode=reader.query<any,[]>('PRAGMA journal_mode').get().journal_mode;
+    const writer=new AccessLogWriter(dbPath);writers.push(writer);
+    try {expect(writer.getDatabase().query<any,[]>('PRAGMA journal_mode').get().journal_mode).toBe(mode);}
+    finally {reader.run('ROLLBACK');reader.close();}
+  });
+  const probe=new Database(':memory:');const journal=selectAccessJournalMode(readSqliteVersion(probe));probe.close();
+  test.skipIf(journal!=='wal')('preserves safe WAL and NORMAL synchronous',async()=>{
+    const {dbPath,writer}=await fixture();await writer.close();writers.splice(writers.indexOf(writer),1);
+    const setup=new Database(dbPath);setup.run('PRAGMA journal_mode=WAL');setup.close();
+    const reopened=new AccessLogWriter(dbPath);writers.push(reopened);
+    expect(reopened.getDatabase().query<any,[]>('PRAGMA journal_mode').get().journal_mode).toBe('wal');
+    expect(reopened.getDatabase().query<any,[]>('PRAGMA synchronous').get().synchronous).toBe(1);
+  });
 });

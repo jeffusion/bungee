@@ -69,6 +69,9 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
   let control: ReturnType<typeof Bun.serve> | null = null;
   let publicListener: PublicListener | null = null;
   let accessLog: Awaited<ReturnType<typeof createAsyncAccessLog>> | undefined;
+  const ownerId = `${options.credential.identity.process_instance_id}:${options.credential.identity.boot_nonce}`;
+  let publicClosed = true;
+  let controlClosed = true;
   let supervision: IngressSupervisionHttpServer | null = null;
   let admissionHost: DataAdmissionHost | null = null;
   let rateLimitStore: IngressTokenBucketStore | null = null;
@@ -85,8 +88,14 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
     profileWritten = true;
     writeRateLimitProfileSummary('ingress', profile);
   };
-  const closeLogs = async (errors: unknown[]): Promise<void> => {
-    try { await accessLog?.close(); } catch (error) { errors.push(error); }
+  const closeLogs = async (errors: unknown[]): Promise<boolean> => {
+    let closed = true;
+    try {
+      if (publicClosed && controlClosed) accessLog?.endOwner({ownerId, endedAt:Date.now(), reason:'observation_ended'});
+      await accessLog?.flush();
+    } catch (error) { errors.push(error); }
+    try { await accessLog?.close(); } catch (error) { closed = false; errors.push(error); }
+    return closed;
   };
   try {
     const registry = new IngressAdmissionRegistry();
@@ -106,7 +115,7 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
     const admissionRpc = createDataAdmissionRpcServer({ ...rpcOptions, host: dataAdmission });
     const requestLogRpc = createSignedWorkerRpcServer({ ...rpcOptions,
       handle: (operation, payload, worker) => operation === 'request-log-active' && payload === null
-        && !!registry.requestLogCollector && registry.authorizeRateLimitWorker(worker) === 'active',
+        && registry.requestLoggingEnabled && registry.authorizeRateLimitWorker(worker) === 'active',
     });
     rateLimitStore = new IngressTokenBucketStore({
       credential: createRateLimitCredential(options.transportSecret, {
@@ -137,11 +146,12 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
         return supervision!.fetch(request);
       },
     });
-    let recordAccess: IngressPublicListenerOptions['recordAccess'];
+    controlClosed = false;
+    let requestLogWriter: IngressPublicListenerOptions['requestLogWriter'];
     if (options.accessLogDbPath !== undefined) {
       try {
         accessLog = await createAsyncAccessLog(options.accessLogDbPath, options.fileLogDir ?? dirname(options.accessLogDbPath));
-        recordAccess = accessLog.write;
+        requestLogWriter = accessLog;
       } catch {
         logger.warn('Ingress request log storage unavailable');
       }
@@ -152,8 +162,10 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
       transportSecret: options.transportSecret,
       hostname: options.publicHost,
       port: options.publicPort,
-      recordAccess,
+      ownerId,
+      requestLogWriter,
     });
+    publicClosed = false;
     publicListener.start();
     if (options.startupWatchdogMs !== undefined) {
       watchdogTimer = setTimeout(() => {
@@ -178,11 +190,12 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
         try { admissionHost?.dispose(); } catch (error) { errors.push(error); }
         try { rateLimit?.dispose(); } catch (error) { errors.push(error); }
         try { rateLimitStore?.dispose(); } catch (error) { errors.push(error); }
-        try { await currentPublic.stop(); } catch (error) { errors.push(error); }
-        try { await currentControl.stop(false); } catch (error) { errors.push(error); }
-        await closeLogs(errors);
-        try { await lock.release(); } catch (error) { errors.push(error); }
-        activeLocks.delete(lock);
+        try { await currentPublic.stop(); publicClosed = true; } catch (error) { errors.push(error); }
+        try { await currentControl.stop(false); controlClosed = true; } catch (error) { errors.push(error); }
+        const logsClosed = await closeLogs(errors);
+        if (publicClosed && controlClosed && logsClosed) {
+          try { await lock.release(); activeLocks.delete(lock); } catch (error) { errors.push(error); }
+        }
         process.off('SIGINT', onSignal);
         process.off('SIGTERM', onSignal);
         writeProfile();
@@ -205,11 +218,12 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
     try { admissionHost?.dispose(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
     try { rateLimit?.dispose(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
     try { rateLimitStore?.dispose(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    try { if (publicListener !== null) await publicListener.stop(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    try { if (control !== null) await control.stop(false); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    await closeLogs(cleanupErrors);
-    try { await lock.release(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-    activeLocks.delete(lock);
+    try { if (publicListener !== null) await publicListener.stop(); publicClosed = true; } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+    try { if (control !== null) await control.stop(false); controlClosed = true; } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+    const logsClosed = await closeLogs(cleanupErrors);
+    if (publicClosed && controlClosed && logsClosed) {
+      try { await lock.release(); activeLocks.delete(lock); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+    }
     writeProfile();
     if (cleanupErrors.length > 0) throw new AggregateError([error, ...cleanupErrors], 'ingress startup and cleanup failed');
     throw error;

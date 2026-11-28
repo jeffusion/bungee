@@ -3,16 +3,29 @@ import type { WebSocketObservationEvent, WebSocketSessionContext } from '../gate
 
 type Detail = WebSocketObservationEvent extends infer E ? E extends WebSocketObservationEvent ? Omit<E, keyof WebSocketSessionContext | 'isActive' | 'observedAtMonotonicMs'> : never : never;
 type TimedDetail = Detail & { readonly observedAtMonotonicMs: number };
+export type WebSocketObservationIncompleteReason = Extract<Detail, { phase: 'incomplete' }>['reason'];
+export interface WebSocketObservationFailureDetail {
+  readonly source: 'hook' | 'close-drain';
+  readonly phase?: Detail['phase'];
+  readonly direction?: 'client' | 'upstream';
+  readonly queueDepth: number;
+  readonly elapsedMs?: number;
+  readonly hookEnterMs?: number;
+  readonly timerFiredMs?: number;
+  readonly timerDelayMs?: number;
+}
 type Owner = {
   pluginName: string;
   hooks: Pick<PluginHooks['onWebSocketObservation'], 'hasCallbacks' | 'promise'>;
-  onIncomplete?: () => void;
+  onIncomplete?: (reason: WebSocketObservationIncompleteReason, detail?: WebSocketObservationFailureDetail, message?: Extract<Detail, { phase: 'message' }>['message']) => void;
+  recoverClientTimeout?: (message: Extract<Detail, { phase: 'message' }>['message'], detail: WebSocketObservationFailureDetail) => boolean;
 };
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_PROCESS_BYTES = 64 * 1024 * 1024;
 const MAX_MESSAGES = 64;
 const DEADLINE_MS = 250;
 let processBytes = 0;
+let scopedRecoveries = 0;
 
 /** Independent, ordered queues: an optional observer cannot block forwarding or another owner. */
 export class WebSocketObservers {
@@ -34,6 +47,8 @@ class Branch {
   private bytes = 0;
   private running: Promise<void> | undefined;
   private disabled = false;
+  private inFlight?: TimedDetail;
+  private expiredPending = false;
   constructor(private context: WebSocketSessionContext, private owner: Owner) {}
   push(detail: TimedDetail): void {
     if (this.disabled && detail.phase !== 'close') return;
@@ -45,10 +60,11 @@ class Branch {
     this.queue.push(detail); this.bytes += bytes; processBytes += bytes;
     this.kick();
   }
-  private fail(reason: Extract<Detail,{phase:'incomplete'}>['reason']): void {
+  private fail(reason: WebSocketObservationIncompleteReason, detail?: WebSocketObservationFailureDetail): void {
     if (this.disabled) return;
     this.disabled = true;
-    this.owner.onIncomplete?.();
+    this.owner.onIncomplete?.(reason, detail, detail?.source === 'hook' && detail.phase === 'message' && detail.direction === 'client'
+      && this.inFlight?.phase === 'message' ? this.inFlight.message : undefined);
     const terminal = this.queue.find(detail=>detail.phase==='close');
     this.drop();
     this.queue.push({phase:'incomplete',reason,observedAtMonotonicMs:performance.now()});
@@ -69,20 +85,53 @@ class Branch {
   private async run(): Promise<void> {
     while (this.queue.length) {
       const detail = this.queue.shift()!;
+      this.inFlight = detail;
+      const startedAt = performance.now();
       let active = true;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let hookEnterMs: number | undefined;
+      let timerFiredMs: number | undefined;
       const event = Object.freeze({...this.context,...detail,isActive:()=>active}) as WebSocketObservationEvent;
+      const hook = Promise.resolve().then(() => { hookEnterMs = performance.now() - startedAt; return this.owner.hooks.promise(event); }).then(()=>'ok' as const,()=> 'observer-error' as const);
       const outcome = await Promise.race([
-        Promise.resolve().then(() => this.owner.hooks.promise(event)).then(()=>'ok' as const,()=> 'observer-error' as const),
-        new Promise<'observer-timeout'>(resolve => {timer = setTimeout(()=>{active=false;resolve('observer-timeout');},DEADLINE_MS);}),
+        hook,
+        new Promise<'observer-timeout'>(resolve => {timer = setTimeout(()=>{timerFiredMs=performance.now()-startedAt;active=false;resolve('observer-timeout');},DEADLINE_MS);}),
       ]);
       active = false; clearTimeout(timer);
-      if (detail.phase === 'message') { this.bytes -= detail.message.byteLength; processBytes -= detail.message.byteLength; }
-      if (outcome !== 'ok' && detail.phase !== 'incomplete' && detail.phase !== 'close') this.fail(outcome);
+      const failure: WebSocketObservationFailureDetail = {
+        source: 'hook', phase: detail.phase, direction: detail.phase === 'message' ? detail.direction : undefined,
+        queueDepth: this.queue.length, elapsedMs: performance.now() - startedAt,
+        ...(outcome === 'observer-timeout' && detail.phase === 'message' && detail.direction === 'client'
+          ? { hookEnterMs, timerFiredMs, timerDelayMs: Math.max(0, timerFiredMs! - DEADLINE_MS) } : {}),
+      };
+      let recovered = false;
+      if (!this.disabled && !this.expiredPending && scopedRecoveries < MAX_MESSAGES
+        && outcome === 'observer-timeout' && detail.phase === 'message' && detail.direction === 'client') {
+        scopedRecoveries++;
+        try { recovered = this.owner.recoverClientTimeout?.(detail.message, failure) === true; }
+        catch { /* recovery is optional; default to losing the branch */ }
+        if (!recovered) scopedRecoveries--;
+      }
+      const release = () => {
+        if (detail.phase === 'message') { this.bytes -= detail.message.byteLength; processBytes -= detail.message.byteLength; }
+      };
+      if (recovered) {
+        this.expiredPending = true;
+        void hook.then(() => { this.expiredPending = false; scopedRecoveries--; release(); });
+      } else {
+        release();
+        if (outcome !== 'ok' && detail.phase !== 'incomplete' && detail.phase !== 'close') this.fail(outcome, failure);
+      }
+      this.inFlight = undefined;
     }
   }
   async closeDrain(): Promise<void> {
-    const timer=setTimeout(()=>this.fail('observer-timeout'),500);
+    const startedAt = performance.now();
+    const timer=setTimeout(()=>this.fail('observer-timeout', {
+      source: 'close-drain', phase: this.inFlight?.phase,
+      direction: this.inFlight?.phase === 'message' ? this.inFlight.direction : undefined,
+      queueDepth: this.queue.length, elapsedMs: performance.now() - startedAt,
+    }),500);
     try {await this.done();} finally {clearTimeout(timer);}
   }
   async done(): Promise<void> { while (this.running) await this.running; }

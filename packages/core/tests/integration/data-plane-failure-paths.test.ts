@@ -364,7 +364,7 @@ describe('data-plane final regressions', () => {
     expect(upstream?.consecutive_failures).toBe(0);
   });
 
-  test('a buffered upstream terminal is not success until the client reads it', async () => {
+  test('unrecognized terminal-shaped bytes do not produce a protocol outcome when cancelled unread', async () => {
     const { accessLogWriter } = await import('../../src/logger/access-log-writer');
     const path = '/unread-terminal';
     global.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
@@ -385,9 +385,9 @@ describe('data-plane final regressions', () => {
     await response.body?.cancel('closed without reading');
     await accessLogWriter.flush();
     const db = accessLogWriter.getDatabase();
-    const row = db.query('SELECT success, protocol_outcome FROM access_logs WHERE path = ?').get(path);
+    const row = db.query("SELECT record_kind, status, transport_outcome, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind = 'attempt'").get(path);
     try {
-      expect(row).toEqual({ success: 0, protocol_outcome: 'cancelled' });
+      expect(row).toEqual({ record_kind: 'attempt', status: 200, transport_outcome: 'cancelled', protocol_outcome: null, protocol_code: null });
     } finally {
       db.query('DELETE FROM access_logs WHERE path = ?').run(path);
     }

@@ -2,8 +2,9 @@ import type {
   RequestLogObserver, RequestLogRecords, RequestLogWebSocketBody, WebSocketMessageView,
 } from '@jeffusion/bungee-core/plugin';
 import { object, type JsonObject, type LogProtocol, type Result } from './contracts';
+import { projectResponses, responsesIncremental } from './content';
 
-const operation = { protocol: 'responses', operation: 'response.create' };
+const operation = { protocol: 'responses', operation: 'response.create', requireTerminal: true };
 type StreamId = string | undefined;
 
 function identifier(value: unknown): string | undefined {
@@ -20,10 +21,10 @@ function streamId(body: JsonObject, response?: JsonObject): StreamId | null {
 
 function responseResult(status: unknown): Result | undefined {
   switch (status) {
-    case 'completed': return { outcome: 'completed' };
-    case 'failed': return { outcome: 'failed', code: 'upstream_protocol_error' };
-    case 'incomplete': return { outcome: 'incomplete', code: 'incomplete' };
-    case 'cancelled': return { outcome: 'cancelled' };
+    case 'completed': return { state: 'succeeded' };
+    case 'failed': return { state: 'failed', code: 'upstream_protocol_error' };
+    case 'incomplete': return { state: 'incomplete', code: 'incomplete' };
+    case 'cancelled': return { state: 'cancelled' };
   }
 }
 
@@ -31,7 +32,7 @@ function eventResult(type: unknown, response?: JsonObject): Result | undefined {
   if (type === 'error') return responseResult('failed');
   if (typeof type !== 'string' || !type.startsWith('response.') || !response) return;
   const result = responseResult(type.slice('response.'.length));
-  if (response.status === undefined || response.status === result?.outcome) {
+  if (response.status === undefined || response.status === type.slice('response.'.length)) {
     return result;
   }
 }
@@ -50,12 +51,14 @@ const LIFECYCLE_TYPES = [
 interface PendingResponse {
   stream: StreamId;
   startedAt: number;
+  requestToken?: object;
   capture?: RequestLogWebSocketBody;
 }
 
 interface ActiveResponse extends PendingResponse {
   id?: string;
-  result?: Result;
+  settled?: boolean;
+  abandoned?: boolean;
 }
 
 function observeWebSocket(hosted: boolean): RequestLogObserver {
@@ -69,28 +72,50 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
   const start = (key: string, current: ActiveResponse) => {
     operations.set(key, current);
     return async (records: RequestLogRecords) => {
-      current.id = await records.start({ ...operation, body: current.capture, startedAt: current.startedAt });
+      if (current.abandoned) return;
+      const id = await records.start({ ...operation, body: current.capture, startedAt: current.startedAt, requestToken: current.requestToken });
+      if (current.abandoned) return;
+      current.id = id;
       if (current.id) return;
-      current.capture?.discard();
+      const capture = current.capture;
+      current.capture = undefined;
+      capture?.discard();
       if (operations.get(key) === current) operations.delete(key);
     };
   };
   const finish = (key: string, current: ActiveResponse, result?: Result) => {
-    operations.delete(key);
+    if (hosted) current.settled = true;
+    else operations.delete(key);
     return (records: RequestLogRecords) => {
-      if (current.id) records.finish(current.id, result);
+      try {
+        if (!current.abandoned && current.id) records.finish(current.id, result);
+      } finally {
+        if (hosted && operations.get(key) === current) operations.delete(key);
+      }
     };
   };
 
   return {
+    ...(hosted ? {
+      abandonWebSocketOperation(operationId: string): undefined {
+        const current = operations.get(operationId);
+        if (!current) return;
+        current.abandoned = true;
+        operations.delete(operationId);
+        const capture = current.capture;
+        current.capture = undefined;
+        capture?.discard();
+      },
+    } : {}),
     observe() {},
     prepareWebSocket(event, bodies) {
       const { relatedOperationId } = event;
       const message: WebSocketMessageView = event.message;
       const hostedOperation = hosted && relatedOperationId ? operations.get(relatedOperationId) : undefined;
+      if (hostedOperation?.settled) return;
       if (event.settled) {
         if (!hostedOperation || !relatedOperationId) return;
-        return finish(relatedOperationId, hostedOperation, hostedOperation.result);
+        return finish(relatedOperationId, hostedOperation);
       }
       if (message.kind !== 'text') return;
       if (event.direction === 'client' && message.mayContainJsonString?.('response.create') === false) return;
@@ -126,17 +151,22 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
 
       if (event.direction === 'client') {
         if (body.type !== 'response.create') return;
+        const capture = bodies?.start(message);
+        if (capture) projectResponses(capture, 'input', body);
         if (hosted) {
-          if (relatedOperationId) return start(relatedOperationId, { stream: undefined, startedAt: event.timestamp, capture: bodies?.start(message) });
+          if (operations.size >= MAX_OPERATIONS || (relatedOperationId && operations.has(relatedOperationId))) { capture?.discard(); return; }
+          if (relatedOperationId) return start(relatedOperationId, { stream: undefined, startedAt: event.timestamp, capture });
+          capture?.discard();
           return;
         }
         const stream = streamId(body);
-        if (overflow || stream === null || uncertain.has(stream)) return;
+        if (overflow || stream === null || uncertain.has(stream)) { capture?.discard(); return; }
         const existing = pending.findIndex(candidate => candidate.stream === stream);
         if (existing !== -1) {
           // The response ID identifies the output, while both creates could own it.
           // Leave other lanes usable and quarantine this lane against late openings.
           pending.splice(existing, 1)[0]!.capture?.discard();
+          capture?.discard();
           uncertain.add(stream);
           return;
         }
@@ -144,9 +174,10 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
           overflow = true;
           for (const candidate of pending) candidate.capture?.discard();
           pending.length = 0;
+          capture?.discard();
           return;
         }
-        pending.push({ stream, startedAt: event.timestamp, capture: bodies?.start(message) });
+        pending.push({ stream, startedAt: event.timestamp, capture, requestToken: event.requestToken });
         return;
       }
 
@@ -154,14 +185,12 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
       const result = eventResult(body.type, response);
       if (hosted) {
         if (!hostedOperation) return;
-        hostedOperation.capture?.append(message);
-        // Forwarded errors may be intermediate. The host can reject a generation
-        // after sending a protocol terminal, so keep observing until it settles.
-        if (event.hostedErrorOutcome) {
-          hostedOperation.result = { outcome: event.hostedErrorOutcome,
-            code: event.hostedErrorOutcome === 'failed' ? 'upstream_protocol_error' : undefined };
-        } else if (result && body.type !== 'error') {
-          hostedOperation.result = result;
+        if (responsesIncremental(body)) hostedOperation.capture?.discardNative('output', message);
+        else hostedOperation.capture?.append('output', message);
+        if (hostedOperation.capture) projectResponses(hostedOperation.capture, 'output', body);
+        // Gateway errors belong to the host; protocol candidates remain open until settled.
+        if (!event.hostedErrorOutcome && result && body.type !== 'error') {
+          return records => { if (!hostedOperation.abandoned && hostedOperation.id) records.finish(hostedOperation.id, result); };
         }
         return;
       }
@@ -204,7 +233,11 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
           || (stream === undefined ? uncertain.size > 0 : uncertain.has(stream)) || possible.length !== 1;
         for (const current of possible) {
           if (ambiguous || result || isOpeningType(body.type)) current.capture?.discardResponse();
-          else current.capture?.append(message);
+          else {
+            if (responsesIncremental(body)) current.capture?.discardNative('output', message);
+            else current.capture?.append('output', message);
+            if (current.capture) projectResponses(current.capture, 'output', body);
+          }
         }
         return;
       }
@@ -213,7 +246,9 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
       if (established) {
         if (stream === undefined || stream === established.stream) {
           if (typeof body.type === 'string' && (body.type.startsWith('response.') || body.type === 'error')) {
-            established.capture?.append(message);
+            if (responsesIncremental(body)) established.capture?.discardNative('output', message);
+            else established.capture?.append('output', message);
+            if (established.capture) projectResponses(established.capture, 'output', body);
           }
           if (result) return finish(responseId, established, result);
         } else {
@@ -238,7 +273,9 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
       }
       // An opening response and a matching client create jointly identify native Responses.
       const current = pending.splice(index, 1)[0]!;
-      current.capture?.append(message);
+      if (responsesIncremental(body)) current.capture?.discardNative('output', message);
+      else current.capture?.append('output', message);
+      if (current.capture) projectResponses(current.capture, 'output', body);
       return start(responseId, current);
     },
   };
@@ -254,32 +291,38 @@ export const responses: LogProtocol = {
       matches(body, event, confirmed) {
         const error = object(body.error);
         const errorEnvelope = typeof error?.message === 'string' && (typeof error.type === 'string' || typeof error.code === 'string');
-        if (!streaming) return (body.object === 'response' && identifier(body.id) !== undefined) || (endpoint && errorEnvelope);
+        if (!streaming) return (body.object === 'response' && identifier(body.id) !== undefined) || (endpoint && errorEnvelope) ? 'accepted' : 'invalid';
         const type = body.type ?? event;
+        if (body.type !== undefined && event && event !== 'message' && body.type !== event) return 'invalid';
+        const response = object(body.response);
+        if (body.response_id !== undefined && (!identifier(body.response_id)
+          || (response?.id !== undefined && body.response_id !== response.id))) return 'invalid';
         if (type === 'error') {
           const errorResponseId = identifier(body.response_id);
-          if (responseId && errorResponseId && errorResponseId !== responseId) return false;
+          if (responseId && errorResponseId && errorResponseId !== responseId) return 'invalid';
           const openAIError = body.type === 'error' && typeof body.message === 'string' && Number.isInteger(body.sequence_number)
             && (body.code === null || typeof body.code === 'string') && (body.param === null || typeof body.param === 'string');
-          return openAIError || (confirmed && errorEnvelope);
+          return openAIError || (confirmed && errorEnvelope) ? 'accepted' : 'invalid';
         }
-        if (typeof type !== 'string' || !type.startsWith('response.')) return false;
-        const response = object(body.response);
+        if (typeof type !== 'string' || !type.startsWith('response.')) return 'invalid';
         const id = identifier(response?.id ?? body.response_id);
-        if (responseId && id && id !== responseId) return false;
         const opening = isOpeningType(type);
         const terminal = responseResult(type.slice('response.'.length)) !== undefined;
-        if (opening || terminal) {
-          if (!id || response?.object !== 'response' || (terminal && !eventResult(type, response))) return false;
-          responseId ??= id;
-          return true;
+        if (responseId && id && id !== responseId) {
+          return confirmed && terminal && response?.object === 'response' && identifier(response.id) === id
+            && response.status === type.slice('response.'.length) && eventResult(type, response)
+            && !responsesIncremental(body) ? 'foreign-terminal' : 'invalid';
         }
-        return confirmed;
+        if (opening || terminal) {
+          if (!id || response?.object !== 'response' || (terminal && !eventResult(type, response))) return 'invalid';
+          responseId ??= id;
+          return 'accepted';
+        }
+        return confirmed ? 'accepted' : 'invalid';
       },
       observe(body, event) {
         if (!streaming) return responseResult(body.object === 'response' ? body.status : 'failed');
-        const result = eventResult(body.type ?? event, object(body.response));
-        return result?.outcome === 'completed' ? { ...result, acceptClientDisconnect: true } : result;
+        return eventResult(body.type ?? event, object(body.response));
       },
     };
   },

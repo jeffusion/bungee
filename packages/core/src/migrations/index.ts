@@ -5,7 +5,9 @@ import { ACCESS_BASELINE } from './baseline';
 import { ACCESS_LOG_TRANSPORT_TYPE } from './access-log-transport-type';
 import { ACCESS_LOG_RECORD_IDENTITY } from './access-log-record-identity';
 import type { Migration } from './migration.types';
+import { REQUEST_LOG_FACTS } from './request-log-facts';
+import { REQUEST_LOG_SCOPE } from './request-log-scope';
 /** Frozen baseline and consecutive incremental migrations. */
-export const migrations: readonly Migration[] = [ACCESS_BASELINE, LLM_TPS_SAMPLES, LLM_TPS_MODEL, LLM_TPS_UPSTREAM_HOST, ACCESS_LOG_TRANSPORT_TYPE, ACCESS_LOG_RECORD_IDENTITY];
+export const migrations: readonly Migration[] = [ACCESS_BASELINE, LLM_TPS_SAMPLES, LLM_TPS_MODEL, LLM_TPS_UPSTREAM_HOST, ACCESS_LOG_TRANSPORT_TYPE, ACCESS_LOG_RECORD_IDENTITY, REQUEST_LOG_FACTS, REQUEST_LOG_SCOPE];
 export type { Migration, MigrationResult, MigrationRecord } from './migration.types';
 export { MigrationManager } from './migration-manager';

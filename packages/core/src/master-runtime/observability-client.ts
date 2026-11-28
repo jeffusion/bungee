@@ -1,5 +1,19 @@
 import type { MasterStatsApi, MasterLoggingConfig } from './master-stats';
+import type { ConfirmedLogOwnerEnd, RequestLogFactWriter } from '../gateway/request-log-contracts';
+import { logger } from '../logger';
 import type { AccessLogEntry } from '../logger/access-log-writer';
+import { storageMessageBytes } from '../plugin-state/message-size';
+
+type FactMethod = Exclude<keyof RequestLogFactWriter, 'flush' | 'close'>;
+type QueuedFact = { [M in FactMethod]: { method: M; value: Parameters<RequestLogFactWriter[M]>[0] } }[FactMethod];
+export type AccessLogTask = QueuedFact | { method: 'writeAttempt'; value: AccessLogEntry }
+  | { method: 'writeFinalAttempt'; value: AccessLogEntry & { recordKind: 'attempt' } };
+export interface AsyncAccessLog extends RequestLogFactWriter {
+  readonly databaseAvailable: boolean;
+  readonly fileAvailable: boolean;
+  writeAttempt(entry: AccessLogEntry): void;
+  writeFinalAttempt(entry: AccessLogEntry & { recordKind: 'attempt' }): boolean;
+}
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
 export function resolveObservabilityWorkerUrl(moduleUrl: string | URL): URL {
@@ -15,13 +29,16 @@ class ObservationTransport {
   private sequence = 0;
   private failed: Error | null = null;
   private closing: Promise<void> | null = null;
-  private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  constructor(url: string | URL, private readonly timeoutMs = 30_000) {
+  private readonly exited: Promise<void>;
+  private resolveExit!: () => void;
+  private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; method: string; startedAt: number; posted: boolean; endpoint?: string }>();
+  constructor(url: string | URL, private readonly role: 'master-stats' | 'migration' | 'access-log', private readonly timeoutMs = 30_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) throw new Error('invalid_observability_timeout');
     let resolveReady!: () => void;
     let rejectReady!: (error: Error) => void;
     this.ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
     this.rejectReady = rejectReady;
+    this.exited = new Promise(resolve => { this.resolveExit = resolve; });
     void this.ready.catch(() => undefined);
     this.worker = new Worker(url, { type: 'module', name: 'bungee-observability' });
     this.worker.onmessage = event => {
@@ -35,11 +52,14 @@ class ObservationTransport {
       else request.resolve(response.value);
     };
     this.worker.onerror = event => { event.preventDefault(); this.fail('observability_worker_failed'); };
-    this.worker.addEventListener('close', () => this.fail('observability_worker_closed'));
+    this.worker.addEventListener('close', () => {
+      this.resolveExit();
+      this.fail('observability_worker_closed');
+    });
   }
   private fail(message: string): void {
     if (this.failed) return;
-    const error = Object.assign(new Error(message), { resourceUnreleased: true });
+    const error = Object.assign(new Error(message), { code: 'observability_unavailable', resourceUnreleased: true });
     this.failed = error; this.rejectReady(error);
     for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
     this.pending.clear(); this.worker.terminate();
@@ -50,23 +70,67 @@ class ObservationTransport {
     if (this.pending.size >= 128) return Promise.reject(new Error('observability_queue_full'));
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => this.fail('observability_result_unknown'), this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      const startedAt = Date.now();
+      let endpoint: string | undefined;
+      if (method === 'request') {
+        try {
+          const pathname = new URL((args[0] as { url: string }).url).pathname;
+          endpoint = pathname === '/api/logs' || pathname.startsWith('/api/logs/') ? 'logs'
+            : pathname === '/api/stats' || pathname.startsWith('/api/stats/') ? 'stats' : 'other';
+        } catch { endpoint = 'other'; }
+      }
+      const timer = setTimeout(() => {
+        if (this.failed) return;
+        try {
+          const now = Date.now();
+          logger.error({
+            code: 'observability_timeout', role: this.role, callId: id, method, startedAt,
+            posted: this.pending.get(id)?.posted ?? false,
+            pending: [...this.pending].map(([callId, call]) => ({
+              callId, method: call.method, startedAt: call.startedAt, ageMs: now - call.startedAt,
+              posted: call.posted, ...(call.endpoint === undefined ? {} : { endpoint: call.endpoint }),
+            })),
+          }, 'Observability transport timed out');
+        } catch { /* Diagnostics must not delay fail-closed settlement. */ }
+        finally { this.fail('observability_result_unknown'); }
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, method, startedAt, posted: false, endpoint });
       void this.ready.then(() => {
         if (!this.pending.has(id)) return;
-        try { this.worker.postMessage({ id, method, args }); }
+        try { this.worker.postMessage({ id, method, args }); this.pending.get(id)!.posted = true; }
         catch { this.fail('observability_message_failed'); }
       }, () => { /* fail settles all queued requests. */ });
     });
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    this.closing = this.call('close').then(() => {
-      this.failed = new Error('observability_client_closed'); this.worker.terminate();
-    });
+    const acknowledgement = this.call('close');
+    this.closing = (async () => {
+      const errors: unknown[] = [];
+      try { await acknowledgement; } catch (error) { errors.push(error); }
+      try { this.terminate(); await this.waitForExit(); } catch (error) { errors.push(error); }
+      try { this.fail('observability_client_closed'); } catch (error) { errors.push(error); }
+      // Exit alone cannot replace a missing successful storage-close ACK.
+      if (errors.length === 1) throw Object.assign(errors[0] as Error, { resourceUnreleased: true });
+      if (errors.length) throw Object.assign(new AggregateError(errors, 'Observability close failed'), {
+        resourceUnreleased: true,
+      });
+    })();
     return this.closing;
   }
   terminate(): void { this.worker.terminate(); }
+  async terminateAndWaitForExit(): Promise<void> {
+    this.terminate();
+    await this.waitForExit();
+  }
+  private async waitForExit(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([this.exited, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('observability_worker_exit_unknown'), { resourceUnreleased: true })), this.timeoutMs);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   healthy(): boolean { return this.failed === null; }
 }
 function matches(path:string):boolean {
@@ -77,7 +141,7 @@ function matches(path:string):boolean {
 }
 /** Supervision thread only serializes control messages; SQL and scans run in the leaf. */
 export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;requestTimeoutMs?:number}={}):Promise<MasterStatsApi> {
-  const transport=new ObservationTransport(options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url),options.requestTimeoutMs);
+  const transport=new ObservationTransport(options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url),'master-stats',options.requestTimeoutMs);
   try {await transport.call('open',[path]);}catch(error){transport.terminate();throw error;}
   const adapters=new Map<string,Readonly<Record<string,(...args:any[])=>Promise<any>>>>();
   const background=new Set<Promise<unknown>>();let backgroundError:unknown;
@@ -93,6 +157,7 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
     observationAdapter:namespace=>adapters.get(namespace),
     observe:(namespace,operation,args)=>transport.call('observe',[namespace,operation,args]),
     configureLogging:(logging?:MasterLoggingConfig)=>enqueue('configure',[logging]),
+    endRequestLogOwner:(fact:ConfirmedLogOwnerEnd)=>transport.call<void>('endRequestLogOwner',[fact]),
     startCleanup:()=>enqueue('cleanup',[]),
     async handle(request:Request) {
       if(closed)return Response.json({error:'observability_unavailable'},{status:503});
@@ -118,49 +183,122 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
 }
 /** Selection and migrations run in a short-lived leaf before any observation connection. */
 export async function migrateAccessDatabaseAsync(path:string,workerUrl=resolveObservabilityWorkerUrl(import.meta.url)):Promise<void> {
-  const transport=new ObservationTransport(workerUrl);
+   const transport=new ObservationTransport(workerUrl,'migration');
   try {await transport.call('migrate',[path]);}finally{transport.terminate();}
 }
 
 /** Keep SQLite lock waits and file rotation off the public listener. */
-export async function createAsyncAccessLog(path: string, directory: string): Promise<{
-  write(entry: AccessLogEntry): void;
-  close(): Promise<void>;
-}> {
-  const transport = new ObservationTransport(resolveObservabilityWorkerUrl(import.meta.url));
-  try { await transport.call('openAccessLog', [path, directory]); }
-  catch (error) { transport.terminate(); throw error; }
+export async function createAsyncAccessLog(path: string, directory: string,
+  options: { role?: 'worker' | 'ingress'; optionalStorage?: boolean } = {}): Promise<AsyncAccessLog> {
+  const transport = new ObservationTransport(resolveObservabilityWorkerUrl(import.meta.url),'access-log');
+  const label = options.role === 'worker' ? 'Worker' : 'Ingress';
+  let available: { database: boolean; file: boolean };
+  try { available = await transport.call('openAccessLog', [path, directory, options.optionalStorage === true, label]); }
+  catch (error) {
+    if (options.role === 'worker') {
+      try { await transport.terminateAndWaitForExit(); }
+      catch (cleanupError) {
+        throw Object.assign(new AggregateError([error, cleanupError], 'Worker access log open cleanup failed'), { resourceUnreleased: true });
+      }
+    } else transport.terminate();
+    throw error;
+  }
 
-  const queue: AccessLogEntry[] = [];
-  let inFlight: Promise<void> | undefined;
+  const queue: { task: AccessLogTask; bytes: number }[] = [];
+  let retainedBytes = 0;
   let lost = 0;
+  let reportedLost = 0;
+  let inFlight: Promise<void> | undefined;
   let failure: unknown;
-  const flush = () => {
-    if (lost) { console.error('Ingress access log queue lost entries:', lost); lost = 0; }
-    if (!inFlight && queue.length && transport.healthy()) {
-      const batch = queue.splice(0, 256);
-      inFlight = transport.call<void>('writeAccessLog', [batch]).catch(error => {
-        failure = error;
-        console.error('Ingress access log delivery failed:', error);
-      }).finally(() => { inFlight = undefined; });
+  let closing = false;
+  let closePromise: Promise<void> | undefined;
+  const diagnose = (message: string, detail: unknown): void => {
+    try { console.error(message, detail); } catch { /* diagnostics cannot own storage settlement */ }
+  };
+  const reportLoss = (force = false) => {
+    if (lost !== reportedLost && (force || reportedLost === 0 || lost - reportedLost >= 256)) {
+      reportedLost = lost;
+      diagnose(`${label} access log admission lost entries:`, lost);
     }
+  };
+  const drain = (): Promise<void> => {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      while (queue.length && transport.healthy()) {
+        const batch = queue.splice(0, 256);
+        try {
+          const result = await transport.call<{ lost: number }>('writeAccessLogFacts', [batch.map(entry => entry.task)]);
+          lost += result.lost;
+          reportLoss();
+        }
+        catch (error) {
+          failure ??= error;
+          diagnose(`${label} access log delivery failed:`, error);
+        } finally {
+          // Unknown transport results retain their reservation until this client closes.
+          if (transport.healthy()) retainedBytes -= batch.reduce((sum, entry) => sum + entry.bytes, 0);
+        }
+      }
+      if (queue.length) throw new Error('access_log_storage_unavailable');
+    })().catch(error => {
+        failure ??= error;
+        diagnose(`${label} access log delivery failed:`, error);
+        throw error;
+    }).finally(() => {
+      inFlight = undefined;
+      if (queue.length && transport.healthy()) void drain().catch(() => undefined);
+    });
     return inFlight;
   };
-  const timer = setInterval(flush, 250);
-  timer.unref();
+  const enqueue = (task: AccessLogTask): boolean => {
+    try {
+      if (closing || queue.length >= 4096 || !transport.healthy()
+        || (task.method === 'writeFinalAttempt' ? !available.file : !available.database)) throw new Error('access_log_admission_unavailable');
+      const payloadBytes = storageMessageBytes([task]);
+      // Charge sender/leaf clone payloads until ACK; this is not an estimate of total JS heap.
+      const bytes = payloadBytes * 2;
+      if (payloadBytes > 256 * 1024 || retainedBytes + bytes > 64 * 1024 * 1024) throw new Error('access_log_admission_capacity');
+      queue.push({ task: structuredClone(task), bytes });
+      retainedBytes += bytes;
+    } catch {
+      if (task.method === 'endOwner') failure ??= new Error('access_log_owner_end_admission_rejected');
+      lost++;
+      reportLoss();
+      return false;
+    }
+    // Control facts must cross the leaf promptly, before the persisted settlement deadline.
+    void drain().catch(() => undefined);
+    return true;
+  };
   return {
-    write(entry) {
-      if (queue.length >= 4096 || !transport.healthy()) { lost++; return; }
-      queue.push(entry);
-      if (queue.length >= 256) void flush();
+    databaseAvailable: available.database,
+    fileAvailable: available.file,
+    beginRequest: value => { enqueue({method:'beginRequest',value}); },
+    bindObservation: value => { enqueue({method:'bindObservation',value}); },
+    writeSemantic: value => { enqueue({method:'writeSemantic',value}); },
+    patchTransport: value => { enqueue({method:'patchTransport',value}); },
+    patchContent: value => { enqueue({method:'patchContent',value}); },
+    patchMetadata: value => { enqueue({method:'patchMetadata',value}); },
+    endOwner: value => { enqueue({method:'endOwner',value}); },
+    writeAttempt: value => { enqueue({method:'writeAttempt',value}); },
+    writeFinalAttempt: value => enqueue({method:'writeFinalAttempt',value}),
+    async flush() {
+      reportLoss(true);
+      await drain();
+      if (available.database) await transport.call<void>('flushAccessLog');
+      if (failure) throw failure;
     },
-    async close() {
-      clearInterval(timer);
-      try {
-        do { await flush(); } while (queue.length && transport.healthy());
-        await transport.close();
-        if (failure) throw failure;
-      } finally { transport.terminate(); }
+    close() {
+      if (closePromise) return closePromise;
+      closing = true;
+      return closePromise = (async () => {
+        reportLoss(true);
+        const errors: unknown[] = [];
+        try { await drain(); } catch (error) { errors.push(error); }
+        try { await transport.close(); } catch (error) { errors.push(error); }
+        if (failure && !errors.includes(failure)) errors.push(failure);
+        if (errors.length) throw new AggregateError(errors, `${label} access log close failed`);
+      })();
     },
   };
 }

@@ -1,10 +1,10 @@
 <script lang="ts">
   let { pluginName = "request-logs" }: { pluginName?: string; apiBase?: string } = $props();
   import { defaultLogFilters, countLogFilters } from '$components/domain/log/filter-state';
-  import { onMount, onDestroy, untrack } from 'svelte';
+  import { onMount, onDestroy, tick, untrack } from 'svelte';
   import { _ } from '$i18n';
-  import { queryChains, exportLogs, type ChainEntry, type LogQueryParams, type TransportOutcome, type TransportType } from '$api/logs';
-  import { TRANSPORT_OUTCOMES, chainTransportOutcome, transportTone, transportTypeLabel, httpStatusLabel, parseStatusFilter } from '$components/domain/log/outcomes';
+  import { queryChains, exportLogs, type ChainEntry, type LogQueryParams, type ResultState, type TransportType, type RequestLogScope } from '$api/logs';
+  import { RESULT_STATES, resultStateTone, listResultPresentation, transportTypeLabel, httpStatusLabel, parseStatusFilter } from '$components/domain/log/outcomes';
   import ChainDetailModal from '$components/domain/log/ChainDetailModal.svelte';
   import { BSwitch, LoadingIndicator, PanelCard, BDropdownAction } from '$components/industrial';
   import { BSelect as Select } from '$components/industrial';
@@ -19,14 +19,19 @@ function onTransportTypeChange(value: string | string[]) {
   transportTypeFilter = value === 'http' || value === 'websocket' ? value : undefined;
 }
 
+function onScopeChange(value: string | string[]) {
+  if (Array.isArray(value)) return;
+  scopeFilter = value === 'request' || value === 'connection' ? (value as RequestLogScope) : undefined;
+}
+
 const exportItems = [
   { value: 'json', label: 'JSON' },
   { value: 'csv', label: 'CSV' },
 ];
 
-function onTransportSelectChange(value: string | string[]) {
+function onResultSelectChange(value: string | string[]) {
   if (Array.isArray(value)) return;
-  transportFilter = TRANSPORT_OUTCOMES.includes(value as TransportOutcome) ? value as TransportOutcome : undefined;
+  resultStateFilter = RESULT_STATES.includes(value as ResultState) ? (value as ResultState) : undefined;
 }
 
 function onExportSelect(format: string) {
@@ -41,8 +46,9 @@ function onExportSelect(format: string) {
   let searchTerm = $state('');
   let method = $state('');
   let statusFilter = $state('');
-  let transportFilter: TransportOutcome | undefined = $state(undefined);
+  let resultStateFilter: ResultState | undefined = $state(undefined);
   let transportTypeFilter: TransportType | undefined = $state(undefined);
+  let scopeFilter: RequestLogScope | undefined = $state(undefined);
   let requestTypeFilter = $state('');
   let sortBy: 'timestamp' | 'duration' | 'status' = $state('timestamp');
   let sortOrder: 'asc' | 'desc' = $state('desc');
@@ -64,6 +70,7 @@ function onExportSelect(format: string) {
   // 详情模态框
   let selectedChain: ChainEntry | null = $state(null);
   let showDetailModal = $state(false);
+  let detailTrigger: HTMLElement | null = null;
   let mobileActionsOpen = $state(false);
 
   // 自动刷新配置
@@ -71,7 +78,8 @@ function onExportSelect(format: string) {
   let refreshInterval: '5s' | '10s' | '30s' | '60s' = $state('30s');
   let refreshTimer: number | null = null;
   let lastRefreshTime: number = $state(0);
-  let showRefreshHint = $state(false);
+  let backgroundRefreshing = false;
+  let backgroundPageCorrection: number | null = null;
 
   // 刷新间隔映射（毫秒）
   const REFRESH_INTERVALS = {
@@ -87,11 +95,15 @@ function onExportSelect(format: string) {
   let loadSerial = 0;
 
   // 加载日志
-  async function loadLogs() {
+  async function loadLogs(background = false) {
+    if (background && (loading || backgroundRefreshing || !autoRefreshEnabled || document.visibilityState !== 'visible')) return;
+    if (background) backgroundRefreshing = true;
     const serial = ++loadSerial;
     try {
-      loading = true;
-      error = null;
+      if (!background) {
+        loading = true;
+        error = null;
+      }
 
       const params: LogQueryParams = {
         page,
@@ -115,10 +127,11 @@ function onExportSelect(format: string) {
         params.status = parseStatusFilter(statusFilter);
       }
 
-      // 传输结果过滤
+      // 结果过滤
+      if (scopeFilter !== undefined) params.scope = scopeFilter;
       if (transportTypeFilter !== undefined) params.transportType = transportTypeFilter;
-      if (transportFilter !== undefined) {
-        params.transportOutcome = transportFilter;
+      if (resultStateFilter !== undefined) {
+        params.resultState = resultStateFilter;
       }
 
       // 请求类型过滤
@@ -146,14 +159,23 @@ function onExportSelect(format: string) {
 
       const result = await queryChains(params);
       if (serial !== loadSerial) return;
-      logs = result.data;
+      error = null;
       total = result.total;
       totalPages = result.totalPages;
+      lastRefreshTime = Date.now();
+      const lastPage = Math.max(1, totalPages);
+      if (page > lastPage) {
+        backgroundPageCorrection = background ? lastPage : null;
+        page = lastPage;
+        return;
+      }
+      logs = result.data;
     } catch (e: any) {
-      if (serial !== loadSerial) return;
+      if (serial !== loadSerial || background) return;
       error = e.message === 'logs.invalidStatus' ? $_('logs.invalidStatus') : e.message;
     } finally {
-      if (serial === loadSerial) loading = false;
+      if (background) backgroundRefreshing = false;
+      else if (serial === loadSerial) loading = false;
     }
   }
 
@@ -171,9 +193,10 @@ function onExportSelect(format: string) {
       if (statusFilter) {
         params.status = parseStatusFilter(statusFilter);
       }
+      if (scopeFilter !== undefined) params.scope = scopeFilter;
       if (transportTypeFilter !== undefined) params.transportType = transportTypeFilter;
-      if (transportFilter !== undefined) {
-        params.transportOutcome = transportFilter;
+      if (resultStateFilter !== undefined) {
+        params.resultState = resultStateFilter;
       }
       if (requestTypeFilter) {
         params.requestType = requestTypeFilter as 'final' | 'retry' | 'recovery';
@@ -207,7 +230,8 @@ function onExportSelect(format: string) {
   }
 
   // 查看详情
-  function viewDetail(chain: ChainEntry) {
+  function viewDetail(chain: ChainEntry, trigger: HTMLElement) {
+    detailTrigger = trigger;
     selectedChain = chain;
     showDetailModal = true;
   }
@@ -225,22 +249,9 @@ function onExportSelect(format: string) {
 
   // 清除所有筛选
   function clearAllFilters() {
-    ({ searchTerm, method, statusFilter, transportFilter, transportTypeFilter, requestTypeFilter,
+    ({ searchTerm, method, statusFilter, resultStateFilter, transportTypeFilter, scopeFilter, requestTypeFilter,
       hasRetryFilter, timeRangeType, recentHours, customStartTime, customEndTime,
       sortBy, sortOrder, page } = defaultLogFilters());
-  }
-
-  // 检查是否有激活的过滤条件
-  function hasActiveFilters(): boolean {
-    return !!(
-      searchTerm ||
-      method ||
-      statusFilter ||
-      transportFilter !== undefined ||
-      transportTypeFilter !== undefined ||
-      requestTypeFilter ||
-      hasRetryFilter !== undefined
-    );
   }
 
   // 启动自动刷新
@@ -249,19 +260,10 @@ function onExportSelect(format: string) {
       clearInterval(refreshTimer);
     }
 
-    if (autoRefreshEnabled) {
+    if (autoRefreshEnabled && document.visibilityState === 'visible') {
       const interval = REFRESH_INTERVALS[refreshInterval];
       refreshTimer = window.setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          // 如果有过滤条件，不自动刷新，只显示提示
-          if (hasActiveFilters()) {
-            showRefreshHint = true;
-          } else {
-            loadLogs();
-            lastRefreshTime = Date.now();
-            showRefreshHint = false;
-          }
-        }
+        void loadLogs(true);
       }, interval);
     }
   }
@@ -277,8 +279,6 @@ function onExportSelect(format: string) {
   // 手动刷新
   async function manualRefresh() {
     await loadLogs();
-    lastRefreshTime = Date.now();
-    showRefreshHint = false;
   }
 
   // 页面可见性变化处理
@@ -287,8 +287,8 @@ function onExportSelect(format: string) {
       // 页面恢复可见时，如果距离上次刷新超过间隔，立即刷新
       const elapsed = Date.now() - lastRefreshTime;
       const interval = REFRESH_INTERVALS[refreshInterval];
-      if (elapsed >= interval) {
-        loadLogs();
+      if (autoRefreshEnabled && elapsed >= interval) {
+        void loadLogs(true);
       }
       if (autoRefreshEnabled) {
         startAutoRefresh();
@@ -323,6 +323,12 @@ function onExportSelect(format: string) {
     document.removeEventListener('visibilitychange', handleVisibilityChange);
   });
 
+let scopeOptions = $derived($isLoading ? [] : [
+  { value: '__all', label: $_('logs.scope.all') },
+  { value: 'request', label: $_('logs.scope.request') },
+  { value: 'connection', label: $_('logs.scope.connection') },
+]);
+let scopeSelectValue = $derived(scopeFilter ?? '__all');
 let transportTypeOptions = $derived($isLoading ? [] : [
   { value: '__all', label: $_('logs.allTransportTypes') },
   { value: 'http', label: 'HTTP' },
@@ -337,9 +343,9 @@ let methodOptions = $derived($isLoading ? [] : [
   { value: 'DELETE', label: 'DELETE' },
   { value: 'PATCH', label: 'PATCH' },
 ]);
-let transportOptions = $derived($isLoading ? [] : [
-  { value: '__all', label: $_('logs.allResults') },
-  ...TRANSPORT_OUTCOMES.map(value => ({ value, label: $_(`logs.transport.${value}`) })),
+let resultOptions = $derived($isLoading ? [] : [
+  { value: '__all', label: $_('logs.resultStates.all') },
+  ...RESULT_STATES.map(value => ({ value, label: $_(`logs.resultStates.${value}`) })),
 ]);
 let methodQuickFilterItems = $derived($isLoading ? [] : [
   { value: '', label: $_('logs.allMethods') },
@@ -349,8 +355,8 @@ let methodQuickFilterItems = $derived($isLoading ? [] : [
   { value: 'DELETE', label: 'DELETE' },
   { value: 'PATCH', label: 'PATCH' },
 ]);
-let resultQuickFilterItems = $derived(transportOptions);
-let transportSelectValue = $derived(transportFilter ?? '__all');
+let resultQuickFilterItems = $derived(resultOptions);
+let resultSelectValue = $derived(resultStateFilter ?? '__all');
 let requestTypeOptions = $derived($isLoading ? [] : [
   { value: '', label: $_('logs.requestType_all') },
   { value: 'final', label: $_('logs.requestType_final') },
@@ -389,22 +395,27 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     localStorage.setItem('logsAutoRefresh', String(autoRefreshEnabled));
   });
   // 计算激活的筛选条件数量
-  let activeFiltersCount = $derived(countLogFilters({ searchTerm, method, statusFilter, transportFilter, transportTypeFilter,
+  let activeFiltersCount = $derived(countLogFilters({ searchTerm, method, statusFilter, resultStateFilter, transportTypeFilter, scopeFilter,
     requestTypeFilter, hasRetryFilter, timeRangeType, recentHours, customStartTime, customEndTime,
     sortBy, sortOrder, page }));
   // Reset pagination before dispatch, so a changed filter never queries a stale page.
   $effect(() => {
     if (!mounted) return;
-    const filters = JSON.stringify({ limit, searchTerm, method, statusFilter, transportFilter, transportTypeFilter,
+    const filters = JSON.stringify({ limit, searchTerm, method, statusFilter, resultStateFilter, transportTypeFilter, scopeFilter,
       requestTypeFilter, hasRetryFilter, sortBy, sortOrder, timeRangeType, recentHours,
       customStartTime: timeRangeType === 'custom' ? customStartTime : '',
       customEndTime: timeRangeType === 'custom' ? customEndTime : '' });
     const changed = lastFilters !== '' && lastFilters !== filters;
     lastFilters = filters;
+    if (changed) backgroundPageCorrection = null;
     if (changed && page !== 1) { page = 1; return; }
     // Track page even when the filters did not change.
     page;
-    untrack(() => { void loadLogs(); });
+    untrack(() => {
+      const background = !changed && page === backgroundPageCorrection;
+      backgroundPageCorrection = null;
+      void loadLogs(background);
+    });
   });
 </script>
 
@@ -418,23 +429,10 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     </div>
   </div>
 
-  <!-- New data hint -->
-  {#if showRefreshHint}
-    <div class="border-l-2 border-l-nexus-500 bg-nexus-500/5 px-3 py-2 flex items-center justify-between gap-3">
-      <div class="flex items-center gap-2">
-        <span class="nx-dot-accent"></span>
-        <span class="font-mono text-[11px] uppercase tracking-command text-nexus-200">{$_('logs.newDataAvailable')}</span>
-      </div>
-      <button class="nx-btn-ghost nx-btn-md" onclick={manualRefresh}>
-        {$_('common.refresh')}
-      </button>
-    </div>
-  {/if}
-
   <!-- 统一操作栏（响应式设计） -->
   <div class="mb-6">
     <!-- 操作控制行 -->
-    <div class="flex items-center gap-2 mb-3 md:flex-wrap">
+    <div class="flex items-start gap-2 mb-3 md:flex-wrap">
       <!-- 搜索框（弹性伸缩） -->
       <div class="flex-1 min-w-0 md:flex-[1_1_16rem]">
         <input
@@ -447,9 +445,20 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
       </div>
 
       <!-- 桌面布局（≥768px）：控件按可用空间自然换行 -->
-      <div class="hidden md:flex min-w-0 items-center gap-2 flex-wrap flex-[2_1_36rem]">
+      <div class="hidden md:flex min-w-0 items-start gap-2 flex-wrap flex-[2_1_36rem]">
         <!-- 左侧：过滤按钮组 -->
         <div class="flex items-center gap-2 flex-wrap">
+          <div data-testid="logs-filter-scope-select">
+            <BDropdownAction items={scopeOptions} onselect={onScopeChange}
+              triggerClass={`${scopeFilter ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}>
+              {#snippet trigger()}
+                {$_('logs.scopeTitle')}{#if scopeFilter}: {$_(`logs.scope.${scopeFilter}`)}{/if}
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                </svg>
+              {/snippet}
+            </BDropdownAction>
+          </div>
           <div data-testid="logs-filter-type-select">
             <BDropdownAction items={transportTypeOptions} onselect={onTransportTypeChange}
               triggerClass={`${transportTypeFilter ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}>
@@ -513,12 +522,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           <!-- Result 下拉 -->
           <BDropdownAction
             items={resultQuickFilterItems}
-            onselect={onTransportSelectChange}
-            triggerClass={`${transportFilter !== undefined ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
+            onselect={onResultSelectChange}
+            triggerClass={`${resultStateFilter !== undefined ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
           >
             {#snippet trigger()}
-              {$_('logs.transportResult')}
-              {#if transportFilter !== undefined}
+              {$_('logs.result')}
+              {#if resultStateFilter !== undefined}
                 <span class="nx-feature-tag">1</span>
               {/if}
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -742,6 +751,11 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <div class="min-h-0 overflow-y-auto overscroll-contain px-4 py-3" data-testid="logs-mobile-actions-scroll">
               <div class="grid grid-cols-2 gap-x-3 gap-y-3">
                 <div class="min-w-0 space-y-1">
+                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.scopeTitle')}</span>
+                  <Select options={scopeOptions} value={scopeSelectValue} onchange={onScopeChange}
+                    placeholder={$_('logs.scope.all')} ariaLabel={$_('logs.scopeTitle')} />
+                </div>
+                <div class="min-w-0 space-y-1">
                   <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.transportType')}</span>
                   <Select options={transportTypeOptions} value={transportTypeSelectValue} onchange={onTransportTypeChange}
                     placeholder={$_('logs.allTransportTypes')} ariaLabel={$_('logs.transportType')} />
@@ -755,8 +769,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   <input id="logs-mobile-status" type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" class="nx-input w-full" />
                 </div>
                 <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.transportResult')}</span>
-                  <Select options={transportOptions} value={transportSelectValue} onchange={onTransportSelectChange} placeholder={$_('logs.allResults')} ariaLabel={$_('logs.transportResult')} />
+                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.result')}</span>
+                  <Select options={resultOptions} value={resultSelectValue} onchange={onResultSelectChange} placeholder={$_('logs.resultStates.all')} ariaLabel={$_('logs.result')} />
                 </div>
                 <div class="min-w-0 space-y-1">
                   <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.requestTypeFilter')}</span>
@@ -821,10 +835,26 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     <!-- Filter Chips 展示区 -->
     {#if activeFiltersCount > 0}
       <div class="flex items-center gap-2 flex-wrap px-1">
+        {#if scopeFilter !== undefined}
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+            <span class="text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
+            <span class="font-medium">{$_(`logs.scope.${scopeFilter}`)}</span>
+            <button
+              type="button"
+              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
+              onclick={() => scopeFilter = undefined}
+              aria-label={$_('logs.clearFilters')}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        {/if}
         {#if searchTerm.trim()}
-          <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-zinc-300">
-            <span class="text-xs opacity-70">{$_('logs.searchTerm')}:</span>
-            <span class="font-medium">{searchTerm}</span>
+          <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2.5 py-0.5 font-mono text-[11px] tracking-command text-zinc-300">
+            <span class="text-xs uppercase opacity-70">{$_('logs.searchTerm')}:</span>
+            <span class="font-medium normal-case">{searchTerm}</span>
             <button
               type="button"
               class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
@@ -842,8 +872,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.transportType')}:</span>
             <span class="font-medium">{transportTypeLabel(transportTypeFilter)}</span>
-            <button type="button" class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-nexus-500"
-              onclick={() => transportTypeFilter = undefined} aria-label={$_('logs.clearTransportType')}>
+            <button
+              type="button"
+              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
+              onclick={() => transportTypeFilter = undefined}
+              aria-label={$_('logs.clearTransportType')}
+            >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
               </svg>
@@ -884,14 +918,14 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
 
-        {#if transportFilter !== undefined}
+        {#if resultStateFilter !== undefined}
           <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.transportResult')}:</span>
-            <span class="font-medium">{$_(`logs.transport.${transportFilter}`)}</span>
+            <span class="text-xs opacity-70">{$_('logs.result')}:</span>
+            <span class="font-medium">{$_(`logs.resultStates.${resultStateFilter}`)}</span>
             <button
               type="button"
               class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => transportFilter = undefined}
+              onclick={() => resultStateFilter = undefined}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1024,13 +1058,30 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
       <p class="font-mono text-[11px] uppercase tracking-command text-red-300">{error}</p>
     </PanelCard>
   {:else if logs.length === 0}
-    <PanelCard title={$_('logs.noData')} tag="EMPTY" stripe="zinc">
-      <div class="py-6 text-center" data-testid="logs-empty-state">
-        <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
-          {$_('logs.noData')}
-        </span>
-      </div>
-    </PanelCard>
+    {#if activeFiltersCount > 0}
+      <PanelCard title={$_('logs.noMatchingData')} tag="EMPTY" stripe="zinc">
+        <div class="py-6 flex flex-col items-center justify-center gap-3 text-center" data-testid="logs-empty-state">
+          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+            {$_('logs.noMatchingData')}
+          </span>
+          <button
+            type="button"
+            class="nx-btn-ghost nx-btn-md focus-visible:ring-2 focus-visible:ring-nexus-500"
+            onclick={clearAllFilters}
+          >
+            {$_('logs.resetFilters')}
+          </button>
+        </div>
+      </PanelCard>
+    {:else}
+      <PanelCard title={$_('logs.noData')} tag="EMPTY" stripe="zinc">
+        <div class="py-6 text-center" data-testid="logs-empty-state">
+          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+            {$_('logs.noData')}
+          </span>
+        </div>
+      </PanelCard>
+    {/if}
   {:else}
     <PanelCard title="REQUEST LOG" tag={`N=${logs.length}/${total}`} flush>
       <div class="w-full min-w-0 overflow-x-auto" data-testid="logs-table-scroll">
@@ -1053,7 +1104,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.method')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.path')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.status')}</th>
-              <th class="text-left nx-label py-2.5 px-4">{$_('logs.transportResult')}</th>
+              <th class="text-left nx-label py-2.5 px-4">{$_('logs.result')}</th>
               <th class="text-right nx-label py-2.5 px-4">{$_('logs.duration')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.upstream')}</th>
               <th class="text-right nx-label py-2.5 px-4">{$_('logs.actions')}</th>
@@ -1061,17 +1112,28 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </thead>
           <tbody>
             {#each logs as log, index (log.chainId)}
-              {@const transport = chainTransportOutcome(log)}
+              {@const presentation = listResultPresentation(log, $_)}
               <tr class="group border-b border-carbon-600/60 hover:bg-carbon-700/40 transition-colors" data-testid={index === 0 ? 'logs-row-first' : undefined}>
-                <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400">{formatTime(log.chainStartTs)}</td>
-                <td class="py-2.5 px-4"><span class="nx-feature-tag" title={log.transportType === null ? $_('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(log.transportType)}</span></td>
-                <td class="py-2.5 px-4"><span class="nx-feature-tag">{log.method || '—'}</span></td>
+                <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400">{formatTime(log.startedAt || log.chainStartTs || log.timestamp)}</td>
+                <td class="py-2.5 px-4">
+                  <span class="nx-feature-tag" title={log.transportType === null ? $_('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(log.transportType)}</span>
+                </td>
+                <td class="py-2.5 px-4"><span class="nx-feature-tag">{log.method || log.operation || '—'}</span></td>
                 <td class="py-2.5 px-4 font-mono text-[12px] text-zinc-200 truncate max-w-xs" title={log.path}>
                   {log.path}
                 </td>
-                <td class="py-2.5 px-4"><span class="nx-feature-tag">{httpStatusLabel(log.chainStatus)}</span></td>
-                <td class="py-2.5 px-4"><span class={`inline-flex border px-2 py-0.5 font-mono text-[11px] ${transportTone(transport)}`}>{$_(`logs.transport.${transport}`)}</span></td>
-                <td class="py-2.5 px-4 text-right font-mono text-[11px] text-zinc-300 tabular-nums">{log.transportType === 'websocket' && log.recordKind === 'access' && transport === 'pending' ? '—' : formatDuration(log.chainDurationMs)}</td>
+                <td class="py-2.5 px-4"><span class="nx-feature-tag">{httpStatusLabel(log.chainStatus ?? log.status)}</span></td>
+                <td class="py-2.5 px-4">
+                  <span
+                    class={`inline-flex border px-2 py-0.5 font-mono text-[11px] ${resultStateTone(log.result.state)}`}
+                    title={presentation.title || undefined}
+                  >
+                    {presentation.text}
+                  </span>
+                </td>
+                <td class="py-2.5 px-4 text-right font-mono text-[11px] text-zinc-300 tabular-nums">
+                  {log.result.state === 'running' ? '—' : formatDuration(log.chainDurationMs ?? log.duration)}
+                </td>
                 <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400 truncate max-w-xs" title={log.upstream || '-'}>
                   {log.upstream || '—'}
                   {#if log.chainAttempts > 1}
@@ -1081,8 +1143,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                 <td class="py-2.5 px-4 text-right">
                   <button
                     class="nx-btn-ghost nx-btn-sm"
-
-                    onclick={() => viewDetail(log)}
+                    onclick={(event) => viewDetail(log, event.currentTarget)}
                   >
                     {$_('logs.viewDetail')}
                   </button>
@@ -1122,9 +1183,15 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 {#if showDetailModal && selectedChain}
   <ChainDetailModal
     chain={selectedChain}
-    onClose={() => {
+    onClose={async () => {
+      const trigger = detailTrigger;
       showDetailModal = false;
       selectedChain = null;
+      detailTrigger = null;
+      await tick();
+      if (!showDetailModal && trigger?.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
     }}
   />
 {/if}

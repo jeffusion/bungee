@@ -12,7 +12,7 @@ function request(path = '/responses', body: Record<string, unknown> = { model: '
 }
 const rawContext = (context: MutableRequestContext): RawResponseContext => ({
   method: context.method, originalUrl: context.originalUrl, clientIP: context.clientIP,
-  requestId: context.requestId, attemptId: 'test-attempt', signal: new AbortController().signal,
+  requestId: context.requestId, attemptId: 'test-attempt', signal: new AbortController().signal, responseOrigin: 'upstream',
 });
 const completed = () => Promise.resolve({ status: 'completed' as const });
 const sse = [

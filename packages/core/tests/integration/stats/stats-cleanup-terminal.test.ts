@@ -60,28 +60,26 @@ describe('stats cleanup terminal handling', () => {
     const database = new Database(dbPath);
     databases.push(database);
     const attempts = database.prepare(`
-      SELECT request_id, parent_request_id, status, request_type, success, attempt_number
-      FROM access_logs WHERE path = ? ORDER BY id
+      SELECT request_id, parent_request_id, status, request_type, attempt_number
+      FROM access_logs WHERE path = ? AND main_request=0 AND record_kind='attempt' ORDER BY id
     `).all('/stats-cleanup-terminal') as Array<{
       request_id: string;
       parent_request_id: string | null;
       status: number;
       request_type: string;
-      success: number;
       attempt_number: number | null;
     }>;
 
     expect(attempts).toEqual([expect.objectContaining({
       status: 503,
       request_type: 'final',
-      success: 0,
       attempt_number: 1,
       parent_request_id: expect.any(String),
     })]);
     expect(attempts[0].request_id).not.toBe(attempts[0].parent_request_id);
     expect(new Set(attempts.map((attempt) => attempt.parent_request_id)).size).toBe(1);
     expect(database.prepare(
-      'SELECT COUNT(*) AS count FROM access_logs WHERE path = ? AND parent_request_id IS NULL',
-    ).get('/stats-cleanup-terminal')).toEqual({ count: 0 });
+      'SELECT COUNT(*) AS count FROM access_logs WHERE path = ? AND main_request=1',
+    ).get('/stats-cleanup-terminal')).toEqual({ count: 1 });
   }, 15_000);
 });

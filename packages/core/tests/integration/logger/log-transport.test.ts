@@ -1,359 +1,463 @@
 import { afterEach, expect, test, spyOn } from 'bun:test';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, readdirSync, rmSync,mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { MigrationManager } from '../../../src/migrations';
+import { MigrationManager, migrations } from '../../../src/migrations';
+import { migrateAccessDatabase } from '../../../src/migrations/migration-manager';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
-import { FileLogWriter } from '../../../src/logger/file-log-writer';
-import { RequestLogger } from '../../../src/logger/request-logger';
-import { LogQueryService } from '../../../src/api/logs';
+import { FileLogWriter, isReleasedFileLogDataLoss } from '../../../src/logger/file-log-writer';
+import { LogQueryService, RESULT_STATES } from '../../../src/api/logs';
 import { LogsHandler } from '../../../src/api/handlers/logs';
 import { StatsHandler } from '../../../src/api/handlers/stats';
+import { LogCleanupService } from '../../../src/logger/log-cleanup';
+import { logInit, logBinding, httpTransport, closedObservation,logOwner } from '../../helpers/request-log-facts';
+import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
+import type { LogSemanticClosed } from '../../../src/gateway/request-log-contracts';
 
-const roots: string[] = [];
-const writers: AccessLogWriter[] = [];
-afterEach(async () => {
-  for (const writer of writers.splice(0)) await writer.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-transport-')); roots.push(root);
-  const dbPath = join(root, 'access.db');
-  expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-  const writer = new AccessLogWriter(dbPath); writers.push(writer);
-  return { root, writer, db: writer.getDatabase(), query: new LogQueryService(writer.getDatabase()) };
+const roots:string[]=[],writers:AccessLogWriter[]=[];
+afterEach(async()=>{for(const writer of writers.splice(0))await writer.close();for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
+async function fixture(){const root=makeCanonicalTempDir('bungee-transport');roots.push(root);const dbPath=join(root,'access.db');
+  expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();const writer=new AccessLogWriter(dbPath);writers.push(writer);
+  const db=writer.getDatabase();return{root,dbPath,writer,db,query:new LogQueryService(db)};}
+const handler=(query:LogQueryService)=>new LogsHandler({logQueryService:query,bodyStorage:{} as any,headerStorage:{} as any,cleanupService:{} as any});
+function finish(writer:AccessLogWriter,id:string,state:'succeeded'|'failed'|'cancelled'|'incomplete'='succeeded',type:'http'|'websocket'='http'){
+  writer.beginRequest(logInit(id,type==='websocket'?{transportType:type,ownerId:logOwner(2),accessId:`${id}-connection`,connectionId:`${id}-connection`}:{}));
+  if(type==='http')writer.patchTransport(httpTransport(id));
+  else {
+    writer.beginRequest(logInit(`${id}-connection`,{scope:'connection',transportType:type,ownerId:logOwner(2),connectionId:`${id}-connection`}));
+    writer.patchTransport({requestId:`${id}-connection`,ownerId:logOwner(2),revision:2,transport:{transportType:'websocket',httpStatus:null,delivery:'accepted',deliveredThrough:1,observedAt:60020}});
+  }
+  writer.writeSemantic({...closedObservation(id,{state,basis:'protocol',observedAt:60010}),...logBinding(id,type==='websocket'?logOwner(2):logOwner(1)),...(type==='websocket'?{requiredOutputSequence:1}:{})});
 }
-const row = (requestId: string, extra: Record<string, any> = {}) => ({ requestId, timestamp: 60_000, method: 'POST', path: '/test',
-  status: 200, duration: 10, upstream: 'http://upstream', ...extra });
 
-test('ingress types survive pending and terminal writes, JSONL, details and exports while history stays null', async () => {
-  const { root, writer, query } = await fixture();
-  const logsDir = join(root, 'files');
-  const files = new FileLogWriter(logsDir);
-  try {
-    for (const transportType of ['http', 'websocket'] as const) for (const outcome of ['completed', 'failed', 'cancelled'] as const) {
-      const logger = new RequestLogger(new Request('https://localhost/responses', { method: 'POST' }), { transportType },
-        { accessLogWriter: writer, fileLogWriter: files });
-      const requestId = logger.getRequestId();
-      logger.beginTransport(200);
+test('HTTP and WS native facts survive pending, settlement, JSONL, details and exports without invented 101',async()=>{
+  const {root,writer,query}=await fixture();const files=new FileLogWriter(join(root,'files'));writer.setProjectionSink(entry=>{void files.write(entry);});
+  try{
+    for(const type of ['http','websocket'] as const)for(const state of ['succeeded','failed','cancelled'] as const){
+      const id=`${type}-${state}`;writer.beginRequest(logInit(id,type==='websocket'?{transportType:type,ownerId:logOwner(2),accessId:`${id}-connection`,connectionId:`${id}-connection`}:{}));await writer.flush();
+      expect(await query.getById(id)).toMatchObject({result:{state:'running'},status:null});finish(writer,id,state,type);
+      for(const direction of ['input','output'] as const)writer.patchContent({requestId:id,direction,
+        content:{capture:{state:'empty'},contentRef:{state:'empty'},nativeRef:{state:'empty'},projection:'complete'}});
       await writer.flush();
-      expect(await query.getById(requestId)).toMatchObject({ transportType, transportOutcome: 'pending' });
-      await logger.complete(200);
-      logger.updateTransportOutcome(outcome);
-      await logger.complete(200);
+      expect(await query.getById(id)).toMatchObject({transportType:type,status:type==='http'?200:null,result:{state}});
+    }
+    await Promise.resolve();await files.flush();const jsonl=readdirSync(join(root,'files')).flatMap(name=>readFileSync(join(root,'files',name),'utf8').trim().split('\n').map(line=>JSON.parse(line)));
+    expect(jsonl).toHaveLength(6);const entries=JSON.parse(await query.exportLogs());expect(entries).toHaveLength(9);
+    for(const entry of jsonl)expect(entries.find((value:any)=>value.requestId===entry.requestId)).toMatchObject({transportType:entry.transportType,result:entry.result,transport:entry.transport});
+    expect((await query.exportLogs({},'csv')).split('\n')).toHaveLength(10);
+  }finally{await files.close();}
+});
+test('file write failure rejects in-flight flush and every close while releasing stream and timer resources',async()=>{
+  const root=makeCanonicalTempDir('bungee-file-failure');roots.push(root);const directory=join(root,'files');
+  const logFile=join(directory,`access-${new Date().toISOString().split('T')[0]}.log`);mkdirSync(logFile,{recursive:true});
+  const files=new FileLogWriter(directory,2);const stream=(files as any).currentStream;
+  for(let index=0;index<3;index++)await files.write({scope:'request',revision:1,requestId:`attempt-${index}`,recordKind:'attempt',timestamp:60000,method:'GET',path:'/test',status:503,duration:1});
+  const flushing=files.flush(),closing=files.close();
+  expect(isReleasedFileLogDataLoss(new Error('EISDIR'))).toBe(false);
+  const failures=await Promise.allSettled([flushing,closing]);
+  expect(failures).toEqual([expect.objectContaining({status:'rejected',reason:expect.objectContaining({code:'EISDIR',syscall:'open',path:logFile})}),expect.objectContaining({status:'rejected',reason:expect.objectContaining({code:'EISDIR',syscall:'open',path:logFile})})]);
+  expect(files.close()).toBe(closing);
+  expect(failures[1].status==='rejected' && isReleasedFileLogDataLoss(failures[1].reason)).toBe(true);
+  const repeated=await Promise.allSettled([files.close(),files.flush()]);
+  expect(repeated).toEqual([expect.objectContaining({status:'rejected',reason:expect.objectContaining({code:'EISDIR'})}),expect.objectContaining({status:'rejected',reason:expect.objectContaining({code:'EISDIR'})})]);
+  expect(stream.closed).toBeTrue();expect(stream.destroyed).toBeTrue();expect((files as any).currentStream).toBeNull();expect((files as any).flushInterval).toBeNull();
+  expect((files as any).writeQueue).toHaveLength(2);
+  await expect(files.write({scope:'request',revision:1,requestId:'after-close',recordKind:'attempt',timestamp:60000,method:'GET',path:'/test',status:200,duration:1})).rejects.toThrow('request_log_file_closed');
+});
+test('a stream end failure is not classified as released optional file data loss',async()=>{
+  const root=makeCanonicalTempDir('bungee-file-close-failure');roots.push(root);
+  const files=new FileLogWriter(root),stream=(files as any).currentStream;
+  const failure=new Error('stream end failed');
+  stream.end=()=>{throw failure;};
+  const closing=files.close();
+  expect(await closing.catch(error=>error)).toBe(failure);
+  expect(isReleasedFileLogDataLoss(failure)).toBe(false);
+  expect(stream.closed).toBe(true);
+  expect(files.close()).toBe(closing);
+});
+test('a prior stream close error survives a later successful flush',async()=>{
+  const root=makeCanonicalTempDir('bungee-file-prior-close-failure');roots.push(root);
+  const files=new FileLogWriter(root),stream=(files as any).currentStream;
+  try{
+    await new Promise<void>(resolve=>stream.once('open',()=>resolve()));
+    const errored=new Promise<Error>(resolve=>stream.once('error',resolve));
+    const closed=new Promise<void>(resolve=>stream.once('close',resolve));
+    const closeFailure=Object.assign(new Error('injected stream close failure'),{code:'EIO',syscall:'close'});
+    const destroy=stream._destroy;
+    stream._destroy=(error:Error|null,callback:(error?:Error|null)=>void)=>{
+      destroy.call(stream,error,(cause?:Error|null)=>callback(cause??closeFailure));
+    };
+    stream.destroy();
+    const failure=await errored;
+    await closed;
+    expect(failure).toBe(closeFailure);
+    expect(stream.closed).toBe(true);
+    expect((files as any).currentStream).toBeNull();
+    await files.write({scope:'request',revision:1,requestId:'after-close-failure',recordKind:'attempt',timestamp:60000,method:'GET',path:'/test',status:200,duration:1});
+    await files.flush();
+    const closing=files.close();
+    expect(await closing.catch(error=>error)).toBe(failure);
+    expect(isReleasedFileLogDataLoss(failure)).toBe(false);
+    expect(files.close()).toBe(closing);
+  }finally{await files.close().catch(()=>undefined);}
+});
+for(const afterOpenError of [false,true])test(`EISDIR close ${afterOpenError?'after':'before'} the open error retains data loss and proves actual release`,async()=>{
+  const root=makeCanonicalTempDir('bungee-file-open-failure');roots.push(root);
+  mkdirSync(join(root,`access-${new Date().toISOString().split('T')[0]}.log`));
+  const files=new FileLogWriter(root),stream=(files as any).currentStream;
+  const openError=new Promise<Error>(resolve=>stream.once('error',resolve));
+  try{
+    if(afterOpenError)await openError;
+    const closing=files.close(),result=closing.catch(error=>error);
+    const error=await openError;
+    expect(error).toMatchObject({code:'EISDIR',syscall:'open'});
+    expect(await result).toBe(error);
+    expect(stream.closed).toBe(true);
+    expect((files as any).flushInterval).toBeNull();
+    expect(isReleasedFileLogDataLoss(error)).toBe(true);
+    expect(files.close()).toBe(closing);
+  }finally{await files.close().catch(()=>undefined);}
+});
+test('an upstream protocol completion cannot turn cancelled public delivery into success',async()=>{
+  const {writer,query}=await fixture();
+  for(const [id,observedAt] of [['accepted',60010],['too-late',60021],['not-accepted',60010]] as const){
+    writer.patchTransport(httpTransport(id,'cancelled',200,60020));await writer.flush();
+    writer.beginRequest(logInit(id));writer.writeSemantic(closedObservation(id,{state:'succeeded',basis:'protocol',observedAt}));
+  }await writer.flush();
+  for(const id of ['accepted','too-late','not-accepted'])expect(await query.getById(id)).toMatchObject({result:{state:'cancelled'},transport:{outcome:'cancelled'}});
+  expect((await query.query({resultState:'succeeded',transportOutcome:'cancelled'})).total).toBe(0);
+  expect(JSON.parse(await query.exportLogs({resultState:'succeeded'}))).toHaveLength(0);
+  expect(await query.getStats()).toMatchObject({totalRequests:3,successRequests:0,failedRequests:0,requestCounts:{cancelled:3}});
+  for(const id of ['missing-terminal','protocol-cancel','plain-cancel','protocol-failure']){
+    writer.beginRequest(logInit(id));writer.patchTransport(httpTransport(id,'cancelled'));
+    writer.writeSemantic(id==='missing-terminal'?{...closedObservation(id),claim:{protocol:'responses',operation:'response.create',requireTerminal:true}}
+      :closedObservation(id,id==='protocol-cancel'?{state:'cancelled',basis:'protocol',observedAt:60010}:id==='protocol-failure'?{state:'failed',basis:'protocol',observedAt:60010}:undefined));
+  }await writer.flush();
+  expect(await query.getById('missing-terminal')).toMatchObject({result:{state:'cancelled',basis:'transport'}});
+  expect(await query.getById('protocol-cancel')).toMatchObject({result:{state:'cancelled',basis:'transport'}});
+  expect(await query.getById('plain-cancel')).toMatchObject({result:{state:'cancelled',basis:'transport'}});
+  expect(await query.getById('protocol-failure')).toMatchObject({result:{state:'failed',basis:'protocol'}});
+});
+test('a fully committed HTTP terminal survives cancellation in either fact order without overriding failure',async()=>{
+  const {writer,query,db}=await fixture();
+  for(const [id,committed,status] of [['short',99,200],['equal',100,200],['reverse',100,200],['late-cancel',100,200],['protocol-failed',100,200],['gateway-failed',100,200],['http-failed',100,500]] as const){
+    writer.beginRequest(logInit(id));
+    const semantic:LogSemanticClosed={...logBinding(id),revision:2,kind:'closed',observation:'complete',observationEndedAt:60015,
+      claim:{protocol:'responses',operation:'response.create',requireTerminal:true},
+      candidate:{state:'succeeded',basis:'protocol',observedAt:60010},requiredHttpBodyBytes:100};
+    if(id==='gateway-failed')Object.assign(semantic,{executionCause:{kind:'timeout',code:'deadline'}});
+    const transport={...httpTransport(id,id==='late-cancel'?'completed':'cancelled',status),committedBodyBytes:committed};
+    if(id==='reverse'){writer.writeSemantic(semantic);await writer.flush();writer.patchTransport(transport);}
+    else{writer.patchTransport(transport);await writer.flush();writer.writeSemantic(semantic);}
+    await writer.flush();
+    if(id==='protocol-failed'){
+      writer.writeSemantic({...semantic,revision:3,candidate:{state:'failed',basis:'protocol',code:'protocol_error',observedAt:60010},requiredHttpBodyBytes:undefined});
       await writer.flush();
-      expect(await query.getById(requestId)).toMatchObject({ method: 'POST', path: '/responses', transportType, transportOutcome: outcome });
-      const detail = await query.getChainDetail(requestId);
-      if (transportType === 'websocket') expect(detail).toBeNull();
-      else expect(detail?.attempts.map(entry => entry.transportType)).toEqual(['http']);
     }
-    writer.write(row('history')); await writer.flush(); await files.flush();
-    const jsonl = readdirSync(logsDir).flatMap(name => readFileSync(join(logsDir, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)));
-    expect(jsonl).toHaveLength(6);
-    const entries = JSON.parse(await query.exportLogs());
-    expect(entries).toHaveLength(4);
-    for (const entry of jsonl) {
-      const exported = entries.find((value: any) => value.requestId === entry.requestId);
-      if (entry.transportType === 'websocket') expect(exported).toBeUndefined();
-      else expect(exported).toMatchObject({ transportType: 'http', transportOutcome: entry.transportOutcome });
-    }
-    expect(jsonl.map(entry => entry.transportType)).toEqual(['http', 'http', 'http', 'websocket', 'websocket', 'websocket']);
-    expect(entries.find((entry: any) => entry.requestId === 'history').transportType).toBeNull();
-    const [headers, ...lines] = (await query.exportLogs({}, 'csv')).split('\n').map(line => line.split(','));
-    for (const entry of entries) {
-      const line = lines.find(line => line[headers.indexOf('requestId')] === entry.requestId)!;
-      expect(line[headers.indexOf('transportType')]).toBe(entry.transportType ?? '');
-    }
-  } finally { await files.close(); }
-});
-
-test('confirmed client disconnects share query results across detail, filtering, export and stats', async () => {
-  const { writer, query } = await fixture();
-  writer.write(row('http-access', {
-    accessId: 'http-access', recordKind: 'access', transportType: 'http',
-    transportOutcome: 'cancelled', transportCode: 'client_cancelled', success: false,
-  }));
-  await writer.flush();
-  expect((await query.getById('http-access'))?.transportOutcome).toBe('cancelled');
-  writer.write(row('operation', {
-    timestamp: 60_001, accessId: 'http-access', operationId: 'operation', recordKind: 'operation', transportType: 'http',
-    protocolOutcome: 'completed', observationOutcome: 'complete', transportOutcome: 'completed',
-    transportCode: 'terminal_before_client_disconnect', success: true,
-  }));
-  writer.write(row('attempt', {
-    accessId: 'http-access', operationId: 'operation', recordKind: 'attempt', transportType: 'http',
-    originalReqBodyId: 'client-body', respBodyId: 'response-body',
-  }));
-  await writer.flush();
-
-  const filters = { recordKind: 'access', transportOutcome: 'completed', success: true } as const;
-  expect((await query.queryChains(filters)).total).toBe(1);
-  expect((await query.query(filters)).total).toBe(1);
-  const detail = await query.getChainDetail('http-access');
-  expect(detail?.chain).toMatchObject({
-    requestId: 'http-access', chainTransportOutcome: 'completed', chainAttempts: 1,
-    protocolOutcome: 'completed', originalReqBodyId: 'client-body', respBodyId: 'response-body',
-  });
-  expect(detail?.attempts.map(entry => entry.requestId)).toEqual(['attempt']);
-  expect(JSON.parse(await query.exportLogs(filters))).toEqual([
-    expect.objectContaining({ requestId: 'http-access', transportOutcome: 'completed', transportCode: 'client_cancelled' }),
-  ]);
-  expect((await query.getStats()).requestCounts).toEqual({ success: 1, failed: 0 });
-});
-
-test('request queries and stats project historical WebSocket operations without connection or internal attempts', async () => {
-  const { writer, query } = await fixture();
-  const websocket = { accessId: 'connection', transportType: 'websocket' };
-  writer.write(row('connection', { ...websocket, recordKind: 'access', status: 101, closeCode: 1006,
-    transportOutcome: 'failed', transportCode: 'client_disconnected', success: false }));
-  writer.write(row('internal-ws', { ...websocket, recordKind: 'attempt', operationId: 'completed', path: '/internal',
-    upstream: 'http://internal', transportOutcome: 'completed', duration: 500 }));
-  writer.write(row('internal-http', { ...websocket, recordKind: 'attempt', operationId: 'completed', path: '/internal',
-    transportType: 'http', upstream: 'http://internal', transportOutcome: 'completed' }));
-  writer.write(row('internal-before-identities', { transportType: 'websocket', upstream: 'http://internal', transportOutcome: 'completed' }));
-  for (const [id, extra] of [
-    ['completed', { transportOutcome: 'completed', protocolOutcome: 'completed', observationOutcome: 'complete', success: true }],
-    ['failed', { status: 101, transportOutcome: 'completed', protocolOutcome: 'failed', observationOutcome: 'complete', success: false }],
-    ['incomplete', { observationOutcome: 'incomplete', success: false }],
-    ['pending', { transportOutcome: 'pending', success: false }],
-  ] as const) {
-    writer.write(row(id, { ...websocket, operationId: id, recordKind: 'operation', status: 0, upstream: undefined, ...extra }));
-  }
-  writer.write(row('legacy-http', { transportOutcome: 'completed', success: true }));
-  await writer.flush();
-
-  const ids = ['completed', 'failed', 'incomplete', 'legacy-http', 'pending'];
-  expect((await query.query()).data.map(entry => entry.requestId).sort()).toEqual(ids);
-  expect((await query.queryChains()).data.map(entry => entry.requestId).sort()).toEqual(ids);
-  expect((await query.querySince(0)).map(entry => entry.requestId).sort()).toEqual(ids);
-  expect((await query.queryChains({ path: '/internal' })).total).toBe(0);
-  const detail = await query.getChainDetail('completed');
-  expect(detail?.chain).toMatchObject({ chainAttempts: 0, chainDurationMs: 10, chainUpstreams: [] });
-  expect(detail?.chain).toMatchObject({ requestId: 'completed', protocolOutcome: 'completed' });
-  expect(detail?.attempts).toEqual([]);
-  expect(await query.getById('connection')).toMatchObject({ status: 101, closeCode: 1006, transportOutcome: 'failed' });
-  expect(await query.getById('internal-http')).toMatchObject({ transportType: 'http', operationId: 'completed' });
-  expect(await query.getById('internal-before-identities')).toMatchObject({ transportType: 'websocket', method: 'POST' });
-  expect((await query.query({ recordKind: 'attempt' })).total).toBe(2);
-  for (const groupBy of [undefined, 'chain'] as const) {
-    expect((JSON.parse(await query.exportLogs({ groupBy })) as { requestId: string }[]).map(entry => entry.requestId).sort()).toEqual(ids);
-  }
-  const stats = {
-    totalRequests: 5, successRequests: 2, failedRequests: 2, requestCounts: { success: 2, failed: 2 },
-    httpStatusCounts: { status2xx: 1, status3xx: 0, status4xx: 0, status5xx: 0, statusOther: 0 },
-    transportCounts: { pending: 1, completed: 3, failed: 0, cancelled: 0, unknown: 1 },
-  };
-  expect(await query.getStats()).toMatchObject(stats);
-  const dashboard = await query.getDashboardStats(60_000, 120_000, 'minute');
-  expect(dashboard.timeSeries).toEqual([expect.objectContaining(stats)]);
-  expect(dashboard.upstreams).toEqual([expect.objectContaining({ upstream: 'http://upstream', totalRequests: 1 })]);
-});
-
-test('the live log stream skips existing rows and emits late observations in insertion order', async () => {
-  const { writer, query } = await fixture();
-  writer.write(row('already-persisted', { timestamp: Number.MAX_SAFE_INTEGER }));
-  await writer.flush();
-  const handler = new LogsHandler({ logQueryService: query, bodyStorage: {} as any, headerStorage: {} as any, cleanupService: {} as any });
-  const response = await handler.stream(new Request('http://localhost/api/logs/stream?interval=100', {
-    signal: AbortSignal.timeout(3000),
-  }));
-  expect(response.headers.get('content-type')).toBe('text/event-stream');
-  const reader = response.body!.getReader();
-  try {
-    writer.write(row('arrived-first', { timestamp: 60_000 }));
-    writer.write(row('hidden-internal', { timestamp: 59_000, transportType: 'websocket' }));
-    writer.write(row('observed-earlier', { timestamp: 58_000, recordKind: 'operation', transportType: 'websocket', operationId: 'observed-earlier' }));
-    await writer.flush();
-    for (const requestId of ['arrived-first', 'observed-earlier']) {
-      const { done, value } = await reader.read();
-      expect(done).toBe(false);
-      const event = new TextDecoder().decode(value);
-      expect(event).toStartWith('data: ');
-      expect(JSON.parse(event.slice('data: '.length))).toMatchObject({ requestId });
-    }
-  } finally { await reader.cancel(); }
-});
-
-test('transport updates survive before enqueue, queued, persisted and provisional final replacement', async () => {
-  const { writer, db } = await fixture();
-  for (const phase of ['before', 'queued', 'persisted']) {
-    if (phase === 'before') writer.updateTransportOutcome(phase, 'failed', 'request_timeout');
-    writer.write(row(phase, { transportOutcome: 'pending' }));
-    if (phase === 'persisted') await writer.flush();
-    if (phase !== 'before') writer.updateTransportOutcome(phase, 'failed', 'request_timeout');
-    await writer.flush();
-    expect(db.query('SELECT status,transport_outcome,transport_code FROM access_logs WHERE request_id=?').get(phase))
-      .toEqual({ status: 200, transport_outcome: 'failed', transport_code: 'request_timeout' });
-  }
-  writer.write(row('stream', { transportOutcome: 'pending' })); await writer.flush();
-  writer.updateTransportOutcome('stream', 'completed');
-  writer.write(row('stream', { duration: 100, respBodyId: 'body', transportOutcome: 'completed', replacePendingTransport: true }));
-  await writer.flush();
-  expect(db.query('SELECT COUNT(*) n,duration,resp_body_id,transport_outcome FROM access_logs WHERE request_id=?').get('stream'))
-    .toEqual({ n: 1, duration: 100, resp_body_id: 'body', transport_outcome: 'completed' });
-  writer.write(row('duplicate', { transportOutcome: 'pending' })); await writer.flush();
-  writer.updateTransportOutcome('duplicate', 'completed');
-  writer.write(row('duplicate', { status: 418, transportOutcome: 'pending' }));
-  await writer.flush();
-  expect(db.query('SELECT status,transport_outcome FROM access_logs WHERE request_id=?').get('duplicate'))
-    .toEqual({ status: 200, transport_outcome: 'completed' });
-});
-
-test('final chain filtering, details, exports and stats share independent HTTP and transport outcomes', async () => {
-  const { writer, query } = await fixture();
-  writer.write(row('retry', { transportType: 'http', parentRequestId: 'chain', requestType: 'retry', attemptNumber: 1, status: 503, success: false, transportOutcome: 'failed',
-    transportCode: 'request_timeout', protocolOutcome: 'failed', protocolCode: 'request_timeout' }));
-  writer.write(row('final', { transportType: 'http', parentRequestId: 'chain', requestType: 'final', attemptNumber: 2, transportOutcome: 'completed' }));
-  writer.write(row('cancel', { transportOutcome: 'cancelled', protocolOutcome: 'failed', success: false }));
-  writer.write(row('http500', { status: 500, transportOutcome: 'completed', protocolOutcome: 'failed', success: false }));
-  writer.write(row('business', { transportOutcome: 'completed', protocolOutcome: 'failed', success: false }));
-  writer.write(row('historical', { success: true }));
-  writer.write(row('excluded', { timestamp: 120_000, transportOutcome: 'failed' }));
-  await writer.flush();
-  const window = { startTime: 60_000, endTime: 120_000 };
-  const chains = await query.queryChains({ ...window, transportOutcome: 'completed' });
-  expect(chains.total).toBe(3);
-  expect(chains.data.find(entry => entry.chainId === 'chain')).toMatchObject({ transportType: 'http', status: 503, chainStatus: 200, chainTransportOutcome: 'completed' });
-  expect((await query.getChainDetail('chain'))?.chain.chainTransportOutcome).toBe('completed');
-  const exported = JSON.parse(await query.exportLogs({ ...window, transportOutcome: 'completed', groupBy: 'chain' }));
-  expect(exported.map((entry: any) => entry.chainId).sort()).toEqual(chains.data.map(entry => entry.chainId).sort());
-  const chainCsv = await query.exportLogs({ ...window, transportOutcome: 'completed', groupBy: 'chain' }, 'csv');
-  const [header, ...lines] = chainCsv.split('\n').map(line => line.split(','));
-  const retry = Object.fromEntries(header.map((key, index) => [key, lines.find(line => line[0] === 'retry')![index]]));
-  expect(retry).toMatchObject({ requestId: 'retry', transportType: 'http', status: '503', requestType: 'retry', transportOutcome: 'failed',
-    transportCode: 'request_timeout', protocolOutcome: 'failed', protocolCode: 'request_timeout',
-    chainId: 'chain', chainStatus: '200', chainTransportOutcome: 'completed', chainTransportCode: '' });
-  const csv = await query.exportLogs({ ...window, transportOutcome: 'cancelled' }, 'csv');
-  expect(csv).toContain('transportOutcome,transportCode,protocolOutcome,protocolCode');
-  expect(csv).toContain(',cancelled,,failed,');
-  const stats = await query.getDashboardStats(60_000, 120_000, 'minute');
-  expect(stats.httpStatusCounts).toEqual({ status2xx: 4, status3xx: 0, status4xx: 0, status5xx: 1, statusOther: 0 });
-  expect(stats.transportCounts).toEqual({ pending: 0, completed: 3, failed: 0, cancelled: 1, unknown: 1 });
-  expect(stats.upstreams[0].transportCounts).toEqual({ pending: 0, completed: 3, failed: 1, cancelled: 1, unknown: 1 });
-  const dto = await (await new StatsHandler(query).getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'))).json();
-  expect(dto.transportCounts).toEqual({ pending: 0, completed: 0, failed: 0, cancelled: 0, unknown: 0 });
-});
-
-test('a late transport update retries after a transient database failure even with no queued rows', async () => {
-  const { writer, db } = await fixture();
-  writer.write(row('late', { transportOutcome: 'pending' })); await writer.flush();
-  const originalQuery = db.query.bind(db);
-  db.query = ((sql: string) => {
-    if (sql.startsWith('UPDATE access_logs SET transport_outcome')) throw new Error('database is locked');
-    return originalQuery(sql);
-  }) as typeof db.query;
-  try {
-    writer.updateTransportOutcome('late', 'failed', 'stream_read_failed');
-    await expect(writer.flush()).rejects.toThrow('database is locked');
-  }
-  finally { db.query = originalQuery; }
-  await writer.flush();
-  expect(db.query('SELECT transport_outcome,transport_code FROM access_logs WHERE request_id=?').get('late'))
-    .toEqual({ transport_outcome: 'failed', transport_code: 'stream_read_failed' });
-});
-
-test('HTTP multi-value and transport filter validation is identical for query and export', async () => {
-  const { writer, query } = await fixture();
-  writer.write(row('cancel', { transportOutcome: 'cancelled' }));
-  writer.write(row('ok', { transportOutcome: 'completed' })); await writer.flush();
-  const handler = new LogsHandler({ logQueryService: query, bodyStorage: {} as any, headerStorage: {} as any, cleanupService: {} as any });
-  for (const method of [handler.query.bind(handler), handler.export.bind(handler)]) {
-    for (const invalid of ['transportOutcome=', 'transportOutcome=failed&transportOutcome=completed', 'transportOutcome=business_error', 'status=200junk', 'status=999', 'transportType=', 'transportType=WS', 'transportType=unknown', 'transportType=http&transportType=websocket', 'transportType=http&transportType=http']) {
-      expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
-    }
-    const response = await method(new Request('http://localhost/api/logs?status=200&status=500&transportOutcome=cancelled'));
-    expect(response.status).toBe(200);
-    const data = await response.json();
-    expect((Array.isArray(data) ? data : data.data).map((entry: any) => entry.requestId)).toEqual(['cancel']);
-  }
-});
-
-test('unknown transport remains null regardless of HTTP or protocol results', async () => {
-  const {writer,db}=await fixture();
-  writer.write(row('historical',{status:200,success:true,protocolOutcome:'completed'}));await writer.flush();
-  expect(db.query('SELECT transport_outcome,transport_code FROM access_logs WHERE request_id=?').get('historical')).toEqual({transport_outcome:null,transport_code:null});
-});
-
-test('request counts combine HTTP and completed transport while excluding cancellation, pending and unknown', async () => {
-  const { writer, query } = await fixture();
-  const statuses = [0, 200, 204, 299, 301, 404, 503];
-  const outcomes = ['completed', 'failed', 'cancelled', 'pending', undefined] as const;
-  for (const status of statuses) for (const transportOutcome of outcomes) {
-    writer.write(row(`${status}-${transportOutcome}`, { status, transportOutcome,
-      upstream: `http://status-${status}-${transportOutcome}`, success: false, protocolOutcome: 'failed' }));
-  }
-  // A recovered retry contributes a failed upstream attempt, but a successful client chain.
-  writer.write(row('retry-result', { status: 503, transportOutcome: 'completed', parentRequestId: 'recovered', requestType: 'retry', attemptNumber: 1 }));
-  writer.write(row('final-result', { transportOutcome: 'completed', parentRequestId: 'recovered', requestType: 'final', attemptNumber: 2 }));
-  writer.write(row('cancelled-only', { timestamp: 120_000, status: 503, transportOutcome: 'cancelled', success: false }));
-  await writer.flush();
-  const stats = await query.getDashboardStats(60_000, 180_000, 'minute');
-  expect(stats.requestCounts).toEqual({ success: 4, failed: 11 });
-  expect(stats.timeSeries.map(point => point.requestCounts)).toEqual([{ success: 4, failed: 11 }, { success: 0, failed: 0 }]);
-  expect((await query.getStats(60_000, 180_000)).requestCounts).toEqual(stats.requestCounts);
-  for (const status of statuses) for (const outcome of outcomes) {
-    const expected = outcome === 'completed' && status >= 200 && status < 300 ? { success: 1, failed: 0 }
-      : outcome === 'failed' || outcome === 'completed' ? { success: 0, failed: 1 } : { success: 0, failed: 0 };
-    expect(stats.upstreams.find(entry => entry.upstream === `http://status-${status}-${outcome}`)?.requestCounts).toEqual(expected);
-  }
-  expect(stats.upstreams.find(entry => entry.upstream === 'http://upstream')?.requestCounts).toEqual({ success: 1, failed: 1 });
-  expect((await query.getDashboardStats(180_000, 240_000, 'minute')).requestCounts).toEqual({ success: 0, failed: 0 });
-  // DTOs use the same joint counts; transport/HTTP totals remain independently available.
-  const handler = new StatsHandler(query);
-  const clock = spyOn(Date, 'now').mockReturnValue(180_000);
-  try {
-    const history = await (await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();
-    expect(history.requestCounts.success.reduce((sum: number, value: number) => sum + value, 0)).toBe(4);
-    expect(history.requestCounts.failed.reduce((sum: number, value: number) => sum + value, 0)).toBe(11);
-    const dashboard = await (await handler.getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'))).json();
-    expect(dashboard.requestCounts).toEqual({ success: 4, failed: 11 });
-    expect(dashboard.history.requestCounts).toEqual(history.requestCounts);
-  } finally { clock.mockRestore(); }
-  const snapshot = await (await handler.getSnapshot()).json();
-  expect(snapshot.requestCounts).toEqual({ success: 4, failed: 11 });
-});
-
-
-test('type filters distinguish requests on the same path and preserve full HTTP retry chains and export counts', async () => {
-  const { writer, query } = await fixture();
-  writer.write(row('ws-operation', { transportType: 'websocket', method: 'response.create', status: 0,
-    recordKind: 'operation', operationId: 'ws-operation', transportOutcome: 'completed', protocolOutcome: 'completed', success: true }));
-  writer.write(row('http-retry', { transportType: 'http', parentRequestId: 'http-chain', requestType: 'retry',
-    attemptNumber: 1, status: 503, transportOutcome: 'failed' }));
-  writer.write(row('http-final', { transportType: 'http', parentRequestId: 'http-chain', requestType: 'final',
-    attemptNumber: 2, transportOutcome: 'completed' }));
-  writer.write(row('history'));
-  await writer.flush();
-  const handler = new LogsHandler({ logQueryService: query, bodyStorage: {} as any, headerStorage: {} as any, cleanupService: {} as any });
-  for (const group of ['', '&groupBy=chain']) {
-    const all = await (await handler.query(new Request(`http://localhost/api/logs?path=/test${group}`))).json();
-    expect(all.total).toBe(group ? 3 : 4);
-    expect(all.data.find((entry: any) => entry.requestId === 'history').transportType).toBeNull();
-    for (const type of ['http', 'websocket']) {
-      const method = type === 'http' ? 'POST' : 'GET';
-      const status = type === 'http' ? '' : '&status=101';
-      const params = `method=${method}&path=/test&transportType=${type}${group}${status}`;
-      const response = await handler.query(new Request(`http://localhost/api/logs?${params}&limit=1`));
-      expect(response.status).toBe(200);
-      const result = await response.json();
-      expect(result.total).toBe(type === 'http' && !group ? 2 : 1);
-      expect(result.totalPages).toBe(result.total);
-      expect(result.data).toHaveLength(1);
-      expect(result.data[0].transportType).toBe(type);
-      if (type === 'websocket') expect(result.data[0]).toMatchObject({ method: 'GET', status: 101 });
-      if (group && type === 'http') expect(result.data[0]).toMatchObject({ chainAttempts: 2, chainStatus: 200 });
-      const exported = await (await handler.export(new Request(`http://localhost/api/logs/export?${params}`))).json();
-      expect(exported).toHaveLength(result.total);
-      expect(exported.every((entry: any) => entry.transportType === type)).toBeTrue();
-      if (type === 'websocket') expect(exported[0]).toMatchObject({ method: 'GET', status: 101 });
-      const csv = await (await handler.export(new Request(`http://localhost/api/logs/export?${params}&format=csv`))).text();
-      expect(csv).not.toContain('history');
-      expect(csv.split('\n')).toHaveLength(result.total + 1);
+    if(id==='late-cancel'){
+      writer.writeSemantic({...semantic,revision:3,executionCause:{kind:'cancelled',source:'unknown',code:'request_aborted'}});
+      await writer.flush();
     }
   }
-  expect((await query.getChainDetail('ws-operation'))?.chain).toMatchObject({ method: 'GET', status: 101, chainStatus: 101 });
-  const filtered = await query.queryChains({ transportType: 'http', transportOutcome: 'completed', status: 200, requestType: 'retry' });
-  expect(filtered.total).toBe(1);
-  expect(filtered.data[0].chainAttempts).toBe(2);
+  expect(await query.getById('late-cancel')).toMatchObject({result:{state:'succeeded',basis:'protocol'},transport:{outcome:'completed'}});
+  expect(await query.getById('short')).toMatchObject({result:{state:'cancelled',basis:'transport'}});
+  for(const id of ['equal','reverse']){
+    const entry=await query.getById(id);
+    expect(entry).toMatchObject({result:{state:'succeeded',basis:'protocol'},transport:{outcome:'cancelled'}});
+    expect(JSON.stringify(entry)).not.toContain('committedBodyBytes');expect(JSON.stringify(entry)).not.toContain('requiredHttpBodyBytes');
+    const row=db.query<{facts:string},[string]>('SELECT facts FROM request_log_facts WHERE request_id=?').get(id)!;
+    expect(JSON.parse(row.facts)).toMatchObject({transport:{committedBodyBytes:100},semantic:{requiredHttpBodyBytes:100}});
+  }
+  expect(await query.getById('protocol-failed')).toMatchObject({result:{state:'failed',basis:'protocol',code:'protocol_error'}});
+  expect(await query.getById('gateway-failed')).toMatchObject({result:{state:'failed',basis:'gateway',code:'deadline'}});
+  expect(await query.getById('http-failed')).toMatchObject({result:{state:'cancelled',basis:'transport'}});
+});
+test('historical conversion preserves IDs/references and separates connection scope without inventing success',async()=>{
+  const root=makeCanonicalTempDir('bungee-history');roots.push(root);const dbPath=join(root,'access.db');const db=new Database(dbPath);
+  try{
+    migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'007'));
+    const insert=db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,transport_type,record_kind,access_id,operation_id,req_body_id,protocol_outcome,observation_outcome,transport_outcome)
+      VALUES(?,60000,'POST','/test',?,10,60,?,?,?,?,?,'completed','complete','completed')`);
+    insert.run('http',200,'http','access','http',null,null);insert.run('http-op',200,'http','operation','http','http-op','request-body');
+    insert.run('connection',101,'websocket','access','connection',null,null);insert.run('ws',0,'websocket','operation','connection','ws','ws-body');
+    insert.run('internal',200,'http','attempt','connection','ws',null);
+    db.run("UPDATE access_logs SET protocol='responses',operation='response.create',success=1,original_req_body_id='client-body' WHERE request_id='http-op'");
+    const ids=db.query('SELECT id,request_id FROM access_logs ORDER BY id').all();migrateAccessDatabase(db);const query=new LogQueryService(db);
+    expect(db.query('SELECT id,request_id FROM access_logs ORDER BY id').all()).toEqual(ids);
+    expect((await query.query()).data.map(row=>row.requestId).sort()).toEqual(['connection','http','ws']);
+    expect(await query.getById('http')).toMatchObject({result:{state:'unconfirmed'},input:{nativeRef:{ref:'client-body'},contentRef:{state:'unavailable'}}});
+    expect(await query.getById('http-op')).toMatchObject({diagnostic:true,reqBodyId:'request-body',originalReqBodyId:'client-body'});
+    expect(await query.getById('http')).not.toHaveProperty('ownerId');expect(await query.getById('ws')).not.toHaveProperty('ownerId');
+    expect(await query.getById('ws')).toMatchObject({status:null,result:{state:'unconfirmed'}});
+    expect(await query.getById('connection')).toMatchObject({scope:'connection',requestId:'connection',status:null,result:{state:'unconfirmed'}});
+    expect(await query.getById('internal')).toMatchObject({diagnostic:true,operationId:'ws'});
+    expect((await query.getStats()).totalRequests).toBe(2);migrateAccessDatabase(db);expect((await query.getStats()).totalRequests).toBe(2);
+    const late=new AccessLogWriter(dbPath);writers.push(late);late.beginRequest(logInit('http'));
+    late.patchContent({requestId:'http',direction:'input',content:{nativeRef:{state:'available',ref:'wrong'}}});
+    late.patchMetadata({...logBinding('http'),metadata:{errorMessage:'wrong'}});await late.flush();
+    expect(await query.getById('http')).toMatchObject({result:{state:'unconfirmed'},input:{nativeRef:{ref:'client-body'}}});expect(await query.getById('http')).not.toHaveProperty('ownerId');
+  }finally{db.close();}
+});
+test('historical input never substitutes outbound HTTP bodies and WS input follows the recorded client-message column',async()=>{
+  const root=makeCanonicalTempDir('bungee-history-input');roots.push(root);const db=new Database(join(root,'access.db'));
+  try{
+    migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'007'));
+    const insert=db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,transport_type,record_kind,original_req_body_id,req_body_id,resp_body_id)
+      VALUES(?,60000,'POST','/test',200,10,60,?,?,?,?,?)`);
+    db.transaction(()=>{
+      insert.run('http-no-original','http','access',null,'outbound-http','response-http');
+      insert.run('ws-client','websocket','operation','client-message-array','not-client-messages','server-message-array');
+      db.run("UPDATE access_logs SET id=-1 WHERE request_id='http-no-original'");
+      for(let index=0;index<260;index++)insert.run(`diagnostic-${index}`,'http','attempt',null,null,null);
+      for(const [id,accessId,outcome,code,timestamp] of [
+        ['first-tie','http-no-original','failed','first',60000],
+        ['last-tie','http-no-original','cancelled','last',60000],
+        ['older-time','http-no-original','failed','older',59999],
+        ['early-operation','late-http','failed','early',60000],
+      ] as const){
+        insert.run(id,'http','operation',null,null,null);
+        db.query('UPDATE access_logs SET access_id=?,protocol_outcome=?,protocol_code=?,timestamp=? WHERE request_id=?').run(accessId,outcome,code,timestamp,id);
+      }
+      insert.run('late-http','http','access',null,null,null);
+    })();
+    migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'008'));
+    for(const [id,state,code] of [['http-no-original','cancelled','last'],['late-http','failed','early']] as const){
+      const row=db.query<{record_json:string},[string]>('SELECT record_json FROM access_logs WHERE request_id=?').get(id)!;
+      expect(JSON.parse(row.record_json)).toMatchObject({result:{state,basis:'protocol',code}});
+    }
+    migrateAccessDatabase(db);const query=new LogQueryService(db);
+    expect(await query.getById('http-no-original')).toMatchObject({input:{capture:{state:'unavailable',reason:'not_captured'},nativeRef:{state:'unavailable',reason:'not_captured'}},output:{nativeRef:{ref:'response-http'}}});
+    expect(db.query('SELECT req_body_id FROM access_logs WHERE request_id=?').get('http-no-original')).toEqual({req_body_id:'outbound-http'});
+    expect(await query.getById('ws-client')).toMatchObject({input:{nativeRef:{ref:'client-message-array'}},output:{nativeRef:{ref:'server-message-array'}}});
+  }finally{db.close();}
+});
+test('008 preserves proven HTTP runtime facts, live admission and raw evidence without promoting accepted WS or unknown attempt statuses',async()=>{
+  const root=makeCanonicalTempDir('bungee-fact-upgrade');roots.push(root);const db=new Database(join(root,'access.db'));
+  try{
+    migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'008'));
+    const paged=Array.from({length:260},(_,index)=>`proved-page-${index}`);
+    const orphanFacts=JSON.stringify({semantic:{revision:7,candidate:{state:'succeeded',acceptClientDisconnect:true}},result:{state:'succeeded'}});
+    db.transaction(()=>{
+      for(const id of ['proved','live','live-protocol','operation',...paged]){
+        const {scope,...init}=logInit(id,id==='operation'?{transportType:'websocket',accessId:'connection',connectionId:'connection'}:{});
+        const pending=id.startsWith('live');
+        const {revision:transportRevision,...transport}=httpTransport(id,pending?'pending':'completed',pending?null:200);
+        const {revision:semanticRevision,...semantic}=closedObservation(id,id==='live-protocol'?{state:'failed',basis:'protocol',observedAt:60010}:id==='operation'?{state:'succeeded',basis:'protocol',observedAt:60010}:undefined);
+        const result={state:pending?'running':'succeeded',...(pending?{}:{basis:'http',code:'200'})};
+        const nativeTransport=id==='operation'?{...transport,transport:{transportType:'websocket',httpStatus:null,delivery:'accepted',observedAt:60020}}:transport;
+        const facts={init,binding:logBinding(id),transport:nativeTransport,...(id==='live'?{}:{semantic}),result};
+        const record={...init,observationOwnerId:logOwner(2),observation:id==='live'?'active':'complete',requireTerminal:id==='operation',result,transport:nativeTransport.transport};
+        db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,transport_type,record_kind,access_id,record_json,result_state,main_request)
+          VALUES(?,60000,'POST','/test',200,20,60,?,?,?,?,?,1)`).run(id,init.transportType,id==='operation'?'operation':'access',init.accessId,JSON.stringify(record),result.state);
+        db.query('INSERT INTO request_log_facts(request_id,facts,settled,received_at,jsonl_claimed) VALUES(?,?,?,60000,?)').run(id,JSON.stringify(facts),Number(!pending),Number(id==='operation'));
+      }
+      for(let index=0;index<258;index++)db.query('INSERT INTO request_log_facts(request_id,facts,settled,received_at) VALUES(?,?,1,60000)').run(`orphan-${index}`,orphanFacts);
+      db.run("UPDATE request_log_facts SET rowid=-1 WHERE request_id='orphan-0'");
+      db.run(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,transport_type,record_kind,access_id,parent_request_id)
+        VALUES('connection',60000,'WS','/test',101,20,60,'websocket','access','connection',NULL),
+        ('attempt',60000,'POST','/test',503,20,60,'http','attempt','connection','operation')`);
+      db.run(`UPDATE access_logs SET record_json=json_set((SELECT record_json FROM access_logs WHERE request_id='operation'),
+        '$.requestId','connection','$.accessId','connection') WHERE request_id='connection'`);
+    })();
+    const evidence=db.query('SELECT facts FROM request_log_facts WHERE request_id=?').get('proved');
+    migrateAccessDatabase(db);const query=new LogQueryService(db);
+    expect(await query.getById('proved')).toMatchObject({scope:'request',status:200,result:{state:'succeeded'}});
+    for(const id of ['live','live-protocol'])expect(await query.getById(id)).toMatchObject({result:{state:'running'},transport:{outcome:'pending',httpStatus:null}});
+    expect(await query.getById('operation')).toMatchObject({status:null,result:{state:'unconfirmed'}});
+    expect(await query.getById('attempt')).toMatchObject({scope:'request',status:null});
+    expect(db.query('SELECT evidence FROM request_log_facts WHERE request_id=?').get('proved')).toEqual({evidence:(evidence as any).facts});
+    for(const id of [paged[0]!,paged.at(-1)!]){
+      expect(await query.getById(id)).toMatchObject({status:200,result:{state:'succeeded'}});
+      const source=db.query<{facts:string,evidence:string},[string]>('SELECT facts,evidence FROM request_log_facts WHERE request_id=?').get(id)!;
+      expect(JSON.parse(source.evidence).transport).not.toHaveProperty('revision');
+      expect(JSON.parse(source.facts).transport.revision).toBe(1);
+    }
+    for(const id of ['orphan-0','orphan-257']){
+      const source=db.query<{facts:string,evidence:string,settled:number},[string]>('SELECT facts,evidence,settled FROM request_log_facts WHERE request_id=?').get(id)!;
+      expect(source.evidence).toBe(orphanFacts);expect(source.settled).toBe(0);
+      expect(JSON.parse(source.facts)).toEqual({semantic:{revision:1,candidate:{state:'succeeded'}}});
+    }
+    expect(JSON.parse((db.query('SELECT evidence_json FROM access_logs WHERE request_id=?').get('attempt') as any).evidence_json)).toMatchObject({httpStatus:503});
+    migrateAccessDatabase(db);expect(await query.getById('proved')).toMatchObject({status:200,result:{state:'succeeded'}});
+    const recovered:any[]=[];const recovery=new AccessLogWriter(join(root,'access.db'));writers.push(recovery);
+    recovery.setProjectionSink(entry=>{recovered.push(entry);});await recovery.flush();await Promise.resolve();
+    expect(recovered).toHaveLength(1);expect(recovered[0]).toMatchObject({requestId:'operation',result:{state:'unconfirmed'}});
+    expect(recovered[0].changeId).toBeGreaterThan(0);
+    await recovery.flush();await Promise.resolve();expect(recovered).toHaveLength(1);
+  }finally{db.close();}
+});
+for(const version of ['007','008'])test(`${version} conversion failure on a later page rolls back data, schema and migration records and rejects current writers/queries`,async()=>{
+  const root=makeCanonicalTempDir('bungee-history-rollback');roots.push(root);const dbPath=join(root,'access.db');const db=new Database(dbPath);
+  try{
+    const preceding=migrations.filter(migration=>migration.version<version);
+    migrateAccessDatabase(db,preceding);
+    db.transaction(()=>{
+      for(let index=0;index<260;index++)db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at) VALUES(?,1,'GET','/',200,1,1)").run(index===259?'retained':`retained-${index}`);
+    })();
+    const schema=db.query("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();const records=db.query('SELECT * FROM schema_migrations ORDER BY version').all();const rows=db.prepare('SELECT * FROM access_logs').all();
+    const sequence=db.query('SELECT * FROM sqlite_sequence ORDER BY name').all();
+    const migration=migrations.find(migration=>migration.version===version)!;
+    const fault={...migration,up:(connection:Database)=>{
+      connection.run(`CREATE TRIGGER fail_conversion BEFORE UPDATE OF record_json,status ON access_logs
+        WHEN NEW.request_id='retained' BEGIN SELECT RAISE(ABORT,'conversion fault'); END`);
+      migration.up(connection);
+    }};
+    expect(()=>migrateAccessDatabase(db,[...preceding,fault])).toThrow('conversion fault');
+    expect(db.query("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()).toEqual(schema);
+    expect(db.query('SELECT * FROM schema_migrations ORDER BY version').all()).toEqual(records);expect(db.prepare('SELECT * FROM access_logs').all()).toEqual(rows);
+    expect(db.query('SELECT * FROM sqlite_sequence ORDER BY name').all()).toEqual(sequence);
+    expect(()=>new LogQueryService(db)).toThrow('access_schema_unavailable');expect(()=>new AccessLogWriter(dbPath)).toThrow();
+    migrateAccessDatabase(db);expect(await new LogQueryService(db).getById('retained')).toMatchObject({diagnostic:true,requestId:'retained'});
+    const reopened=new Database(dbPath);
+    try{migrateAccessDatabase(reopened);expect(await new LogQueryService(reopened).getById('retained')).toMatchObject({diagnostic:true,requestId:'retained'});}
+    finally{reopened.close();}
+  }finally{db.close();}
+});
+test('SSE skips existing rows and emits late observations plus updates using the monotonic change cursor',async()=>{
+  const {writer,query}=await fixture();writer.beginRequest(logInit('existing'));await writer.flush();
+  const response=await handler(query).stream(new Request('http://localhost/api/logs/stream?interval=100',{signal:AbortSignal.timeout(3000)}));const reader=response.body!.getReader();
+  try{writer.beginRequest(logInit('late',{startedAt:58000}));await writer.flush();let event=JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6));expect(event.requestId).toBe('late');const cursor=event.changeId;
+    writer.patchTransport(httpTransport('late'));writer.writeSemantic(closedObservation('late'));await writer.flush();event=JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6));
+    expect(event).toMatchObject({requestId:'late',result:{state:'succeeded'}});expect(event.changeId).toBeGreaterThan(cursor);
+  }finally{await reader.cancel();}
+});
+test('transport facts before init, queued and persisted are immutable against later pending snapshots',async()=>{
+  const {writer,query}=await fixture();for(const phase of ['before','queued','persisted']){
+    if(phase==='before'){writer.patchTransport(httpTransport(phase,'failed'));await writer.flush();}
+    writer.beginRequest(logInit(phase));if(phase==='persisted')await writer.flush();if(phase!=='before')writer.patchTransport(httpTransport(phase,'failed'));
+    writer.patchTransport(httpTransport(phase,'pending'));writer.beginRequest(logInit(phase));await writer.flush();expect(await query.getById(phase)).toMatchObject({status:200,transport:{outcome:'failed'},result:{state:'failed',basis:'transport'}});
+  }
+});
+test('chain detail, filtering, exports and stats share native HTTP facts and the reducer result',async()=>{
+  const {writer,query}=await fixture();writer.beginRequest(logInit('chain'));writer.writeAttempt({scope:'request',revision:1,requestId:'retry',timestamp:60000,method:'POST',path:'/test',status:503,duration:5,accessId:'chain',parentRequestId:'chain',attemptNumber:1,recordKind:'attempt'});
+  writer.writeAttempt({scope:'request',revision:1,requestId:'final-attempt',timestamp:60001,method:'POST',path:'/test',status:200,duration:5,accessId:'chain',parentRequestId:'chain',attemptNumber:2,recordKind:'attempt'});
+  writer.patchTransport(httpTransport('chain'));writer.writeSemantic(closedObservation('chain'));
+  for(const [id,status,candidate] of [['http500',500,undefined],['business',200,{state:'failed',basis:'protocol',observedAt:60010}]] as const){writer.beginRequest(logInit(id));writer.patchTransport(httpTransport(id,'completed',status));writer.writeSemantic(closedObservation(id,candidate));}
+  await writer.flush();const detail=await query.getChainDetail('chain');expect(detail?.chain).toMatchObject({chainAttempts:2,hasRetry:true,result:{state:'succeeded'},status:200});expect(detail?.attempts.map(row=>row.status)).toEqual([503,200]);
+  expect((await query.queryChains()).total).toBe(3);expect((await query.queryChains({resultState:'failed'})).total).toBe(2);
+  expect(JSON.parse(await query.exportLogs({resultState:'failed'}))).toHaveLength(2);expect((await query.exportLogs({resultState:'failed'},'csv')).split('\n')).toHaveLength(3);
+  expect(await query.getStats()).toMatchObject({totalRequests:3,successRequests:1,failedRequests:2,httpStatusCounts:{status2xx:2,status5xx:1}});
+  expect(await query.getById('http500')).toMatchObject({transport:{outcome:'completed'},result:{state:'failed',basis:'http'}});
+  expect(await query.getById('business')).toMatchObject({status:200,result:{state:'failed',basis:'protocol'}});
+});
+test('late control facts retry after a transient SQLite failure without a primary snapshot',async()=>{
+  const {writer,db,query}=await fixture();writer.beginRequest(logInit('late'));await writer.flush();const run=db.run.bind(db);let fail=true;
+  db.run=((sql:string,...args:any[])=>{if(sql==='BEGIN IMMEDIATE'&&fail){fail=false;throw new Error('database is locked');}return run(sql,...args);}) as typeof db.run;
+  writer.patchTransport(httpTransport('late','failed'));await expect(writer.flush()).rejects.toThrow('database is locked');await writer.flush();expect(await query.getById('late')).toMatchObject({result:{state:'failed',basis:'transport'}});
+});
+test('HTTP multi-status, transport and six-state validation agree for query and export',async()=>{
+  const {writer,query}=await fixture();finish(writer,'ok');finish(writer,'cancel','cancelled');await writer.flush();const logs=handler(query);
+  expect(await query.getById('cancel')).toMatchObject({result:{state:'cancelled'}});
+  for(const method of [logs.query.bind(logs),logs.export.bind(logs)]){
+    for(const invalid of ['scope=','scope=attempt','scope=request&scope=connection'])expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
+    for(const invalid of ['transportOutcome=','transportOutcome=failed&transportOutcome=completed','transportOutcome=business_error','status=200junk','status=999','transportType=','transportType=WS','transportType=unknown','transportType=http&transportType=websocket','transportType=http&transportType=http','resultState=','resultState=success','resultState=failed&resultState=running','success=true'])expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
+    const data=await(await method(new Request('http://localhost/api/logs?status=200&status=500&resultState=cancelled'))).json();expect((Array.isArray(data)?data:data.data).map((row:any)=>row.requestId)).toEqual(['cancel']);
+  }
+});
+test('unknown transport and lost semantic observation do not become HTTP success or explicit incomplete',async()=>{
+  const {writer,query}=await fixture();writer.beginRequest(logInit('unknown'));writer.patchTransport(httpTransport('unknown','unknown'));writer.writeSemantic(closedObservation('unknown',undefined,'lost'));
+  writer.beginRequest(logInit('lost'));writer.patchTransport(httpTransport('lost'));writer.writeSemantic(closedObservation('lost',undefined,'lost'));await writer.flush();
+  expect(await query.getById('unknown')).toMatchObject({transport:{outcome:'unknown'},result:{state:'unconfirmed',reason:'observation_lost'}});expect(await query.getById('lost')).toMatchObject({result:{state:'unconfirmed',reason:'observation_lost'}});
+});
+test('WS accepted send is not settlement or client read and a bounded delivery failure is not overwritten by pending',async()=>{
+  const {writer,query}=await fixture();writer.beginRequest(logInit('ws-connection',{scope:'connection',transportType:'websocket',ownerId:logOwner(2)}));
+  writer.beginRequest(logInit('ws-delivery',{transportType:'websocket',ownerId:logOwner(2),accessId:'ws-connection',connectionId:'ws-connection'}));
+  writer.patchTransport({revision:2,requestId:'ws-connection',ownerId:logOwner(2),transport:{transportType:'websocket',httpStatus:null,delivery:'accepted',observedAt:60001}});await writer.flush();
+  expect(await query.getById('ws-connection')).toMatchObject({transport:{delivery:'accepted'}});
+  expect(await query.getById('ws-delivery')).toMatchObject({status:null,result:{state:'running'},transport:{delivery:'pending'}});
+  writer.patchTransport({revision:3,requestId:'ws-connection',ownerId:logOwner(2),transport:{transportType:'websocket',httpStatus:null,delivery:'failed',observedAt:60002,code:'send_failed'}});
+  writer.patchTransport({revision:1,requestId:'ws-connection',ownerId:logOwner(2),transport:{transportType:'websocket',httpStatus:null,delivery:'pending',observedAt:60000}});
+  writer.writeSemantic({...closedObservation('ws-delivery',{state:'succeeded',basis:'protocol',observedAt:60001}),ownerId:logOwner(2)});await writer.flush();
+  expect(await query.getById('ws-delivery')).toMatchObject({status:null,result:{state:'failed',basis:'transport',code:'send_failed'},transport:{delivery:'failed'}});
+});
+test('six-state counts never fold cancellation, partial, unconfirmed or running into failed and all stats DTOs agree',async()=>{
+  const {writer,query}=await fixture();for(const state of ['succeeded','failed','cancelled','incomplete'] as const)finish(writer,state,state);
+  writer.beginRequest(logInit('running'));writer.beginRequest(logInit('unconfirmed'));writer.patchTransport(httpTransport('unconfirmed'));writer.writeSemantic(closedObservation('unconfirmed',undefined,'lost'));await writer.flush();
+  const expected=Object.fromEntries(RESULT_STATES.map(state=>[state,1]));const stats=await query.getStats();expect(stats).toMatchObject({totalRequests:6,successRequests:1,failedRequests:1,requestCounts:expected});
+  expect((await query.getDashboardStats(60000,120000,'minute')).requestCounts).toEqual(expected);
+  const clock=spyOn(Date,'now').mockReturnValue(120000);try{const statsHandler=new StatsHandler(query);
+    const snapshot=await(await statsHandler.getSnapshot()).json();expect(snapshot.requestCounts).toEqual(expected);
+    const history=await(await statsHandler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();for(const state of RESULT_STATES)expect(history.requestCounts[state].reduce((n:number,value:number)=>n+value,0)).toBe(1);
+    const dashboard=await(await statsHandler.getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'))).json();expect(dashboard.requestCounts).toEqual(expected);
+  }finally{clock.mockRestore();}
+});
+test('type filters keep one HTTP request despite retry diagnostics and do not filter WS through invented status/method',async()=>{
+  const {writer,query}=await fixture();finish(writer,'http');finish(writer,'ws','succeeded','websocket');writer.writeAttempt({scope:'request',revision:1,requestId:'retry',timestamp:60000,method:'POST',path:'/test',status:503,duration:5,accessId:'http',attemptNumber:2,recordKind:'attempt'});await writer.flush();
+  for(const groupBy of [undefined,'chain'] as const){const data=groupBy?await query.queryChains({transportType:'http'}):await query.query({transportType:'http'});expect(data.total).toBe(1);expect(JSON.parse(await query.exportLogs({groupBy,transportType:'http'}))).toHaveLength(1);}
+  expect(await query.getById('ws')).toMatchObject({method:'POST',status:null,transport:{httpStatus:null}});expect((await query.query({status:101})).total).toBe(0);expect((await query.queryChains({hasRetry:true})).total).toBe(1);
+});
+test('request type filters select main records by same-scope attempts consistently for lists, chains and exports',async()=>{
+  const {writer,query}=await fixture();
+  const mainIds=['plain','access','operation','parent','cross-request','cross-connection'];
+  for(const id of mainIds)writer.beginRequest(logInit(id,id==='cross-connection'?{scope:'connection',transportType:'websocket'}:{}));
+  for(const requestType of ['retry','recovery'] as const){
+    for(const [id,relation] of [['access',{accessId:'access'}],['operation',{operationId:'operation'}],['parent',{accessId:'unrelated',parentRequestId:'parent'}]] as const){
+      for(let index=0;index<2;index++)writer.writeAttempt({scope:'request',revision:1,requestId:`${id}-${requestType}-${index}`,
+        timestamp:60000,method:'POST',path:'/test',status:503,duration:5,recordKind:'attempt',requestType,...relation});
+    }
+    for(const [id,scope] of [['cross-request','connection'],['cross-connection','request']] as const)
+      writer.writeAttempt({scope,revision:1,requestId:`${id}-${requestType}`,timestamp:60000,method:'POST',path:'/test',
+        status:503,duration:5,recordKind:'attempt',requestType,accessId:id,operationId:id,parentRequestId:id});
+  }
+  writer.writeAttempt({scope:'request',revision:1,requestId:'plain-final',timestamp:60000,method:'POST',path:'/test',
+    status:200,duration:5,recordKind:'attempt',requestType:'final',accessId:'plain'});
+  await writer.flush();
+  expect((await query.getChainDetail('parent'))?.attempts).toHaveLength(4);
+  for(const requestType of [undefined,'final','retry','recovery'] as const){
+    const expected=requestType===undefined||requestType==='final'?[...mainIds].sort():['access','operation','parent'];
+    for(const groupBy of [undefined,'chain'] as const){
+      const params={requestType,groupBy};
+      const result=groupBy?await query.queryChains(params):await query.query(params);
+      expect(result.total).toBe(expected.length);
+      expect(result.data.map(row=>row.requestId).sort()).toEqual(expected);
+      expect(JSON.parse(await query.exportLogs(params)).map((row:any)=>row.requestId).sort()).toEqual(expected);
+      expect((await query.exportLogs(params,'csv')).split('\n')).toHaveLength(expected.length+1);
+      for(const scope of ['request','connection'] as const){
+        const scopedExpected=expected.filter(id=>(id==='cross-connection'?'connection':'request')===scope);
+        const scoped=groupBy?await query.queryChains({...params,scope}):await query.query({...params,scope});
+        expect(scoped.total).toBe(scopedExpected.length);
+        expect(scoped.data.map(row=>row.requestId).sort()).toEqual(scopedExpected);
+        expect(JSON.parse(await query.exportLogs({...params,scope})).map((row:any)=>row.requestId).sort()).toEqual(scopedExpected);
+      }
+    }
+  }
+});
+test('retention physically removes facts behind a monotonic watermark, preserves old live requests and never rewinds the cursor',async()=>{
+  const {writer,db,query,dbPath}=await fixture();const now=3*86400000,cutoff=now-86400000;const clock=spyOn(Date,'now').mockReturnValue(now);
+  try{
+    for(const [id,start] of [['expired',cutoff-1],['boundary',cutoff]] as const){writer.beginRequest(logInit(id,{startedAt:start}));writer.patchTransport(httpTransport(id,'completed',200,start+1));writer.writeSemantic(closedObservation(id));}
+    writer.beginRequest(logInit('live'));writer.patchContent({requestId:'orphan',direction:'output',content:{nativeRef:{state:'available',ref:'secret'}}});
+    writer.endOwner({ownerId:logOwner(4),endedAt:now,reason:'process_exit'});await writer.flush();const cursor=query.getLatestLogId();
+    db.run("UPDATE request_log_facts SET received_at=? WHERE request_id='orphan'",[cutoff-1]);
+    const cleanup=new LogCleanupService({database:db,bodyStorage:{cleanup:async()=>({deletedDirs:0,deletedFiles:0})},headerStorage:{cleanup:async()=>({deletedDirs:0,deletedFiles:0})},config:{retentionDays:1}});
+    await cleanup.runCleanup();expect(await query.getById('expired')).toBeNull();expect(await query.getById('boundary')).not.toBeNull();expect(await query.getById('live')).toMatchObject({result:{state:'running'}});expect(query.getLatestLogId()).toBe(cursor);
+    expect(db.query("SELECT request_id FROM request_log_facts WHERE request_id IN ('expired','orphan')").all()).toEqual([]);
+    const second=new AccessLogWriter(dbPath);writers.push(second);second.beginRequest(logInit('expired',{startedAt:cutoff-1}));second.beginRequest(logInit('orphan'));second.patchContent({requestId:'live',direction:'output',content:{nativeRef:{state:'available',ref:'still-live'}}});
+    second.writeAttempt({scope:'request',revision:1,requestId:'old-attempt',timestamp:cutoff-1,method:'GET',path:'/test',status:200,duration:1,recordKind:'attempt'});await second.flush();
+    expect(await query.getById('expired')).toBeNull();expect(await query.getById('orphan')).toBeNull();expect(await query.getById('old-attempt')).toBeNull();expect(await query.getById('live')).toMatchObject({result:{state:'running'},output:{nativeRef:{ref:'still-live'}}});
+    await second.close();writers.splice(writers.indexOf(second),1);const reopened=new AccessLogWriter(dbPath);writers.push(reopened);reopened.beginRequest(logInit('next',{startedAt:now}));await reopened.flush();expect(query.getLatestLogId()).toBeGreaterThan(cursor);
+    cleanup.configure({retentionDays:10});await cleanup.runCleanup();expect(db.query('SELECT cutoff FROM request_log_retention').get()).toEqual({cutoff});expect(db.query('SELECT COUNT(*) AS count FROM request_log_owner_ends').get()).toEqual({count:1});
+  }finally{clock.mockRestore();}
+});
+test('content API preserves candidate/part identity, typed evidence, raw JSON arrays, independent expiry and opaque unavailability reasons',async()=>{
+  const {writer,query}=await fixture();for(const id of ['canonical','raw','null','expired','unavailable'])writer.beginRequest(logInit(id));
+  writer.patchContent({requestId:'canonical',direction:'output',content:{capture:{state:'available'},projection:'partial',contentRef:{state:'available',ref:'canonical-ref'},nativeRef:{state:'available',ref:'native-expired'}}});
+  writer.patchContent({requestId:'raw',direction:'input',content:{capture:{state:'available'},contentRef:{state:'available',ref:'raw-ref'},nativeRef:{state:'available',ref:'raw-ref'}}});
+  writer.patchContent({requestId:'null',direction:'input',content:{capture:{state:'available'},contentRef:{state:'available',ref:'null-ref'},nativeRef:{state:'available',ref:'null-ref'}}});
+  writer.patchContent({requestId:'expired',direction:'input',content:{capture:{state:'available'},contentRef:{state:'available',ref:'expired-ref'},nativeRef:{state:'available',ref:'expired-ref'}}});
+  writer.patchContent({requestId:'unavailable',direction:'input',content:{capture:{state:'unavailable',reason:'vendor_reason'},contentRef:{state:'unavailable',reason:'vendor_reason'},nativeRef:{state:'unavailable',reason:'vendor_reason'}}});await writer.flush();
+  const canonical=[{mode:'append',part:{type:'text',group:'candidate-a/part-0',text:'delta'}},{mode:'append',part:{type:'text',group:'candidate-b/part-0',text:'other'}},
+    {mode:'append',part:{type:'json',group:'candidate-a/part-0',value:{reasoning:true}}},{mode:'append',part:{type:'text',group:'candidate-a/part-0',text:' duplicate'}},
+    {mode:'replace',part:{type:'text',group:'candidate-a/part-0',text:'final'}},{mode:'append',part:{type:'blob',group:'candidate-a/part-1',ref:'blob-ref',mediaType:'audio/pcm'}}];
+  const raw=[{mode:'append',part:{type:'text',text:'this is native JSON, not a contribution'}}];
+  const logs=new LogsHandler({logQueryService:query,bodyStorage:{load:async(ref:string)=>ref==='canonical-ref'?{found:true as const,value:canonical}:ref==='raw-ref'?{found:true as const,value:raw}:ref==='null-ref'?{found:true as const,value:null}:{found:false as const},cleanup:async()=>({deletedDirs:0,deletedFiles:0})},headerStorage:{} as any,cleanupService:{} as any});
+  const projected=await(await logs.getContent('canonical','output')).json();expect(projected.parts).toEqual([
+    {type:'text',group:'candidate-a/part-0',text:'final'},{type:'text',group:'candidate-b/part-0',text:'other'},
+    {type:'json',group:'candidate-a/part-0',value:{reasoning:true}},{type:'blob',group:'candidate-a/part-1',ref:'blob-ref',mediaType:'audio/pcm'}]);
+  expect(projected.view).toMatchObject({projection:'partial',contentRef:{state:'available'},nativeRef:{state:'unavailable',reason:'expired'}});
+  expect((await(await logs.getContent('raw','input')).json()).parts).toEqual([{type:'json',value:raw}]);
+  expect(await(await logs.getContent('null','input')).json()).toMatchObject({parts:[{type:'json',value:null}],view:{capture:{state:'available'},contentRef:{state:'available'},nativeRef:{state:'available'}}});
+  expect(await(await logs.getContent('expired','input')).json()).toMatchObject({parts:[],view:{capture:{state:'unavailable',reason:'expired'},contentRef:{state:'unavailable',reason:'expired'},nativeRef:{state:'unavailable',reason:'expired'}}});
+  const unavailable=await logs.getContent('unavailable','input');expect(unavailable.status).toBe(200);
+  expect(await unavailable.json()).toMatchObject({parts:[],view:{capture:{state:'unavailable',reason:'vendor_reason'},contentRef:{state:'unavailable',reason:'vendor_reason'},nativeRef:{state:'unavailable',reason:'vendor_reason'}}});
 });

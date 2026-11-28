@@ -13,18 +13,19 @@ const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../sr
 const { createIngressPublicListener } = await import('../../src/public-listener');
 const { restoreWorkerTransportRequest } = await import('../../src/config-worker/private-transport');
 import { TEST_WORKER_TRANSPORT_SECRET } from '../fixtures/config-worker-private-transport';
-import { localAdmissionSelector } from '../fixtures/public-listener';
+import { localAdmissionSelector, servingWorker } from '../fixtures/public-listener';
 
 // The core body service owns SSE framing and uses the configured body limit.
 const SSE_FRAME_LIMIT_BYTES = 25 * 1024 * 1024;
 
 test('Codex large response and durable failure diagnostics survive with bounded independent body logging', async () => {
 
-  const [{ handleRequest }, runtime, { accessLogWriter }, { fileLogWriter }] = await Promise.all([
+  const [{ handleRequest }, runtime, { accessLogWriter }, { fileLogWriter }, { flushBodyCaptures }] = await Promise.all([
     import('../../src/worker/request/handler'),
     import('../../src/worker/state/runtime-state'),
     import('../../src/logger/access-log-writer'),
     import('../../src/logger/file-log-writer'),
+    import('../../src/logger/body-capture'),
   ]);
   const originalFetch = global.fetch;
   const bodyStorage = new BodyStorageManager({ enabled: true, maxSize: 5 * 1024 * 1024 }, dataPlaneBodyLogDir);
@@ -67,7 +68,7 @@ test('Codex large response and durable failure diagnostics survive with bounded 
       : new Response(null, { status: restored.status });
   } });
   const listener = createIngressPublicListener({
-    admission: localAdmissionSelector(() => ({ private_port: worker.port! })),
+    admission: localAdmissionSelector(() => servingWorker(0, worker.port!)),
     transportSecret: TEST_WORKER_TRANSPORT_SECRET, hostname: '127.0.0.1', port: 0,
   });
   const stopAdmission = await startAnonymousAdmission();
@@ -95,12 +96,14 @@ test('Codex large response and durable failure diagnostics survive with bounded 
           expect(text.length).toBeGreaterThan(20 * 1024 * 1024);
           expect(text).toContain('response.completed');
         }
+        await flushBodyCaptures();
         await accessLogWriter.flush();
-        const row = accessLogWriter.getDatabase().query('SELECT * FROM access_logs WHERE path=? ORDER BY id DESC LIMIT 1').get(routeId) as Record<string, any>;
-        expect(row).toMatchObject({ status: 200, success: limited ? 0 : 1, protocol_outcome: limited ? 'failed' : 'completed' });
+        const row = accessLogWriter.getDatabase().query("SELECT * FROM access_logs WHERE path=? AND record_kind = 'attempt' ORDER BY id DESC LIMIT 1").get(routeId) as Record<string, any>;
+        expect(row).toMatchObject({ record_kind: 'attempt', status: 200, protocol_outcome: limited ? null : 'completed', transport_outcome: limited ? 'failed' : 'completed' });
         expect(row.resp_body_id).toBeNull();
         expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'body_logging_incomplete', detail: expect.objectContaining({ observer_incomplete: true }) }));
         if (limited) {
+          expect(row.protocol_code).toBeNull();
           expect(row.error_message).toBe('Response stream failed (body_limit)');
         } else {
           expect(row.original_req_body_id).toBeNull();

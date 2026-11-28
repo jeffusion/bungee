@@ -1,12 +1,21 @@
-import {expect,test} from 'bun:test';
-import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {expect,test,spyOn} from 'bun:test';
+import {mkdtemp,rm,writeFile,readdir,readFile,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Database} from 'bun:sqlite';
-import {createAsyncMasterStats,migrateAccessDatabaseAsync,resolveObservabilityWorkerUrl} from '../../src/master-runtime/observability-client';
+import {createAsyncAccessLog,createAsyncMasterStats,migrateAccessDatabaseAsync,resolveObservabilityWorkerUrl} from '../../src/master-runtime/observability-client';
+import type {ContentView,RequestLogFactWriter} from '../../src/gateway/request-log-contracts';
 import {handleManagementRequest} from '../../src/management-listener';
 import {PluginManifestCatalog} from '../../src/plugin-manifest-catalog';
 import {fileURLToPath} from 'node:url';
+import {logger} from '../../src/logger';
+
+const emptyContent:ContentView={capture:{state:'empty'},projection:'complete',contentRef:{state:'empty'},nativeRef:{state:'empty'}};
+function beginHttp(writer:RequestLogFactWriter,requestId:string,ownerId:string,observationOwnerId:string):void {
+  writer.beginRequest({scope:'request',requestId,accessId:requestId,ownerId,transportType:'http',startedAt:Date.now(),
+    method:'GET',path:'/positive',input:emptyContent,output:emptyContent});
+  writer.bindObservation({requestId,ownerId,observationOwnerId});
+}
 
 test('the real token-stats catalog adapter persists attempts in access storage',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-token-'));const path=join(root,'access.db');
@@ -34,8 +43,14 @@ test('access Worker serves persisted stats and arbitrary catalog adapters withou
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
   try {
      await migrateAccessDatabaseAsync(path);
-    const db=new Database(path);
-    db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,success,created_at,request_type) VALUES ('control',1000,'GET','/positive',200,1,1,1,'final')").run();db.close();
+    const writer=await createAsyncAccessLog(path,root);
+    try {
+      beginHttp(writer,'control','ingress:boot','worker:boot');
+      writer.writeSemantic({revision:1,requestId:'control',ownerId:'ingress:boot',observationOwnerId:'worker:boot',
+        kind:'closed',observation:'complete',observationEndedAt:Date.now()});
+      writer.patchTransport({revision:1,requestId:'control',ownerId:'ingress:boot',transport:{transportType:'http',
+        httpStatus:200,outcome:'completed',observedAt:Date.now()}});
+    } finally {await writer.close();}
     stats=await createAsyncMasterStats(path);
     const response=await stats.handle(new Request('http://localhost/api/stats'));
     expect(response.status).toBe(200);expect((await response.json()).totalRequests).toBe(1);
@@ -57,7 +72,7 @@ test('a locked access database leaves heartbeat and management health responsive
   try {
     await migrateAccessDatabaseAsync(path);stats=await createAsyncMasterStats(path);
     const adapter=join(root,'locked-write.ts');
-    await writeFile(adapter,'export function createObservationAdapter(observation){return { write:()=>observation.withDatabase(db=>db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,success,created_at,request_type) VALUES (\'lock-control\',1000,\'GET\',\'/locked\',200,1,1,1,\'final\')").run().changes) };}');
+    await writeFile(adapter,'export function createObservationAdapter(observation){return { write:()=>observation.withDatabase(db=>db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,record_kind,main_request) VALUES (\'lock-control\',1000,\'GET\',\'/locked\',200,1,1,\'attempt\',0)").run().changes) };}');
     await stats.registerObservationAdapter!('fixture-lock',adapter);
     lock=new Database(path);lock.run('BEGIN IMMEDIATE');
     let beats=0;const timer=setInterval(()=>beats++,10);
@@ -110,6 +125,108 @@ test('an observation Worker without a close acknowledgement stays unhealthy and 
   expect(await stats.close().catch(error=>error)).toBe(failure);
 },5000);
 
+test('the first timeout records only bounded safe call metadata and reuses one failure',async()=>{
+  const stats=await createAsyncMasterStats('/unused',{
+    workerUrl:new URL('../fixtures/observability-silent-close-worker.ts',import.meta.url),
+  });
+  const deadlines:Array<()=>void>=[];
+  let resolvePosted!:()=>void;
+  const posted=new Promise<void>(resolve=>{resolvePosted=resolve;});
+  let postedCalls=0;
+  const originalPost=Worker.prototype.postMessage;
+  const post=spyOn(Worker.prototype,'postMessage').mockImplementation(new Proxy(originalPost,{
+    apply(target,thisArg,args){
+      const result=Reflect.apply(target,thisArg,args);
+      if(['request','observe'].includes(args[0]?.method) && ++postedCalls===2)resolvePosted();
+      return result;
+    },
+  }));
+  const originalTimer=globalThis.setTimeout;
+  const timer=spyOn(globalThis,'setTimeout').mockImplementation(new Proxy(originalTimer,{
+    apply(target,thisArg,args){
+      if(args[1]===30_000){deadlines.push(args[0]);return Reflect.apply(target,thisArg,[()=>{},300_000]);}
+      return Reflect.apply(target,thisArg,args);
+    },
+  }));
+  const diagnostic=spyOn(logger,'error').mockImplementation(()=>{});
+  try {
+    const started=Date.now();
+    const query=stats.handle(new Request('http://localhost/api/logs/private-id?secret=query',{
+      headers:{authorization:'Bearer private-token'},
+    })).catch(error=>error);
+    const observe=stats.observe!('private-namespace','private-operation',['private-body']).catch(error=>error);
+    await posted;
+    deadlines[0]!();
+    const failure=await query;
+    expect(await observe).toBe(failure);
+    expect(await stats.observe!('other','other',[]).catch(error=>error)).toBe(failure);
+    expect(stats.healthy!()).toBe(false);
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+    const evidence=diagnostic.mock.calls[0]![0] as Record<string,any>;
+    expect(evidence).toMatchObject({code:'observability_timeout',role:'master-stats',callId:2,method:'request',posted:true});
+    expect(evidence.startedAt).toBeGreaterThanOrEqual(started);
+    expect(evidence.pending).toEqual([
+      {callId:2,method:'request',startedAt:expect.any(Number),ageMs:expect.any(Number),posted:true,endpoint:'logs'},
+      {callId:3,method:'observe',startedAt:expect.any(Number),ageMs:expect.any(Number),posted:true},
+    ]);
+    expect(JSON.stringify(evidence)).not.toMatch(/private|secret|Bearer|query/);
+    deadlines[1]!();
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+  } finally {
+    post.mockRestore();timer.mockRestore();diagnostic.mockRestore();
+    await stats.close().catch(()=>undefined);
+  }
+});
+
+test('a diagnostic logger failure cannot prevent timeout settlement',async()=>{
+  const stats=await createAsyncMasterStats('/unused',{
+    workerUrl:new URL('../fixtures/observability-silent-close-worker.ts',import.meta.url),
+  });
+  let expire!:()=>void;
+  let resolveTimerCreated!:()=>void;
+  const timerCreated=new Promise<void>(resolve=>{resolveTimerCreated=resolve;});
+  const originalTimer=globalThis.setTimeout;
+  const timer=spyOn(globalThis,'setTimeout').mockImplementation(new Proxy(originalTimer,{
+    apply(target,thisArg,args){
+      if(args[1]===30_000){expire=args[0];resolveTimerCreated();return Reflect.apply(target,thisArg,[()=>{},300_000]);}
+      return Reflect.apply(target,thisArg,args);
+    },
+  }));
+  const diagnostic=spyOn(logger,'error').mockImplementation(()=>{throw new Error('logger failed');});
+  try {
+    const closing=stats.close().catch(error=>error);
+    await timerCreated;
+    expire();
+    expect(await closing).toMatchObject({code:'observability_unavailable',resourceUnreleased:true});
+    expect(stats.healthy!()).toBe(false);
+  } finally {timer.mockRestore();diagnostic.mockRestore();await stats.close().catch(()=>undefined);}
+});
+
+test('an explicit close rejection terminates the local Worker without becoming a resource acknowledgement',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'bungee-observe-reject-'));
+  const NativeWorker=globalThis.Worker;
+  let ownedWorker:Worker|undefined;
+  globalThis.Worker=class extends NativeWorker {
+    constructor(...args:ConstructorParameters<typeof NativeWorker>){super(...args);ownedWorker=this;}
+  };
+  const terminate=spyOn(NativeWorker.prototype,'terminate');
+  let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
+  try {
+    const worker=join(root,'reject-close.ts');
+    await writeFile(worker,`setInterval(()=>{},1000);postMessage({type:'ready'});onmessage=({data:{id,method}})=>postMessage(method==='close'?{id,error:{code:'close_failed',message:'close rejected',resourceUnreleased:true}}:{id,value:null});`);
+    stats=await createAsyncMasterStats('/unused',{workerUrl:new URL('file://'+worker),requestTimeoutMs:1000});
+    const failure=await stats.close().catch(error=>error);
+    expect(failure).toMatchObject({message:'close rejected',code:'close_failed',resourceUnreleased:true});
+    expect(terminate).toHaveBeenCalled();
+    expect(stats.healthy!()).toBe(false);
+    expect(await stats.close().catch(error=>error)).toBe(failure);
+  } finally {
+    globalThis.Worker=NativeWorker;terminate.mockRestore();
+    if(ownedWorker)NativeWorker.prototype.terminate.call(ownedWorker);
+    await rm(root,{recursive:true,force:true});
+  }
+},5000);
+
 test('registered observation namespace refuses unknown and inherited methods',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-methods-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
@@ -122,3 +239,52 @@ test('registered observation namespace refuses unknown and inherited methods',as
     for(const method of ['recordSample','toString','__proto__']) {const denied=await stats.observe!('observer',method,[]).catch(error=>error);expect(String(denied)).toContain('observation_capability_unavailable');}
   }finally{await stats?.close();await rm(root,{recursive:true,force:true});}
 });
+
+for(const badFileSink of [false,true])test(`fact queues and cross-leaf owner fences persist before close with ${badFileSink?'unavailable':'writable'} JSONL`,async()=>{
+  const root=await mkdtemp(join(tmpdir(),'bungee-observe-facts-')),path=join(root,'access.db');
+  let writer:RequestLogFactWriter|undefined,stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
+  try {
+    if(badFileSink)await mkdir(join(root,`access-${new Date().toISOString().split('T')[0]}.log`));
+    await migrateAccessDatabaseAsync(path);
+    writer=await createAsyncAccessLog(path,root);
+    beginHttp(writer,'orphan','ingress:boot','worker:boot');
+    await writer.close();writer=undefined;
+    stats=await createAsyncMasterStats(path);
+    await stats.endRequestLogOwner!({ownerId:'worker:boot',endedAt:Date.now(),reason:'process_exit'});
+    await stats.close();stats=undefined;
+
+    writer=await createAsyncAccessLog(path,root);
+    writer.patchContent({requestId:'orphan',direction:'output',content:{projection:'partial'}});
+    writer.endOwner({ownerId:'worker:boot',endedAt:Date.now(),reason:'process_exit'});
+    beginHttp(writer,'complete','ingress:boot','worker:other-boot');
+    writer.patchMetadata({requestId:'complete',ownerId:'ingress:boot',observationOwnerId:'worker:other-boot',
+      metadata:{upstream:'upstream',respHeaderId:'saved-header'}});
+    writer.writeSemantic({revision:1,requestId:'complete',ownerId:'ingress:boot',observationOwnerId:'worker:other-boot',
+      kind:'closed',observation:'complete',observationEndedAt:Date.now()});
+    writer.patchTransport({revision:1,requestId:'complete',ownerId:'ingress:boot',transport:{transportType:'http',
+      httpStatus:200,outcome:'completed',observedAt:Date.now()}});
+    // No explicit flush: close must drain the IPC queue and committed sink notifications.
+    await writer.close();writer=undefined;
+    if(!badFileSink){
+    const files=(await readdir(root)).filter(file=>/^access-.*\.log$/.test(file));
+    const entries=(await Promise.all(files.map(file=>readFile(join(root,file),'utf8'))))
+      .flatMap(text=>text.trim() ? text.trim().split('\n').map(line=>JSON.parse(line)) : []);
+    expect(entries).toHaveLength(2);
+    expect(entries.filter(entry=>entry.requestId==='orphan')).toEqual([
+      expect.objectContaining({result:{state:'unconfirmed',reason:'owner_ended'}}),
+    ]);
+    expect(entries.find(entry=>entry.requestId==='complete')).toMatchObject({
+      result:{state:'succeeded',basis:'http',code:'200'},upstream:'upstream',respHeaderId:'saved-header',
+    });
+    }
+    const database=new Database(path);
+    try {
+      expect(database.query('SELECT owner_id FROM request_log_owner_ends').all()).toEqual([{owner_id:'worker:boot'}]);
+      expect(database.query('SELECT COUNT(*) AS count FROM access_logs WHERE main_request=1').get()).toEqual({count:2});
+    } finally {database.close();}
+  } finally {
+    const closed=await Promise.allSettled([writer?.close(),stats?.close()]);
+    await rm(root,{recursive:true,force:true});
+    for(const result of closed)if(result.status==='rejected')throw result.reason;
+  }
+},20_000);
