@@ -105,7 +105,8 @@ describe('public listener streaming and admission snapshots', () => {
     const fetching = fetch(`http://127.0.0.1:${listener.port}/pinned?input=1`);
     await reachedWorker;
     expect(init).toHaveLength(1);
-    expect(init[0]).toMatchObject({ requestId: init[0]!.accessId, ownerId, path: '/pinned', query: '?input=1', transportType: 'http' });
+    expect(init[0]).toMatchObject({ requestId: init[0]!.accessId, ownerId, path: '/pinned', transportType: 'http' });
+    expect(init[0]).not.toHaveProperty('query');
     for (const direction of ['input', 'output'] as const) expect(init[0]![direction]).toEqual({
       capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' },
     });

@@ -18,7 +18,7 @@ import { upstreamHeaders } from '../websocket/headers';
 import { logger } from '../logger';
 import type { AppConfig, PluginConfigOptions, ResponseModificationRules } from '@jeffusion/bungee-types';
 import type { PluginManifest } from '../plugin.types';
-import { requestLogNow, type RequestLogger } from '../logger/request-logger';
+import { messageForLog, requestLogNow, urlForLog, type RequestLogger } from '../logger/request-logger';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import type { EffectiveRouteConfig, RuntimeUpstream, RequestSnapshot } from '../worker/types';
 import type { PhaseAwareHooks } from '../scoped-plugin-registry';
@@ -508,7 +508,7 @@ export async function executeForward(
   logger.debug(
     {
       request: requestLog,
-      upstream: upstream.target,
+      upstream: urlForLog(upstream.target),
       snapshot: {
         method: requestSnapshot.method,
         hasBody: !!requestSnapshot.body,
@@ -996,7 +996,7 @@ export async function executeForward(
       } catch (error) {
         if (error instanceof AttemptCleanupError) throw error;
         const cause = attemptOptions?.websocketBridge ? undefined : sanitizeError(error,credentialSecrets);
-        logger.warn({requestId,...(cause && {error:cause.message})},'Attempt resource cancellation failed');
+        logger.warn({requestId,...(cause && {error:messageForLog(cause.message)})},'Attempt resource cancellation failed');
         throw new AttemptCleanupError('upstream attempt cleanup failed', cause && {cause});
       } finally {
         acceptsUpstreamProtocol = false;
@@ -1388,7 +1388,8 @@ export async function executeForward(
           instrumentedRawResponse = observedResponse;
           upstreamResponse = observedResponse;
         } catch (error) {
-          logger.error({ error, request: requestLog, target: finalTargetUrl.href }, 'Could not safely install attempt response observer');
+          logger.error({ error: messageForLog(sanitizeMessage(error, credentialSecrets)), request: requestLog,
+            target: urlForLog(finalTargetUrl.href) }, 'Could not safely install attempt response observer');
           // Do not fabricate a response observation if metadata-preserving setup fails.
           throw error;
         }
@@ -1404,7 +1405,7 @@ export async function executeForward(
         }
         if (abortSource === 'client_cancelled') throw new Error('Request cancelled');
         logger.warn(
-          { request: requestLog, error: sanitizeError(error, credentialSecrets).message },
+          { request: requestLog, error: messageForLog(sanitizeMessage(error, credentialSecrets)) },
           'Failed to reject managed upstream lease',
         );
         throw new ManagedUpstreamAccessError('managed upstream access is unavailable', { cause: error });
@@ -1814,7 +1815,7 @@ export async function executeForward(
         reqLogger.addStepWithDuration('plugin_error', errorStartTime, errorEndedAt, {
           count: upstreamPhase.metadata.pluginCount,
           plugins: upstreamPhase.metadata.pluginNames,
-          error: safeError.message
+          error: messageForLog(safeError.message)
         });
       }
     }

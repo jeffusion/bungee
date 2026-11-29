@@ -79,12 +79,12 @@ export class AccessLogWriter {
   private projected = new Set<string>();
   private correctionCursor = '';
   private correctionsPending = false;
-  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = 4096) {
+  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = 4096, private readonly kernelBootId?: string) {
     if (typeof databaseOrPath === 'string') fs.mkdirSync(path.dirname(databaseOrPath), { recursive: true });
     this.db = typeof databaseOrPath === 'string' ? new Database(databaseOrPath) : databaseOrPath;
     try {
       initializeAccessDatabaseConnection(this.db);
-      this.db.query('SELECT facts,deadline,settled,owner_pending FROM request_log_facts LIMIT 0').all();
+      this.db.query('SELECT facts,deadline,settled,owner_pending,kernel_boot_id FROM request_log_facts LIMIT 0').all();
       this.db.query('SELECT record_json,result_state,main_request,scope,revision FROM access_logs LIMIT 0').all();
       this.retentionWatermark();
       this.armDeadline();
@@ -101,6 +101,41 @@ export class AccessLogWriter {
   getDatabase(): Database { return this.db; }
   setProjectionSink(sink: (entry: LogEntry) => void): void {
     this.projectionSink = sink;this.correctionsPending=true;this.correctionCursor='';this.scheduleFlush();
+  }
+  /** Called by the master holding the access database instance lock, before starting producers. */
+  recoverKernelBoot(bootId: string): void {
+    this.recoverOwners(() => {
+      this.db.query(`INSERT INTO request_log_owner_ends(owner_id,ended_at,reason)
+        SELECT DISTINCT owner.value,?,'process_exit' FROM request_log_facts AS pending,
+        json_each(json_array(json_extract(pending.facts,'$.init.ownerId'),
+          json_extract(pending.facts,'$.binding.ownerId'),json_extract(pending.facts,'$.binding.observationOwnerId'),
+          json_extract(pending.facts,'$.transport.ownerId'))) AS owner
+        WHERE pending.owner_pending=1 AND pending.kernel_boot_id<>? AND owner.type='text' AND owner.value<>''
+        ON CONFLICT(owner_id) DO NOTHING`).run(Date.now(), bootId);
+      const pending = this.db.query<{request_id: string; facts: string}, [string,string]>(`SELECT request_id,facts FROM request_log_facts
+        WHERE owner_pending=1 AND kernel_boot_id<>? AND request_id>? ORDER BY request_id LIMIT 256`);
+      let after = '';
+      for (let rows = pending.all(bootId, after); rows.length; rows = pending.all(bootId, after)) {
+        for (const row of rows) this.save(row.request_id, JSON.parse(row.facts));
+        after = rows.at(-1)!.request_id;
+      }
+    });
+  }
+  /** Called by ingress after acquiring the same exclusive lock file and before serving requests. */
+  replaceIngressOwner(lockId: string, ownerId: string): void {
+    this.recoverOwners(() => {
+      const previous = this.db.query<{owner_id: string}, [string]>('SELECT owner_id FROM request_log_ingress_owners WHERE lock_id=?').get(lockId);
+      if (previous?.owner_id === ownerId) return;
+      if (previous) this.applyOwnerEnd({ownerId: previous.owner_id, endedAt: Date.now(), reason: 'process_replaced'});
+      this.db.query(`INSERT INTO request_log_ingress_owners VALUES(?,?)
+        ON CONFLICT(lock_id) DO UPDATE SET owner_id=excluded.owner_id`).run(lockId, ownerId);
+    });
+  }
+  private recoverOwners(recover: () => void): void {
+    try { this.db.transaction(recover).immediate(); }
+    catch (error) { this.projected.clear(); throw error; }
+    this.emitProjections();
+    this.armDeadline();
   }
   private enqueue(event: Event): boolean {
     if (this.closed || this.queue.length >= Math.min(this.maxQueuedEntries,4096)) return false;
@@ -163,21 +198,18 @@ export class AccessLogWriter {
     const row = this.db.query<{ facts: string }, [string]>('SELECT facts FROM request_log_facts WHERE request_id=?').get(requestId);
     return row ? JSON.parse(row.facts) : {};
   }
+  private applyOwnerEnd(value: ConfirmedLogOwnerEnd): void {
+    if (!value.ownerId || !Number.isFinite(value.endedAt) || !['process_exit','process_replaced','observation_ended'].includes(value.reason)) throw new Error('request_log_owner_invalid');
+    this.db.query('INSERT INTO request_log_owner_ends VALUES(?,?,?) ON CONFLICT(owner_id) DO NOTHING')
+      .run(value.ownerId, value.endedAt, value.reason);
+    const rows = this.db.query<{ request_id: string; facts: string }, [string,string,string,string]>(`SELECT request_id,facts FROM request_log_facts WHERE owner_pending=1 AND
+      (json_extract(facts,'$.init.ownerId')=? OR json_extract(facts,'$.binding.observationOwnerId')=?
+      OR json_extract(facts,'$.binding.ownerId')=? OR json_extract(facts,'$.transport.ownerId')=?)`)
+      .all(value.ownerId,value.ownerId,value.ownerId,value.ownerId);
+    for (const row of rows) this.save(row.request_id, JSON.parse(row.facts));
+  }
   private apply(event: Event): void {
-    if (event.kind === 'owner') {
-      if (!event.value.ownerId || !Number.isFinite(event.value.endedAt) || !['process_exit','process_replaced','observation_ended'].includes(event.value.reason)) throw new Error('request_log_owner_invalid');
-      this.db.query('INSERT INTO request_log_owner_ends VALUES(?,?,?) ON CONFLICT(owner_id) DO NOTHING')
-        .run(event.value.ownerId, event.value.endedAt, event.value.reason);
-      const rows = this.db.query<{ request_id: string; facts: string }, [string,string,string,string]>(`SELECT request_id,facts FROM request_log_facts WHERE owner_pending=1 AND
-        (json_extract(facts,'$.init.ownerId')=? OR json_extract(facts,'$.binding.observationOwnerId')=?
-        OR json_extract(facts,'$.binding.ownerId')=? OR json_extract(facts,'$.transport.ownerId')=?)`)
-        .all(event.value.ownerId,event.value.ownerId,event.value.ownerId,event.value.ownerId);
-      for (const row of rows) {
-        const facts: Facts = JSON.parse(row.facts);
-        if ([facts.init?.ownerId, facts.binding?.ownerId, facts.binding?.observationOwnerId, facts.semantic?.observationOwnerId, facts.transport?.ownerId].includes(event.value.ownerId)) this.save(row.request_id, facts);
-      }
-      return;
-    }
+    if (event.kind === 'owner') { this.applyOwnerEnd(event.value); return; }
     if (event.kind === 'attempt') { this.saveAttempt(event.value); return; }
     const id = event.value.requestId;
     if (!id) throw new Error('request_log_identity_invalid');
@@ -196,7 +228,10 @@ export class AccessLogWriter {
         || !Number.isFinite(init.startedAt) || !['http','websocket'].includes(init.transportType) || (init.transportType === 'http' && init.accessId !== id)) throw new Error('request_log_init_invalid');
       validateContent(init.input,true);validateContent(init.output,true);
       if (facts.init && ['scope','requestId','accessId','ownerId','transportType','startedAt','method','path'].some(key => (facts.init as any)[key] !== (init as any)[key])) throw new Error('request_log_init_conflict');
-      facts.init ??= init;
+      if (!facts.init) {
+        const {query: _query, ...publicInit} = init;
+        facts.init = publicInit;
+      }
     } else if (event.kind === 'binding' || event.kind === 'semantic' || event.kind === 'metadata') {
       const value = event.value;
       if (!value.ownerId || !value.observationOwnerId || (facts.init && facts.init.ownerId !== value.ownerId)) throw new Error('request_log_owner_conflict');
@@ -350,7 +385,7 @@ export class AccessLogWriter {
       else result = { state: 'unconfirmed', reason: 'terminal_missing' };
     }
     const ownerEnded = (id: string | undefined) => this.ownerEnd(id)!==undefined;
-    const missingTransport = init.transportType === 'http' && (!transport || (transport.transportType === 'http' && transport.outcome === 'pending'));
+    const missingTransport = init.transportType === 'http' ? !transportEnded : !facts.deliveryClosed;
     const missingObservation = !closed && ownerEnded(facts.binding?.observationOwnerId ?? (init.transportType === 'websocket' ? init.ownerId : undefined));
     if (!result && ((missingTransport && ownerEnded(init.ownerId)) || missingObservation)) {
       result = { state: 'unconfirmed', reason: 'owner_ended' };
@@ -397,11 +432,11 @@ export class AccessLogWriter {
     const ownerPending=!record||record.result.state==='running'||record.observation==='active'
       ||[record.input,record.output].some(view=>view.capture.state==='pending'||view.contentRef.state==='pending'||view.nativeRef.state==='pending');
     const connectionId=init?.scope==='request' && init.transportType==='websocket'?init.connectionId:undefined;
-    this.db.query(`INSERT INTO request_log_facts(request_id,facts,deadline,settled,owner_pending,received_at,connection_id,required_output_sequence,delivery_closed) VALUES(?,?,?,?,?,?,?,?,?)
+    this.db.query(`INSERT INTO request_log_facts(request_id,facts,deadline,settled,owner_pending,received_at,connection_id,required_output_sequence,delivery_closed,kernel_boot_id) VALUES(?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(request_id) DO UPDATE SET facts=excluded.facts,deadline=excluded.deadline,settled=excluded.settled,owner_pending=excluded.owner_pending,
       connection_id=excluded.connection_id,required_output_sequence=excluded.required_output_sequence,delivery_closed=excluded.delivery_closed`)
       .run(id, JSON.stringify(facts), facts.deadline ?? null, facts.result && facts.result.state !== 'running' ? 1 : 0,Number(ownerPending), now,
-        connectionId??null,semantic?.kind==='closed'?semantic.requiredOutputSequence??null:null,Number(!!facts.deliveryClosed));
+        connectionId??null,semantic?.kind==='closed'?semantic.requiredOutputSequence??null:null,Number(!!facts.deliveryClosed),this.kernelBootId??null);
     if(!record||!init)return;
     const serialized=JSON.stringify(record);
     if(this.db.query<{record_json:string},[string]>('SELECT record_json FROM access_logs WHERE request_id=?').get(id)?.record_json===serialized){
@@ -411,7 +446,7 @@ export class AccessLogWriter {
       transport_type,record_kind,access_id,operation_id,record_json,result_state,scope,main_request)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET
       status=excluded.status,duration=excluded.duration,record_json=excluded.record_json,result_state=excluded.result_state`)
-      .run(id, init.startedAt, init.method, init.path, init.query ?? null, record.transport.httpStatus,
+      .run(id, init.startedAt, init.method, init.path, null, record.transport.httpStatus,
         Math.max(0,(record.transport.transportType==='http' && record.transport.outcome!=='pending' ? record.transport.observedAt
           : record.observationEndedAt ?? facts.settledAt ?? now)-init.startedAt), init.routePath ?? null, Math.floor(init.startedAt/1000),
         init.transportType, init.transportType === 'http' || init.scope==='connection' ? 'access' : 'operation', init.accessId,
@@ -509,7 +544,7 @@ export class AccessLogWriter {
         entry.protocolOutcome ?? null,entry.protocolCode ?? null,entry.errorMessage ?? null,
         entry.reqBodyId ?? null,entry.respBodyId ?? null,entry.reqHeaderId ?? null,entry.respHeaderId ?? null,
         entry.originalReqHeaderId ?? null,entry.originalReqBodyId ?? null,JSON.stringify(entry.processingSteps ?? []),entry.upstream ?? null,
-        entry.query ?? null,entry.routePath ?? null,entry.transformedPath ?? null,entry.isFailoverAttempt ? 1 : 0,
+        null,entry.routePath ?? null,entry.transformedPath ?? null,entry.isFailoverAttempt ? 1 : 0,
         entry.requestType ?? 'retry',entry.scope,entry.revision,entry.requestId);
   }
   private retentionWatermark(): number {

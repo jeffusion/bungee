@@ -181,16 +181,23 @@ test('historical conversion preserves IDs/references and separates connection sc
     insert.run('http',200,'http','access','http',null,null);insert.run('http-op',200,'http','operation','http','http-op','request-body');
     insert.run('connection',101,'websocket','access','connection',null,null);insert.run('ws',0,'websocket','operation','connection','ws','ws-body');
     insert.run('internal',200,'http','attempt','connection','ws',null);
+    insert.run('connection-attempt',101,'websocket','attempt','connection',null,null);
+    insert.run('operation-attempt',101,'websocket','attempt','connection','ws',null);
     db.run("UPDATE access_logs SET protocol='responses',operation='response.create',success=1,original_req_body_id='client-body' WHERE request_id='http-op'");
+    db.run("UPDATE access_logs SET close_code=1000 WHERE request_id='connection'");
+    db.run("UPDATE access_logs SET query='?key=history_sentinel' WHERE request_id='http'");
     const ids=db.query('SELECT id,request_id FROM access_logs ORDER BY id').all();migrateAccessDatabase(db);const query=new LogQueryService(db);
     expect(db.query('SELECT id,request_id FROM access_logs ORDER BY id').all()).toEqual(ids);
+    expect(await query.exportLogs({},'csv')).not.toContain('history_sentinel');
     expect((await query.query()).data.map(row=>row.requestId).sort()).toEqual(['connection','http','ws']);
-    expect(await query.getById('http')).toMatchObject({result:{state:'unconfirmed'},input:{nativeRef:{ref:'client-body'},contentRef:{state:'unavailable'}}});
-    expect(await query.getById('http-op')).toMatchObject({diagnostic:true,reqBodyId:'request-body',originalReqBodyId:'client-body'});
+    expect(await query.getById('http')).toMatchObject({status:200,transport:{outcome:'completed'},result:{state:'unconfirmed'},input:{nativeRef:{ref:'client-body'},contentRef:{state:'unavailable'}}});
+    expect(await query.getById('http-op')).toMatchObject({diagnostic:true,status:200,reqBodyId:'request-body',originalReqBodyId:'client-body'});
     expect(await query.getById('http')).not.toHaveProperty('ownerId');expect(await query.getById('ws')).not.toHaveProperty('ownerId');
     expect(await query.getById('ws')).toMatchObject({status:null,result:{state:'unconfirmed'}});
-    expect(await query.getById('connection')).toMatchObject({scope:'connection',requestId:'connection',status:null,result:{state:'unconfirmed'}});
+    expect(await query.getById('connection')).toMatchObject({scope:'connection',requestId:'connection',status:null,result:{state:'unconfirmed'},transport:{closeCode:1000}});
     expect(await query.getById('internal')).toMatchObject({diagnostic:true,operationId:'ws'});
+    expect((await query.getChainDetail('connection'))?.attempts.map(row=>[row.requestId,row.status])).toEqual([['connection-attempt',101]]);
+    expect((await query.getChainDetail('ws'))?.attempts.map(row=>[row.requestId,row.status])).toEqual([['internal',200],['operation-attempt',null]]);
     expect((await query.getStats()).totalRequests).toBe(2);migrateAccessDatabase(db);expect((await query.getStats()).totalRequests).toBe(2);
     const late=new AccessLogWriter(dbPath);writers.push(late);late.beginRequest(logInit('http'));
     late.patchContent({requestId:'http',direction:'input',content:{nativeRef:{state:'available',ref:'wrong'}}});
@@ -219,6 +226,17 @@ test('historical input never substitutes outbound HTTP bodies and WS input follo
         db.query('UPDATE access_logs SET access_id=?,protocol_outcome=?,protocol_code=?,timestamp=? WHERE request_id=?').run(accessId,outcome,code,timestamp,id);
       }
       insert.run('late-http','http','access',null,null,null);
+      for(const [id,kind,status,outcome,code] of [
+        ['public-http','access',503,'completed',null],
+        ['public-transport','access',200,'failed','stream_reset'],
+        ['unknown-source',null,502,'completed',null],
+        ['known-attempt','attempt',504,'completed',null],
+        ['unknown-attempt','attempt',500,'unknown',null],
+      ] as const){
+        insert.run(id,'http',kind,null,null,null);
+        db.query('UPDATE access_logs SET status=?,transport_outcome=?,transport_code=? WHERE request_id=?').run(status,outcome,code,id);
+      }
+      db.run("UPDATE access_logs SET protocol_outcome='failed',protocol_code='gateway_generated' WHERE request_id='unknown-source'");
     })();
     migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'008'));
     for(const [id,state,code] of [['http-no-original','cancelled','last'],['late-http','failed','early']] as const){
@@ -226,9 +244,17 @@ test('historical input never substitutes outbound HTTP bodies and WS input follo
       expect(JSON.parse(row.record_json)).toMatchObject({result:{state,basis:'protocol',code}});
     }
     migrateAccessDatabase(db);const query=new LogQueryService(db);
-    expect(await query.getById('http-no-original')).toMatchObject({input:{capture:{state:'unavailable',reason:'not_captured'},nativeRef:{state:'unavailable',reason:'not_captured'}},output:{nativeRef:{ref:'response-http'}}});
+    expect(await query.getById('http-no-original')).toMatchObject({result:{state:'cancelled',basis:'protocol',code:'last'},input:{capture:{state:'unavailable',reason:'not_captured'},nativeRef:{state:'unavailable',reason:'not_captured'}},output:{nativeRef:{ref:'response-http'}}});
     expect(db.query('SELECT req_body_id FROM access_logs WHERE request_id=?').get('http-no-original')).toEqual({req_body_id:'outbound-http'});
     expect(await query.getById('ws-client')).toMatchObject({input:{nativeRef:{ref:'client-message-array'}},output:{nativeRef:{ref:'server-message-array'}}});
+    expect(await query.getById('late-http')).toMatchObject({result:{state:'failed',basis:'protocol',code:'early'}});
+    expect(await query.getById('public-http')).toMatchObject({status:503,result:{state:'failed',basis:'http',code:'503'}});
+    expect(await query.getById('public-transport')).toMatchObject({status:200,result:{state:'failed',basis:'transport',code:'stream_reset'},transport:{outcome:'failed',code:'stream_reset'}});
+    expect(await query.getById('unknown-source')).toMatchObject({status:null,result:{state:'unconfirmed'},transport:{outcome:'unknown'}});
+    expect(await query.getById('known-attempt')).toMatchObject({diagnostic:true,status:504,transportOutcome:'completed'});
+    expect(await query.getById('unknown-attempt')).toMatchObject({diagnostic:true,status:null,transportOutcome:'unknown'});
+    expect((await query.query({status:[502,503],resultState:'failed'})).data.map(row=>row.requestId)).toEqual(['public-http']);
+    expect(await query.getStats()).toMatchObject({failedRequests:3,httpStatusCounts:{status5xx:1}});
   }finally{db.close();}
 });
 test('008 preserves proven HTTP runtime facts, live admission and raw evidence without promoting accepted WS or unknown attempt statuses',async()=>{
@@ -329,13 +355,20 @@ test('transport facts before init, queued and persisted are immutable against la
   }
 });
 test('chain detail, filtering, exports and stats share native HTTP facts and the reducer result',async()=>{
-  const {writer,query}=await fixture();writer.beginRequest(logInit('chain'));writer.writeAttempt({scope:'request',revision:1,requestId:'retry',timestamp:60000,method:'POST',path:'/test',status:503,duration:5,accessId:'chain',parentRequestId:'chain',attemptNumber:1,recordKind:'attempt'});
+  const {writer,query}=await fixture();writer.beginRequest(logInit('chain',{path:'/test,"chain"',routePath:'=formula',query:'?key=write_sentinel'}));writer.writeAttempt({scope:'request',revision:1,requestId:'retry',timestamp:60000,method:'POST',path:'/test',status:503,duration:5,accessId:'chain',parentRequestId:'chain',attemptNumber:1,recordKind:'attempt'});
   writer.writeAttempt({scope:'request',revision:1,requestId:'final-attempt',timestamp:60001,method:'POST',path:'/test',status:200,duration:5,accessId:'chain',parentRequestId:'chain',attemptNumber:2,recordKind:'attempt'});
   writer.patchTransport(httpTransport('chain'));writer.writeSemantic(closedObservation('chain'));
   for(const [id,status,candidate] of [['http500',500,undefined],['business',200,{state:'failed',basis:'protocol',observedAt:60010}]] as const){writer.beginRequest(logInit(id));writer.patchTransport(httpTransport(id,'completed',status));writer.writeSemantic(closedObservation(id,candidate));}
   await writer.flush();const detail=await query.getChainDetail('chain');expect(detail?.chain).toMatchObject({chainAttempts:2,hasRetry:true,result:{state:'succeeded'},status:200});expect(detail?.attempts.map(row=>row.status)).toEqual([503,200]);
   expect((await query.queryChains()).total).toBe(3);expect((await query.queryChains({resultState:'failed'})).total).toBe(2);
   expect(JSON.parse(await query.exportLogs({resultState:'failed'}))).toHaveLength(2);expect((await query.exportLogs({resultState:'failed'},'csv')).split('\n')).toHaveLength(3);
+  const [header,csvRow]=(await query.exportLogs({groupBy:'chain',hasRetry:true},'csv')).split('\n');
+  expect(header).toContain('resultState,resultBasis,resultCode,resultReason,transportOutcome,transportCode');
+  expect(header).toContain('chainId,chainAttempts,chainStatus,chainDurationMs,hasRetry');
+  expect(JSON.stringify(detail)).not.toContain('write_sentinel');
+  expect(csvRow).toContain(`"1970-01-01T00:01:00.000Z","http","POST","/test,""chain""","200","20","'=formula"`);
+  expect(csvRow).toContain('"succeeded","http","200","","completed"');
+  expect(csvRow).toMatch(/"chain","2","200","20","true"$/);
   expect(await query.getStats()).toMatchObject({totalRequests:3,successRequests:1,failedRequests:2,httpStatusCounts:{status2xx:2,status5xx:1}});
   expect(await query.getById('http500')).toMatchObject({transport:{outcome:'completed'},result:{state:'failed',basis:'http'}});
   expect(await query.getById('business')).toMatchObject({status:200,result:{state:'failed',basis:'protocol'}});
@@ -351,7 +384,16 @@ test('HTTP multi-status, transport and six-state validation agree for query and 
   for(const method of [logs.query.bind(logs),logs.export.bind(logs)]){
     for(const invalid of ['scope=','scope=attempt','scope=request&scope=connection'])expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
     for(const invalid of ['transportOutcome=','transportOutcome=failed&transportOutcome=completed','transportOutcome=business_error','status=200junk','status=999','transportType=','transportType=WS','transportType=unknown','transportType=http&transportType=websocket','transportType=http&transportType=http','resultState=','resultState=success','resultState=failed&resultState=running','success=true'])expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
-    const data=await(await method(new Request('http://localhost/api/logs?status=200&status=500&resultState=cancelled'))).json();expect((Array.isArray(data)?data:data.data).map((row:any)=>row.requestId)).toEqual(['cancel']);
+    for(const invalid of ['startTime=60000junk','endTime=','startTime=1&startTime=2','startTime=2&endTime=1',
+      'page=0','page=1&page=2','limit=1.5','page=9007199254740991&limit=2','chainStatusMin=99','chainStatusMin=400&chainStatusMax=200',
+      'minChainDurationMs=-1','minChainDurationMs=2&maxChainDurationMs=1','hasRetry=1','hasRetry=true&hasRetry=false',
+      'requestType=unknown','groupBy=request','sortBy=path','sortOrder=DESC','path=/test&path=/other']){
+      expect((await method(new Request(`http://localhost/api/logs?${invalid}`))).status).toBe(400);
+    }
+    const data=await(await method(new Request('http://localhost/api/logs?status=200&status=500&resultState=cancelled&startTime=60000&endTime=60001&chainStatusMin=200&maxChainDurationMs=20&hasRetry=false'))).json();expect((Array.isArray(data)?data:data.data).map((row:any)=>row.requestId)).toEqual(['cancel']);
+  }
+  for(const invalid of ['format=','format=xml','format=json&format=csv']){
+    expect((await logs.export(new Request(`http://localhost/api/logs/export?${invalid}`))).status).toBe(400);
   }
 });
 test('unknown transport and lost semantic observation do not become HTTP success or explicit incomplete',async()=>{
@@ -387,22 +429,36 @@ test('type filters keep one HTTP request despite retry diagnostics and do not fi
   expect(await query.getById('ws')).toMatchObject({method:'POST',status:null,transport:{httpStatus:null}});expect((await query.query({status:101})).total).toBe(0);expect((await query.queryChains({hasRetry:true})).total).toBe(1);
 });
 test('request type filters select main records by same-scope attempts consistently for lists, chains and exports',async()=>{
-  const {writer,query}=await fixture();
+  const {writer,query,db}=await fixture();
   const mainIds=['plain','access','operation','parent','cross-request','cross-connection'];
   for(const id of mainIds)writer.beginRequest(logInit(id,id==='cross-connection'?{scope:'connection',transportType:'websocket'}:{}));
   for(const requestType of ['retry','recovery'] as const){
     for(const [id,relation] of [['access',{accessId:'access'}],['operation',{operationId:'operation'}],['parent',{accessId:'unrelated',parentRequestId:'parent'}]] as const){
       for(let index=0;index<2;index++)writer.writeAttempt({scope:'request',revision:1,requestId:`${id}-${requestType}-${index}`,
-        timestamp:60000,method:'POST',path:'/test',status:503,duration:5,recordKind:'attempt',requestType,...relation});
+        timestamp:60000,method:'POST',path:'/test',status:503,duration:5,recordKind:'attempt',requestType,attemptNumber:index+1,upstream:'target',...relation});
     }
     for(const [id,scope] of [['cross-request','connection'],['cross-connection','request']] as const)
       writer.writeAttempt({scope,revision:1,requestId:`${id}-${requestType}`,timestamp:60000,method:'POST',path:'/test',
-        status:503,duration:5,recordKind:'attempt',requestType,accessId:id,operationId:id,parentRequestId:id});
+        status:503,duration:5,recordKind:'attempt',requestType,attemptNumber:2,accessId:id,operationId:id,parentRequestId:id});
   }
   writer.writeAttempt({scope:'request',revision:1,requestId:'plain-final',timestamp:60000,method:'POST',path:'/test',
     status:200,duration:5,recordKind:'attempt',requestType:'final',accessId:'plain'});
   await writer.flush();
-  expect((await query.getChainDetail('parent'))?.attempts).toHaveLength(4);
+  db.run("UPDATE access_logs SET access_id='access',operation_id='access',parent_request_id='access' WHERE request_id='access-retry-0'");
+  db.run("INSERT INTO access_logs(request_id,timestamp,method,path,duration,created_at,record_kind,access_id,attempt_number,request_type) VALUES('diagnostic',60000,'POST','/test',5,60,'operation','plain',2,'retry')");
+  for(const id of ['access','operation','parent']){
+    expect(await query.getChainDetail(id)).toMatchObject({chain:{chainAttempts:4,hasRetry:true},attempts:expect.arrayContaining([expect.objectContaining({recordKind:'attempt'})])});
+    expect((await query.getChainDetail(id))?.attempts).toHaveLength(4);
+    expect(await query.getChainUpstreams(id)).toEqual([{target:'target',firstAttempt:1,firstTs:60000,count:4}]);
+  }
+  expect((await query.getChainDetail('plain'))?.attempts.map(row=>row.requestId)).toEqual(['plain-final']);
+  for(const hasRetry of [true,false]){
+    const expected=hasRetry?['access','operation','parent']:['cross-connection','cross-request','plain'];
+    const params={groupBy:'chain' as const,hasRetry};
+    expect((await query.query(params)).data.map(row=>row.requestId).sort()).toEqual(expected);
+    expect((await query.queryChains(params)).data.map(row=>row.requestId).sort()).toEqual(expected);
+    expect(JSON.parse(await query.exportLogs(params)).map((row:any)=>row.requestId).sort()).toEqual(expected);
+  }
   for(const requestType of [undefined,'final','retry','recovery'] as const){
     const expected=requestType===undefined||requestType==='final'?[...mainIds].sort():['access','operation','parent'];
     for(const groupBy of [undefined,'chain'] as const){

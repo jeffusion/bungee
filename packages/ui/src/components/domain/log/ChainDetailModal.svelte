@@ -25,7 +25,7 @@
   let chainDetail = $state<{ chain: ChainEntry; attempts: LogDiagnosticEntry[] } | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let expandedAttempt = $state<number | null>(null);
+  let expandedAttempts = $state<Record<number, boolean>>({});
 
   function formatTime(ts: number): string {
     return new Date(ts).toLocaleString();
@@ -70,13 +70,12 @@
   }
 
   function toggleAttempt(index: number) {
-    expandedAttempt = expandedAttempt === index ? null : index;
+    expandedAttempts[index] = !expandedAttempts[index];
   }
 
   onMount(async () => {
     try {
       chainDetail = await getChainDetail(chain.chainId);
-      expandedAttempt = Math.max(0, chainDetail.attempts.length - 1);
     } catch (e: any) {
       error = e.message;
     } finally {
@@ -142,8 +141,10 @@
                 <div class="font-semibold font-mono">{c.chainAttempts}</div>
               </div>
               <div>
-                <div class="text-xs opacity-60 mb-1" title={t('logs.chain.totalDurationHelp')}>{t('logs.chain.requestDuration')}</div>
-                <div class="font-semibold font-mono" title={t('logs.chain.totalDurationHelp')}>{formatDuration(c.chainDurationMs)}</div>
+                <div class="text-xs opacity-60 mb-1" title={c.scope === 'request' ? t('logs.chain.totalDurationHelp') : undefined}>
+                  {t(c.scope === 'request' ? 'logs.chain.requestDuration' : 'logs.duration')}
+                </div>
+                <div class="font-semibold font-mono">{c.result.state === 'running' ? '—' : formatDuration(c.chainDurationMs)}</div>
               </div>
               <div>
                 <div class="text-xs opacity-60 mb-1">{t('logs.detail.timestamp')}</div>
@@ -164,7 +165,7 @@
               {#if c.connectionId}
                 <div>
                   <div class="text-xs opacity-60 mb-1">{t('logs.connectionId')}</div>
-                  <span class="font-mono text-xs text-zinc-300 select-all" title={c.connectionId}>{c.connectionId}</span>
+                  <span class="font-mono text-xs break-all text-zinc-300 select-all" title={c.connectionId}>{c.connectionId}</span>
                 </div>
               {/if}
               {#if (c.transport?.closeCode !== undefined || c.closeCode !== undefined)}
@@ -174,11 +175,11 @@
                   <span class={chipClass(code === 1000 || code === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{code}</span>
                 </div>
               {/if}
-              <div class="col-span-2 md:col-span-3 lg:col-span-6">
+              <div class="col-span-2 md:col-span-3 lg:col-span-2">
                 <div class="text-xs opacity-60 mb-1">{t('logs.chain.chainId')}</div>
                 <div class="font-mono text-xs break-all">{c.chainId}</div>
               </div>
-              <div class="col-span-2 md:col-span-3 lg:col-span-6">
+              <div class="col-span-2 md:col-span-3 lg:col-span-4">
                 <div class="text-xs opacity-60 mb-1">{t('logs.detail.path')}</div>
                 <div class="font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200">{c.path}</div>
               </div>
@@ -186,68 +187,74 @@
           </div>
         </div>
 
-        {@const timeline = chainDetail.attempts.length ? chainDetail.attempts : [c]}
-        <section aria-labelledby="chain-timeline-title">
-          <h4 id="chain-timeline-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.timelineTitle')}</h4>
-          <div class="space-y-2">
-            {#each timeline as attempt, index (attempt.requestId)}
-              {@const isExpanded = expandedAttempt === index}
-              <div class="min-w-0 border bg-carbon-950 {isExpanded ? 'border-carbon-500' : 'border-carbon-600'}">
-                <button
-                  type="button"
-                  id={`chain-attempt-trigger-${index}`}
-                  aria-expanded={isExpanded}
-                  aria-controls={`chain-attempt-content-${index}`}
-                  class="w-full min-w-0 grid grid-cols-[1rem_minmax(0,1fr)_auto_0.75rem] sm:grid-cols-[1.25rem_auto_minmax(0,1fr)_4.5rem_0.75rem] items-center gap-x-2 sm:gap-x-3 gap-y-2 px-3 sm:px-4 py-3 text-left hover:bg-carbon-700/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-nexus-500"
-                  onclick={() => toggleAttempt(index)}
-                >
-                  <span class="col-start-1 row-start-1 font-mono text-[11px] text-zinc-400 tabular-nums">{chainDetail.attempts.length ? `#${index + 1}` : ''}</span>
-                  <span class="col-start-2 col-span-2 sm:col-span-1 row-start-1 min-w-0 flex flex-nowrap items-center gap-1">
-                    <span class={`${chipClass(getStatusToneClass(attempt.status))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t(chainDetail.attempts.length ? 'logs.upstreamStatus' : 'logs.detail.status')}>{httpStatusLabel(attempt.status)}</span>
-                    <span class={`${chipClass()} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.transportType')}>{transportTypeLabel(attempt.transportType)}</span>
-                    {#if 'protocolOutcome' in attempt && attempt.protocolOutcome}
-                      <span class={`${chipClass(protocolTone(attempt.protocolOutcome))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}>
-                        {t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}
-                      </span>
-                    {/if}
-                    {#if attempt.transportOutcome}
-                      <span class={`${chipClass(transportTone(attempt.transportOutcome))} min-w-0 overflow-hidden !px-1.5 !tracking-normal`} title={getTransportTooltip(attempt)}>
-                        <span class="truncate">{t(`logs.transport.${attempt.transportOutcome}`)}</span>
-                      </span>
-                    {/if}
-                    {#if attempt.requestType}
-                      <span class={`${chipClass(getRequestTypeToneClass(attempt.requestType))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`}>{getRequestTypeLabel(attempt.requestType)}</span>
-                    {/if}
-                  </span>
-                  <span class="col-start-1 col-span-2 row-start-2 sm:col-start-3 sm:col-span-1 sm:row-start-1 min-w-0 font-mono text-[11px] text-zinc-400 truncate" title={attempt.attemptUpstream || attempt.upstream || '-'}>
-                    {attempt.attemptUpstream || attempt.upstream || '—'}
-                  </span>
-                  <span
-                    class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap text-right"
-                    title={chainDetail.attempts.length
-                      ? t('logs.detail.attemptDuration', { values: { duration: formatDuration(attempt.duration) } })
-                      : t('logs.chain.totalDurationHelp')}
-                  >{formatDuration(attempt.duration)}</span>
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="col-start-4 sm:col-start-5 row-start-1 h-3 w-3 text-zinc-400 {isExpanded ? 'rotate-180' : ''}"
-                    aria-hidden="true"
-                    fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                  >
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                  </svg>
-                </button>
-                <div id={`chain-attempt-content-${index}`} role="region" aria-labelledby={`chain-attempt-trigger-${index}`} hidden={!isExpanded} class="min-w-0 border-t border-carbon-600 py-3 px-3 sm:px-4">
-                  {#if isExpanded}
-                    {#key attempt.requestId}
-                      <LogDetailContent log={attempt} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
-                    {/key}
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
+        <section aria-labelledby="chain-main-title" class="nx-panel-sunken p-3 sm:p-4">
+          <h4 id="chain-main-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">
+            {t(c.scope === 'connection' ? 'logs.chain.connectionDetail' : 'logs.chain.clientRequest')}
+          </h4>
+          <LogDetailContent log={c} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
         </section>
+
+        {#if chainDetail.attempts.length}
+          <section aria-labelledby="chain-attempts-title">
+            <h4 id="chain-attempts-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.timelineTitle')}</h4>
+            <div class="space-y-2">
+              {#each chainDetail.attempts as attempt, index (attempt.requestId)}
+                {@const isExpanded = !!expandedAttempts[index]}
+                <div class="min-w-0 border bg-carbon-950 {isExpanded ? 'border-carbon-500' : 'border-carbon-600'}">
+                  <button
+                    type="button"
+                    id={`chain-attempt-trigger-${index}`}
+                    aria-expanded={isExpanded}
+                    aria-controls={`chain-attempt-content-${index}`}
+                    class="w-full min-w-0 grid grid-cols-[1rem_minmax(0,1fr)_auto_0.75rem] sm:grid-cols-[1.25rem_auto_minmax(0,1fr)_4.5rem_0.75rem] items-center gap-x-2 sm:gap-x-3 gap-y-2 px-3 sm:px-4 py-3 text-left hover:bg-carbon-700/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-nexus-500"
+                    onclick={() => toggleAttempt(index)}
+                  >
+                    <span class="col-start-1 row-start-1 font-mono text-[11px] text-zinc-400 tabular-nums">#{attempt.attemptNumber ?? index + 1}</span>
+                    <span class="col-start-2 col-span-2 sm:col-span-1 row-start-1 min-w-0 flex flex-wrap items-center gap-1">
+                      <span class={`${chipClass(getStatusToneClass(attempt.status))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.upstreamStatus')}>{httpStatusLabel(attempt.status)}</span>
+                      <span class={`${chipClass()} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.transportType')}>{transportTypeLabel(attempt.transportType)}</span>
+                      {#if 'protocolOutcome' in attempt && attempt.protocolOutcome}
+                        <span class={`${chipClass(protocolTone(attempt.protocolOutcome))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}>
+                          {t(`logs.protocolOutcome.${attempt.protocolOutcome}`)}
+                        </span>
+                      {/if}
+                      {#if attempt.transportOutcome}
+                        <span class={`${chipClass(transportTone(attempt.transportOutcome))} min-w-0 overflow-hidden !px-1.5 !tracking-normal`} title={getTransportTooltip(attempt)}>
+                          <span class="truncate">{t(`logs.transport.${attempt.transportOutcome}`)}</span>
+                        </span>
+                      {/if}
+                      {#if attempt.requestType}
+                        <span class={`${chipClass(getRequestTypeToneClass(attempt.requestType))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`}>{getRequestTypeLabel(attempt.requestType)}</span>
+                      {/if}
+                    </span>
+                    <span class="col-start-1 col-span-2 row-start-2 sm:col-start-3 sm:col-span-1 sm:row-start-1 min-w-0 font-mono text-[11px] text-zinc-400 truncate" title={attempt.attemptUpstream || attempt.upstream || '-'}>
+                      {attempt.attemptUpstream || attempt.upstream || '—'}
+                    </span>
+                    <span
+                      class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap text-right"
+                      title={t('logs.detail.attemptDuration', { values: { duration: formatDuration(attempt.duration) } })}
+                    >{formatDuration(attempt.duration)}</span>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      class="col-start-4 sm:col-start-5 row-start-1 h-3 w-3 text-zinc-400 {isExpanded ? 'rotate-180' : ''}"
+                      aria-hidden="true"
+                      fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                    >
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
+                  <div id={`chain-attempt-content-${index}`} role="region" aria-labelledby={`chain-attempt-trigger-${index}`} hidden={!isExpanded} class="min-w-0 border-t border-carbon-600 py-3 px-3 sm:px-4">
+                    {#if isExpanded}
+                      {#key attempt.requestId}
+                        <LogDetailContent log={attempt} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
+                      {/key}
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
       {/if}
     </div>
   {/snippet}

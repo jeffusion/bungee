@@ -23,7 +23,6 @@
     onClose,
     showHeader = true,
     embedded = false,
-    showTimeline = true,
     parentPath,
     parentTransportType,
   }: {
@@ -31,7 +30,6 @@
     onClose?: () => void;
     showHeader?: boolean;
     embedded?: boolean;
-    showTimeline?: boolean;
     parentPath?: string;
     parentTransportType?: TransportType | null;
   } = $props();
@@ -48,7 +46,7 @@
     ('transportCode' in log && !!log.transportCode) ||
     ('protocolCode' in log && !!log.protocolCode) ||
     ('connectionId' in log && !!log.connectionId) ||
-    ('scope' in log && !!log.scope) ||
+    (!embedded && !!log.scope) ||
     log.closeCode !== undefined,
   );
   let hasRequestInfo = $derived(showTransportType || hasProtocolFacts || showPath || !!log.query);
@@ -154,16 +152,6 @@
   function getRequestTypeLabel(requestType?: string): string {
     if (!requestType) return '-';
     return t(`logs.requestType_${requestType}`);
-  }
-
-  function formatStepName(stepName: string): string {
-    const key = `logs.steps.${stepName}`;
-    const translated = t(key);
-    if (translated !== key) return translated;
-    return stepName
-      .split('_')
-      .map(word => word.charAt(0).toUpperCase() + word.slice(1))
-      .join(' ');
   }
 
   function bodyContentType(headers: Record<string, string> | null): string {
@@ -980,28 +968,11 @@
             <div class="text-xs opacity-60 mb-1">{t('logs.detail.path')}</div>
             <div class="font-mono text-xs bg-carbon-700/60 p-2 text-zinc-200 break-all border border-carbon-600">{log.path}</div>
           </div>
-
-          {#if log.processingSteps && log.processingSteps.length > 0}
-            <div class="col-span-2 md:col-span-3 lg:col-span-6">
-              <div class="text-xs opacity-60 mb-1">{t('logs.detail.processingSteps')}</div>
-              <div class="flex gap-2 flex-wrap">
-                {#each log.processingSteps.slice(0, 3) as step}
-                  <span class={chipClass('border-carbon-500 bg-carbon-900 text-zinc-300')}>{formatStepName(step.step)}</span>
-                {/each}
-                {#if log.processingSteps.length > 3}
-                  <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-500')}>+{log.processingSteps.length - 3} more</span>
-                {/if}
-              </div>
-            </div>
-          {/if}
         </div>
       </div>
     {/if}
 
-    <!-- Processing Timeline -->
-    {#if showTimeline}
-      <ProcessingTimeline {log} />
-    {/if}
+    <ProcessingTimeline {log} />
 
     <!-- Path & Query & Protocol Info -->
     {#if hasRequestInfo}
@@ -1015,7 +986,7 @@
               <span class={chipClass()}>{transportTypeLabel(log.transportType)}</span>
             </div>
           {/if}
-          {#if 'scope' in log && log.scope}
+          {#if !embedded && log.scope}
             <div>
               <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.scopeTitle')}</div>
               <span class={chipClass()}>{t(`logs.scope.${log.scope}`)}</span>
@@ -1024,7 +995,7 @@
           {#if 'connectionId' in log && log.connectionId}
             <div>
               <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.connectionId')}</div>
-              <span class="font-mono text-xs text-zinc-300 select-all" title={log.connectionId}>{log.connectionId}</span>
+              <span class="font-mono text-xs break-all text-zinc-300 select-all" title={log.connectionId}>{log.connectionId}</span>
             </div>
           {/if}
           {#if 'protocolOutcome' in log && log.protocolOutcome}
@@ -1035,7 +1006,7 @@
           {/if}
           {#if 'transportCode' in log && log.transportCode}
             <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>TRANSPORT CODE</div>
+              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.transportCode')}</div>
               <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')} title={transportExplanation(log.transportCode) ? t(transportExplanation(log.transportCode)!) : log.transportCode}>
                 {log.transportCode}
               </span>
@@ -1043,7 +1014,7 @@
           {/if}
           {#if 'protocolCode' in log && log.protocolCode}
             <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>PROTOCOL CODE</div>
+              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.protocolCode')}</div>
               <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')}>{log.protocolCode}</span>
             </div>
           {/if}
@@ -1163,9 +1134,9 @@
         <SegmentedControl
           ariaLabel={t('logs.detail.title')}
           options={[
-            { value: 'original', label: t('logs.detail.tabOriginalRequest') },
+            { value: 'original', label: t(isDiagnostic ? 'logs.detail.tabOriginalRequest' : 'logs.content.input') },
             { value: 'transformed', label: t('logs.detail.tabFinalRequest') },
-            { value: 'response', label: t('logs.detail.tabResponse') },
+            { value: 'response', label: t(isDiagnostic ? 'logs.detail.tabResponse' : 'logs.content.output') },
           ]}
           value={activeTab}
           onchange={(next) => selectTab(next as ActiveTab)}

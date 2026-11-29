@@ -23,6 +23,8 @@ const LOG_NAME = /^[a-zA-Z0-9_.-]{1,128}$/;
 const MAX_ACTIVE_OPERATIONS = 64;
 const MAX_WS_INSPECTION_BYTES = 64 * 1024;
 const FINISH_DEADLINE_MS = 250;
+const NOT_CAPTURED = { state: 'unavailable', reason: 'not_captured' } as const;
+const UNCAPTURED_CONTENT = { capture: NOT_CAPTURED, projection: 'partial', contentRef: NOT_CAPTURED, nativeRef: NOT_CAPTURED } as const;
 const httpFrameByteOffsets = new WeakMap<BodyHandle, WeakMap<BodyEvent, number>>();
 export type RequestLogApplicationFactory = (context: RequestLogContext) => RequestLogObserver | undefined;
 
@@ -278,7 +280,7 @@ export class RequestLogSession {
       contentRef: { state: 'unavailable' as const, reason: 'capture_disabled' }, nativeRef: { state: 'unavailable' as const, reason: 'capture_disabled' } };
     const pending = { capture: { state: 'pending' as const }, projection: 'complete' as const,
       contentRef: { state: 'pending' as const }, nativeRef: { state: 'pending' as const } };
-    const content = capture || this.bodies ? pending : unavailable;
+    const content = capture || this.bodies ? (operation.closed ? UNCAPTURED_CONTENT : pending) : unavailable;
     this.fact(writer => {
       writer.beginRequest({ scope: 'request', requestId: id, accessId: this.accessId, ownerId: this.binding!.ownerId,
         path: this.context.path, method: this.context.method, transportType: 'websocket', routePath: this.routePath,
@@ -326,12 +328,15 @@ export class RequestLogSession {
 
   prepareWebSocket(input: Omit<RequestLogWebSocketEvent, 'timestamp'>): RequestLogWebSocketEvent['message'] | undefined {
     if (this.stopped || this.closing) return;
-    const operation = this.observer.abandonWebSocketOperation && this.context.webSocketMode === 'responses' && input.relatedOperationId !== undefined
-      ? this.open.get(input.relatedOperationId) : undefined;
+    const operation = input.relatedOperationId !== undefined ? this.open.get(input.relatedOperationId) : undefined;
+    if (operation && input.direction === 'upstream' && !input.settled && input.messageSequence !== undefined) {
+      // Keep the transport sequence even when the observer has no delivery callback.
+      operation.requiredOutputSequence = Math.max(operation.requiredOutputSequence ?? 0, input.messageSequence);
+    }
     const requestToken = input.direction === 'client' ? Object.freeze({}) : undefined;
     if (requestToken) this.messageTokens.set(input.message, requestToken);
     const event = { ...input, requestToken, timestamp: Date.now() };
-    if (this.observer.prepareWebSocket) {
+    if (this.observer.prepareWebSocket || event.settled) {
       let delivery;
       let failureCause: 'prepare-error' | undefined;
       try {
@@ -343,20 +348,19 @@ export class RequestLogSession {
         const inspected = message.byteLength > bodyResources.loggerMemoryBytes ? {
           ...event, oversized: true as const, message: Object.freeze({ ...message, json: () => undefined }),
         } : event;
-        delivery = this.observer.prepareWebSocket(Object.freeze(inspected), this.bodies);
+        delivery = this.observer.prepareWebSocket?.(Object.freeze(inspected), this.bodies);
       } catch {
         failureCause = 'prepare-error';
         delivery = () => { throw new Error('request_log_websocket_prepare_failed'); };
       } finally {
         this.preparingOperation = undefined;
       }
-      if (!delivery && event.relatedOperationId === undefined) return;
+      if (!delivery && !(event.settled && operation)) return;
       const projection = createWebSocketMessageView('');
-      this.deliveries.set(projection, { event: { ...event, message: projection }, deliver: delivery ?? (() => {}), failureCause });
+      this.deliveries.set(projection, { event: { ...event, message: projection }, deliver: delivery, failureCause });
       if (operation) this.deliveryOperations.set(projection, { id: input.relatedOperationId!, operation });
       return projection;
     }
-    if (event.settled) return;
     if (event.message.byteLength <= MAX_WS_INSPECTION_BYTES) {
       try { if (this.observer.shouldObserveWebSocket?.(event.direction, event.message) === false) return; }
       catch { /* observe conservatively */ }
@@ -506,9 +510,9 @@ export class RequestLogSession {
       if (event.kind === 'websocket') {
         for (const [id, operation] of this.open) {
           if (event.relatedOperationId !== undefined && id !== event.relatedOperationId) continue;
-          if (event.direction === 'upstream' && !event.settled
-            && (touched.has(id) || event.relatedOperationId === id)) {
-            if (event.messageSequence !== undefined) operation.requiredOutputSequence = Math.max(operation.requiredOutputSequence ?? 0, event.messageSequence);
+          if (event.direction === 'upstream' && !event.settled && event.messageSequence !== undefined
+            && (touched.has(id) || event.relatedOperationId === id) && event.messageSequence > (operation.requiredOutputSequence ?? 0)) {
+            operation.requiredOutputSequence = event.messageSequence;
           }
           if (event.settled) {
             operation.hostSettled = true;
@@ -530,7 +534,8 @@ export class RequestLogSession {
       if (!hostedOperation?.recovered) this.close('lost', { observationCause: failureCause });
     };
     try {
-      const delivery = deliver ? deliver(writer) : this.observer.observe(Object.freeze(event), writer);
+      const delivery = deliver ? deliver(writer)
+        : event.kind === 'websocket' && event.settled ? undefined : this.observer.observe(Object.freeze(event), writer);
       if (delivery) {
         const pending = Promise.resolve(delivery).then(finishDelivery, failDelivery);
         this.pending.add(pending);
@@ -628,7 +633,15 @@ export class RequestLogSession {
     operation.closed = { observation, observationEndedAt: endedAt };
     this.writeClosed(id, operation);
     const capture = this.activeBodies.get(id);
-    if (!capture) { if (execution) this.writeExecutionFile(execution.entry); return; }
+    if (!capture) {
+      if (operation.initialized && this.bodies) {
+        for (const direction of ['input', 'output'] as const) {
+          this.fact(writer => writer.patchContent({ requestId: id, direction, content: UNCAPTURED_CONTENT }));
+        }
+      }
+      if (execution) this.writeExecutionFile(execution.entry);
+      return;
+    }
     this.activeBodies.delete(id);
     trackBodyLogTask(capture.finish().then(result => {
       if (execution) {

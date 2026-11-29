@@ -7,6 +7,7 @@ import type { RuntimeCandidate } from '../types';
 import type { ExpressionContext } from '../../expression-engine';
 import { processDynamicValue } from '../../expression-engine';
 import { logger } from '../../logger';
+import { urlForLog } from '../../logger/request-logger';
 
 /**
  * Filters upstreams based on their condition expressions
@@ -51,7 +52,7 @@ export function filterByCondition<T extends RuntimeCandidate>(
 
       if (!matches) {
         logger.debug({
-          target: upstream.target,
+          target: urlForLog(upstream.target),
           condition: upstream.condition,
           result
         }, 'Upstream condition did not match');
@@ -61,7 +62,7 @@ export function filterByCondition<T extends RuntimeCandidate>(
     } catch (error) {
       // On evaluation error, exclude the upstream and log warning
       logger.warn({
-        target: upstream.target,
+        target: urlForLog(upstream.target),
         condition: upstream.condition,
         error: (error as Error).message
       }, 'Upstream condition evaluation failed, excluding upstream');

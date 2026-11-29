@@ -8,6 +8,7 @@ import { AccessLogWriter } from '../logger/access-log-writer';
 import type { AccessLogTask } from './observability-client';
 import { FileLogWriter, isReleasedFileLogDataLoss } from '../logger/file-log-writer';
 import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
+import { readKernelBootSessionId } from './process-identity';
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
 const scope = globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -22,9 +23,13 @@ let sequence = 0;
 let closing = false;
 let creatingResponses = 0;
 const operations = new Set<Promise<void>>();
-function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress') {
+async function sampleRequestLogBootId(): Promise<string | undefined> {
+  try { return await readKernelBootSessionId(); }
+  catch { console.warn('Request log kernel boot identity unavailable'); }
+}
+function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress', kernelBootId?: string) {
   accessLogLabel = label;
-  try { accessLog = new AccessLogWriter(path, 4096); }
+  try { accessLog = new AccessLogWriter(path, 4096, kernelBootId); }
   catch (error) {
     if (!optional) throw error;
     console.error(`${label} request log database unavailable`);
@@ -59,13 +64,21 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     database = new Database(args[0]);
     try { stats = createMasterStats({accessDbPath:args[0],database}); }
     catch (error) { database = null; throw error; }
-    try { openAccessLog(args[0], process.env.BUNGEE_FILE_LOG_DIR ?? dirname(args[0])); }
+    try {
+      const bootId = args[1] === true ? await sampleRequestLogBootId() : undefined;
+      openAccessLog(args[0], process.env.BUNGEE_FILE_LOG_DIR ?? dirname(args[0]));
+      if (bootId !== undefined) accessLog?.recoverKernelBoot(bootId);
+    }
     catch { console.error('Request log owner settlement storage unavailable'); }
     return null;
   }
   if (method === 'openAccessLog') {
     if (accessLog || accessFile) throw new Error('access_log_already_open');
-    return openAccessLog(args[0], args[1], args[2], args[3]);
+    const available = openAccessLog(args[0], args[1], args[2], args[3], await sampleRequestLogBootId());
+    try {
+      if (args[4]) accessLog?.replaceIngressOwner(args[4].lockId, args[4].ownerId);
+      return available;
+    } catch (error) { await closeAccessLog(); throw error; }
   }
   if (method === 'writeAccessLogFacts') {
     const errors: unknown[] = [];

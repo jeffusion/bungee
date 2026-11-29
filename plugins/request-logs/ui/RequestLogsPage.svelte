@@ -21,7 +21,7 @@ function onTransportTypeChange(value: string | string[]) {
 
 function onScopeChange(value: string | string[]) {
   if (Array.isArray(value)) return;
-  scopeFilter = value === 'request' || value === 'connection' ? (value as RequestLogScope) : undefined;
+  scopeFilter = value === 'request' || value === 'connection' ? value : undefined;
 }
 
 const exportItems = [
@@ -44,6 +44,7 @@ function onExportSelect(format: string) {
   let page = $state(1);
   let limit = 50;
   let searchTerm = $state('');
+  let searchInput: HTMLInputElement;
   let method = $state('');
   let statusFilter = $state('');
   let resultStateFilter: ResultState | undefined = $state(undefined);
@@ -252,6 +253,16 @@ function onExportSelect(format: string) {
     ({ searchTerm, method, statusFilter, resultStateFilter, transportTypeFilter, scopeFilter, requestTypeFilter,
       hasRetryFilter, timeRangeType, recentHours, customStartTime, customEndTime,
       sortBy, sortOrder, page } = defaultLogFilters());
+    if (mobileActionsOpen) {
+      mobileActionsOpen = false;
+    } else {
+      searchInput.focus({ preventScroll: true });
+    }
+  }
+
+  function clearFilter(reset: () => void) {
+    reset();
+    searchInput.focus({ preventScroll: true });
   }
 
   // 启动自动刷新
@@ -437,7 +448,9 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
       <div class="flex-1 min-w-0 md:flex-[1_1_16rem]">
         <input
           type="text"
+          bind:this={searchInput}
           bind:value={searchTerm}
+          aria-label={$_('logs.searchTerm')}
           placeholder={$_('logs.searchPlaceholder')}
           class="nx-input w-full"
           data-testid="logs-filter-path-input"
@@ -834,15 +847,15 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 
     <!-- Filter Chips 展示区 -->
     {#if activeFiltersCount > 0}
-      <div class="flex items-center gap-2 flex-wrap px-1">
+      <section aria-label={$_('logs.filters')} class="flex items-center gap-2 flex-wrap px-1">
         {#if scopeFilter !== undefined}
           <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
             <span class="font-medium">{$_(`logs.scope.${scopeFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => scopeFilter = undefined}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => scopeFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -857,8 +870,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium normal-case">{searchTerm}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => searchTerm = ''}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => searchTerm = '')}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -874,8 +887,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{transportTypeLabel(transportTypeFilter)}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => transportTypeFilter = undefined}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => transportTypeFilter = undefined)}
               aria-label={$_('logs.clearTransportType')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
@@ -890,8 +903,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{method}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => method = ''}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => method = '')}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -907,8 +920,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{statusFilter}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => statusFilter = ''}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => statusFilter = '')}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -924,8 +937,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_(`logs.resultStates.${resultStateFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => resultStateFilter = undefined}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => resultStateFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -941,8 +954,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_(`logs.requestType_${requestTypeFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => requestTypeFilter = ''}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => requestTypeFilter = '')}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -958,8 +971,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{hasRetryFilter ? $_('common.yes') : $_('common.no')}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => hasRetryFilter = undefined}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => hasRetryFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -983,8 +996,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_('logs.recentTime')} {recentHours}h</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => recentHours = 1}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => recentHours = 1)}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1000,8 +1013,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_('logs.customTime')}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => { timeRangeType = 'recent'; customStartTime = ''; customEndTime = ''; }}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => { timeRangeType = 'recent'; customStartTime = ''; customEndTime = ''; })}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1017,8 +1030,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_('logs.allTime')}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => timeRangeType = 'recent'}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => timeRangeType = 'recent')}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1034,8 +1047,8 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <span class="font-medium">{$_(`logs.sortBy${sortBy.charAt(0).toUpperCase() + sortBy.slice(1)}`)} {sortOrder === 'asc' ? '↑' : '↓'}</span>
             <button
               type="button"
-              class="inline-flex items-center justify-center h-4 w-4 text-zinc-500 hover:text-red-300 transition-colors"
-              onclick={() => { sortBy = 'timestamp'; sortOrder = 'desc'; }}
+              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              onclick={() => clearFilter(() => { sortBy = 'timestamp'; sortOrder = 'desc'; })}
               aria-label={$_('logs.clearFilters')}
             >
               <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1044,7 +1057,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             </button>
           </div>
         {/if}
-      </div>
+      </section>
     {/if}
   </div>
 
@@ -1085,21 +1098,23 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
   {:else}
     <PanelCard title="REQUEST LOG" tag={`N=${logs.length}/${total}`} flush>
       <div class="w-full min-w-0 overflow-x-auto" data-testid="logs-table-scroll">
-        <table class="w-full min-w-[1200px] whitespace-nowrap">
+        <table class="w-full min-w-[1200px] table-fixed whitespace-nowrap">
           <colgroup>
-            <col class="w-44" />
+            <col class="w-48" />
+            <col class="w-32" />
+            <col class="w-28" />
             <col class="w-20" />
-            <col class="w-[88px]" />
-            <col class="w-56" />
-            <col class="w-[100px]" />
+            <col class="w-48" />
+            <col class="w-36" />
             <col class="w-[100px]" />
             <col class="w-24" />
-            <col class="w-56" />
+            <col class="w-44" />
             <col class="w-28" />
           </colgroup>
-          <thead class="border-b border-carbon-600 bg-carbon-900/60">
+          <thead class="whitespace-normal border-b border-carbon-600 bg-carbon-900/60">
             <tr>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.time')}</th>
+              <th class="text-left nx-label py-2.5 px-4">{$_('logs.scopeTitle')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.transportType')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.method')}</th>
               <th class="text-left nx-label py-2.5 px-4">{$_('logs.path')}</th>
@@ -1115,6 +1130,9 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
               {@const presentation = listResultPresentation(log, $_)}
               <tr class="group border-b border-carbon-600/60 hover:bg-carbon-700/40 transition-colors" data-testid={index === 0 ? 'logs-row-first' : undefined}>
                 <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400">{formatTime(log.startedAt || log.chainStartTs || log.timestamp)}</td>
+                <td class="py-2.5 px-4">
+                  <span class="nx-feature-tag">{$_(`logs.scope.${log.scope}`)}</span>
+                </td>
                 <td class="py-2.5 px-4">
                   <span class="nx-feature-tag" title={log.transportType === null ? $_('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(log.transportType)}</span>
                 </td>

@@ -2,6 +2,7 @@ import { holdInheritedProcessLifetimeGuard, writeProcessLifetimeHeldAck } from '
 import { DataAdmissionHost } from '../data-admission/host';
 import { createDataAdmissionRpcServer, createSignedWorkerRpcServer, DATA_ADMISSION_RPC_PATH, REQUEST_LOG_RPC_PATH } from '../data-admission/rpc';
 import { dirname, isAbsolute, normalize, resolve } from 'node:path';
+import { stat } from 'node:fs/promises';
 import { acquireInstanceLock, type MasterInstanceLock } from '../instance-lock';
 import { createIngressPublicListener, type IngressPublicListenerOptions, type PublicListener } from '../public-listener';
 import { createAsyncAccessLog } from '../master-runtime/observability-client';
@@ -150,7 +151,10 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
     let requestLogWriter: IngressPublicListenerOptions['requestLogWriter'];
     if (options.accessLogDbPath !== undefined) {
       try {
-        accessLog = await createAsyncAccessLog(options.accessLogDbPath, options.fileLogDir ?? dirname(options.accessLogDbPath));
+        const lockFile = await stat(lock.path, { bigint: true });
+        accessLog = await createAsyncAccessLog(options.accessLogDbPath, options.fileLogDir ?? dirname(options.accessLogDbPath), {
+          ingressOwner: lockFile.ino > 0n ? {lockId: `${lockFile.dev}:${lockFile.ino}`, ownerId} : undefined,
+        });
         requestLogWriter = accessLog;
       } catch {
         logger.warn('Ingress request log storage unavailable');

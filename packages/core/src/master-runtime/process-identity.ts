@@ -211,6 +211,21 @@ public static class BungeeBootNative { [DllImport("ntdll.dll", EntryPoint="NtQue
   throw unavailable(`kernel boot identity is unsupported on ${platform}`);
 }
 
+/** Boot identity suitable for inferring process exit across host reboots. */
+export async function readKernelBootSessionId(deps: ProcessIdentityDeps = {}): Promise<string> {
+  if ((deps.platform ?? process.platform) !== 'darwin') return await readKernelBootId(deps);
+  let output: string | Buffer;
+  try {
+    // Darwin updates kern.boottime when setting the wall clock.
+    ({ stdout: output } = await (deps.execFile ?? defaultExecFile)('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], PS_OPTIONS));
+  } catch (error) { throw unavailable('kernel boot session identity could not be read', error); }
+  const value = output.toString().trim().toLowerCase();
+  if (!LOWERCASE_UUID.test(value) || value === '00000000-0000-0000-0000-000000000000') {
+    throw unavailable('kernel boot session identity was malformed');
+  }
+  return `darwin:${value}`;
+}
+
 async function windowsSample(pid: number, deps: ProcessIdentityDeps): Promise<ProcessSample> {
   // A positive OS absence proof needs no PowerShell cold start. Live or uncertain
   // processes still require the complete identity query, including PID reuse checks.

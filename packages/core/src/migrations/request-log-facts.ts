@@ -59,12 +59,15 @@ export const REQUEST_LOG_FACTS: Migration = {
         const native = (ref: string | null) => ({ capture: ref ? { state: 'available' } : { state: 'unavailable', reason: 'not_captured' },
           projection: 'partial', contentRef: { state: 'unavailable', reason: 'not_projected' }, nativeRef: availability(ref) });
         // No historical close/101 or success flag proves the semantic+delivery barrier.
-        const result = row.transport_outcome === 'failed' ? { state: 'failed', basis: 'transport', code: row.transport_code ?? undefined }
-          : transportType === 'http' && row.transport_outcome && row.transport_outcome !== 'pending' && row.status >= 400
+        const publicHttp = row.transport_type === 'http' && row.record_kind === 'access';
+        const protocolOutcome = semantic.record_kind === 'operation' ? semantic.protocol_outcome : null;
+        const result = protocolOutcome === 'failed' ? { state: 'failed', basis: 'protocol', code: semantic.protocol_code ?? undefined }
+          : publicHttp && row.transport_outcome === 'failed' ? { state: 'failed', basis: 'transport', code: row.transport_code ?? undefined }
+          : publicHttp && row.transport_outcome === 'cancelled' ? { state: 'cancelled', basis: 'transport', code: row.transport_code ?? undefined }
+          : publicHttp && row.transport_outcome === 'completed' && row.status >= 400 && row.status <= 599
             ? { state: 'failed', basis: 'http', code: String(row.status) }
-          : semantic.protocol_outcome === 'failed' ? { state: 'failed', basis: 'protocol', code: semantic.protocol_code ?? undefined }
-          : semantic.protocol_outcome === 'incomplete' ? { state: 'incomplete', basis: 'protocol', code: semantic.protocol_code ?? undefined }
-          : semantic.protocol_outcome === 'cancelled' ? { state: 'cancelled', basis: 'protocol', code: semantic.protocol_code ?? undefined }
+          : protocolOutcome === 'incomplete' ? { state: 'incomplete', basis: 'protocol', code: semantic.protocol_code ?? undefined }
+          : protocolOutcome === 'cancelled' ? { state: 'cancelled', basis: 'protocol', code: semantic.protocol_code ?? undefined }
            : transportType === 'http' && row.transport_outcome === 'completed' && row.status >= 200 && row.status < 400
                && semantic.record_kind==='operation' && !!semantic.protocol && !!semantic.operation
                && semantic.observation_outcome === 'complete' && semantic.protocol_outcome === 'completed' && semantic.success === 1

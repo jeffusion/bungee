@@ -12,7 +12,7 @@ import {DataAdmissionError, type DataAdmissionErrorDetails} from '../data-admiss
 import type {DispatchRequestPreparationInput} from './contracts';
 import type { RequestLogExecutionMetadata } from './request-log';
 import type { LogExecutionCause } from './request-log-contracts';
-import { NativeResponsesConnection, type NativeResponsesTurn } from '../websocket/transport';
+import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeResponsesTurn } from '../websocket/transport';
 
 interface History {model:string;items:unknown[];bytes:number;expires:number}
 type HostedErrorOutcome = 'failed' | 'cancelled';
@@ -289,7 +289,11 @@ export class ResponsesWebSocketSession {
       }
       if(historyCandidate)this.remember(historyCandidate.id,historyCandidate.model,historyCandidate.items);
     }catch(error){
-      executionCause = inner.executionCause ?? (signal.reason === RESPONSE_CANCELLED ? { kind: 'cancelled', source: 'caller', code: 'response_cancelled' }
+      const innerCause = inner.executionCause;
+      const interruptedByPeer = signal.reason === MANAGED_WEBSOCKET_PEER_CLOSED
+        && (!innerCause || (innerCause.kind === 'cancelled' && innerCause.code === 'request_aborted'));
+      executionCause = interruptedByPeer ? { kind: 'interrupted', code: 'websocket_peer_closed' }
+        : innerCause ?? (signal.reason === RESPONSE_CANCELLED ? { kind: 'cancelled', source: 'caller', code: 'response_cancelled' }
         : error instanceof DataAdmissionError ? { kind: 'rejected', code: error.code }
           : stage === 'client_send' ? { kind: 'transport_error', code: 'websocket_send_failed' } : undefined);
       if (!executionCause) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };

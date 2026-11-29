@@ -445,6 +445,9 @@ export class WebSocketBridge {
 
 type Message = string | Buffer;
 
+/** Distinguishes an observed peer close from a local send or transport failure. */
+export const MANAGED_WEBSOCKET_PEER_CLOSED = new Error('WebSocket session closed');
+
 /** Core-private capability. Neither references nor handshake profiles cross the plugin SDK. */
 export interface NativeResponsesTurn {
   readonly connection: NativeResponsesConnection;
@@ -1146,10 +1149,9 @@ class ManagedSession implements TransportSession {
     processBufferedBytes += bytes - this.#bufferedBytes; this.#bufferedBytes = bytes;
   }
 
-  close(code: number, reason: string): void {
+  close(code: number, reason: string, error = new Error('WebSocket session closed')): void {
     if (this.#closing || this.#finished) return;
     this.#closing = true; this.#code = code; this.#reason = closeReason(reason);
-    const error = new Error('WebSocket session closed');
     this.#controller.abort(error);
     for (const waiter of this.#drainWaiters) waiter.reject(error);
     this.#drainWaiters.clear();
@@ -1167,7 +1169,7 @@ class ManagedSession implements TransportSession {
 
   downstreamClose(code: number, reason: string): void {
     if (code === 1006 && !this.#closing) transportDiagnostic('websocket_abnormal_close', 'client', this.#limits.maxMessageBytes);
-    this.close(code, reason);
+    this.close(code, reason, MANAGED_WEBSOCKET_PEER_CLOSED);
     this.#gone = true; this.#code = code; this.#reason = reason;
     this.refreshBuffered(); this.#maybeFinish();
   }
@@ -1230,6 +1232,7 @@ class BridgeSession {
   #delivery: 'pending' | 'accepted' | 'failed' | 'cancelled' = 'pending';
   #deliveryCode: string | undefined;
   #publicCloseCode: number | undefined;
+  #publishedTransport?: Extract<RequestLogTransportFacts, { transportType: 'websocket' }>;
   #executionCause: LogExecutionCause | undefined;
   readonly #retire = (): void => {
     this.#reportExecutionCause({ kind: 'cancelled', source: 'gateway', code: 'worker_admission_retired' });
@@ -1510,9 +1513,16 @@ class BridgeSession {
   }
 
   #publishTransport(): void {
-    const facts = { transportType: 'websocket' as const, httpStatus: null, delivery: this.#delivery,
-      deliveredThrough: this.#deliveredThrough || undefined, observedAt: Date.now(), code: this.#deliveryCode, closeCode: this.#publicCloseCode };
-    observe(this.#options.onDownstreamTransport && (() => this.#options.onDownstreamTransport!(facts)));
+    const publish = this.#options.onDownstreamTransport;
+    if (!publish) return;
+    const deliveredThrough = this.#deliveredThrough || undefined;
+    const previous = this.#publishedTransport;
+    if (previous && previous.deliveredThrough === deliveredThrough && previous.delivery === this.#delivery
+      && previous.code === this.#deliveryCode && previous.closeCode === this.#publicCloseCode) return;
+    const facts = Object.freeze({ transportType: 'websocket' as const, httpStatus: null, delivery: this.#delivery,
+      deliveredThrough, observedAt: Date.now(), code: this.#deliveryCode, closeCode: this.#publicCloseCode });
+    this.#publishedTransport = facts;
+    observe(() => publish(facts));
   }
 
   #canBuffer(bytes: number): boolean {
@@ -1575,6 +1585,8 @@ class BridgeSession {
   downstreamClose(code: number, reason: string): void {
     if (code === 1006 && !this.#closing) {
       this.#clientDisconnected = true;
+      this.#delivery = 'cancelled';
+      this.#deliveryCode = 'websocket_client_disconnected';
       transportDiagnostic('websocket_abnormal_close', 'client', this.#limits.maxMessageBytes);
     }
     this.#downstreamGone = true;
