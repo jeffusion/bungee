@@ -78,6 +78,7 @@ export const REPORTING_INCOMPLETE_KEY = 'reporting:incomplete';
 type MeteringLogger = { onFailure?(): void; warn(message: string, metadata?: object): void; error(message: string, metadata?: object): void };
 type AttemptTask = () => TokenStatsAttempt | undefined | Promise<TokenStatsAttempt | undefined>;
 type QueuedAttempt = { metering: TokenStatsMeteringStorage; task: AttemptTask; logger: MeteringLogger };
+type FailureStage = 'prepare' | 'missing_row' | 'write';
 
 const MAX_PENDING_ATTEMPTS = 256;
 const LOG_INTERVAL_MS = 60_000;
@@ -86,23 +87,36 @@ let pendingCount = 0;
 let drainTimer: ReturnType<typeof setTimeout> | undefined;
 let draining = false;
 let lastDropLogAt = 0;
-let lastFailureLogAt = 0;
+const lastFailureLogAt = new Map<string, number>();
 
-function logRateLimited(logger: MeteringLogger, kind: 'drop' | 'failure', error?: unknown): void {
+function failureCode(error: unknown): string {
+  if (error instanceof DOMException && error.name === 'TimeoutError') return 'rpc_timeout';
+  if (error instanceof Error && error.name === 'DataAdmissionError' && 'code' in error) {
+    switch (error.code) {
+      case 'invalid_worker_rpc':
+      case 'worker_not_admitted':
+      case 'rpc_busy':
+      case 'rpc_capacity': return error.code;
+      default: return 'rpc_rejected';
+    }
+  }
+  return 'unclassified';
+}
+
+function logRateLimited(logger: MeteringLogger, stage: 'drop' | FailureStage, error?: unknown): void {
   try { logger.onFailure?.(); } catch { /* failure reporting must not affect proxy flow */ }
   const now = Date.now();
-  if (kind === 'drop') {
+  if (stage === 'drop') {
     if (now - lastDropLogAt < LOG_INTERVAL_MS) return;
     lastDropLogAt = now;
     try { logger.warn('Token stats attempt queue full; dropping metering rows', { capacity: MAX_PENDING_ATTEMPTS }); } catch { /* logging must not affect proxy flow */ }
     return;
   }
-  if (now - lastFailureLogAt < LOG_INTERVAL_MS) return;
-  lastFailureLogAt = now;
   try {
-    logger.error('Token stats attempt processing failed; dropping metering row', {
-      error: error instanceof Error ? error.message : error === undefined ? 'attempt task returned no row' : String(error),
-    });
+    const failure = `${stage}/${failureCode(error)}`;
+    if (now - (lastFailureLogAt.get(failure) ?? 0) < LOG_INTERVAL_MS) return;
+    lastFailureLogAt.set(failure, now);
+    logger.error(`Token stats attempt processing failed; dropping metering row [${failure}]`);
   } catch { /* logging must not affect proxy flow */ }
 }
 
@@ -116,17 +130,14 @@ async function drainOneAttempt(): Promise<void> {
   const item = pendingAttempts.shift();
   if (!item) return;
   draining = true;
+  let stage: FailureStage = 'prepare';
   try {
-    try {
-      const row = await item.task();
-      if (row === undefined) {
-        logRateLimited(item.logger, 'failure');
-      } else {
-        await item.metering.recordAttempt(row);
-      }
-    } catch (error) {
-      logRateLimited(item.logger, 'failure', error);
-    }
+    const row = await item.task();
+    if (row === undefined) return logRateLimited(item.logger, 'missing_row');
+    stage = 'write';
+    await item.metering.recordAttempt(row);
+  } catch (error) {
+    logRateLimited(item.logger, stage, error);
   } finally {
     pendingCount--;
     draining = false;

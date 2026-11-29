@@ -1,9 +1,11 @@
+import { SQLiteError } from 'bun:sqlite';
 import type {
   ControlApiDeclaration,
   ControlApiHandlerContext,
   ControlHostContext,
   ControlPlugin,
   PluginControl,
+  TokenStatsAttempt,
 } from '@jeffusion/bungee-core/plugin';
 import { MODELS_DEV_CATALOG_CONTRACT_VERSION, MODELS_DEV_CATALOG_SERVICE_ID, MODELS_DEV_SOURCE_URL, type ModelsDevCatalogService } from '../../models-dev/contract';
 import {
@@ -15,7 +17,7 @@ import {
   type AggregateDto,
   type GroupByDimension,
 } from './repository';
-import { TOKEN_STATS_RANGES } from '@jeffusion/bungee-core/plugin';
+import { TOKEN_STATS_RANGES, logger } from '@jeffusion/bungee-core/plugin';
 import { SQLiteTokenStatsMetering } from './storage';
 import { parsePriceModelMappings, isUnchangedPriceModelMapping, type PriceModelOption } from './model-mappings';
 
@@ -283,7 +285,25 @@ export default { supportsOnlinePreparation: true, createControl } satisfies Cont
 /** Trusted catalog adapter. Host invokes this export only inside its access-storage Worker. */
 export function createObservationAdapter(observation: import('@jeffusion/bungee-core/plugin').PluginObservationStorage) {
   const leaf = new SQLiteTokenStatsMetering(observation);
-  return Object.freeze({recordAttempt: leaf.recordAttempt.bind(leaf), queryWindowSnapshot: leaf.queryWindowSnapshot.bind(leaf),
+  let nextWriteFailureLogAt = 0;
+  return Object.freeze({
+    async recordAttempt(row: TokenStatsAttempt) {
+      try { await leaf.recordAttempt(row); }
+      catch (error) {
+        const now = Date.now();
+        if (now >= nextWriteFailureLogAt) {
+          nextWriteFailureLogAt = now + 60_000;
+          try {
+            const requestId = typeof row?.request_id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.request_id)
+              ? row.request_id : undefined;
+            logger.error({requestId, sqliteErrno: error instanceof SQLiteError ? error.errno : undefined}, 'Token stats observation write failed');
+          } catch { /* Preserve the original storage failure. */ }
+        }
+        throw error;
+      }
+    },
+    queryWindowSnapshot: leaf.queryWindowSnapshot.bind(leaf),
     queryPricingModels: leaf.queryPricingModels.bind(leaf),
-    listClientModels: leaf.listClientModels.bind(leaf)});
+    listClientModels: leaf.listClientModels.bind(leaf),
+  });
 }

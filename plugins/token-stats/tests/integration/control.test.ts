@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { withTokenStatsMetering } from '../../server/storage';
 type StatsTestStorage = ReturnType<typeof withTokenStatsMetering<SQLitePluginStorage>>;
 import { readFileSync } from 'node:fs';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { DataAdmissionError, logger as pluginLogger } from '@jeffusion/bungee-core/plugin';
 import { createPluginHooks, type PluginLogger } from '../../../../packages/core/src/hooks';
 import type { PluginStorage, TokenStatsAttempt } from '../../../../packages/core/src/plugin.types.ts';
 import { SQLitePluginStorage } from '../../../../packages/core/src/plugin-storage';
@@ -18,7 +19,7 @@ import { parsePluginManifestText } from '../../../../packages/core/src/plugin-ma
 import TokenMeteringPlugin from '../../../token-metering/server/index';
 import { PluginServiceHost } from '../../../../packages/core/src/plugin-services';
 import TokenStatsPlugin from '../../server/index';
-import { createControl } from '../../server/control';
+import { createControl, createObservationAdapter } from '../../server/control';
 import { TokenStatsRepository } from '../../server/repository';
 import { TokenStatsPricing } from '../../server/pricing';
 import { rawCatalogService } from '../helpers/catalog-service';
@@ -308,9 +309,10 @@ describe('token-stats control artifact', () => {
 
   test('repository queue drops task errors, missing rows, and storage failures; 257th task is never run', async () => {
     const writes: TokenStatsAttempt[] = [];
-    const log = logger();
+    const errors: string[] = [];
+    const log = { ...logger(), error(message: string) { errors.push(message); } };
     const storage = { metering: { async recordAttempt(row: TokenStatsAttempt) {
-      if (row.attempt_id === 'queue-db-failure') throw new Error('injected DB failure');
+      if (row.attempt_id === 'queue-db-failure') throw new DataAdmissionError(400, 'invalid_worker_rpc');
       writes.push(row);
     } } } as unknown as PluginStorage;
     const repository = new TokenStatsRepository(storage);
@@ -329,6 +331,9 @@ describe('token-stats control artifact', () => {
     const firstDeadline = Date.now() + 2_000;
     while (writes.length < 1 && Date.now() < firstDeadline) await Bun.sleep(1);
     expect(writes).toEqual([good]);
+    expect(errors).toContain('Token stats attempt processing failed; dropping metering row [prepare/unclassified]');
+    expect(errors).toContain('Token stats attempt processing failed; dropping metering row [write/invalid_worker_rpc]');
+    expect(errors.join('\n')).not.toContain('injected task failure');
     await Bun.sleep(5); // allow the final drain's finally block to release its slot
 
     const executed: number[] = [];
@@ -349,6 +354,21 @@ describe('token-stats control artifact', () => {
     expect(executed).toHaveLength(256);
     expect(executed).not.toContain(256);
     expect(writes).toHaveLength(257);
+  });
+
+  test('observation adapter reports the native SQLite failure without its message', async () => {
+    const db = new Database(':memory:');
+    const log = spyOn(pluginLogger, 'error').mockImplementation(() => {});
+    try {
+      initializeTokenStatsTestDatabase(db);
+      db.run("CREATE TRIGGER reject_attempt BEFORE INSERT ON token_stats_attempts BEGIN SELECT RAISE(ABORT, 'private failure'); END");
+      const adapter = createObservationAdapter({withDatabase: operation => operation(db)});
+      const requestId = crypto.randomUUID();
+      await expect(adapter.recordAttempt({...attemptRow('failed', Date.now()), request_id: requestId})).rejects.toMatchObject({
+        name: 'SQLiteError', code: 'SQLITE_CONSTRAINT_TRIGGER',
+      });
+      expect(log.mock.calls).toEqual([[{requestId, sqliteErrno: 1811}, 'Token stats observation write failed']]);
+    } finally { log.mockRestore(); db.close(); }
   });
 
   test('runtime writes and control reads the same SQLite metering store', async () => {
