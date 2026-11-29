@@ -538,8 +538,12 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       } catch { /* A busy diagnostics read must preserve the original failure. */ }
       const diagnostics = await master?.diagnostics?.().catch(() => '') ?? '';
       const meteringErrors = diagnostics.split('\n').flatMap(line => {
-        const kind = line.match(/Token stats attempt (?:processing failed|queue full)|Unable to persist reporting incomplete status/)?.[0];
-        return kind ? [{kind, sqliteBusy: /SQLITE_BUSY|database is locked/.test(line)}] : [];
+        const kind = line.match(/Token stats attempt (?:processing failed|queue full)|Token stats observation write failed|Unable to persist reporting incomplete status/)?.[0];
+        if (!kind) return [];
+        const stageAndCode = line.match(/dropping metering row \[((?:prepare|missing_row|write)\/[a-z_]{1,32})\]/)?.[1];
+        const sqliteErrno = line.match(/"sqliteErrno":(\d{1,5})/)?.[1];
+        const requestId = line.match(/"requestId":"([0-9a-f-]{36})"/i)?.[1];
+        return [{kind, stageAndCode, sqliteErrno: sqliteErrno === undefined ? undefined : Number(sqliteErrno), requestId}];
       }).slice(-16);
       // Bound public evidence; the complete database remains in the private fixture.
       const evidence = {
