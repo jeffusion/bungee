@@ -524,13 +524,31 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       if (completed) for (const row of rows) expect(row).toMatchObject({input_tokens: 4, output_tokens: 2, outcome: 'completed'});
     } catch (cause) {
       preserveFixture = true;
+      const failedAt = Date.now();
       const expectedIds = selected.map(call => call.requestId);
       const missingIds = expectedIds.filter(id => !rows.some(row => row.request_id === id));
+      let sqliteVersion: string | undefined;
+      let journalMode: string | undefined;
+      try {
+        const db = new Database(fixture!.accessDbPath, {readonly: true});
+        try {
+          sqliteVersion = db.query<{version: string}, []>('SELECT sqlite_version() AS version').get()?.version;
+          journalMode = db.query<{journal_mode: string}, []>('PRAGMA journal_mode').get()?.journal_mode;
+        } finally {db.close();}
+      } catch { /* A busy diagnostics read must preserve the original failure. */ }
+      const diagnostics = await master?.diagnostics?.().catch(() => '') ?? '';
+      const meteringErrors = diagnostics.split('\n').flatMap(line => {
+        const kind = line.match(/Token stats attempt (?:processing failed|queue full)|Unable to persist reporting incomplete status/)?.[0];
+        return kind ? [{kind, sqliteBusy: /SQLITE_BUSY|database is locked/.test(line)}] : [];
+      }).slice(-16);
       // Bound public evidence; the complete database remains in the private fixture.
       const evidence = {
-        sampledAt, failedAt: Date.now(), expectedCount: expectedIds.length, totalRows, matchedCount: rows.length,
+        sampledAt, failedAt, sqliteVersion, journalMode, expectedCount: expectedIds.length, totalRows, matchedCount: rows.length,
         expectedIds: expectedIds.slice(0, 64).map(id => id.slice(0, 128)),
-        missingCount: missingIds.length, missingIds: missingIds.slice(0, 64).map(id => id.slice(0, 128)),
+        missingCount: missingIds.length,
+        missingCalls: selected.flatMap(({requestId, pid, transport}, index) => missingIds.includes(requestId)
+          ? [{requestId: requestId.slice(0, 128), pid, upstreamTransport: transport, index}] : []).slice(0, 64),
+        meteringErrors,
         rows: rows.slice(0, 64).map(row => ({
           request_id: row.request_id.slice(0, 128), attempt_id: row.attempt_id.slice(0, 128),
           outcome: row.outcome.slice(0, 64), input_tokens: row.input_tokens, output_tokens: row.output_tokens,

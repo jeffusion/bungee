@@ -70,7 +70,9 @@ const PRODUCTION_DEPENDENCIES: MasterProcessDependencies = {
   readOptions: readMasterProcessOptions,
   acquireInstanceLock: acquireMasterInstanceLock,
   migrateAccessDatabase: path => migrateAccessDatabaseAsync(path, resolveObservabilityWorkerUrl(import.meta.url)),
-  createMasterStats: path => createAsyncMasterStats(path, {workerUrl:resolveObservabilityWorkerUrl(import.meta.url)}),
+  createMasterStats: path => createAsyncMasterStats(path, {
+    workerUrl: resolveObservabilityWorkerUrl(import.meta.url), recoverRequestLogBoot: true,
+  }),
   createPluginPathResolver: ({ moduleDirectory, cwd }) =>
     new PluginPathResolver(moduleDirectory, cwd),
   buildPluginCatalog: (resolver) => PluginManifestCatalog.build({ pathResolver: resolver }),

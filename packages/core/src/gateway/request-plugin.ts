@@ -12,7 +12,7 @@ import { DataAdmissionError } from '../data-admission/host';
  */
 
 import { logger } from '../logger';
-import { RequestLogger, requestLogNow, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
+import { messageForLog, RequestLogger, requestLogNow, urlForLog, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import { trackBodyLogTask } from '../logger/body-capture';
 import type { AppConfig, RouteConfig, Service } from '@jeffusion/bungee-types';
@@ -1341,7 +1341,7 @@ async function executeHttpRequestInternal(
           auto_disable_threshold,
         }, 'Upstream automatically disabled after exceeding failure threshold');
         reqLogger.addStep('upstream_auto_disabled', {
-          target: selected.target,
+          target: urlForLog(selected.target),
           consecutive_failures: selected.consecutive_failures,
         });
       }
@@ -1351,8 +1351,8 @@ async function executeHttpRequestInternal(
         selected.last_failure_time = Date.now();
         selected.recovery_attempt_count++;
         deactivateSlowStart(selected);
-        logger.warn({ upstreamId: selected.upstream_id, error: reason }, 'HALF_OPEN upstream failed, circuit breaker reopened');
-        reqLogger.addStep('circuit_breaker_reopened', { target: selected.target });
+        logger.warn({ upstreamId: selected.upstream_id, error: messageForLog(reason) }, 'HALF_OPEN upstream failed, circuit breaker reopened');
+        reqLogger.addStep('circuit_breaker_reopened', { target: urlForLog(selected.target) });
       } else {
         const failureThreshold = healthRoute.failover?.passive_health?.consecutive_failures || 3;
         if (selected.consecutive_failures >= failureThreshold && selected.status !== 'UNHEALTHY') {
@@ -1364,7 +1364,7 @@ async function executeHttpRequestInternal(
             failureThreshold,
           }, 'Upstream marked as UNHEALTHY after consecutive failures (circuit breaker opened)');
           reqLogger.addStep('circuit_breaker_opened', {
-            target: selected.target,
+            target: urlForLog(selected.target),
             consecutive_failures: selected.consecutive_failures,
           });
         } else if (selected.status === 'UNHEALTHY') {
@@ -1637,7 +1637,7 @@ async function executeHttpRequestInternal(
             finalAttemptLogger=attemptLogger;
             attemptLogger.inheritOriginalBody(reqLogger);attemptLoggerCreated=true;
             attemptLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
-            attemptLogger.addStep('upstream_selected',{target:endpoint.target,serviceIds});
+            attemptLogger.addStep('upstream_selected',{target:urlForLog(endpoint.target),serviceIds});
             try{
               const result=await proxyWithRouteRetry(endpoint,attemptLogger,layer,context,serviceIds);
               attemptLogger=result.attemptLogger ?? attemptLogger;

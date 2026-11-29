@@ -140,9 +140,9 @@ function matches(path:string):boolean {
     || path === '/api/logs' || path.startsWith('/api/logs/');
 }
 /** Supervision thread only serializes control messages; SQL and scans run in the leaf. */
-export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;requestTimeoutMs?:number}={}):Promise<MasterStatsApi> {
+export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;requestTimeoutMs?:number;recoverRequestLogBoot?:boolean}={}):Promise<MasterStatsApi> {
   const transport=new ObservationTransport(options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url),'master-stats',options.requestTimeoutMs);
-  try {await transport.call('open',[path]);}catch(error){transport.terminate();throw error;}
+  try {await transport.call('open',[path,options.recoverRequestLogBoot===true]);}catch(error){transport.terminate();throw error;}
   const adapters=new Map<string,Readonly<Record<string,(...args:any[])=>Promise<any>>>>();
   const background=new Set<Promise<unknown>>();let backgroundError:unknown;
   const enqueue=(method:string,args:readonly unknown[])=>{const task=transport.call(method,args);background.add(task);
@@ -189,11 +189,11 @@ export async function migrateAccessDatabaseAsync(path:string,workerUrl=resolveOb
 
 /** Keep SQLite lock waits and file rotation off the public listener. */
 export async function createAsyncAccessLog(path: string, directory: string,
-  options: { role?: 'worker' | 'ingress'; optionalStorage?: boolean } = {}): Promise<AsyncAccessLog> {
+  options: { role?: 'worker' | 'ingress'; optionalStorage?: boolean; ingressOwner?: {lockId: string; ownerId: string} } = {}): Promise<AsyncAccessLog> {
   const transport = new ObservationTransport(resolveObservabilityWorkerUrl(import.meta.url),'access-log');
   const label = options.role === 'worker' ? 'Worker' : 'Ingress';
   let available: { database: boolean; file: boolean };
-  try { available = await transport.call('openAccessLog', [path, directory, options.optionalStorage === true, label]); }
+  try { available = await transport.call('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner]); }
   catch (error) {
     if (options.role === 'worker') {
       try { await transport.terminateAndWaitForExit(); }

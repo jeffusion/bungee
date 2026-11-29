@@ -52,7 +52,8 @@ export class FileLogWriter {
     if(this.closePromise)throw new Error('request_log_file_closed');
     if (entry.recordKind==='attempt' ? 'result' in entry : !('result' in entry) || entry.result.state==='running') throw new Error('request_log_file_record_invalid');
     if (this.writeQueue.length >= this.maxQueuedEntries) { this.droppedEntries++; return; }
-    const line = JSON.stringify(entry) + '\n';
+    const { query: _query, ...fileEntry } = entry;
+    const line = JSON.stringify(fileEntry) + '\n';
     const bytes = Buffer.byteLength(line);
     if (this.retainedBytes + bytes > MAX_RETAINED_BYTES) { this.droppedEntries++; return; }
     this.writeQueue.push({ line, bytes });

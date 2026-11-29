@@ -172,7 +172,7 @@ export function executeQueryRules(
         const processed = processDynamicValue(value, context);
         if (processed !== undefined) {
           modified.set(key, String(processed));
-          logger.debug({ request: requestLog, query: { key, value: processed } }, "Applied query 'add' rule");
+          logger.debug({ request: requestLog, query: { key } }, "Applied query 'add' rule");
         }
       });
     }
@@ -184,7 +184,7 @@ export function executeQueryRules(
           const processed = processDynamicValue(value, context);
           if (processed !== undefined) {
             modified.set(key, String(processed));
-            logger.debug({ request: requestLog, query: { key, value: processed } }, "Applied query 'replace' rule");
+            logger.debug({ request: requestLog, query: { key } }, "Applied query 'replace' rule");
           }
         }
       });
@@ -197,7 +197,7 @@ export function executeQueryRules(
           const processed = processDynamicValue(value, context);
           if (processed !== undefined) {
             modified.set(key, String(processed));
-            logger.debug({ request: requestLog, query: { key, value: processed } }, "Applied query 'default' rule");
+            logger.debug({ request: requestLog, query: { key } }, "Applied query 'default' rule");
           }
         }
       });

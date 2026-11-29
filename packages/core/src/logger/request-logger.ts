@@ -5,7 +5,7 @@ import type { BodyStorageManager } from './body-storage';
 import type { HeaderStorageManager } from './header-storage';
 import type { RawResponseError } from '../plugin-control/contracts';
 import type { RequestLogBodyContext, RequestLogBodyHandler, RequestLogFactWriter, ContentView, LogObservationBinding, LogRequestMetadata, LogExecutionCause } from '../gateway/request-log-contracts';
-import { getTrustedDataIdentity } from '../config-worker/private-transport';
+import { getTrustedDataIdentity, INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER } from '../config-worker/private-transport';
 import { CanonicalContentCapture } from './content-capture';
 import { WebSocketBodyCapture } from './websocket-body-capture';
 import type { WebSocketMessageView } from '../gateway/websocket-contracts';
@@ -16,6 +16,36 @@ type BodyType = 'request' | 'response' | 'original-request';
 
 export const requestLogNow = (): number => performance.timeOrigin + performance.now();
 type RequestPhase = { step: string; startedAt: number };
+
+export function urlForLog(value: string): string {
+  return value.split(/[?#]/, 1)[0]!;
+}
+
+export function messageForLog(value: string): string {
+  // Upstream diagnostics can quote absolute, relative or query-only request targets.
+  return value.replace(/\?[^\s"'<>]+/g, '').replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, urlForLog);
+}
+
+function headersForLog(headers: Record<string, string>): Record<string, string> {
+  const captured = { ...headers };
+  for (const [key, value] of Object.entries(captured)) {
+    switch (key.toLowerCase()) {
+      case INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER:
+        delete captured[key];
+        break;
+      case 'referer':
+      case 'location':
+      case 'content-location':
+      case 'refresh':
+        captured[key] = urlForLog(value);
+        break;
+      case 'link':
+        captured[key] = value.replace(/<[^>]*/g, urlForLog);
+        break;
+    }
+  }
+  return captured;
+}
 
 function diagnosticMessage(error?: RawResponseError): string | undefined {
   if (!error) return undefined;
@@ -127,7 +157,6 @@ export class RequestLogger {
   private websocketProtocol?: RequestLogCompletionOptions['protocolOutcome'];
 
   private path: string;
-  private query: string;
   private transformedPath: string | null = null;  // 转换后的路径（经过 pathRewrite）
   private steps: ProcessingStep[] = [];
   private requestBody: any = null;
@@ -304,14 +333,13 @@ export class RequestLogger {
       this.observationBinding = { requestId: identity.requestId, ...identity.requestLog };
     }
     this.path = url.pathname;
-    this.query = url.search;
 
     // 设置故障转移相关参数
     if (failoverOptions) {
       this.isFailoverAttempt = failoverOptions.isFailoverAttempt || false;
       this.parentRequestId = failoverOptions.parentRequestId || null;
       this.attemptNumber = failoverOptions.attemptNumber || null;
-      this.attemptUpstream = failoverOptions.attemptUpstream || null;
+      this.attemptUpstream = failoverOptions.attemptUpstream ? urlForLog(failoverOptions.attemptUpstream) : null;
       this.requestType = failoverOptions.requestType || 'final';
     }
   }
@@ -620,7 +648,7 @@ export class RequestLogger {
   setRequestHeaders(headers: Record<string, string>) {
     if (this.transportType === 'websocket') return;
     if (!this.dependencies.headerStorage) return;
-    this.requestHeaders = headers;
+    this.requestHeaders = headersForLog(headers);
   }
 
   /**
@@ -630,7 +658,7 @@ export class RequestLogger {
   setResponseHeaders(headers: Record<string, string>) {
     if (this.transportType === 'websocket') return;
     if (!this.dependencies.headerStorage) return;
-    this.responseHeaders = headers;
+    this.responseHeaders = headersForLog(headers);
   }
 
   /**
@@ -640,7 +668,7 @@ export class RequestLogger {
   setOriginalRequestHeaders(headers: Record<string, string>) {
     if (this.linkage.operationId) return;
     if (!this.dependencies.headerStorage) return;
-    this.originalRequestHeaders = headers;
+    this.originalRequestHeaders = headersForLog(headers);
   }
 
   /**
@@ -766,13 +794,15 @@ export class RequestLogger {
 
     // 构建日志条目
     const protocolError = options?.protocolError ?? this.protocolError;
+    const upstream = options?.upstream === undefined ? undefined : urlForLog(options.upstream);
     if (protocolError?.source === 'transport') this.recordExecutionCause({ kind: 'transport_error', code: protocolError.code ?? 'upstream_stream_failed' });
     const reportedProtocolOutcome = this.attemptProtocolObservation ? this.attemptProtocol?.protocolOutcome : options?.protocolOutcome ?? this.observedProtocol?.protocolOutcome;
     const protocolCode = this.attemptProtocolObservation ? this.attemptProtocol?.protocolCode : options?.protocolCode ?? this.observedProtocol?.protocolCode;
     const protocolOutcome = this.websocketProtocol ?? (this.transportType === 'websocket' && reportedProtocolOutcome === 'completed' ? undefined : reportedProtocolOutcome);
-    this.explicitErrorMessage = diagnosticMessage(protocolError) ?? options?.errorMessage ?? this.explicitErrorMessage;
+    const reportedErrorMessage = diagnosticMessage(protocolError) ?? options?.errorMessage;
+    if (reportedErrorMessage !== undefined) this.explicitErrorMessage = messageForLog(reportedErrorMessage);
     const errorMessage = this.explicitErrorMessage ?? this.protocolOutcomeErrorMessage;
-    if (protocolError) this.addStep('response_error', protocolError);
+    if (protocolError) this.addStep('response_error', { ...protocolError, message: messageForLog(protocolError.message) });
     const logEntry = {
       ...this.linkage,
       scope: 'request' as const,
@@ -782,7 +812,6 @@ export class RequestLogger {
       method: this.method,
       transportType: this.transportType,
       path: this.path,
-      query: this.query || undefined,
       status: recordedStatus,
       duration,
       processingSteps: this.steps.length > 0 ? this.steps : undefined,
@@ -801,7 +830,7 @@ export class RequestLogger {
       requestType: this.requestType,
       protocolCode: this.websocketProtocol ? undefined : protocolCode,
       routePath: options?.routePath,
-      upstream: options?.upstream,
+      upstream,
       transformer: options?.transformer,
       authSuccess: options?.authSuccess,
       authLevel: options?.authLevel,
@@ -812,7 +841,7 @@ export class RequestLogger {
     };
     this.metadata = {
       routePath: options?.routePath,
-      upstream: options?.upstream, transformer: options?.transformer, transformedPath: this.transformedPath ?? undefined,
+      upstream, transformer: options?.transformer, transformedPath: this.transformedPath ?? undefined,
       authSuccess: options?.authSuccess, authLevel: options?.authLevel, errorMessage,
       reqHeaderId: reqHeaderId ?? undefined, respHeaderId: respHeaderId ?? undefined, originalReqHeaderId: originalReqHeaderId ?? undefined,
       processingSteps: this.steps.length ? this.steps : undefined,
@@ -828,11 +857,10 @@ export class RequestLogger {
       method: this.method,
       transportType: this.transportType,
       path: this.path,
-      query: this.query || undefined,
       status: recordedStatus,
       duration,
       routePath: options?.routePath,
-      upstream: options?.upstream,
+      upstream,
       transformer: options?.transformer,
       transformedPath: this.transformedPath || undefined,
       authSuccess: options?.authSuccess,
@@ -959,7 +987,8 @@ export class RequestLogger {
     this.clientTransportObserved = true;
     if (!this.inheritedOriginalBody && !this.capturedTypes.has('original-request') && !this.canonicalContent.has('original-request')) this.unavailableContent('original-request', 'not_captured');
     if (!this.capturedTypes.has('response') && !this.canonicalContent.has('response')) this.unavailableContent('response', 'not_captured');
-    this.publishMetadata(this.metadata ?? { routePath: options.routePath, upstream: options.upstream, processingSteps: this.steps });
+    const upstream = options.upstream === undefined ? undefined : urlForLog(options.upstream);
+    this.publishMetadata(this.metadata ?? { routePath: options.routePath, upstream, processingSteps: this.steps });
     this.publishContent('response');
     this.updateTransportOutcome('pending');
     if (this.completed || this.transportStarted) return;
@@ -970,11 +999,11 @@ export class RequestLogger {
       revision: this.attemptRevision + 1,
       requestId: this.requestId, timestamp: this.startTime, method: this.method, path: this.path,
       transportType: this.transportType,
-      query: this.query || undefined, status: this.upstreamHttpStatus, duration: requestLogNow() - this.startTime,
+      status: this.upstreamHttpStatus, duration: requestLogNow() - this.startTime,
       processingSteps: this.steps.length ? this.steps : undefined,
       requestType: this.requestType, isFailoverAttempt: this.isFailoverAttempt,
       parentRequestId: this.parentRequestId ?? undefined, attemptNumber: this.attemptNumber ?? undefined,
-      attemptUpstream: this.attemptUpstream ?? undefined, ...options,
+      attemptUpstream: this.attemptUpstream ?? undefined, routePath: options.routePath, upstream,
       transportOutcome: 'pending',
     });
   }
@@ -1008,7 +1037,10 @@ export class RequestLogger {
     if (!this.attemptProtocolObservation) this.observedProtocol = { protocolOutcome: outcome, protocolCode: code };
     if (error) this.protocolError = error;
     const message = diagnosticMessage(error);
-    if (message) { this.explicitErrorMessage = message; this.protocolOutcomeErrorMessage = message; }
+    if (message) {
+      this.explicitErrorMessage = messageForLog(message);
+      this.protocolOutcomeErrorMessage = this.explicitErrorMessage;
+    }
     else if (!this.protocolOutcomeErrorMessage && (outcome === 'failed' || outcome === 'incomplete')) {
       this.protocolOutcomeErrorMessage = `Response stream ${outcome}${code ? ` (${code})` : ''}`;
     }
@@ -1056,7 +1088,6 @@ export class RequestLogger {
       requestId: this.requestId,
       method: this.method,
       url: this.path,
-      search: this.query,
     };
   }
 

@@ -10,7 +10,7 @@
   import DashboardBoard from '$components/dashboard/DashboardBoard.svelte';
   import TrendChart from '$components/dashboard/TrendChart.svelte';
   import Sparkline from '$components/dashboard/Sparkline.svelte';
-  import { dashboardMetrics, successRate, failureRate, successHistory, failureHistory, rankFailures } from '$components/dashboard/outcomes';
+  import { dashboardMetrics, successHistory, failureHistory, rankFailures } from '$components/dashboard/outcomes';
   import { bucketTrend, completedBuckets } from '$components/dashboard/trends';
   import { GRID_COLUMNS, type CardDefinition, type KpiMetric } from '$components/dashboard/layout';
   import { getDashboardStats } from '$api/stats';
@@ -104,8 +104,6 @@
   }> = $state([]);
 
   let calculatedStats: ReturnType<typeof dashboardMetrics> | null = $state(null);
-  let totalConnections: number | null = $state(null);
-  let connectionCounts: RequestCounts | null = $state(null);
 
   let servicesStats: {
     totalServices: number;
@@ -135,8 +133,6 @@
       history = snapshot.history;
       calculatedStats = dashboardMetrics(snapshot);
       upstreamStats = snapshot.upstreams;
-      totalConnections = snapshot.totalConnections ?? null;
-      connectionCounts = snapshot.connectionCounts ?? null;
       lastUpdated = snapshot.endTime;
       statsStartTime = snapshot.startTime;
       statsError = false;
@@ -144,7 +140,6 @@
       if (version !== requestVersion || disposed || layoutEditing) return;
       statsError = true;
       history = null; calculatedStats = null; upstreamStats = [];
-      totalConnections = null; connectionCounts = null;
     }
     refreshing = false;
   }
@@ -417,12 +412,9 @@
     const isNew = !needsRequests && pair[0] === 0 && Number.isFinite(pair[1]) && pair[1] > 0;
     const formatTime = (timestamp: number) => new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const currentStart = comparison && history ? Date.parse(history.timestamps[comparison.current]) : null;
-    const compText = comparison && history && currentStart != null
+    const trendTitle = comparison && history && currentStart != null
       ? `${$_('dashboardLayout.bucketComparison')} ${formatTime(Date.parse(history.timestamps[comparison.previous]))}–${formatTime(currentStart)} → ${formatTime(currentStart)}–${formatTime(currentStart + comparison.intervalMs)} · ${selectedRange}`
       : '';
-    const trendTitle = definition.id === 'kpi.requests' && totalConnections != null
-      ? `${$_('dashboardLayout.connections')} ${totalConnections.toLocaleString()}${compText ? ` · ${compText}` : ''}`
-      : compText;
     return {
       value: value == null ? null : definition.id === 'kpi.requests' ? formatCompactNumber(value) : success ? value.toFixed(1) : definition.id === 'kpi.rpm' ? value.toFixed(2) : value.toFixed(0),
       unit: success ? '%' : definition.id === 'kpi.latency' ? 'MS' : definition.id === 'kpi.rpm' ? 'REQ/M' : 'REQ',
@@ -561,9 +553,6 @@
             <span class="dashboard-stat">{$_('dashboardLayout.peak')} <b>{samples.length ? Math.max(...samples).toLocaleString() : '—'}</b></span>
             {#if definition.id !== 'chart.latency'}
               <span class="dashboard-stat">{definition.id === 'chart.errors' ? $_('dashboardLayout.errorRate') : $_('dashboardLayout.average')} <b>{values.length ? definition.id === 'chart.errors' ? calculatedStats?.failureRate == null ? '—' : `${calculatedStats.failureRate.toFixed(2)}%` : samples.length ? (total / samples.length).toFixed(1) : '—' : '—'}</b></span>
-            {/if}
-            {#if definition.id === 'chart.requests' && totalConnections != null}
-              <span class="dashboard-stat">{$_('dashboardLayout.connections')} <b>{totalConnections.toLocaleString()}</b></span>
             {/if}
           </div>
           <div class="min-h-0 flex-1">

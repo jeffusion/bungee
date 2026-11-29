@@ -64,7 +64,7 @@ async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDep
 const chat=(text:string)=>[{choices:[{index:0,delta:{content:text},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:'stop'}]},{choices:[],usage:{prompt_tokens:2,completion_tokens:1}}];
 const anthropic=(text:string)=>[{type:'message_start',message:{usage:{input_tokens:2,output_tokens:0}}},{type:'content_block_start',index:0,content_block:{type:'text',text:''}},{type:'content_block_delta',index:0,delta:{type:'text_delta',text}},{type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:1}},{type:'message_stop'}];
 function sse(events:any[]){return new Response(events.map(e=>`data: ${JSON.stringify(e)}\n\n`).join(''),{headers:{'content-type':'text/event-stream'}});}
-test('hosted WS log observation deadline loses only its generation and admits the next generation on the same connection',async()=>{
+test('hosted WS log observation deadline loses only its generation while the next streaming generation settles',async()=>{
   const operations=new Map<string,LogRequestInit>(),semantic:LogSemanticFact[]=[];
   const calls:unknown[]=[];
   let entered!:()=>void,release!:()=>void,lost!:()=>void;
@@ -74,11 +74,14 @@ test('hosted WS log observation deadline loses only its generation and admits th
   const admissionGate=new Promise<void>(resolve=>{release=resolve;});
   const observationLost=new Promise<void>(resolve=>{lost=resolve;});
   const secondSettlement=new Promise<void>(resolve=>{secondSettled=resolve;});
+  const fragments=Array.from({length:80},(_,index)=>`${index} `);
   const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
     expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
     expect(request.method).toBe('POST');
     calls.push(await request.json());
-    return sse(chat(`generation ${calls.length}`));
+    return sse(calls.length===1 ? chat('first') : [
+      ...fragments.map(fragment=>chat(fragment)[0]), ...chat('').slice(1),
+    ]);
   }});
   const env=await setup([{protocol:'chat_completions',target:`http://127.0.0.1:${upstream.port}`}],true,{
     ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
@@ -161,7 +164,10 @@ test('hosted WS log observation deadline loses only its generation and admits th
       && (event.message.json() as {type?:string}|undefined)?.type==='response.completed')).toBe(true);
     expect(admissionReturned).toBe(false);
     const secondTerminal=send('second');
-    expect(await Promise.race([secondTerminal,guard])).toMatchObject({type:'response.completed'});
+    expect(await Promise.race([secondTerminal,guard])).toMatchObject({type:'response.completed',response:{output:[
+      expect.objectContaining({content:[expect.objectContaining({type:'output_text',text:fragments.join('')})]}),
+    ]}});
+    expect(env.events.filter(event=>event.type==='response.output_text.delta').slice(-fragments.length).map(event=>event.delta)).toEqual(fragments);
     expect(handling.mock.calls).toHaveLength(2);
     await Promise.race([handling.mock.results[1]!.value,guard]);
     secondId=handling.mock.calls[1]![2];
@@ -192,7 +198,7 @@ test('hosted WS log observation deadline loses only its generation and admits th
       candidate:{state:'succeeded',basis:'protocol'}});
     const settled=secondClosed.at(-1);
     if(settled?.kind!=='closed')throw new Error('expected second generation settlement');
-    expect(settled.requiredOutputSequence).toBeGreaterThan(0);
+    expect(settled.requiredOutputSequence).toBe(env.events.length);
     expect(admissionReleased).toBe(false);
     expect(admissionReturned).toBe(false);
     expect(semantic.filter(fact=>fact.kind==='closed' && fact.requestId===firstId)).toEqual(firstSnapshot);
@@ -394,12 +400,30 @@ test('Responses logs distinguish client HTTP POST from a WebSocket operation on 
     expect([...access.values()].filter(entry=>entry.transportType==='websocket')).toEqual([]);
     expect(access.get(attempts()[0]!.requestId)).toMatchObject({method:'POST',path,transportType:'http'});
     const input=content.get(`${main!.requestId}:input`)!.content.nativeRef;
-    const output=content.get(`${main!.requestId}:output`)!.content.nativeRef;
-    expect(input?.state).toBe('available');expect(output?.state).toBe('available');
-    if(input?.state!=='available'||output?.state!=='available')throw new Error('missing native evidence');
+    const output=content.get(`${main!.requestId}:output`)!.content;
+    expect(input?.state).toBe('available');
+    if(input?.state!=='available'||output.contentRef?.state!=='available')throw new Error('missing captured evidence');
     expect(bodies.get(input.ref)).toEqual([create]);
-    expect(bodies.get(output.ref)).toEqual(frames);
+    expect(frames.filter(frame=>frame.type==='response.output_text.delta').map(frame=>frame.delta)).toEqual(['answer']);
+    expect(frames.at(-1)).toMatchObject({type:'response.completed',response:{output:[
+      expect.objectContaining({content:[expect.objectContaining({type:'output_text',text:'answer'})]}),
+    ]}});
+    expect(output).toMatchObject({capture:{state:'available'},projection:'complete',nativeRef:{state:'unavailable',reason:'capture_failed'}});
+    expect(bodies.get(output.contentRef.ref)).toContainEqual({mode:'replace',part:{type:'text',group:'output/0/part/0',text:'answer'}});
+    expect(bodies.has(`response-${main!.requestId}`)).toBe(false);
     expect(calls).toEqual([{method:'POST',upgrade:null},{method:'POST',upgrade:null}]);
+    const start=env.events.length;
+    env.client.send(JSON.stringify({type:'unknown'}));
+    expect((await env.terminal(start)).at(-1)).toMatchObject({type:'error',status:422,error:{code:'codex_router_unsupported_websocket_event'}});
+    await waitUntil(()=>content.size===4 && semantic.some(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected'));
+    const rejected=semantic.find(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected')!;
+    expect(rejected).toMatchObject({observation:'complete',requiredOutputSequence:start+1});
+    for(const direction of ['input','output']) {
+      expect(content.get(`${rejected.requestId}:${direction}`)?.content).toEqual({
+        capture:{state:'unavailable',reason:'not_captured'},projection:'partial',
+        contentRef:{state:'unavailable',reason:'not_captured'},nativeRef:{state:'unavailable',reason:'not_captured'},
+      });
+    }
   }finally{await env.close();upstream.stop(true);}
 });
 test('captured full WS requests preserve tools, canonical continuation and actionable errors',async()=>{
@@ -636,9 +660,23 @@ test('busy generation refuses overlap and cancel aborts actual pipeline',async()
 });
 test('disconnect aborts active generation and drains retained connection resources',async()=>{
   const original=globalThis.fetch;let calls=0,aborted=0;
+  const semantic:LogSemanticFact[]=[];
   globalThis.fetch=Object.assign((_url:any,options:any)=>{calls++;return new Promise<Response>((_resolve,reject)=>options.signal.addEventListener('abort',()=>{aborted++;reject(new Error('cancelled'));},{once:true}));},{preconnect(){}}) as any;
-  const env=await setup([{protocol:'chat_completions',target:'http://unused.test'}]);
-  try{env.client.send(JSON.stringify({type:'response.create',model:'m0',input:'hello'}));await waitUntil(()=>calls===1);env.client.close();await waitUntil(()=>aborted===1);expect(env.events.some(e=>e.type==='response.completed')).toBe(false);}finally{await env.close();globalThis.fetch=original;}
+  const env=await setup([{protocol:'chat_completions',target:'http://unused.test'}],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+  });
+  try {
+    env.client.send(JSON.stringify({type:'response.create',model:'m0',input:'hello'}));
+    await waitUntil(()=>calls===1 && semantic.some(fact=>fact.kind==='claim'));
+    const id=semantic.find(fact=>fact.kind==='claim')!.requestId;
+    env.client.close(1011);
+    await waitUntil(()=>aborted===1 && semantic.some(fact=>fact.requestId===id && fact.kind==='closed'));
+    expect(env.events.some(e=>e.type==='response.completed')).toBe(false);
+    expect(semantic.find(fact=>fact.requestId===id && fact.kind==='closed')).toMatchObject({
+      observation:'complete',executionCause:{kind:'interrupted',code:'websocket_peer_closed'},
+    });
+  }finally{await env.close();globalThis.fetch=original;}
 });
 
 for (const bindModels of [false, true]) test(`unbound native model retains WS transport with ${bindModels ? 'other bindings' : 'empty bindings'}`, async () => {

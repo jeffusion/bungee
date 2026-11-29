@@ -34,7 +34,7 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
   let httpError = false;
   const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     await req.arrayBuffer();
-    const error = { code: httpError ? 'usage_limit_reached' : 'server_error', type: 'upstream_error', message: 'Retry later; Bearer private-token' };
+    const error = { code: httpError ? 'usage_limit_reached' : 'server_error', type: 'upstream_error', message: 'Retry later at /v1?customer=diagnostic_sentinel; Bearer private-token' };
     return httpError
       ? new Response(JSON.stringify({ error, request: 'private-payload' }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '7' } })
       : new Response(`data: {"type":"response.created","response":{"id":"r1"}}\n\ndata: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', error, output: 'private-payload' } })}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
@@ -84,6 +84,9 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
       expect(row.error_message).toContain(code);
       expect(row.error_message).toContain('Retry later');
       expect(row.error_message).not.toContain('private-token');
+      expect(row.error_message).toContain('/v1');
+      expect(row.error_message).not.toContain('diagnostic_sentinel');
+      expect(row.processing_steps).not.toContain('diagnostic_sentinel');
       expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'response_error', detail: expect.objectContaining({ source: 'upstream', code }) }));
       expect(row.resp_body_id).toBeString();
       const loaded = await bodyStorage.load(row.resp_body_id);
@@ -102,6 +105,7 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
       const entry = lines.map(line => JSON.parse(line)).find(entry => entry.requestId === row.request_id);
       expect(entry).toMatchObject({ recordKind: 'attempt', status: httpError ? 429 : 200, protocolOutcome: 'failed', protocolCode: row.protocol_code, errorMessage: row.error_message });
       expect(entry).not.toHaveProperty('success');
+      expect(JSON.stringify(entry)).not.toContain('diagnostic_sentinel');
       expect(runtime.getActiveRequestCount('diagnostics', 'primary')).toBe(0);
     }
   } finally {

@@ -49,7 +49,7 @@ export function createIngressPublicListener(options: IngressPublicListenerOption
     const timestamp = Date.now();
     const url = new URL(request.url);
     try { writer?.beginRequest({ scope: 'request', requestId: accessId, accessId, ownerId: options.ownerId!, transportType: 'http',
-      startedAt: timestamp, method: request.method, path: url.pathname, query: url.search || undefined,
+      startedAt: timestamp, method: request.method, path: url.pathname,
       input: { capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' } },
       output: { capture: { state: 'pending' }, projection: 'complete', contentRef: { state: 'pending' }, nativeRef: { state: 'pending' } },
     }); } catch { /* logging cannot own ingress */ }

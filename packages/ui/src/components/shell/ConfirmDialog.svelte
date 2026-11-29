@@ -96,7 +96,7 @@
         </div>
         <button
           type="button"
-          class="inline-flex items-center justify-center h-10 w-10 border-2 border-carbon-500 bg-transparent text-zinc-400 transition-colors hover:border-nexus-500 hover:text-nexus-300"
+          class="inline-flex items-center justify-center h-7 w-7 border-2 border-carbon-500 bg-transparent text-zinc-400 transition-colors hover:border-nexus-500 hover:text-nexus-300"
           on:click={handleCancel}
           title={finalCancelText}
           aria-label={finalCancelText}

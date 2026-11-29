@@ -1,7 +1,7 @@
 import { RESULT_STATES, type LogQueryParams, type LogEntry, type LogQueryService } from '../logs';
 import type { ContentPart, ContentView, RequestLogContentContribution } from '../../gateway/request-log-contracts';
 import type { Database } from 'bun:sqlite';
-import { TRANSPORT_OUTCOMES, type TransportOutcome } from '../../logger/transport-outcome';
+import { TRANSPORT_OUTCOMES } from '../../logger/transport-outcome';
 import type { BodyStorageManager } from '../../logger/body-storage';
 import type { HeaderStorageManager } from '../../logger/header-storage';
 import type { LogCleanupService } from '../../logger/log-cleanup';
@@ -19,39 +19,51 @@ function getSingleParam(url: URL, name: string): string | undefined | null {
   return values.length === 0 ? undefined : values.length === 1 && values[0] !== '' ? values[0] : null;
 }
 
-function getLogFilters(url: URL): Pick<LogQueryParams,
-  'scope' | 'status' | 'transportOutcome' | 'transportType' | 'recordKind' | 'accessId' | 'operationId' | 'resultState'
-> | Response {
-  const values = url.searchParams.getAll('status');
-  const scope=getSingleParam(url,'scope');
-  if(scope!==undefined && scope!=='request' && scope!=='connection') return Response.json({error:'scope must be request or connection'},{status:400});
-  const statuses = values.map(value => /^\d{3}$/.test(value) ? Number(value) : NaN);
-  const transport = getSingleParam(url, 'transportOutcome');
-  const transportType = getSingleParam(url, 'transportType');
-  const recordKind = getSingleParam(url, 'recordKind');
-  const accessId = getSingleParam(url, 'accessId');
-  const operationId = getSingleParam(url, 'operationId');
-  const resultState = getSingleParam(url, 'resultState');
-  if (url.searchParams.has('success') || resultState === null || (resultState !== undefined && !RESULT_STATES.includes(resultState as any))) {
-    return Response.json({ error: 'Use resultState: running, succeeded, failed, cancelled, incomplete or unconfirmed' }, { status: 400 });
+function getLogFilters(url: URL): LogQueryParams | Response {
+  const invalid = (error: string) => Response.json({ error }, { status: 400 });
+  const params: LogQueryParams = {};
+  const enums = {
+    scope: ['request', 'connection'], resultState: RESULT_STATES, transportOutcome: TRANSPORT_OUTCOMES,
+    transportType: ['http', 'websocket'], recordKind: ['access', 'operation', 'attempt'],
+    groupBy: ['chain'], sortBy: ['timestamp', 'duration', 'status'], sortOrder: ['asc', 'desc'],
+    requestType: ['final', 'retry', 'recovery'], hasRetry: ['true', 'false'],
+  } as const;
+  if (url.searchParams.has('success')) return invalid('Use resultState to filter request results');
+  for (const name of Object.keys(enums) as (keyof typeof enums)[]) {
+    const value = getSingleParam(url, name);
+    if (value === undefined) continue;
+    const choices: readonly string[] = enums[name];
+    if (value === null || !choices.includes(value)) return invalid(`${name} must be one of ${choices.join(', ')}`);
+    if (name === 'hasRetry') params.hasRetry = value === 'true';
+    else Object.assign(params, { [name]: value });
   }
-  if (transportType !== undefined && transportType !== 'http' && transportType !== 'websocket') {
-    return Response.json({ error: 'transportType must be http or websocket' }, { status: 400 });
+  for (const name of ['accessId','operationId','method','path','routePath','upstream','transformer','searchTerm'] as const) {
+    const value = getSingleParam(url, name);
+    if (value === null) return invalid(`${name} must be a nonempty single value`);
+    if (value !== undefined) params[name] = value;
   }
-  if (statuses.some(value => !Number.isInteger(value) || value < 100 || value > 599)) {
-    return Response.json({ error: 'status must contain HTTP status codes between 100 and 599' }, { status: 400 });
+  const statuses = url.searchParams.getAll('status');
+  if (statuses.some(value => !/^[1-5]\d{2}$/.test(value))) {
+    return invalid('status must contain HTTP status codes between 100 and 599');
   }
-  if (transport === null || (transport !== undefined && !TRANSPORT_OUTCOMES.includes(transport as TransportOutcome))) {
-    return Response.json({ error: 'transportOutcome must be one of pending, completed, failed, cancelled, unknown' }, { status: 400 });
+  if (statuses.length) params.status = [...new Set(statuses.map(Number))];
+
+  const integerRanges = {
+    startTime: [-Infinity, Infinity], endTime: [-Infinity, Infinity], page: [1, Infinity], limit: [1, Infinity],
+    chainStatusMin: [100, 599], chainStatusMax: [100, 599], minChainDurationMs: [0, Infinity], maxChainDurationMs: [0, Infinity],
+  } as const;
+  for (const name of Object.keys(integerRanges) as (keyof typeof integerRanges)[]) {
+    const value = getStrictIntegerParam(url, name);
+    const [min, max] = integerRanges[name];
+    if (value === null || (value !== undefined && (value < min || value > max))) return invalid(`Invalid ${name}`);
+    if (value !== undefined) params[name] = value;
   }
-  if (recordKind !== undefined && recordKind !== 'access' && recordKind !== 'operation' && recordKind !== 'attempt') {
-    return Response.json({ error: 'recordKind must be access, operation or attempt' }, { status: 400 });
+  for (const [min, max] of [['startTime','endTime'],['chainStatusMin','chainStatusMax'],['minChainDurationMs','maxChainDurationMs']] as const) {
+    const lower = params[min], upper = params[max];
+    if (lower !== undefined && upper !== undefined && lower > upper) return invalid(`${min} must not exceed ${max}`);
   }
-  if (accessId === null || operationId === null) {
-    return Response.json({ error: 'accessId and operationId must be nonempty single values' }, { status: 400 });
-  }
-  return { status: statuses.length === 0 ? undefined : statuses.length === 1 ? statuses[0] : [...new Set(statuses)],
-    scope, transportType, transportOutcome: transport as TransportOutcome | undefined, recordKind, accessId, operationId, resultState: resultState as LogQueryParams['resultState'] };
+  if (!Number.isSafeInteger(((params.page ?? 1)-1)*(params.limit ?? 50))) return invalid('Invalid pagination');
+  return params;
 }
 
 function getPollInterval(url: URL): number | null {
@@ -156,45 +168,10 @@ export class LogsHandler {
    */
   async query(req: Request): Promise<Response> {
     try {
-      const url = new URL(req.url);
-      const groupBy = url.searchParams.get('groupBy');
-
-      const outcomeFilters = getLogFilters(url);
-      if (outcomeFilters instanceof Response) return outcomeFilters;
-      const params: LogQueryParams = {
-        ...outcomeFilters,
-        page: url.searchParams.has('page') ? parseInt(url.searchParams.get('page')!) : undefined,
-        limit: url.searchParams.has('limit') ? parseInt(url.searchParams.get('limit')!) : undefined,
-        startTime: url.searchParams.has('startTime') ? parseInt(url.searchParams.get('startTime')!) : undefined,
-        endTime: url.searchParams.has('endTime') ? parseInt(url.searchParams.get('endTime')!) : undefined,
-        method: url.searchParams.get('method') || undefined,
-        path: url.searchParams.get('path') || undefined,
-        routePath: url.searchParams.get('routePath') || undefined,
-        upstream: url.searchParams.get('upstream') || undefined,
-        transformer: url.searchParams.get('transformer') || undefined,
-        searchTerm: url.searchParams.get('searchTerm') || undefined,
-        sortBy: (url.searchParams.get('sortBy') as any) || undefined,
-        sortOrder: (url.searchParams.get('sortOrder') as any) || undefined,
-        requestType: (url.searchParams.get('requestType') ?? undefined) as LogQueryParams['requestType'],
-        hasRetry: url.searchParams.has('hasRetry') ? url.searchParams.get('hasRetry') === 'true' : undefined,
-        chainStatusMin: url.searchParams.has('chainStatusMin') ? parseInt(url.searchParams.get('chainStatusMin')!) : undefined,
-        chainStatusMax: url.searchParams.has('chainStatusMax') ? parseInt(url.searchParams.get('chainStatusMax')!) : undefined,
-        minChainDurationMs: url.searchParams.has('minChainDurationMs') ? parseInt(url.searchParams.get('minChainDurationMs')!) : undefined,
-        maxChainDurationMs: url.searchParams.has('maxChainDurationMs') ? parseInt(url.searchParams.get('maxChainDurationMs')!) : undefined,
-      };
-
-      if (groupBy === 'chain') {
-        const result = await this.dependencies.logQueryService.queryChains(params);
-        return new Response(JSON.stringify(result), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-
-      const result = await this.dependencies.logQueryService.query(params);
-
-      return new Response(JSON.stringify(result), {
-        headers: { 'Content-Type': 'application/json' },
-      });
+      const params = getLogFilters(new URL(req.url));
+      if (params instanceof Response) return params;
+      const service = this.dependencies.logQueryService;
+      return Response.json(params.groupBy === 'chain' ? await service.queryChains(params) : await service.query(params));
     } catch (error) {
       console.error('Failed to query logs:', error);
       return databaseFailure(error) ?? new Response(
@@ -453,30 +430,12 @@ export class LogsHandler {
   async export(req: Request): Promise<Response> {
     try {
       const url = new URL(req.url);
-      const format = (url.searchParams.get('format') || 'json') as 'json' | 'csv';
+      const requestedFormat = getSingleParam(url, 'format');
+      const format = requestedFormat === undefined ? 'json' : requestedFormat;
       if (format !== 'json' && format !== 'csv') return Response.json({ error: 'format must be json or csv' }, { status: 400 });
 
-      const outcomeFilters = getLogFilters(url);
-      if (outcomeFilters instanceof Response) return outcomeFilters;
-      const params: LogQueryParams = {
-        ...outcomeFilters,
-        groupBy: url.searchParams.get('groupBy') === 'chain' ? 'chain' : undefined,
-        hasRetry: url.searchParams.has('hasRetry') ? url.searchParams.get('hasRetry') === 'true' : undefined,
-        chainStatusMin: getStrictIntegerParam(url, 'chainStatusMin') ?? undefined,
-        chainStatusMax: getStrictIntegerParam(url, 'chainStatusMax') ?? undefined,
-        minChainDurationMs: getStrictIntegerParam(url, 'minChainDurationMs') ?? undefined,
-        maxChainDurationMs: getStrictIntegerParam(url, 'maxChainDurationMs') ?? undefined,
-        startTime: url.searchParams.has('startTime') ? parseInt(url.searchParams.get('startTime')!) : undefined,
-        endTime: url.searchParams.has('endTime') ? parseInt(url.searchParams.get('endTime')!) : undefined,
-        method: url.searchParams.get('method') || undefined,
-        path: url.searchParams.get('path') || undefined,
-        routePath: url.searchParams.get('routePath') || undefined,
-        upstream: url.searchParams.get('upstream') || undefined,
-        transformer: url.searchParams.get('transformer') || undefined,
-        searchTerm: url.searchParams.get('searchTerm') || undefined,
-        requestType: (url.searchParams.get('requestType') ?? undefined) as LogQueryParams['requestType'],
-      };
-
+      const params = getLogFilters(url);
+      if (params instanceof Response) return params;
       const data = await this.dependencies.logQueryService.exportLogs(params, format);
 
       const contentType = format === 'json' ? 'application/json' : 'text/csv';

@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { stat } from 'node:fs/promises';
 import { MigrationManager } from '../../../src/migrations';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
 import { RequestLogger } from '../../../src/logger/request-logger';
+import { LogCleanupService } from '../../../src/logger/log-cleanup';
+import { acquireInstanceLock } from '../../../src/instance-lock';
+import { createAsyncAccessLog } from '../../../src/master-runtime/observability-client';
 import { deriveWorkerRequestIdentity, generateWorkerTransportSecret, getTrustedDataIdentity, restoreWorkerTransportRequest } from '../../../src/config-worker/private-transport';
 import { privateRequestHeaders } from '../../../src/public-listener/headers';
 import { LogQueryService } from '../../../src/api/logs';
@@ -14,10 +18,10 @@ import { logInit, logBinding, httpTransport, closedObservation,logOwner } from '
 
 const roots: string[] = [], writers: AccessLogWriter[] = [];
 afterEach(async () => { for (const writer of writers.splice(0)) await writer.close(); for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}); });
-async function fixture() {
+async function fixture(kernelBootId?: string) {
   const root=makeCanonicalTempDir('bungee-access-writer'); roots.push(root); const dbPath=join(root,'access.db');
   expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
-  const writer=new AccessLogWriter(dbPath); writers.push(writer);
+  const writer=new AccessLogWriter(dbPath,4096,kernelBootId); writers.push(writer);
   return {writer,dbPath,db:writer.getDatabase(),query:new LogQueryService(writer.getDatabase())};
 }
 describe('AccessLogWriter persistent fact reducer', () => {
@@ -211,6 +215,95 @@ describe('AccessLogWriter persistent fact reducer', () => {
     second.beginRequest(logInit('after'));second.bindObservation(logBinding('after'));await second.flush();expect(await query.getById('after')).toMatchObject({result:{state:'unconfirmed'}});
     expect(await query.getById('done')).toEqual(done);expect(await query.getById('unrelated')).toEqual(unrelated);
     for(const id of ['late','after'])expect(await query.getById(id)).toMatchObject({observation:'lost',observationEndedAt:60030,input:{capture:{state:'unavailable'},nativeRef:{state:'unavailable'},contentRef:{state:'unavailable'}},output:{capture:{state:'unavailable'},nativeRef:{state:'unavailable'},contentRef:{state:'unavailable'}}});
+  });
+  test('boot recovery preserves an old live request through a same-boot reopen and releases it for retention after a reboot', async () => {
+    const bootId = 'linux:11111111-1111-4111-8111-111111111111';
+    const nextBootId = 'linux:22222222-2222-4222-8222-222222222222';
+    const {writer,dbPath,query} = await fixture(bootId);
+    const unknownBoot = new AccessLogWriter(dbPath); writers.push(unknownBoot);
+    unknownBoot.beginRequest(logInit('unknown-boot',{ownerId:logOwner(3)}));
+    await unknownBoot.flush();
+    const now = Date.now();
+    writer.beginRequest(logInit('live'));
+    writer.bindObservation(logBinding('live'));
+    writer.beginRequest(logInit('complete',{startedAt:now-86400000+60000}));
+    writer.writeSemantic(closedObservation('complete'));
+    writer.patchTransport(httpTransport('complete'));
+    writer.patchContent({requestId:'complete',direction:'output',content:{nativeRef:{state:'available',ref:'known'}}});
+    await writer.flush();
+    writer.recoverKernelBoot(bootId);
+    expect(await query.getById('live')).toMatchObject({result:{state:'running'}, observation:'active'});
+
+    const sameBoot = new AccessLogWriter(dbPath); writers.push(sameBoot);
+    sameBoot.recoverKernelBoot(bootId);
+    const createCleanup = (database: Database) => {
+      const cleanup = async () => ({deletedDirs:0,deletedFiles:0});
+      return new LogCleanupService({database,bodyStorage:{cleanup},headerStorage:{cleanup},retentionDays:1});
+    };
+    expect((await createCleanup(sameBoot.getDatabase()).runCleanup()).deletedSqliteRecords).toBe(0);
+    expect(await query.getById('live')).toMatchObject({result:{state:'running'},output:{capture:{state:'pending'}}});
+    expect(await query.getById('complete')).toMatchObject({result:{state:'succeeded'},output:{contentRef:{state:'pending'}}});
+
+    await sameBoot.close(); writers.splice(writers.indexOf(sameBoot),1);
+    await writer.close(); writers.splice(writers.indexOf(writer),1);
+    const current = new AccessLogWriter(dbPath,4096,nextBootId); writers.push(current);
+    current.beginRequest(logInit('current-boot',{startedAt:now,ownerId:logOwner(4)}));
+    await current.flush();
+    const reboot = new AccessLogWriter(dbPath); writers.push(reboot);
+    const reopened = new LogQueryService(reboot.getDatabase());
+    reboot.recoverKernelBoot(nextBootId);
+    expect(await reopened.getById('live')).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost',
+      input:{capture:{state:'unavailable',reason:'owner_ended'}},output:{nativeRef:{state:'unavailable',reason:'owner_ended'}}});
+    expect(await reopened.getById('complete')).toMatchObject({result:{state:'succeeded'},observation:'complete',
+      output:{nativeRef:{state:'available',ref:'known'},contentRef:{state:'unavailable',reason:'owner_ended'}}});
+    for (const id of ['unknown-boot','current-boot']) {
+      expect(await reopened.getById(id)).toMatchObject({result:{state:'running'},observation:'active'});
+    }
+    const cursor = reopened.getLatestLogId();
+    reboot.recoverKernelBoot(nextBootId);
+    expect(reopened.getLatestLogId()).toBe(cursor);
+    const clock = spyOn(Date,'now').mockReturnValue(now+120000);
+    try { expect((await createCleanup(reboot.getDatabase()).runCleanup()).deletedSqliteRecords).toBe(2); }
+    finally { clock.mockRestore(); }
+    expect(await reopened.getById('live')).toBeNull();
+    expect(reboot.getDatabase().query('SELECT request_id FROM request_log_facts ORDER BY request_id').all())
+      .toEqual([{request_id:'current-boot'},{request_id:'unknown-boot'}]);
+  });
+  test('same-boot ingress replacement ends only the owner recorded for the recovered exclusive lock', async () => {
+    const {writer,query,dbPath} = await fixture();
+    const root = dirname(dbPath);
+    const lockPath = join(root,'ingress.lock');
+    const openIngress = async (ownerId: string) => {
+      const lock = await acquireInstanceLock(lockPath);
+      try {
+        const statResult = await stat(lock.path, {bigint:true});
+        const accessLog = await createAsyncAccessLog(dbPath,root,{ingressOwner:{lockId:`${statResult.dev}:${statResult.ino}`,ownerId}});
+        return {accessLog, close: async () => { try { await accessLog.close(); } finally { await lock.release(); } }};
+      } catch (error) { await lock.release(); throw error; }
+    };
+    const original = await openIngress(logOwner(1));
+    try {
+      original.accessLog.beginRequest(logInit('old-ingress'));
+      original.accessLog.bindObservation(logBinding('old-ingress'));
+      original.accessLog.beginRequest(logInit('old-ws',{scope:'connection',transportType:'websocket'}));
+      original.accessLog.beginRequest(logInit('old-ws-operation',{transportType:'websocket',accessId:'old-ws',connectionId:'old-ws'}));
+      original.accessLog.bindObservation(logBinding('old-ws-operation'));
+      await original.accessLog.flush();
+      writer.beginRequest(logInit('live-ingress',{ownerId:logOwner(3)}));
+      await writer.flush();
+      await expect(acquireInstanceLock(lockPath)).rejects.toMatchObject({code:'held'});
+      expect(await query.getById('old-ingress')).toMatchObject({result:{state:'running'}});
+    } finally { await original.close(); }
+
+    const replacement = await openIngress(logOwner(4));
+    try {
+      for (const id of ['old-ingress','old-ws-operation']) {
+        expect(await query.getById(id)).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'},observation:'active',
+          output:{nativeRef:{state:'pending'}}});
+      }
+      expect(await query.getById('old-ws')).toMatchObject({result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost'});
+      expect(await query.getById('live-ingress')).toMatchObject({result:{state:'running'},observation:'active'});
+    } finally { await replacement.close(); }
   });
   test('WS owner death derives ended observation and content without poisoning late complete content or reopening result',async()=>{
     const {writer,db,query}=await fixture();writer.beginRequest(logInit('ws-death',{ownerId:logOwner(2),transportType:'websocket'}));await writer.flush();

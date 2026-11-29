@@ -9,6 +9,7 @@ import { AccessLogWriter } from '../../../src/logger/access-log-writer';
 import { BodyStorageManager } from '../../../src/logger/body-storage';
 import { HeaderStorageManager } from '../../../src/logger/header-storage';
 import { createMasterStats, MasterStatsInitializationError } from '../../../src/master-runtime/master-stats';
+import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
 import { httpTransport, logBinding, logInit } from '../../helpers/request-log-facts';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets';
 
@@ -53,7 +54,7 @@ test('queries only the configured access database and closes its read-only conne
 }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
 test('reads encoded and raw storage IDs while rejecting unsafe log paths', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-master-stats-storage-'));
+  const directory = makeCanonicalTempDir('bungee-master-stats-storage');
   directories.push(directory);
   const databasePath = join(directory, 'access.db');
   expect((await new MigrationManager(databasePath).migrate()).success).toBe(true);

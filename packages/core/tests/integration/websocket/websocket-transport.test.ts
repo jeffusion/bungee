@@ -314,15 +314,24 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
 
   test('abnormal 1006 closures are observed locally and translated to legal 1011 wire codes', async () => {
     let upstreamCloseCode: number | undefined;
+    const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
     const up = await upstream({ connected: (socket, request) => {
       if (request.url === '/abrupt-upstream') setTimeout(() => socket.terminate(), 10);
-      else socket.on('close', (code) => { upstreamCloseCode = code; });
+      else {
+        socket.on('message', (data) => socket.send(data.toString()));
+        socket.on('close', (code) => { upstreamCloseCode = code; });
+      }
     } });
-    const gate = gateway(up.url);
+    const gate = gateway(up.url, {}, { onDownstreamTransport(value) { facts.push(value); } });
     const first = await client(`${gate.url}/abrupt-upstream`); expect((await closed(first)).code).toBe(1011);
-    const second = await client(`${gate.url}/abrupt-client`); second.terminate();
+    expect(facts.at(-1)).toMatchObject({ closeCode: 1011, delivery: 'pending' });
+    const second = await client(`${gate.url}/abrupt-client`);
+    const echo = nextMessage(second); second.send('already delivered');
+    expect((await echo).data.toString()).toBe('already delivered');
+    second.terminate();
     await until(() => upstreamCloseCode !== undefined);
     expect(upstreamCloseCode).toBe(1011);
+    expect(facts.at(-1)).toMatchObject({ closeCode: 1006, delivery: 'cancelled', code: 'websocket_client_disconnected', deliveredThrough: 1 });
     await until(() => gate.bridge.stats.connections === 0);
   });
 
@@ -418,6 +427,8 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     const done = closed(socket); socket.close(1000); await done;
     await until(() => facts.at(-1)?.closeCode === 1000);
     expect(facts.at(-1)?.deliveredThrough).toBe(deliveredThrough);
+    const states = facts.map(({ delivery, deliveredThrough, code, closeCode }) => JSON.stringify([delivery, deliveredThrough, code, closeCode]));
+    expect(states.every((state, index) => state !== states[index - 1])).toBe(true);
   }, 10_000);
 
   test('a slow upstream cannot pause Bun input: excess queued client messages close with 1013', async () => {

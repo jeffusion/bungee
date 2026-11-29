@@ -14,7 +14,7 @@ export async function forwardPublicWebSocket(request: Request, server: Bun.Serve
   const fact = (write: () => void) => { try { write(); } catch { /* logging never owns admission */ } };
   fact(() => writer?.beginRequest({ scope: 'connection', requestId, accessId: requestId, connectionId: requestId,
     ownerId: options.ownerId!, transportType: 'websocket', method: request.method, path: original.pathname,
-    query: original.search || undefined, startedAt: Date.now(), input: unavailable, output: unavailable }));
+    startedAt: Date.now(), input: unavailable, output: unavailable }));
   let revision = 0;
   const reject = (response: Response, code: string) => {
     fact(() => writer?.writeSemantic({ requestId, ownerId: options.ownerId!, observationOwnerId: options.ownerId!,

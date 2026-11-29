@@ -24,6 +24,10 @@ describe('instance stats backed by access.db', () => {
       second.patchTransport(httpTransport('chain-1','completed',200,base+140));second.writeSemantic(closedObservation('chain-1'));
       second.beginRequest(logInit('chain-2',{startedAt:base+1000}));
       second.patchTransport(httpTransport('chain-2','completed',503,base+1020));second.writeSemantic(closedObservation('chain-2'));
+      second.beginRequest(logInit('next-bucket',{startedAt:base+10_000}));
+      second.patchTransport(httpTransport('next-bucket','completed',503,base+10_350));
+      second.writeSemantic(closedObservation('next-bucket'));
+      first.beginRequest(logInit('outside-history',{startedAt:base+3_600_000}));
       first.writeAttempt({scope:'request',revision:1,requestId: 'retry-1',
       accessId:'chain-1',recordKind:'attempt',
       parentRequestId: 'chain-1',
@@ -63,11 +67,15 @@ describe('instance stats backed by access.db', () => {
 
       const history = await service.getCumulativeHistory(base, base + 60 * 60 * 1000, '10s');
       expect(history).toHaveLength(360);
+      expect(history.slice(0,2)).toEqual([
+        { timestamp: base + 10_000, requests: 2, errors: 1, responseTime: 80 },
+        { timestamp: base + 20_000, requests: 3, errors: 2, responseTime: 170 },
+      ]);
       expect(history.at(-1)).toEqual({
         timestamp: base + 60 * 60 * 1000,
-        requests: 2,
-        errors: 1,
-        responseTime: 80,
+        requests: 3,
+        errors: 2,
+        responseTime: 170,
       });
       expect((await service.getCumulativeHistory(
         Math.floor(base / 60_000) * 60_000,

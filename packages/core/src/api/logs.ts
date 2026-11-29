@@ -46,6 +46,26 @@ export interface DashboardStats extends Omit<TimeSeriesStatsPoint,'timestamp'> {
 export type StatsHistoryInterval = '10s'|'1m'|'5m';
 const transportSql = "json_extract(record_json,'$.transport.outcome')";
 const statusSql = "json_extract(record_json,'$.transport.httpStatus')";
+const attemptLinks = ['access_id', 'operation_id', 'parent_request_id'];
+function attemptIds(scope: string, requestId: string): string {
+  // Give each identity lookup its own index search and count an attempt only once.
+  return attemptLinks.map(link => `SELECT linked.id FROM access_logs AS linked WHERE linked.main_request=0 AND linked.record_kind='attempt'
+    AND linked.scope=${scope} AND linked.${link}=${requestId}`).join(' UNION ');
+}
+const relatedAttempts = `id IN (${attemptIds('?1', '?2')})`;
+const matchingAttempts = `id IN (${attemptIds('access_logs.scope', 'access_logs.request_id')})`;
+
+function orderBy(params: LogQueryParams): string {
+  const sort = params.sortBy ?? 'timestamp', order = params.sortOrder ?? 'desc';
+  if (!['timestamp','duration','status'].includes(sort) || !['asc','desc'].includes(order)) throw new Error('Invalid sorting');
+  return `${sort} ${order},id ${order}`;
+}
+
+function csvCell(value: string | number | boolean | null | undefined): string {
+  const safe = typeof value === 'string' && /^(?:\s*[=+@-]|[\t\r\n])/.test(value) ? `'${value}` : value;
+  return '"' + String(safe ?? '').replaceAll('"', '""') + '"';
+}
+
 const summarySql = `COUNT(*) AS total, AVG(duration) AS duration,
   ${RESULT_STATES.map(state => `SUM(result_state='${state}') AS ${state}`).join(',')},
   ${[2,3,4,5].map(n => `SUM(transport_type='http' AND ${statusSql}>=${n*100} AND ${statusSql}<${(n+1)*100}) AS status${n}xx`).join(',')},
@@ -73,9 +93,7 @@ export class LogQueryService {
     add(`${transportSql}=?`,params.transportOutcome); add('record_kind=?',params.recordKind);
     add('access_id=?',params.accessId); add('operation_id=?',params.operationId);
     if (params.requestType === 'retry' || params.requestType === 'recovery') {
-      add(`EXISTS(SELECT 1 FROM access_logs a WHERE a.main_request=0 AND a.record_kind='attempt'
-        AND a.scope=access_logs.scope AND a.request_type=?
-        AND (a.access_id=access_logs.request_id OR a.operation_id=access_logs.request_id OR a.parent_request_id=access_logs.request_id))`,params.requestType);
+      add(`EXISTS(SELECT 1 FROM access_logs AS attempt WHERE ${matchingAttempts} AND attempt.request_type=?)`,params.requestType);
     } else add('request_type=?',params.requestType);
     if (params.status !== undefined) {
       const statuses = Array.isArray(params.status) ? params.status : [params.status];
@@ -85,7 +103,7 @@ export class LogQueryService {
     if (params.searchTerm) { clauses.push('(path LIKE ? OR error_message LIKE ?)'); values.push(`%${params.searchTerm}%`,`%${params.searchTerm}%`); }
     add(`${statusSql}>=?`,params.chainStatusMin); add(`${statusSql}<=?`,params.chainStatusMax);
     add('duration>=?',params.minChainDurationMs); add('duration<=?',params.maxChainDurationMs);
-    if (params.hasRetry !== undefined) clauses.push(`${params.hasRetry ? '' : 'NOT '}EXISTS(SELECT 1 FROM access_logs a WHERE a.main_request=0 AND a.scope=access_logs.scope AND a.attempt_number>1 AND (a.access_id=access_logs.request_id OR a.operation_id=access_logs.request_id))`);
+    if (params.hasRetry !== undefined) clauses.push(`${params.hasRetry ? '' : 'NOT '}EXISTS(SELECT 1 FROM access_logs AS attempt WHERE ${matchingAttempts} AND attempt.attempt_number>1)`);
     return { sql: clauses.join(' AND '), values };
   }
   private map(row: any): LogEntry {
@@ -124,10 +142,9 @@ export class LogQueryService {
     const { sql, values } = this.where(params);
     const page = params.page ?? 1, limit = params.limit ?? 50;
     if (!Number.isSafeInteger(page) || page<1 || !Number.isSafeInteger(limit) || limit<1) throw new Error('Invalid pagination');
-    const sort = params.sortBy ?? 'timestamp', order = params.sortOrder ?? 'desc';
-    if (!['timestamp','duration','status'].includes(sort) || !['asc','desc'].includes(order)) throw new Error('Invalid sorting');
+    const order = orderBy(params);
     const total = (this.db.query(`SELECT COUNT(*) AS n FROM access_logs WHERE ${sql}`).get(...values) as any).n;
-    const rows = this.db.query(`SELECT * FROM access_logs WHERE ${sql} ORDER BY ${sort} ${order},id ${order} LIMIT ? OFFSET ?`).all(...values,limit,(page-1)*limit);
+    const rows = this.db.query(`SELECT * FROM access_logs WHERE ${sql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...values,limit,(page-1)*limit);
     return { data: rows.map(row=>this.map(row)), total, page, limit, totalPages: Math.ceil(total/limit) };
   }
   async getById(requestId: string): Promise<LogEntry | LogDiagnosticEntry | null> {
@@ -137,33 +154,47 @@ export class LogQueryService {
   getLatestLogId(): number { return (this.db.query('SELECT value FROM request_log_cursor WHERE singleton=1').get() as any).value; }
   async querySince(id: number): Promise<LogEntry[]> { return this.db.query('SELECT * FROM access_logs WHERE change_id>? AND main_request=1 ORDER BY change_id').all(id).map(row=>this.map(row)); }
   private chain(entry: LogEntry): ChainEntry {
-    const row = this.db.query(`SELECT COUNT(*) AS n,MAX(COALESCE(attempt_number,1))>1 AS retry FROM access_logs
-      WHERE main_request=0 AND scope=? AND (access_id=? OR operation_id=? OR parent_request_id=?)`).get(entry.scope,entry.requestId,entry.requestId,entry.requestId) as any;
+    const row = this.db.query<{n:number;retry:number|null},[RequestLogScope,string]>(`SELECT COUNT(*) AS n,MAX(attempt_number)>1 AS retry
+      FROM access_logs WHERE ${relatedAttempts}`).get(entry.scope,entry.requestId)!;
     return { ...entry, chainId: entry.requestId, chainAttempts: row.n, chainDurationMs: entry.duration,
       chainStatus: entry.status, chainStartTs: entry.startedAt, chainEndTs: entry.settledAt ?? entry.startedAt+entry.duration, hasRetry: !!row.retry };
   }
   async queryChains(params: LogQueryParams = {}): Promise<ChainQueryResult> { const result = await this.query(params); return { ...result,data: result.data.map(entry=>this.chain(entry)) }; }
   async getChainDetail(chainId: string): Promise<ChainDetail | null> {
     const entry = await this.getById(chainId); if (!entry || 'diagnostic' in entry) return null;
-    const attempts = this.db.query('SELECT * FROM access_logs WHERE main_request=0 AND scope=? AND (access_id=? OR operation_id=? OR parent_request_id=?) ORDER BY timestamp,id').all(entry.scope,chainId,chainId,chainId);
+    const attempts = this.db.query(`SELECT * FROM access_logs WHERE ${relatedAttempts} ORDER BY timestamp,id`).all(entry.scope,chainId);
     return { chain: this.chain(entry), attempts: attempts.map(row=>this.diagnostic(row)) };
   }
   async getChainUpstreams(chainId: string): Promise<Array<{ target: string; firstAttempt: number; firstTs: number; count: number }>> {
     const entry=await this.getById(chainId); if(!entry || 'diagnostic' in entry)return [];
     return this.db.query(`SELECT upstream AS target,MIN(attempt_number) AS firstAttempt,MIN(timestamp) AS firstTs,COUNT(*) AS count
-      FROM access_logs WHERE main_request=0 AND scope=? AND (access_id=? OR operation_id=? OR parent_request_id=?) AND upstream IS NOT NULL GROUP BY upstream`).all(entry.scope,chainId,chainId,chainId) as any;
+      FROM access_logs WHERE ${relatedAttempts} AND upstream IS NOT NULL GROUP BY upstream`).all(entry.scope,chainId) as any;
   }
   async *streamLogs(pollInterval = 1000): AsyncGenerator<LogEntry> {
     let id = this.getLatestLogId(); while (true) { for (const row of await this.querySince(id)) { id=row.changeId; yield row; } await Bun.sleep(pollInterval); }
   }
   async exportLogs(params: LogQueryParams = {}, format: 'json'|'csv' = 'json'): Promise<string> {
     const { sql,values } = this.where(params);
-    const entries = this.db.query(`SELECT * FROM access_logs WHERE ${sql} ORDER BY timestamp,id`).all(...values).map(row=>this.map(row));
-    const data = params.groupBy === 'chain' ? entries.map(entry=>this.chain(entry)) : entries;
+    const entries = this.db.query(`SELECT * FROM access_logs WHERE ${sql} ORDER BY ${orderBy(params)}`).all(...values).map(row=>this.map(row));
+    const data: (LogEntry | ChainEntry)[] = params.groupBy === 'chain' ? entries.map(entry=>this.chain(entry)) : entries;
     if (format==='json') return JSON.stringify(data);
-    const fields = ['requestId','scope','timestamp','method','path','status','duration','result','transport','input','output'] as const;
-    const cell = (value: unknown) => '"'+String(typeof value==='object' ? JSON.stringify(value) : value ?? '').replaceAll('"','""')+'"';
-    return [fields.join(','),...data.map(row=>fields.map(field=>cell(row[field])).join(','))].join('\n');
+    const fields = ['requestId','scope','timestamp','transportType','method','path','status','duration',
+      'routePath','upstream','transformer','authSuccess','authLevel','errorMessage','requestType',
+      'resultState','resultBasis','resultCode','resultReason','transportOutcome','transportCode','delivery','closeCode',
+      'recordKind','accessId','operationId','protocol','operation','observation','inputCapture','outputCapture'];
+    if (params.groupBy === 'chain') fields.push('chainId','chainAttempts','chainStatus','chainDurationMs','hasRetry');
+    const lines = data.map(row => {
+      const { result, transport } = row;
+      const cells = [row.requestId,row.scope,new Date(row.timestamp).toJSON(),row.transportType,row.method,row.path,
+        row.status,row.duration,row.routePath,row.upstream,row.transformer,row.authSuccess,row.authLevel,row.errorMessage,row.requestType,
+        result.state,'basis' in result ? result.basis : undefined,'code' in result ? result.code : undefined,
+        'reason' in result ? result.reason : undefined,transport.transportType === 'http' ? transport.outcome : undefined,transport.code,
+        transport.transportType === 'websocket' ? transport.delivery : undefined,transport.transportType === 'websocket' ? transport.closeCode : undefined,
+        row.recordKind,row.accessId,row.operationId,row.protocol,row.operation,row.observation,row.input.capture.state,row.output.capture.state];
+      if ('chainId' in row) cells.push(row.chainId,row.chainAttempts,row.chainStatus,row.chainDurationMs,row.hasRetry);
+      return cells.map(csvCell).join(',');
+    });
+    return [fields.join(','),...lines].join('\n');
   }
   private summary(row: any, timestamp = 0): TimeSeriesStatsPoint {
     const requestCounts = emptyRequestCounts(), httpStatusCounts = emptyHttpCounts(), transportCounts = emptyTransportCounts();
@@ -195,10 +226,26 @@ export class LogQueryService {
   }
   async getCumulativeHistory(startTime: number,endTime: number,interval: StatsHistoryInterval): Promise<Array<{timestamp:number;requests:number;errors:number;responseTime:number}>> {
     const size={'10s':10000,'1m':60000,'5m':300000}[interval];
-    if (!size || endTime-startTime!==3600000 || startTime%size || endTime%size) throw new Error('Invalid stats history range');
-    const result=[]; for(let timestamp=startTime+size;timestamp<=endTime;timestamp+=size) {
-      const stats=await this.getStats(startTime,timestamp); result.push({timestamp,requests:stats.totalRequests,errors:stats.failedRequests,responseTime:stats.avgResponseTime});
-    } return result;
+    if (!size || !Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)
+      || endTime-startTime!==3600000 || startTime%size || endTime%size) throw new Error('Invalid stats history range');
+    const rows = this.db.query<{bucket:number;requests:number;errors:number|null;duration:number},[number,number,number]>(`
+      SELECT CAST((timestamp-?1)/?3 AS INTEGER) AS bucket,COUNT(*) AS requests,
+        SUM(result_state='failed') AS errors,TOTAL(duration) AS duration
+      FROM access_logs WHERE scope='request' AND main_request=1 AND timestamp>=?1 AND timestamp<?2
+      GROUP BY bucket ORDER BY bucket`).all(startTime,endTime,size);
+    const result = [];
+    let requests = 0, errors = 0, duration = 0, next = 0;
+    for (let bucket = 0; bucket < (endTime-startTime)/size; bucket++) {
+      const row = rows[next];
+      if (row?.bucket === bucket) {
+        requests += row.requests;
+        errors += row.errors ?? 0;
+        duration += row.duration;
+        next++;
+      }
+      result.push({timestamp:startTime+(bucket+1)*size,requests,errors,responseTime:requests ? duration/requests : 0});
+    }
+    return result;
   }
   private upstreams(startTime: number,endTime: number,scope:RequestLogScope='request'): UpstreamOutcomeStats[] {
     // This endpoint counts upstream executions, not logical request results.

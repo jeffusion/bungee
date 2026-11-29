@@ -22,8 +22,10 @@ export const REQUEST_LOG_SCOPE: Migration = {
     db.run("UPDATE access_logs SET evidence_json=json_object('record',json(record_json),'httpStatus',status,'transportOutcome',transport_outcome,'protocolOutcome',protocol_outcome)");
     db.run("UPDATE access_logs SET scope='connection',main_request=1 WHERE transport_type='websocket' AND record_kind='access'");
     db.run(`UPDATE access_logs SET scope='connection' WHERE record_kind='attempt'
-      AND parent_request_id IN (SELECT request_id FROM access_logs WHERE scope='connection')
-      AND NOT EXISTS(SELECT 1 FROM access_logs parent WHERE parent.request_id=access_logs.parent_request_id AND parent.record_kind='operation')`);
+      AND (parent_request_id IN (SELECT request_id FROM access_logs WHERE scope='connection')
+        OR (transport_type='websocket' AND access_id IN (SELECT request_id FROM access_logs WHERE scope='connection')))
+      AND NOT EXISTS(SELECT 1 FROM access_logs operation WHERE operation.record_kind='operation'
+        AND operation.request_id IN (access_logs.operation_id,access_logs.parent_request_id))`);
     db.run('ALTER TABLE request_log_facts ADD COLUMN evidence TEXT CHECK(evidence IS NULL OR json_valid(evidence))');
     db.run('ALTER TABLE request_log_facts ADD COLUMN jsonl_result TEXT');
     db.run('ALTER TABLE request_log_facts ADD COLUMN jsonl_pending INTEGER NOT NULL DEFAULT 0 CHECK(jsonl_pending IN (0,1))');
@@ -42,8 +44,13 @@ export const REQUEST_LOG_SCOPE: Migration = {
         const facts=source?JSON.parse(source.facts):undefined;
         const unconfirmed={state:'unconfirmed',reason:'historical_evidence_insufficient'};
         let result:any=unconfirmed;
-        let status:number|null=null;
-        let publicHttp=false;
+        const historicalHttp=row.transport_type==='http' && row.record_kind==='access';
+        const observedTransport=['pending','completed','failed','cancelled'].includes(row.transport_outcome);
+        const diagnosticResponse=row.main_request===0 && ((row.record_kind==='operation' && row.transport_type==='http')
+          || (row.record_kind==='attempt' && observedTransport && (row.transport_type==='http' || row.scope==='connection')));
+        const validStatus=Number.isInteger(row.status) && row.status>=100 && row.status<=599;
+        let status:number|null=validStatus && ((!facts && historicalHttp) || diagnosticResponse) ? row.status : null;
+        let publicHttp=historicalHttp && !facts;
         const previousResult=record?JSON.stringify(record.result):null;
         if(facts){
           if(facts.init)facts.init.scope=row.scope;
@@ -80,15 +87,29 @@ export const REQUEST_LOG_SCOPE: Migration = {
             .run(JSON.stringify(facts),Number(result.state!=='running'),source.jsonl_claimed?previousResult:null,Number(!!correction),
               facts.init?.scope==='request' && facts.init.transportType==='websocket'?facts.init.connectionId??null:null,
               facts.semantic?.kind==='closed'?facts.semantic.requiredOutputSequence??null:null,row.request_id);
+        }else if(record){
+          const projected=record.result;
+          if(projected?.basis==='protocol' && ['failed','incomplete','cancelled'].includes(projected.state)) result=projected;
+          else if((historicalHttp || row.scope==='connection') && ['failed','cancelled'].includes(row.transport_outcome)) {
+            result={state:row.transport_outcome,basis:'transport',code:row.transport_code??undefined};
+          }else if(historicalHttp && row.transport_outcome==='completed' && status!==null && status>=400) {
+            result={state:'failed',basis:'http',code:String(status)};
+          }
         }
         if(record){
           record.scope=row.scope;
           record.result=result;
           if(result.state==='running')delete record.settledAt;
           if(record.transportType==='http'){
-            record.transport=publicHttp
-              ?facts.transport.transport:{transportType:'http',httpStatus:null,outcome:'unknown',observedAt:record.startedAt+row.duration};
-          }else record.transport={transportType:'websocket',httpStatus:null,observedAt:record.startedAt+row.duration};
+            record.transport=publicHttp && facts ? facts.transport.transport : {transportType:'http',
+              httpStatus:row.main_request===1?status:null,outcome:publicHttp && observedTransport?row.transport_outcome:'unknown',
+              observedAt:record.startedAt+row.duration,code:publicHttp && observedTransport?row.transport_code??undefined:undefined};
+          }else{
+            const historicalConnection=!facts && row.scope==='connection';
+            const delivery=historicalConnection && ['failed','cancelled'].includes(row.transport_outcome) ? row.transport_outcome : undefined;
+            record.transport={transportType:'websocket',httpStatus:null,observedAt:record.startedAt+row.duration,
+              delivery,code:delivery?row.transport_code??undefined:undefined,closeCode:historicalConnection?row.close_code??undefined:undefined};
+          }
           const serialized=JSON.stringify(record);
           db.query('UPDATE access_logs SET record_json=?,result_state=?,status=? WHERE id=?')
             .run(serialized,result.state,status,row.id);
@@ -96,9 +117,9 @@ export const REQUEST_LOG_SCOPE: Migration = {
             db.run('UPDATE request_log_cursor SET value=value+1 WHERE singleton=1');
             db.query('UPDATE access_logs SET change_id=(SELECT value FROM request_log_cursor WHERE singleton=1) WHERE id=?').run(row.id);
           }
-        }else if(row.status!==null){
+        }else if(row.status!==status){
           db.run('UPDATE request_log_cursor SET value=value+1 WHERE singleton=1');
-          db.query('UPDATE access_logs SET status=NULL,change_id=(SELECT value FROM request_log_cursor WHERE singleton=1) WHERE id=?').run(row.id);
+          db.query('UPDATE access_logs SET status=?,change_id=(SELECT value FROM request_log_cursor WHERE singleton=1) WHERE id=?').run(status,row.id);
         }
       }
       afterId=rows.at(-1)!.scan_id;
@@ -128,5 +149,8 @@ export const REQUEST_LOG_SCOPE: Migration = {
     db.run('CREATE INDEX idx_access_log_scope ON access_logs(scope,main_request,timestamp)');
     db.run('CREATE INDEX idx_request_log_delivery ON request_log_facts(connection_id,required_output_sequence) WHERE delivery_closed=0');
     db.run('CREATE INDEX idx_request_log_jsonl_pending ON request_log_facts(request_id) WHERE jsonl_pending=1');
+    db.run('ALTER TABLE request_log_facts ADD COLUMN kernel_boot_id TEXT');
+    db.run('CREATE TABLE request_log_ingress_owners (lock_id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL)');
+    db.run('CREATE INDEX idx_request_log_pending_owner ON request_log_facts(request_id) WHERE owner_pending=1');
   },
 };
