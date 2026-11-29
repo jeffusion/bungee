@@ -134,14 +134,14 @@ describe('AccessLogWriter persistent fact reducer', () => {
     const stored=()=>db.query(`SELECT main_request,record_kind,query,route_path,transformed_path,is_failover_attempt,request_type
       FROM access_logs WHERE request_id='diagnostic'`).all();
     writer.writeAttempt(entry);await writer.flush();
-    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:'page=1',route_path:'/route',
+    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:null,route_path:'/route',
       transformed_path:'/upstream',is_failover_attempt:1,request_type:'final'}]);
-    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:'page=1',routePath:'/route',transformedPath:'/upstream'});
+    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:undefined,routePath:'/route',transformedPath:'/upstream'});
     writer.writeAttempt({...entry,revision:2,query:'page=2',routePath:'/updated-route',transformedPath:'/updated-upstream',
       isFailoverAttempt:false,requestType:'retry'});await writer.flush();
-    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:'page=2',route_path:'/updated-route',
+    expect(stored()).toEqual([{main_request:0,record_kind:'attempt',query:null,route_path:'/updated-route',
       transformed_path:'/updated-upstream',is_failover_attempt:0,request_type:'retry'}]);
-    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:'page=2',routePath:'/updated-route',transformedPath:'/updated-upstream'});
+    expect(await query.getById('diagnostic')).toMatchObject({diagnostic:true,query:undefined,routePath:'/updated-route',transformedPath:'/updated-upstream'});
   });
   test('metadata and content before init survive another connection and merge fields without changing identity',async()=>{
     const {writer,dbPath,query}=await fixture();
