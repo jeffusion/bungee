@@ -541,6 +541,8 @@ export function hasConfigSchema(
  */
 export interface PluginObservationStorage {
   withDatabase<T>(operation: (database: import('bun:sqlite').Database) => T): T;
+  /** Returns a bounded remaining-time reader for a same-host kernel deadline in milliseconds. */
+  writeBudgetMs?(deadlineAt: number): () => number;
 }
 
 /** Result of a strict, side-effect-free namespaced KV read. */

@@ -12,7 +12,7 @@ export type { AccessLogEntry } from '../logger/access-log-writer';
 export { protocolSSEOutput } from '../plugins/sse-envelope';
 export { logger } from '../plugin-logger';
 export { ANONYMOUS_PRINCIPAL } from '../plugin-extensions';
-export { DataAdmissionError, WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '../data-admission/errors';
+export { DataAdmissionError } from '../data-admission/errors';
 export { isDurableStateConflictError } from '../plugin-durable-state';
 export type { PluginDurableState, DurableJson } from '../plugin-durable-state';
 export type { PluginChannelSnapshotRead } from '../plugin-services/peer-channel-hub';

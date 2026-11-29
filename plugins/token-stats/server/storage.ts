@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { PluginStorage, PluginObservationStorage, TokenStatsAttempt, TokenStatsGroupBy, TokenStatsMeteringStorage,
   TokenStatsMetricName, TokenStatsSnapshotMetrics, TokenStatsValueSource, TokenStatsRange } from '@jeffusion/bungee-core/plugin';
-import { TOKEN_STATS_RETENTION_MS, TOKEN_STATS_RANGES, tokenStatsWindow, WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '@jeffusion/bungee-core/plugin';
+import { TOKEN_STATS_RETENTION_MS, TOKEN_STATS_RANGES, tokenStatsWindow } from '@jeffusion/bungee-core/plugin';
 import type { ModelsDevModelMatch } from '../../models-dev/contract';
 import { costNanoUsdOf, costOf } from './pricing';
 
@@ -40,15 +40,26 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
 
   async recordAttempt(row: TokenStatsAttempt, deadlineAt?: number): Promise<void> {
     row = { ...row };
-    if (deadlineAt !== undefined && !Number.isSafeInteger(deadlineAt)) throw new Error('invalid token-stats write deadline');
-    const budgetMs = deadlineAt === undefined ? 50 : Math.min(WORKER_RPC_ATTEMPT_TIMEOUT_MS, deadlineAt - Date.now());
-    if (budgetMs < TOKEN_STATS_BUSY_TIMEOUT_MS) throw new Error('token-stats write deadline expired');
-    const deadline = performance.now() + budgetMs;
+    let remainingMs: () => number;
+    if (deadlineAt === undefined) {
+      const directDeadline = performance.now() + 50;
+      remainingMs = () => directDeadline - performance.now();
+    } else {
+      if (!Number.isSafeInteger(deadlineAt)) throw new Error('invalid token-stats write deadline');
+      const budget = this.observation.writeBudgetMs?.(deadlineAt);
+      if (!budget) throw new Error('token-stats write deadline clock unavailable');
+      remainingMs = budget;
+    }
+    const requireWriteBudget = () => {
+      if (remainingMs() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw new Error('token-stats write deadline expired');
+    };
+    requireWriteBudget();
     const maxAttempts = deadlineAt === undefined ? 8 : Infinity;
     for (let attempt = 1; ; attempt++) {
       const busy = await this.observation.withDatabase((db) => {
         validateTokenStatsAttempt(row);
         const transaction = db.transaction(() => {
+          if (deadlineAt !== undefined) requireWriteBudget();
           db.query(`
             INSERT OR IGNORE INTO token_stats_attempts (
               attempt_id, request_id, finished_at_ms, route_id, upstream_id, provider, outcome, model, key_id,
@@ -67,6 +78,7 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
               WHERE finished_at_ms < ? ORDER BY finished_at_ms LIMIT 500
             )
           `).run(Date.now() - TOKEN_STATS_RETENTION_MS);
+          if (deadlineAt !== undefined) requireWriteBudget();
         });
         return withReportingWriteTimeout(db, () => {
           try { transaction.immediate(); }
@@ -78,9 +90,9 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
         });
       });
       if (!busy) return;
-      if (attempt === maxAttempts || deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
+      if (attempt === maxAttempts || remainingMs() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
       await new Promise<void>(resolve => setTimeout(resolve, 0));
-      if (deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
+      if (remainingMs() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
     }
   }
 
