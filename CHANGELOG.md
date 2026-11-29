@@ -1,3 +1,23 @@
+# [6.17.0](https://github.com/jeffusion/bungee/compare/v6.16.2...v6.17.0) (2026-11-29)
+
+
+### Bug Fixes
+
+* **cli:** 强停前复核进程身份 ([fb2d58b](https://github.com/jeffusion/bungee/commit/fb2d58b7e8e7765886168c2738d90aab5dc677db))
+* **request-logs:** 修复日志隐私、结算和查询并恢复主请求详情 ([f4cd883](https://github.com/jeffusion/bungee/commit/f4cd8834e3e5e6e5d02e10aee6723821c6448c8d))
+* **request-logs:** 导出历史诊断时移除 URL 查询串 ([d1df3ab](https://github.com/jeffusion/bungee/commit/d1df3ab6534c822ddb2a8ae16509495549659cc1))
+* **token-stats:** 以同机单调时钟计算跨进程写入期限 ([0554148](https://github.com/jeffusion/bungee/commit/0554148e890710ae62a8299ba4f304fa201fb8c6))
+* **token-stats:** 保留计量失败阶段和存储错误编号 ([6c3e7ff](https://github.com/jeffusion/bungee/commit/6c3e7ff26fce254d3593f721d19fcb266a8659c8))
+* **token-stats:** 在观察 RPC 的剩余时限内完成计量写入 ([162a47d](https://github.com/jeffusion/bungee/commit/162a47dfa59aca3517adf7a0e91767262a914cdf))
+* **token-stats:** 有界重试统计写入争用 ([e39baaa](https://github.com/jeffusion/bungee/commit/e39baaaa4bba6414c361f803937359a18267641d))
+* **ui:** 处理空响应并保留 HTTP 错误状态 ([c6fd442](https://github.com/jeffusion/bungee/commit/c6fd442be2f17e89e0119faef4c47f8c1e06f11f))
+* **ui:** 放大弹窗关闭按钮 ([395e827](https://github.com/jeffusion/bungee/commit/395e8270c1ccc8dff94eb4fc60215fded8049721))
+
+
+### Features
+
+* **request-logs:** 重构请求日志事实、正文和查询 ([cf58d2c](https://github.com/jeffusion/bungee/commit/cf58d2c78f2c26b3924572185f7c0a6fed22910a))
+
 ## [6.16.2](https://github.com/jeffusion/bungee/compare/v6.16.1...v6.16.2) (2026-11-27)
 
 
