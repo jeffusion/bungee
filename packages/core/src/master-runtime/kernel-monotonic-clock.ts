@@ -63,6 +63,10 @@ export function kernelMonotonicNowNs(): bigint {
   return clock();
 }
 
+export function kernelMonotonicNowMs(): number {
+  return Number(kernelMonotonicNowNs() / 1_000_000n);
+}
+
 export async function readKernelDeadlineClockId(): Promise<string> {
   // Validate the native clock before admitting a worker/controller, rather than
   // discovering a missing library halfway through publication.

@@ -11,7 +11,7 @@ import { WorkerPeerBroker, pluginPeerLifecycleIdentity } from '../plugin-service
 import { HostChannelAdapter } from '../plugin-services/channels';
 import { createConfigWorkerLifecycle } from './lifecycle';
 import { createCatalogSnapshotCompiler } from './snapshot-compiler';
-import { readKernelDeadlineClockId } from '../master-runtime/kernel-monotonic-clock';
+import { kernelMonotonicNowMs, readKernelDeadlineClockId } from '../master-runtime/kernel-monotonic-clock';
 import {
   parseSupervisedWorkerEnvironment,
   type SupervisedWorkerEnvironment,
@@ -321,7 +321,7 @@ export async function runSupervisedWorkerProcess(
       const invoke=(method:string,args:readonly unknown[])=>{if(revoked)throw new Error('observation_capability_revoked');return sendStorage('observe',namespace,method,args);};
       const metering=Object.freeze({
         // The leaf inherits the caller's budget, including time spent in transit.
-        recordAttempt:(row:any)=>invoke('recordAttempt',[row,Date.now()+WORKER_RPC_ATTEMPT_TIMEOUT_MS]),
+        recordAttempt:(row:any)=>invoke('recordAttempt',[row,kernelMonotonicNowMs()+WORKER_RPC_ATTEMPT_TIMEOUT_MS]),
         queryWindowSnapshot:(input:any)=>invoke('queryWindowSnapshot',[input]),
         listClientModels:(input:any)=>invoke('listClientModels',[input]),
       }) as import('../plugin.types').TokenStatsMeteringStorage;

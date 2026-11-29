@@ -13,7 +13,7 @@ const attemptRow = (): TokenStatsAttempt => ({
 
 function fixture(options: {
   error?: Error; stage?: 'adapter' | 'read' | 'set' | 'restore'; inTransaction?: boolean;
-  failures?: number; onImmediate?(): void;
+  failures?: number; onImmediate?(): void; kernelNowMs?: () => number;
 } = {}) {
   const state = { calls: 0, attempts: 0, timeout: 5000, inserts: [] as unknown[][] };
   const db = {
@@ -50,6 +50,7 @@ function fixture(options: {
       if (options.stage === 'adapter') throw options.error;
       return operation(db as unknown as Database);
     },
+    writeBudgetMs: options.kernelNowMs && (deadlineAt => () => deadlineAt - options.kernelNowMs!()),
   };
   return { state, db, metering: new SQLiteTokenStatsMetering(observation) };
 }
@@ -124,33 +125,61 @@ for (const boundary of ['before-wait', 'after-wait', 'exact-window'] as const) {
 
 for (const lock of ['released', 'held'] as const) {
   test(`observation uses the remaining RPC deadline when a lock is ${lock} past the direct-write budget`, async () => {
-    const wallNow = Date.now();
-    const date = spyOn(Date, 'now').mockReturnValue(wallNow);
-    try {
-      await controlled(async clock => {
-        const error = busyError();
-        const f = fixture({ error, failures: lock === 'released' ? 1 : undefined });
-        clock.onYield = () => { clock.now = clock.yields === 1 ? 60 : 96; };
+    await controlled(async clock => {
+      let kernelNow = 10_000;
+      const error = busyError();
+      const f = fixture({ error, failures: lock === 'released' ? 1 : undefined, kernelNowMs: () => kernelNow });
+      clock.onYield = () => { kernelNow = clock.yields === 1 ? 10_060 : 10_096; };
 
-        const write = f.metering.recordAttempt(attemptRow(), wallNow + 100);
-        if (lock === 'released') {
-          await write;
-          expect(f.state.inserts).toHaveLength(1);
-        } else {
-          await expect(write).rejects.toBe(error);
-          expect(f.state.inserts).toHaveLength(0);
-        }
-        expect(f.state.attempts).toBe(2);
-        expect(f.state.timeout).toBe(5000);
-      });
-    } finally { date.mockRestore(); }
+      const write = f.metering.recordAttempt(attemptRow(), 10_100);
+      if (lock === 'released') {
+        await write;
+        expect(f.state.inserts).toHaveLength(1);
+      } else {
+        await expect(write).rejects.toBe(error);
+        expect(f.state.inserts).toHaveLength(0);
+      }
+      expect(f.state.attempts).toBe(2);
+      expect(f.state.timeout).toBe(5000);
+    });
   });
 }
 
+test('wall clock rollback does not refund observation transit time or lock waiting', async () => {
+  const row = attemptRow();
+  const date = spyOn(Date, 'now').mockReturnValue(row.finished_at_ms + 700 - 1_000);
+  try {
+    await controlled(async clock => {
+      const sentAt = 10_000;
+      let kernelNow = sentAt + 700;
+      const error = busyError();
+      const f = fixture({ error, failures: 1, kernelNowMs: () => kernelNow });
+      clock.onYield = () => {
+        clock.now = 400;
+        kernelNow = sentAt + 1_100;
+        date.mockReturnValue(row.finished_at_ms + 1_100 - 1_000);
+      };
+
+      await expect(f.metering.recordAttempt(row, sentAt + 1_000)).rejects.toBe(error);
+      expect(f.state.attempts).toBe(1);
+      expect(f.state.inserts).toHaveLength(0);
+    });
+  } finally { date.mockRestore(); }
+});
+
 test('an expired observation deadline refuses before opening SQLite', async () => {
-  const f = fixture();
-  await expect(f.metering.recordAttempt(attemptRow(), Date.now() - 1)).rejects.toThrow('token-stats write deadline expired');
+  const f = fixture({ kernelNowMs: () => 1_001 });
+  await expect(f.metering.recordAttempt(attemptRow(), 1_000)).rejects.toThrow('token-stats write deadline expired');
   expect(f.state.calls).toBe(0);
+});
+
+test('a lock acquired after the observation deadline starts no writes', async () => {
+  let kernelNow = 1_000;
+  const f = fixture({ failures: 0, kernelNowMs: () => kernelNow, onImmediate() { kernelNow = 1_101; } });
+  await expect(f.metering.recordAttempt(attemptRow(), 1_100)).rejects.toThrow('token-stats write deadline expired');
+  expect(f.state.attempts).toBe(1);
+  expect(f.state.inserts).toHaveLength(0);
+  expect(f.state.timeout).toBe(5000);
 });
 
 test('recovery writes the original finalized snapshot after caller mutation', async () => {

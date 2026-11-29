@@ -9,6 +9,8 @@ import type { AccessLogTask } from './observability-client';
 import { FileLogWriter, isReleasedFileLogDataLoss } from '../logger/file-log-writer';
 import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 import { readKernelBootSessionId } from './process-identity';
+import { kernelMonotonicNowMs } from './kernel-monotonic-clock';
+import { WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '../data-admission/errors';
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
 const scope = globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -141,7 +143,15 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     const [namespace, modulePath] = args;
     const module = await import(modulePath);
     if (typeof module.createObservationAdapter !== 'function') return [];
-    const adapter = await module.createObservationAdapter(Object.freeze({withDatabase:<T>(operation:(db:Database)=>T):T=>operation(database!)}));
+    const adapter = await module.createObservationAdapter(Object.freeze({
+      withDatabase: <T>(operation: (db: Database) => T): T => operation(database!),
+      writeBudgetMs(deadlineAt: number): () => number {
+        if (!Number.isSafeInteger(deadlineAt) || deadlineAt > kernelMonotonicNowMs() + WORKER_RPC_ATTEMPT_TIMEOUT_MS) {
+          throw new Error('invalid observation write deadline');
+        }
+        return () => deadlineAt - kernelMonotonicNowMs();
+      },
+    }));
     if (!adapter || typeof adapter !== 'object' || Array.isArray(adapter)) throw new Error('invalid_observation_adapter');
     const entries = Object.entries(adapter);
     if (entries.length > 32 || entries.some(([name, method])=> !/^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(name) || typeof method !== 'function')) throw new Error('invalid_observation_adapter');
