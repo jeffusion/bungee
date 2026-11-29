@@ -1184,7 +1184,10 @@ test('stores and serves JSON larger than the worker logging budget without chang
       return !!bodyId;
     }, 'large response was not stored', 12000);
     expect(bodyId).toEndWith('.stream');
-    await waitUntil(async () => (await queryLogs(path))[0]?.output.contentRef.state === 'available', 'large native JSON was not exposed as typed JSON', 12000);
+    await waitUntil(async () => {
+      const row = (await queryLogs(path))[0];
+      return row?.result.state !== 'running' && row?.output.contentRef.state === 'available';
+    }, 'large native JSON or its final request result was not committed', 12000);
     const large = (await queryLogs(path))[0]!;
     expect(large.output.contentRef).toEqual(large.output.nativeRef);
     expect(large.result).toMatchObject({ state: 'succeeded', basis: 'http' });
@@ -1203,8 +1206,9 @@ test('stores and serves JSON larger than the worker logging budget without chang
     await expectBody(await fetch(`${proxy()}${overPath}`), '{"data":[', largeBodyBytes + largeChunk.byteLength, '0]}', largeArrayChunk);
     await waitUntil(async () => {
       const rows = await queryLogs(overPath);
-      return rows.length === 1 && rows[0]!.output.nativeRef.state === 'unavailable' && rows[0]!.output.nativeRef.reason === 'size_limit';
-    }, 'over-limit response was not marked incomplete', 12000);
+      return rows.length === 1 && rows[0]!.result.state !== 'running'
+        && rows[0]!.output.nativeRef.state === 'unavailable' && rows[0]!.output.nativeRef.reason === 'size_limit';
+    }, 'over-limit capture or its final request result was not committed', 12000);
     expect((await queryLogs(overPath))[0]).toMatchObject({ result: { state: 'succeeded', basis: 'http' }, output: { capture: { state: 'unavailable' }, nativeRef: { state: 'unavailable', reason: 'size_limit' } } });
     const bodyFiles = await readdir(join(fixture.root, 'logs', 'bodies'), { recursive: true });
     expect(bodyFiles.some(name => name.endsWith('.part'))).toBe(false);
