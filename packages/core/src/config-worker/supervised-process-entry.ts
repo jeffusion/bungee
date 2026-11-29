@@ -21,6 +21,7 @@ import {
 } from './runtime-dependencies';
 import { createRemotePluginStorageFactory } from '../plugin-state/storage-rpc';
 import { createSignedWorkerRpcClient, PLUGIN_STORAGE_RPC_PATH } from '../data-admission/rpc';
+import { WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '../data-admission/errors';
 import { createWorkerPluginControlPeerProvider } from './http-provider';
 import {
   createWorkerRateLimitHttpProvider,
@@ -318,7 +319,12 @@ export async function runSupervisedWorkerProcess(
     create(namespace) {
       const kv=remoteStorage.create(namespace);let revoked=false;
       const invoke=(method:string,args:readonly unknown[])=>{if(revoked)throw new Error('observation_capability_revoked');return sendStorage('observe',namespace,method,args);};
-      const metering=Object.freeze({recordAttempt:(row:any)=>invoke('recordAttempt',[row]),queryWindowSnapshot:(input:any)=>invoke('queryWindowSnapshot',[input]),listClientModels:(input:any)=>invoke('listClientModels',[input])}) as import('../plugin.types').TokenStatsMeteringStorage;
+      const metering=Object.freeze({
+        // The leaf inherits the caller's budget, including time spent in transit.
+        recordAttempt:(row:any)=>invoke('recordAttempt',[row,Date.now()+WORKER_RPC_ATTEMPT_TIMEOUT_MS]),
+        queryWindowSnapshot:(input:any)=>invoke('queryWindowSnapshot',[input]),
+        listClientModels:(input:any)=>invoke('listClientModels',[input]),
+      }) as import('../plugin.types').TokenStatsMeteringStorage;
       const capability=Object.freeze({...kv,metering,uncached:()=>capability});
       originalStorage.set(capability,()=>{revoked=true;remoteStorage.revoke(kv);});return capability;
     },

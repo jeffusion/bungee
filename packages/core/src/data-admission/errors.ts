@@ -1,3 +1,5 @@
+export const WORKER_RPC_ATTEMPT_TIMEOUT_MS = 1_000;
+
 export interface DataAdmissionErrorDetails { message?: string; param?: string }
 function safeDetails(details?: DataAdmissionErrorDetails): DataAdmissionErrorDetails | undefined {
   if (!details) return undefined;

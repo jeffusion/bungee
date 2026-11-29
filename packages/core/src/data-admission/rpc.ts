@@ -3,6 +3,7 @@ import { createRateLimitCredential, deriveRateLimitDomainKey, signRateLimitDebit
   type RateLimitWorkerIdentity, type RateLimitIngressIdentity } from '../rate-limit';
 import type { AdmissionTarget } from '../plugin-extensions';
 import { DataAdmissionError, type AdmissionGrant, type DataAdmissionHost } from './host';
+import { WORKER_RPC_ATTEMPT_TIMEOUT_MS } from './errors';
 import { emitRequestLogAdmissionTrace, type RequestLogAdmissionTrace } from './worker';
 
 export const PLUGIN_STORAGE_RPC_PATH = '/__bungee/internal/plugin-storage/v1';
@@ -117,7 +118,7 @@ export function createSignedWorkerRpcClient(options: {
         try {
           emitRequestLogAdmissionTrace(trace, 'rpc-fetch-begin');
           const response=await (options.fetch ?? fetch)(options.url,{method:'POST',headers:{'content-type':'application/json'},body:wire,
-            signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(1000)]) : AbortSignal.timeout(1000)});
+            signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(WORKER_RPC_ATTEMPT_TIMEOUT_MS)]) : AbortSignal.timeout(WORKER_RPC_ATTEMPT_TIMEOUT_MS)});
           emitRequestLogAdmissionTrace(trace, 'rpc-fetch-end');
           emitRequestLogAdmissionTrace(trace, 'rpc-body-begin');
           const text=await response.text(); if(Buffer.byteLength(text)>MAX_BYTES) throw new Error('RPC response too large');
