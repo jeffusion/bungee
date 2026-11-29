@@ -185,10 +185,15 @@ test('historical conversion preserves IDs/references and separates connection sc
     insert.run('operation-attempt',101,'websocket','attempt','connection','ws',null);
     db.run("UPDATE access_logs SET protocol='responses',operation='response.create',success=1,original_req_body_id='client-body' WHERE request_id='http-op'");
     db.run("UPDATE access_logs SET close_code=1000 WHERE request_id='connection'");
-    db.run("UPDATE access_logs SET query='?key=history_sentinel' WHERE request_id='http'");
+    db.run("UPDATE access_logs SET query='?key=history_sentinel',upstream='https://example.test/base?token=history_sentinel',error_message='retry /v1?customer=history_sentinel' WHERE request_id='http'");
     const ids=db.query('SELECT id,request_id FROM access_logs ORDER BY id').all();migrateAccessDatabase(db);const query=new LogQueryService(db);
     expect(db.query('SELECT id,request_id FROM access_logs ORDER BY id').all()).toEqual(ids);
-    expect(await query.exportLogs({},'csv')).not.toContain('history_sentinel');
+    for (const groupBy of [undefined, 'chain'] as const) {
+      const csv = await query.exportLogs({groupBy},'csv');
+      expect(csv).not.toContain('history_sentinel');
+      expect(csv).toContain('https://example.test/base');
+      expect(csv).toContain('retry /v1');
+    }
     expect((await query.query()).data.map(row=>row.requestId).sort()).toEqual(['connection','http','ws']);
     expect(await query.getById('http')).toMatchObject({status:200,transport:{outcome:'completed'},result:{state:'unconfirmed'},input:{nativeRef:{ref:'client-body'},contentRef:{state:'unavailable'}}});
     expect(await query.getById('http-op')).toMatchObject({diagnostic:true,status:200,reqBodyId:'request-body',originalReqBodyId:'client-body'});

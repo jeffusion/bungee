@@ -1,3 +1,4 @@
+import { messageForLog, urlForLog } from '../logger/log-url';
 import {auxiliaryCredentialIdentity} from './auxiliary-request';
 import { createBodySource } from './body-factory';
 import { readControlledBody } from './controlled-views';
@@ -18,7 +19,7 @@ import { upstreamHeaders } from '../websocket/headers';
 import { logger } from '../logger';
 import type { AppConfig, PluginConfigOptions, ResponseModificationRules } from '@jeffusion/bungee-types';
 import type { PluginManifest } from '../plugin.types';
-import { messageForLog, requestLogNow, urlForLog, type RequestLogger } from '../logger/request-logger';
+import { requestLogNow, type RequestLogger } from '../logger/request-logger';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import type { EffectiveRouteConfig, RuntimeUpstream, RequestSnapshot } from '../worker/types';
 import type { PhaseAwareHooks } from '../scoped-plugin-registry';

@@ -1,3 +1,4 @@
+import { messageForLog, urlForLog } from '../logger/log-url';
 import type { Database } from 'bun:sqlite';
 import type { AccessLogEntry, AccessLogIdentity } from '../logger/access-log-writer';
 import type { RequestLogRecord, RequestResult, RequestLogScope } from '../gateway/request-log-contracts';
@@ -186,7 +187,8 @@ export class LogQueryService {
     const lines = data.map(row => {
       const { result, transport } = row;
       const cells = [row.requestId,row.scope,new Date(row.timestamp).toJSON(),row.transportType,row.method,row.path,
-        row.status,row.duration,row.routePath,row.upstream,row.transformer,row.authSuccess,row.authLevel,row.errorMessage,row.requestType,
+        row.status,row.duration,row.routePath && urlForLog(row.routePath),row.upstream && urlForLog(row.upstream),row.transformer,
+        row.authSuccess,row.authLevel,row.errorMessage && messageForLog(row.errorMessage),row.requestType,
         result.state,'basis' in result ? result.basis : undefined,'code' in result ? result.code : undefined,
         'reason' in result ? result.reason : undefined,transport.transportType === 'http' ? transport.outcome : undefined,transport.code,
         transport.transportType === 'websocket' ? transport.delivery : undefined,transport.transportType === 'websocket' ? transport.closeCode : undefined,

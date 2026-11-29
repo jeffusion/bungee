@@ -7,7 +7,7 @@ import type { RuntimeCandidate } from '../types';
 import type { ExpressionContext } from '../../expression-engine';
 import { processDynamicValue } from '../../expression-engine';
 import { logger } from '../../logger';
-import { urlForLog } from '../../logger/request-logger';
+import { urlForLog } from '../../logger/log-url';
 
 /**
  * Filters upstreams based on their condition expressions

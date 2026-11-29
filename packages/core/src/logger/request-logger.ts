@@ -1,3 +1,4 @@
+import { messageForLog, urlForLog } from './log-url';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import type { ProcessingStep } from './access-log-writer';
 import type { AccessLogEntry } from './access-log-writer';
@@ -16,15 +17,6 @@ type BodyType = 'request' | 'response' | 'original-request';
 
 export const requestLogNow = (): number => performance.timeOrigin + performance.now();
 type RequestPhase = { step: string; startedAt: number };
-
-export function urlForLog(value: string): string {
-  return value.split(/[?#]/, 1)[0]!;
-}
-
-export function messageForLog(value: string): string {
-  // Upstream diagnostics can quote absolute, relative or query-only request targets.
-  return value.replace(/\?[^\s"'<>]+/g, '').replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, urlForLog);
-}
 
 function headersForLog(headers: Record<string, string>): Record<string, string> {
   const captured = { ...headers };
