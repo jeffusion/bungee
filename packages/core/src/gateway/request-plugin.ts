@@ -1,3 +1,4 @@
+import { messageForLog, urlForLog } from '../logger/log-url';
 import { PhysicalRequestBudget, serviceById, serviceLayer, layerEndpoints, layerReferences } from '../worker/upstream/service-execution';
 import { resolveReachableEndpoints, resolveReachableServices } from '../utils/endpoint-resolver';
 import {executeAuxiliaryRequest} from './auxiliary-request';
@@ -12,7 +13,7 @@ import { DataAdmissionError } from '../data-admission/host';
  */
 
 import { logger } from '../logger';
-import { messageForLog, RequestLogger, requestLogNow, urlForLog, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
+import { RequestLogger, requestLogNow, type RequestLoggerDependencies, type RequestLogCompletionOptions } from '../logger/request-logger';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import { trackBodyLogTask } from '../logger/body-capture';
 import type { AppConfig, RouteConfig, Service } from '@jeffusion/bungee-types';
