@@ -122,6 +122,37 @@ for (const boundary of ['before-wait', 'after-wait', 'exact-window'] as const) {
   });
 }
 
+for (const lock of ['released', 'held'] as const) {
+  test(`observation uses the remaining RPC deadline when a lock is ${lock} past the direct-write budget`, async () => {
+    const wallNow = Date.now();
+    const date = spyOn(Date, 'now').mockReturnValue(wallNow);
+    try {
+      await controlled(async clock => {
+        const error = busyError();
+        const f = fixture({ error, failures: lock === 'released' ? 1 : undefined });
+        clock.onYield = () => { clock.now = clock.yields === 1 ? 60 : 96; };
+
+        const write = f.metering.recordAttempt(attemptRow(), wallNow + 100);
+        if (lock === 'released') {
+          await write;
+          expect(f.state.inserts).toHaveLength(1);
+        } else {
+          await expect(write).rejects.toBe(error);
+          expect(f.state.inserts).toHaveLength(0);
+        }
+        expect(f.state.attempts).toBe(2);
+        expect(f.state.timeout).toBe(5000);
+      });
+    } finally { date.mockRestore(); }
+  });
+}
+
+test('an expired observation deadline refuses before opening SQLite', async () => {
+  const f = fixture();
+  await expect(f.metering.recordAttempt(attemptRow(), Date.now() - 1)).rejects.toThrow('token-stats write deadline expired');
+  expect(f.state.calls).toBe(0);
+});
+
 test('recovery writes the original finalized snapshot after caller mutation', async () => {
   await controlled(async clock => {
     const row = attemptRow();

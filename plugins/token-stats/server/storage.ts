@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { PluginStorage, PluginObservationStorage, TokenStatsAttempt, TokenStatsGroupBy, TokenStatsMeteringStorage,
   TokenStatsMetricName, TokenStatsSnapshotMetrics, TokenStatsValueSource, TokenStatsRange } from '@jeffusion/bungee-core/plugin';
-import { TOKEN_STATS_RETENTION_MS, TOKEN_STATS_RANGES, tokenStatsWindow } from '@jeffusion/bungee-core/plugin';
+import { TOKEN_STATS_RETENTION_MS, TOKEN_STATS_RANGES, tokenStatsWindow, WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '@jeffusion/bungee-core/plugin';
 import type { ModelsDevModelMatch } from '../../models-dev/contract';
 import { costNanoUsdOf, costOf } from './pricing';
 
@@ -38,10 +38,14 @@ const PRICEABLE_USAGE = `cost_usd IS NULL AND input_tokens IS NOT NULL AND outpu
 export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
   constructor(private readonly observation: PluginObservationStorage) {}
 
-  async recordAttempt(row: TokenStatsAttempt): Promise<void> {
+  async recordAttempt(row: TokenStatsAttempt, deadlineAt?: number): Promise<void> {
     row = { ...row };
-    const deadline = performance.now() + 50;
-    for (let attempt = 0; attempt < 8; attempt++) {
+    if (deadlineAt !== undefined && !Number.isSafeInteger(deadlineAt)) throw new Error('invalid token-stats write deadline');
+    const budgetMs = deadlineAt === undefined ? 50 : Math.min(WORKER_RPC_ATTEMPT_TIMEOUT_MS, deadlineAt - Date.now());
+    if (budgetMs < TOKEN_STATS_BUSY_TIMEOUT_MS) throw new Error('token-stats write deadline expired');
+    const deadline = performance.now() + budgetMs;
+    const maxAttempts = deadlineAt === undefined ? 8 : Infinity;
+    for (let attempt = 1; ; attempt++) {
       const busy = await this.observation.withDatabase((db) => {
         validateTokenStatsAttempt(row);
         const transaction = db.transaction(() => {
@@ -74,7 +78,7 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
         });
       });
       if (!busy) return;
-      if (attempt === 7 || deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
+      if (attempt === maxAttempts || deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       if (deadline - performance.now() < TOKEN_STATS_BUSY_TIMEOUT_MS) throw busy;
     }

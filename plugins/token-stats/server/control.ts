@@ -287,8 +287,8 @@ export function createObservationAdapter(observation: import('@jeffusion/bungee-
   const leaf = new SQLiteTokenStatsMetering(observation);
   let nextWriteFailureLogAt = 0;
   return Object.freeze({
-    async recordAttempt(row: TokenStatsAttempt) {
-      try { await leaf.recordAttempt(row); }
+    async recordAttempt(row: TokenStatsAttempt, deadlineAt?: number) {
+      try { await leaf.recordAttempt(row, deadlineAt); }
       catch (error) {
         const now = Date.now();
         if (now >= nextWriteFailureLogAt) {
