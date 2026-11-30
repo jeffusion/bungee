@@ -1,3 +1,10 @@
+# [6.18.0](https://github.com/jeffusion/bungee/compare/v6.17.0...v6.18.0) (2026-11-30)
+
+
+### Features
+
+* **plugins:** 新增请求脱敏插件 ([a63f9e9](https://github.com/jeffusion/bungee/commit/a63f9e954607989bba0da9d07e68226a87de3fd4))
+
 # [6.17.0](https://github.com/jeffusion/bungee/compare/v6.16.2...v6.17.0) (2026-11-29)
 
 
