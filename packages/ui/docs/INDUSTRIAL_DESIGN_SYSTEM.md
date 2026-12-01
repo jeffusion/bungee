@@ -780,13 +780,22 @@ there. Keep language and sign-out visible independently of menu size. Preserve t
 48px Header height. Show the HUD clock throughout desktop navigation at 768px
 and above; reserve its width before fitting navigation entries into More.
 
-The brand shows the build's package version beside BUNGEE in subdued monospace
-text. On narrow screens the compact brand retains the version beside its icon.
-The update control sits beside the version when a newer release is available or
-an update needs attention; hide it when the installed version is current and no
-operation or error needs attention. Keep it available for pending, failed or
+The brand uses a compact two-row nameplate lockup so navigation retains maximum
+horizontal room: on `sm` and wider viewports, the build's package version sits
+directly beneath BUNGEE in subdued monospace text aligned with the wordmark,
+eliminating a separate third column in the header. On narrow screens below `sm`,
+the compact brand hides the wordmark and retains the version beside its icon.
+When a newer release is available or an update needs attention, the version
+element itself becomes the single compact interactive status badge trigger
+rather than pairing a separate version badge with an extra icon button (keeping
+a 44px touch target on compact screens). Hide the interactive trigger when the
+installed version is current and no operation or error needs attention, leaving
+only subdued monospace version text. Keep it available for pending, failed or
 unknown results. Mark an available release with the orange accent.
-Its IndustrialDialog shows release metadata, checks, availability and operation progress.
+Its IndustrialDialog presents a compact version summary (current vs. latest
+version, status badge, release/check timestamps, and release notes link),
+paired with concise status feedback, countdown feedback when restarting, and
+clear primary/secondary footer actions without verbose implementation prose.
 Background status polling does not replace the dialog content with a loading indicator.
 Opening or checking never downloads. Download requires confirmation; after verification,
 installation and restart require a second confirmation warning about brief downtime and
