@@ -32,14 +32,47 @@ export function request(path: string, method = 'GET', payload?: unknown, headers
     ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
   });
 }
+type FixtureSeed = {
+  readonly baseNow: number;
+  readonly seedRecords: readonly import('../../../../packages/core/src/plugin-durable-state').DurableRecord[];
+  readonly postLoginRecords: readonly import('../../../../packages/core/src/plugin-durable-state').DurableRecord[];
+  readonly ownerToken: string;
+};
+let cachedFixtureSeedPromise: Promise<FixtureSeed> | undefined;
+async function loadFixtureSeed(): Promise<FixtureSeed> {
+  cachedFixtureSeedPromise ??= (async () => {
+    const baseNow = Date.now();
+    const seedState = new AsyncFakeState();
+    const secrets = new MemorySecrets();
+    const host: ControlHostContext = { signal: new AbortController().signal, managementOrigin: PUBLIC_ORIGIN, durableState: seedState, secretStore: secrets, storage: {} as never };
+    await recoverIdentity({ operation: 'reset', username: 'owner', password: PASSWORD, passwordConfirmation: PASSWORD, reason: 'Fixture setup' }, { durableState: seedState, now: () => baseNow });
+    const seedRecords = await seedState.list();
+    const control = createControl(host, { now: () => baseNow });
+    await control.start();
+    const result = await control.login(request('/api/auth/login', 'POST', { username: 'owner', password: PASSWORD, transport: 'bearer' }));
+    if (result.status !== 200) throw new Error('Seed fixture login failed: ' + await result.text());
+    const ownerToken = (await result.json() as { token: string }).token;
+    const postLoginRecords = await seedState.list();
+    control.dispose();
+    return { baseNow, seedRecords, postLoginRecords, ownerToken };
+  })();
+  return cachedFixtureSeedPromise;
+}
+
 export async function authFixture(dependencies: Dependencies = {}, managementOrigin: string | null = PUBLIC_ORIGIN) {
+  const seed = await loadFixtureSeed();
   const state = new AsyncFakeState(), secrets = new MemorySecrets();
-  let now = Date.now();
+  let now = seed.baseNow;
   const host: ControlHostContext = { signal: new AbortController().signal, managementOrigin: managementOrigin ?? undefined, durableState: state, secretStore: secrets, storage: {} as never };
-  await recoverIdentity({ operation: 'reset', username: 'owner', password: PASSWORD, passwordConfirmation: PASSWORD, reason: 'Fixture setup' }, { durableState: state, now: () => now });
+  state.seed(seed.seedRecords);
   const control = createControl(host, { now: () => now, ...dependencies });
   await control.start();
   const login = async (username = 'owner', password = PASSWORD) => {
+    if (username === 'owner' && password === PASSWORD && state.writes.length === 0 && secrets.values.size === 0
+      && !secrets.failNext && !secrets.unknownNext && !state.rejectNext && !state.beforeTransact) {
+      state.seed(seed.postLoginRecords);
+      return seed.ownerToken;
+    }
     const result = await control.login(request('/api/auth/login', 'POST', { username, password, transport: 'bearer' }));
     if (result.status !== 200) throw new Error('Fixture login failed: ' + await result.text());
     return (await result.json() as { token: string }).token;

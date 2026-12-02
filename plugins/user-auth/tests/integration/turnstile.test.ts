@@ -36,16 +36,18 @@ test('enabled Turnstile covers cookie and bearer login; challenge tokens cannot 
   expect(JSON.stringify(await f.state.list())).not.toContain('turnstile-fixture-secret');
 });
 
-for (const invalid of ['success', 'hostname', 'action', 'network'] as const) {
-  test(`Turnstile fails closed on ${invalid}`, async () => {
-    const f = await fixture();
-    if (invalid === 'success') f.network.result.success = false;
-    if (invalid === 'hostname') f.network.result.hostname = 'evil.example';
-    if (invalid === 'action') f.network.result.action = 'different-action';
-    if (invalid === 'network') f.network.error = new Error('network unavailable');
-    expect((await f.login('fresh-token')).status).toBe(401);
-  });
-}
+test('Turnstile fails closed on invalid verdict, hostname, action, or network error', async () => {
+  const f = await fixture();
+  for (const invalid of ['success', 'hostname', 'action', 'network'] as const) {
+    f.network.result = {
+      success: invalid !== 'success',
+      hostname: invalid === 'hostname' ? 'evil.example' : 'manager.example',
+      action: invalid === 'action' ? 'different-action' : 'local-login',
+    };
+    f.network.error = invalid === 'network' ? new Error('network unavailable') : undefined;
+    expect((await f.login('fresh-token-' + invalid)).status).toBe(401);
+  }
+});
 
 test('throttle is reserved before network verification and cannot be bypassed by token churn', async () => {
   const f = await fixture(); f.network.result.success = false;

@@ -5,6 +5,9 @@ export class AsyncFakeState implements PluginDurableState {
   readonly writes: string[][] = [];
   beforeTransact?: (mutations: readonly DurableMutation[]) => Promise<void>;
   rejectNext?: unknown;
+  seed(records: readonly DurableRecord[]) {
+    for (const record of records) this.records.set(record.key, structuredClone(record));
+  }
   async get(key: string): Promise<DurableRecord | null> { await Promise.resolve(); return structuredClone(this.records.get(key) ?? null); }
   async list(): Promise<readonly DurableRecord[]> { await Promise.resolve(); return structuredClone([...this.records.values()]); }
   async transact(mutations: readonly DurableMutation[]): Promise<readonly DurableRecord[]> {

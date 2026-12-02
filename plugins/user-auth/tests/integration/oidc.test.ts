@@ -41,18 +41,18 @@ test('signed code flow enforces PKCE, nonce and state; JIT uses the global switc
   expect((await f.state.list()).filter(r => r.key.startsWith('identity:'))).toHaveLength(1);
 });
 
-for (const invalid of ['nonce', 'issuer', 'audience', 'expired', 'signature'] as const) {
-  test(`OIDC rejects invalid ${invalid} from a real signing server`, async () => {
-    const f = await fixture(); await f.auto();
-    if (invalid === 'nonce') f.idp.mutation.nonce = 'incorrect-nonce';
-    if (invalid === 'issuer') f.idp.mutation.issuer = 'https://wrong.example';
-    if (invalid === 'audience') f.idp.mutation.audience = 'wrong-client';
-    if (invalid === 'expired') f.idp.mutation.expired = true;
-    if (invalid === 'signature') f.idp.mutation.invalidSignature = true;
+test('OIDC rejects invalid claims or signatures from a real signing server', async () => {
+  const f = await fixture(); await f.auto();
+  for (const invalid of ['nonce', 'issuer', 'audience', 'expired', 'signature'] as const) {
+    f.idp.mutation.nonce = invalid === 'nonce' ? 'incorrect-nonce' : undefined;
+    f.idp.mutation.issuer = invalid === 'issuer' ? 'https://wrong.example' : undefined;
+    f.idp.mutation.audience = invalid === 'audience' ? 'wrong-client' : undefined;
+    f.idp.mutation.expired = invalid === 'expired';
+    f.idp.mutation.invalidSignature = invalid === 'signature';
     expectFailure(await f.callback(await f.start()));
     expect((await f.state.list()).filter(r => r.key.startsWith('identity:'))).toHaveLength(0);
-  });
-}
+  }
+});
 
 test('PKCE verifier is stored only in SecretStore; tampered verifier cannot redeem the code', async () => {
   const f = await fixture(); await f.auto(); const flow = await f.start();

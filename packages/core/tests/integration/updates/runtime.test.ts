@@ -1,13 +1,12 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { getAssetName, getBinaryName } from '../../../src/updates/names';
 import { DaemonManager } from '../../../../cli/src/daemon/manager';
 import { readDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
 import { createBinaryArchive } from '../../../../../scripts/build/build-binaries';
-import { buildExternalPlugins } from '../../../../../scripts/build/build-external-plugins';
 import { BinaryManager } from '../../../../cli/src/binary/manager';
 import { PluginStateClient } from '../../../src/plugin-state/client';
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/daemon-fixture';
@@ -23,7 +22,12 @@ const project = resolve(import.meta.dir,'../../../../..');
 beforeAll(async () => {
   root=makeCanonicalTempDir('bungee-runtime-updates');
   const workers=['config-storage-worker.js','plugin-state-worker.js','observability-worker.js'].map(name=>join(project,'packages/core/dist',name));
-  await buildExternalPlugins({outputDirectory:join(root,'plugins')});
+  const distPlugins = join(project, 'packages/core/dist/plugins');
+  const pluginsDir = join(root, 'plugins');
+  mkdirSync(pluginsDir, { recursive: true });
+  for (const entry of readdirSync(distPlugins, { withFileTypes: true })) {
+    if (entry.isDirectory()) cpSync(join(distPlugins, entry.name), join(pluginsDir, entry.name), { recursive: true });
+  }
   for (const version of ['6.6.0','6.6.1']) {
     mkdirSync(join(root,version));
     const staging=join(root,version,'build');mkdirSync(staging);
@@ -60,9 +64,11 @@ async function until<T>(read:()=>Promise<T>,valid:(value:T)=>boolean,timeout=45_
 
 for(const trigger of ['page','defaults','stop'] as const)test(`real update lifecycle: ${trigger}`,async()=>{
   const instance=join(root,trigger),data=join(instance,'data'),logs=join(instance,'logs'),run=join(instance,'run');
-  mkdirSync(data,{recursive:true});mkdirSync(logs);mkdirSync(run);
+  mkdirSync(instance,{recursive:true,mode:0o700});chmodSync(instance,0o700);
+  mkdirSync(join(instance,'bin'),{recursive:true,mode:0o700});chmodSync(join(instance,'bin'),0o700);
+  mkdirSync(data,{recursive:true,mode:0o700});mkdirSync(logs,{mode:0o700});mkdirSync(run,{mode:0o700});
   cpSync(join(root,'6.6.0'),join(instance,'bin','6.6.0'),{recursive:true});
-  writeFileSync(join(instance,'version.txt'),'6.6.0\n');
+  writeFileSync(join(instance,'version.txt'),'6.6.0\n',{mode:0o600});chmodSync(join(instance,'version.txt'),0o600);
   const key=Buffer.alloc(32,7).toString('base64');writeFileSync(join(data,'plugin-secrets.key'),key,{mode:0o600});
   const ports=new Set<number>();while(ports.size<4)ports.add(await port());const [publicPort,managementPort,controlPort,ingressPort]=[...ports];
   const env={...process.env,NODE_ENV:'test',BUNGEE_INSTALL_ROOT:instance,BUNGEE_TEST_UPDATE_ORIGIN:origin,

@@ -37,21 +37,30 @@ test('Microsoft common preserves different tenants with the same subject as sepa
     const records=await f.state.list(); expect(records.filter(r=>r.key.startsWith('user:'))).toHaveLength(3); expect(records.filter(r=>r.key.startsWith('identity:'))).toHaveLength(2);
 });
 
-for (const invalid of ['tid','issuer','key-issuer','missing-key-issuer','signature','audience','nonce','expiry'] as const) test('Microsoft common rejects invalid '+invalid,async()=>{
-    const f=await fixture('microsoft');
-    if(invalid==='tid') f.idp.mutation.tenantId='not-a-guid';
-    if(invalid==='issuer') f.idp.mutation.issuer='https://login.microsoftonline.com/'+OTHER_TENANT+'/v2.0';
-    if(invalid==='key-issuer') f.idp.mutation.keyIssuer='https://login.microsoftonline.com/'+OTHER_TENANT+'/v2.0';
-    if(invalid==='missing-key-issuer') f.idp.mutation.keyIssuer=undefined;
-    if(invalid==='signature') f.idp.mutation.invalidSignature=true;
-    if(invalid==='audience') f.idp.mutation.audience='other-client';
-    if(invalid==='nonce') f.idp.mutation.nonce='wrong';
-    if(invalid==='expiry') f.idp.mutation.expired=true;
-    rejected(await f.callback(await f.start())); expect((await f.state.list()).filter(r=>r.key.startsWith('user:'))).toHaveLength(1);
+test('Microsoft common rejects invalid claims, keys, and signatures', async () => {
+    const f = await fixture('microsoft');
+    const baselineKeyIssuer = f.idp.mutation.keyIssuer;
+    for (const invalid of ['tid', 'issuer', 'key-issuer', 'missing-key-issuer', 'signature', 'audience', 'nonce', 'expiry'] as const) {
+        f.idp.mutation.tenantId = invalid === 'tid' ? 'not-a-guid' : TENANT;
+        f.idp.mutation.issuer = invalid === 'issuer' ? 'https://login.microsoftonline.com/' + OTHER_TENANT + '/v2.0' : undefined;
+        f.idp.mutation.keyIssuer = invalid === 'key-issuer'
+            ? 'https://login.microsoftonline.com/' + OTHER_TENANT + '/v2.0'
+            : invalid === 'missing-key-issuer' ? undefined : baselineKeyIssuer;
+        f.idp.mutation.invalidSignature = invalid === 'signature';
+        f.idp.mutation.audience = invalid === 'audience' ? 'other-client' : undefined;
+        f.idp.mutation.nonce = invalid === 'nonce' ? 'wrong' : undefined;
+        f.idp.mutation.expired = invalid === 'expiry';
+        rejected(await f.callback(await f.start()));
+        expect((await f.state.list()).filter(r => r.key.startsWith('user:'))).toHaveLength(1);
+    }
 });
 
-test.each(['tenant','organizations','consumers'] as const)('Microsoft %s rejects accounts outside the configured scope',async scope=>{
-    const f=await fixture('microsoft',scope); f.idp.mutation.tenantId=scope==='organizations'?'9188040d-6c67-4c5b-b112-36a304b66dad':OTHER_TENANT; rejected(await f.callback(await f.start()));
+test('Microsoft configured scopes reject accounts outside their scope', async () => {
+    for (const scope of ['tenant', 'organizations', 'consumers'] as const) {
+        const f = await fixture('microsoft', scope);
+        f.idp.mutation.tenantId = scope === 'organizations' ? '9188040d-6c67-4c5b-b112-36a304b66dad' : OTHER_TENANT;
+        rejected(await f.callback(await f.start()));
+    }
 });
 
 test('Microsoft verified binding retains actual issuer and blocks ambiguous manual binding',async()=>{
@@ -77,7 +86,13 @@ test('GitHub OAuth uses numeric id, S256 and state without ID token or email mer
     for(const value of ['github-access','provider-secret'])expect(JSON.stringify(records)).not.toContain(value);
 });
 
-test.each(['42',null,-1,1.5,Number.MAX_SAFE_INTEGER+1])('GitHub rejects malformed profile id %s',async id=>{const f=await fixture('github');f.idp.mutation.userId=id;rejected(await f.callback(await f.start()));});
+test('GitHub rejects malformed profile ids', async () => {
+    const f = await fixture('github');
+    for (const id of ['42', null, -1, 1.5, Number.MAX_SAFE_INTEGER + 1] as const) {
+        f.idp.mutation.userId = id;
+        rejected(await f.callback(await f.start()));
+    }
+});
 
 test('preset scopes and endpoint overrides are rejected and connection POST is create-only with caller UUID',async()=>{
     const f=await fixture('github');
@@ -127,24 +142,31 @@ test('provider cannot change through the API or publish a replacement secret', a
     expect(await (await f.call(f.owner, '/login-connections')).json()).toMatchObject({connections:[{provider:'google',version:f.connection.version}]});
 });
 
-for (const target of ['token', 'keys'] as const) for (const status of [200, 400]) test(`oversized Google ${target} response (${status}) cannot create a user or session`, async () => {
+test('oversized Google token or keys response (200/400) cannot create a user or session', async () => {
     let cancelled = false;
+    let currentTarget: 'token' | 'keys' = 'token';
+    let currentStatus = 200;
     const f = await fixture('google', 'common', async (url, response) => {
-        if (!url.endsWith('/' + target)) return response;
-        const value = status === 200 ? await response.json() as Record<string, unknown> : {error:'invalid_grant'};
-        const bytes = new TextEncoder().encode(JSON.stringify({...value, padding:'x'.repeat(2*1024*1024)}));
+        if (!url.endsWith('/' + currentTarget)) return response;
+        const value = currentStatus === 200 ? await response.json() as Record<string, unknown> : { error: 'invalid_grant' };
+        const bytes = new TextEncoder().encode(JSON.stringify({ ...value, padding: 'x'.repeat(2 * 1024 * 1024) }));
         let offset = 0;
         return new Response(new ReadableStream<Uint8Array>({
             pull(controller) {
                 if (offset >= bytes.length) { controller.close(); return; }
-                controller.enqueue(bytes.slice(offset, offset + 256*1024)); offset += 256*1024;
+                controller.enqueue(bytes.slice(offset, offset + 256 * 1024)); offset += 256 * 1024;
             },
             cancel() { cancelled = true; },
-        }), {status, headers:{'content-type':'application/json'}});
+        }), { status: currentStatus, headers: { 'content-type': 'application/json' } });
     });
-    const callback = await f.callback(await f.start()); rejected(callback);
-    expect(cancelled).toBe(true);
-    expect((await f.state.list()).filter(record => record.key.startsWith('user:'))).toHaveLength(1);
+    for (const target of ['token', 'keys'] as const) for (const status of [200, 400]) {
+        cancelled = false;
+        currentTarget = target;
+        currentStatus = status;
+        const callback = await f.callback(await f.start()); rejected(callback);
+        expect(cancelled).toBe(true);
+        expect((await f.state.list()).filter(record => record.key.startsWith('user:'))).toHaveLength(1);
+    }
 });
 
 
@@ -200,32 +222,38 @@ test('missing callback origin is explicit in connection metadata and rejects bin
 });
 
 
-for (const status of [200, 400]) test.each([
-    ['incorrect_client_credentials', 'oauth_client_rejected'],
-    ['redirect_uri_mismatch', 'oauth_callback_mismatch'],
-    ['bad_verification_code', 'oauth_code_rejected'],
-    ['unverified_user_email', 'oauth_email_unverified'],
-    ['unexpected-provider-error', 'oauth_token_failed'],
-])('GitHub HTTP '+status+' token error %s rejects binding with a redacted actionable error', async (providerError, expected) => {
+test('GitHub HTTP 200/400 token errors reject binding with a redacted actionable error', async () => {
     const marker = 'private-provider-diagnostic';
+    let currentStatus = 200;
+    let currentError = 'unexpected-provider-error';
     const f = await fixture('github', 'common', async (url, response) => url.endsWith('/login/oauth/access_token')
-        ? Response.json({error:providerError, error_description:marker, error_uri:'https://example.test/'+marker}, {status}) : response);
+        ? Response.json({ error: currentError, error_description: marker, error_uri: 'https://example.test/' + marker }, { status: currentStatus }) : response);
     try {
-        const started = await f.call(f.owner, '/identities/link/start', 'POST', {connectionId:f.connection.id});
-        expect(started.status).toBe(200);
-        const flow = await started.json() as {authorizationUrl:string};
-        const callbackUrl = f.idp.authorize(flow.authorizationUrl), cookie = started.headers.get('set-cookie')!.split(';')[0]!;
-        const callback = await f.control.completeLogin(new Request(callbackUrl, {headers:{cookie}}));
-        expect(callback.headers.get('location')).toBe(PUBLIC_ORIGIN+'/#/login?oidcError='+expected);
-        expect(callback.headers.getSetCookie().some(cookie=>cookie.startsWith('bungee_user_session='))).toBe(false);
-        const records = await f.state.list();
-        expect(records.filter(record=>record.key.startsWith('identity:'))).toHaveLength(0);
-        expect(records.filter(record=>record.key.startsWith('user:'))).toHaveLength(1);
-        expect(JSON.stringify(records)).not.toContain(marker);
-        expect(JSON.stringify(records)).not.toContain('github-access');
-        expect(f.idp.calls.some(call=>call.url==='https://api.github.com/user')).toBe(false);
-        expect(await f.control.authenticate(request('/verify','GET',undefined,{authorization:'Bearer '+f.owner}))).not.toBeNull();
-    } finally {f.control.dispose();}
+        for (const status of [200, 400]) for (const [providerError, expected] of [
+            ['incorrect_client_credentials', 'oauth_client_rejected'],
+            ['redirect_uri_mismatch', 'oauth_callback_mismatch'],
+            ['bad_verification_code', 'oauth_code_rejected'],
+            ['unverified_user_email', 'oauth_email_unverified'],
+            ['unexpected-provider-error', 'oauth_token_failed'],
+        ] as const) {
+            currentStatus = status;
+            currentError = providerError;
+            const started = await f.call(f.owner, '/identities/link/start', 'POST', { connectionId: f.connection.id });
+            expect(started.status).toBe(200);
+            const flow = await started.json() as { authorizationUrl: string };
+            const callbackUrl = f.idp.authorize(flow.authorizationUrl), cookie = started.headers.get('set-cookie')!.split(';')[0]!;
+            const callback = await f.control.completeLogin(new Request(callbackUrl, { headers: { cookie } }));
+            expect(callback.headers.get('location')).toBe(PUBLIC_ORIGIN + '/#/login?oidcError=' + expected);
+            expect(callback.headers.getSetCookie().some(cookie => cookie.startsWith('bungee_user_session='))).toBe(false);
+            const records = await f.state.list();
+            expect(records.filter(record => record.key.startsWith('identity:'))).toHaveLength(0);
+            expect(records.filter(record => record.key.startsWith('user:'))).toHaveLength(1);
+            expect(JSON.stringify(records)).not.toContain(marker);
+            expect(JSON.stringify(records)).not.toContain('github-access');
+            expect(f.idp.calls.some(call => call.url === 'https://api.github.com/user')).toBe(false);
+            expect(await f.control.authenticate(request('/verify', 'GET', undefined, { authorization: 'Bearer ' + f.owner }))).not.toBeNull();
+        }
+    } finally { f.control.dispose(); }
 });
 
 
@@ -254,16 +282,18 @@ test('GitHub rejects malformed token responses without exposing provider fields 
 });
 
 
-test.each(['missing', 'wrong'])('GitHub rejects a %s authorization server issuer before exchanging the code', async invalid => {
+test('GitHub rejects a missing or wrong authorization server issuer before exchanging the code', async () => {
     const f = await fixture('github');
     try {
-        const flow = await f.start(), callback = new URL(flow.callback);
-        if (invalid === 'missing') callback.searchParams.delete('iss');
-        else callback.searchParams.set('iss','https://github.com');
-        const result = await f.control.completeLogin(new Request(callback,{headers:{cookie:flow.cookie}}));
-        rejected(result);
-        expect(f.idp.calls.some(call=>call.url.endsWith('/login/oauth/access_token'))).toBe(false);
-        expect((await f.state.list()).filter(record=>record.key.startsWith('identity:'))).toHaveLength(0);
-        expect((await f.state.list()).filter(record=>record.key.startsWith('user:'))).toHaveLength(1);
-    } finally {f.control.dispose();}
+        for (const invalid of ['missing', 'wrong'] as const) {
+            const flow = await f.start(), callback = new URL(flow.callback);
+            if (invalid === 'missing') callback.searchParams.delete('iss');
+            else callback.searchParams.set('iss', 'https://github.com');
+            const result = await f.control.completeLogin(new Request(callback, { headers: { cookie: flow.cookie } }));
+            rejected(result);
+            expect(f.idp.calls.some(call => call.url.endsWith('/login/oauth/access_token'))).toBe(false);
+            expect((await f.state.list()).filter(record => record.key.startsWith('identity:'))).toHaveLength(0);
+            expect((await f.state.list()).filter(record => record.key.startsWith('user:'))).toHaveLength(1);
+        }
+    } finally { f.control.dispose(); }
 });

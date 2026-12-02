@@ -1,8 +1,10 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 
+const cachedRsaKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+
 /** A real local authorization server: codes, PKCE and signed ID tokens cross HTTP. */
 export function startIdentityProvider(authMethod: 'client_secret_post' | 'client_secret_basic' = 'client_secret_post', advertiseMethod = true) {
-  const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const keys = cachedRsaKeyPair;
   const jwk = { ...keys.publicKey.export({ format: 'jwk' }), kid: 'fixture-signing-key', alg: 'RS256', use: 'sig' };
   const codes = new Map<string, { nonce: string; challenge: string; clientId: string; redirectUri: string }>();
   const mutation: { nonce?: string; issuer?: string; audience?: string; subject: string; expired: boolean; invalidSignature: boolean; beforeToken?: () => Promise<void> } = { subject: 'subject-one', expired: false, invalidSignature: false };
