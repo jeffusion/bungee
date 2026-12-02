@@ -1,3 +1,15 @@
+# [6.19.0](https://github.com/jeffusion/bungee/compare/v6.18.0...v6.19.0) (2026-12-02)
+
+
+### Bug Fixes
+
+* **test:** 修复集成测试 macOS 竞态并发问题并清理冗余用例 ([94792fd](https://github.com/jeffusion/bungee/commit/94792fd8a6efe65953429560941a2bafc980f621))
+
+
+### Features
+
+* **ui:** 优化自动更新顶栏铭牌布局与系统更新弹窗 ([6b20de8](https://github.com/jeffusion/bungee/commit/6b20de836e99fb5dad09a6fc2d1e4652f79b3035))
+
 # [6.18.0](https://github.com/jeffusion/bungee/compare/v6.17.0...v6.18.0) (2026-11-30)
 
 
