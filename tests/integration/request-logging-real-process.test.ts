@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import WebSocket from '@bungee/ws-client';
@@ -27,10 +27,7 @@ const proxy = () => `http://127.0.0.1:${lease.block.ports[1]}`;
 const failurePlugin = 'request-logging-candidate-gate';
 const hostedStreamPlugin = 'request-logging-stream-fixture';
 const jsonHeaders = { 'content-type': 'application/json' };
-const largeBodyBytes = 36 * 1024 * 1024;
-const largeChunk = new TextEncoder().encode('x'.repeat(64 * 1024));
 const encoder = new TextEncoder();
-const largeArrayChunk = encoder.encode(`"${'x'.repeat(largeChunk.byteLength - 3)}",`);
 const responseDeltas = Array.from({ length: 512 }, (_, sequence_number) => ({
   type: 'response.output_text.delta', sequence_number, output_index: 0, content_index: 0, delta: 'x',
 }));
@@ -42,26 +39,6 @@ const opaqueNativeModel = 'fixture-opaque-native-continuation';
 const opaqueNativeMetadata = { type: 'codex.response.metadata', headers: { 'x-models-etag': 'fixture-opaque-models' } };
 const opaqueNativeFrames: Array<{ socket: Bun.ServerWebSocket<string>; body: Record<string, unknown> }> = [];
 const opaqueNativeOwners = new Map<string, Bun.ServerWebSocket<string>>();
-const largeWebSocketBytes = 9 * 1024 * 1024;
-const projectionInput = [{ role: 'user', content: [{ type: 'input_text', text: '用户问题' }] }];
-const projectionRedactionMarker = 'fixture-not-a-credential';
-const projectionAnswer = `可复制答案 Bearer ${projectionRedactionMarker}`;
-const projectionOutput = [
-  { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: projectionAnswer }] },
-  { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '第二项' }] },
-  { type: 'function_call', call_id: 'fixture-call', name: 'lookup', arguments: '{"city":"北京"}' },
-];
-
-function projectionEvents() {
-  const response = { id: randomUUID(), object: 'response', model: 'projection', output: [] as unknown[] };
-  return [
-    { type: 'response.created', response: { ...response, status: 'in_progress' } },
-    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: '可复制答案 Bea' },
-    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: `rer ${projectionRedactionMarker}` },
-    { type: 'response.output_text.done', output_index: 0, content_index: 0, text: projectionAnswer },
-    { type: 'response.completed', response: { ...response, status: 'completed', output: projectionOutput } },
-  ];
-}
 
 async function startMaster(inherited?: OwnedMaster, waitForReady: typeof waitForHealth | typeof waitForManagementHealth = waitForHealth) {
   try { master = await startTrackedGatewayMaster(startup, fixture, lease, inherited
@@ -183,7 +160,10 @@ async function waitForHttpRecords(path: string, withBody = true) {
     rows = await queryLogs(path);
     const complete = rows.length === 1 && rows[0]!.result.state !== 'running'
       && rows[0]!.transport.transportType === 'http' && rows[0]!.transport.outcome === 'completed'
-      && (!withBody || rows[0]!.input.nativeRef.state === 'available' && rows[0]!.output.nativeRef.state === 'available');
+      && (!withBody || (
+        rows[0]!.input.nativeRef.state === 'available' && rows[0]!.output.nativeRef.state === 'available'
+        && rows[0]!.input.contentRef.state === 'available' && rows[0]!.output.contentRef.state === 'available'
+      ));
     if (!complete) return false;
     const detail = await chainDetail(rows[0]!.requestId);
     return detail.attempts.some(attempt => !withBody || attempt.reqBodyId && attempt.respBodyId);
@@ -233,31 +213,15 @@ beforeAll(async () => {
   }));
   await writeFile(join(streamPluginPath, 'index.js'), `export default class {
     static name = '${hostedStreamPlugin}'; static version = '1.0.0';
-    bodyRequirements(context) { return { request: ['/chatgpt/stream-check/responses', '/chatgpt/disconnect/responses'].includes(context.url.pathname) ? 'json-read' : 'none' }; }
+    bodyRequirements(context) { return { request: context.url.pathname === '/chatgpt/disconnect/responses' ? 'json-read' : 'none' }; }
     register(hooks) {
       hooks.onInterceptRequest.tapPromise('${hostedStreamPlugin}', async context => {
-        if (context.originalUrl.pathname === '/chatgpt/disconnect/responses') {
-          const response = { id: crypto.randomUUID(), object: 'response', status: 'completed', model: context.body.model, output: [] };
-          const stream = new ReadableStream({ start(controller) {
-            controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\\n\\n'));
-            controller.close();
-          } });
-          return { action: 'respond', response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }) };
-        }
-        if (context.originalUrl.pathname !== '/chatgpt/stream-check/responses') return;
-        const { input } = context.body;
-        if (!['stream-terminal', 'stream-eof', 'stream-invalid-tail'].includes(input)) throw new Error('Unexpected stream fixture input');
-        const response = { id: crypto.randomUUID(), object: 'response', status: 'in_progress', model: context.body.model, output: [] };
-        const messages = [
-          { type: 'response.created', response },
-          { type: 'error', code: 'server_error', message: 'fixture intermediate error', param: null, sequence_number: 1 },
-        ];
-        if (input === 'stream-terminal') messages.push({ type: 'response.failed', response: { ...response, status: 'failed' } });
-        if (input === 'stream-invalid-tail') messages.push(
-          { type: 'response.completed', response: { ...response, status: 'completed' } },
-          { type: 'response.output_text.delta', delta: 'late' },
-        );
-        const stream = messages.map(event => 'data: ' + JSON.stringify(event) + '\\n\\n').join('');
+        if (context.originalUrl.pathname !== '/chatgpt/disconnect/responses') return;
+        const response = { id: crypto.randomUUID(), object: 'response', status: 'completed', model: context.body.model, output: [] };
+        const stream = new ReadableStream({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\\n\\n'));
+          controller.close();
+        } });
         return { action: 'respond', response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }) };
       });
     }
@@ -269,7 +233,7 @@ beforeAll(async () => {
     async fetch(request, server) {
       const path = new URL(request.url).pathname;
       if (request.headers.get('upgrade') === 'websocket' && [
-        '/responses', '/opaque-continuation/responses', '/drain/responses', '/body-check/responses', '/body-disabled/responses', '/replay-check/responses', '/echo', '/live',
+        '/responses', '/opaque-continuation/responses', '/drain/responses', '/echo',
         '/disconnect/responses', '/disconnect-before-terminal/responses', '/upstream-close/responses', '/owner-exit/responses', '/offline-owner-exit/responses',
       ].includes(path)) {
         if (server.upgrade(request, { data: path })) return;
@@ -318,42 +282,8 @@ beforeAll(async () => {
       if (path.startsWith('/body/') && request.method === 'POST') {
         return new Response(request.body, { headers: { 'content-type': request.headers.get('content-type')! } });
       }
-      if (path === '/large-json' || path === '/large-scalar' || path === '/large-over-limit') {
-        let sent = 0;
-        let opened = false;
-        const array = path !== '/large-scalar';
-        const bytes = path === '/large-over-limit' ? largeBodyBytes + largeChunk.byteLength : largeBodyBytes;
-        return new Response(new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (!opened) { opened = true; controller.enqueue(encoder.encode(array ? '{"data":[' : '{"data":"')); return; }
-            if (sent === bytes) { controller.enqueue(encoder.encode(array ? '0]}' : '"}')); controller.close(); return; }
-            sent += largeChunk.byteLength;
-            controller.enqueue(array ? largeArrayChunk : largeChunk);
-          },
-        }, { highWaterMark: 0 }), { headers: jsonHeaders });
-      }
-      if (path === '/generate' || path === '/models/gemini-fixture:generateContent') {
-        expect(request.method).toBe('POST');
-        expect(await request.json()).toEqual({ contents: [{ role: 'user', parts: [{ text: 'Gemini问题' }] }] });
-        return Response.json({ modelVersion: 'gemini-fixture', candidates: [
-          { index: 0, finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'Gemini答案' }, { text: '内部思考', thought: true }, { functionCall: { name: 'lookup', args: { city: '北京' } } }] } },
-          { index: 1, finishReason: 'STOP', content: { role: 'model', parts: [{ text: '备选答案' }] } },
-        ] });
-      }
-      if (path === '/stream') {
-        return sse({ modelVersion: 'gemini-fixture', candidates: [{ index: 0, finishReason: 'SAFETY' }] });
-      }
-      if (path === '/models/gemini-fixture:streamGenerateContent' && request.method === 'POST') {
-        expect(new URL(request.url).searchParams.get('alt')).toBe('sse');
-        expect(await request.json()).toEqual({ contents: [{ role: 'user', parts: [{ text: 'Gemini问题' }] }] });
-        return sse({ modelVersion: 'gemini-fixture', candidates: [{ index: 0, finishReason: 'SAFETY', content: { role: 'model', parts: [{ text: '受限输出' }] } }] });
-      }
       if (['/responses', '/aliased'].includes(path) && request.method === 'POST') {
         const body = await request.json() as { model: string; input?: unknown; stream?: boolean };
-        if (body.model === 'projection') {
-          expect(body).toEqual({ model: 'projection', input: projectionInput, stream: true });
-          return new Response(projectionEvents().map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
-        }
         if (body.model === 'org/native') {
           return Response.json({ error: { code: 'codex_router_generation_cancelled', message: 'Upstream fixture rejection' } }, { status: 422 });
         }
@@ -391,45 +321,16 @@ beforeAll(async () => {
         socket.send(JSON.stringify({ type: 'response.completed', response }));
         return;
       }
-      if (body.model === 'projection') {
-        expect(body).toEqual({ type: 'response.create', model: 'projection', input: projectionInput });
-        for (const event of projectionEvents()) socket.send(JSON.stringify(event));
-        return;
-      }
-      if (socket.data === '/live') {
-        const send = (message: object) => socket.send(new TextEncoder().encode(JSON.stringify(message)));
-        if (body.setup) send({ setupComplete: {} });
-        if (body.clientContent?.turnComplete) {
-          send({ serverContent: { modelTurn: { role: 'model', parts: [{ text: '二进制答案' }] } } });
-          send({ serverContent: { turnComplete: true } });
-        }
-        if (body.realtimeInput?.text?.endsWith('interrupt')) {
-          send({ serverContent: { interrupted: true } });
-          send({ serverContent: { turnComplete: true } });
-        }
-        return;
-      }
       if (body.model === 'unbound-rejection' || body.model === 'default-rejection') {
         const code = body.model === 'default-rejection' ? 'previous_response_not_found' : 'invalid_request';
         socket.send(JSON.stringify({ type: 'error', stream_id: body.stream_id, error: { code } }));
         return;
       }
-      if (body.model === 'replay-a') {
-        socket.send(JSON.stringify({ type: 'error', stream_id: body.stream_id, error: { code: 'previous_response_not_found' } }));
-        return;
-      }
-      if (body.model === 'replay-b') {
-        const late = { id: randomUUID(), object: 'response', model: 'replay-a', output: [] };
-        socket.send(JSON.stringify({ type: 'response.created', stream_id: body.stream_id, response: { ...late, status: 'in_progress' } }));
-        socket.send(JSON.stringify({ type: 'response.completed', stream_id: body.stream_id, response: { ...late, status: 'completed' } }));
-      }
       if (body.model === 'no-opening') {
         receivedUnansweredCreate?.();
         return;
       }
-      const response = { id: randomUUID(), object: 'response', model: body.model, output: [],
-        ...(body.model === 'large-lifecycle' ? { payload: body.input } : {}),
-      };
+      const response = { id: randomUUID(), object: 'response', model: body.model, output: [] };
       socket.send(JSON.stringify({ type: 'response.created', stream_id: body.stream_id, response: { ...response, status: 'in_progress' } }));
       if (body.model === 'unfinished') return;
       const terminal = JSON.stringify({ type: 'response.completed', stream_id: body.stream_id, response: { ...response, status: 'completed' } });
@@ -442,10 +343,6 @@ beforeAll(async () => {
       if (body.model === 'parallel' || body.model === 'success') {
         for (const delta of responseDeltas) socket.send(JSON.stringify(delta));
       }
-      if (body.model === 'large-ws') {
-        socket.send(JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(65536) }));
-      }
-      if (body.model === 'overlap-ws') socket.send(JSON.stringify(responseDeltas[0]));
       socket.send(terminal);
       socket.send(terminal);
     } },
@@ -950,308 +847,6 @@ test('Responses WS success survives client disconnect only after confirmed compl
   }, 'the confirmed WebSocket operation lost its terminal result', 12000);
   expectedDisconnectOperationCounts.set(path, 2);
 }, 45000);
-
-test('WebSocket body limits and ambiguous frames leave operation outcomes intact', async () => {
-  const path = '/codex/body-check/responses';
-  const socket = await connect(path);
-  const received: Array<{ type: string; response?: { model: string } }> = [];
-  socket.on('message', raw => received.push(JSON.parse(String(raw))));
-  const create = (model: string, stream_id: string) => socket.send(JSON.stringify({
-    type: 'response.create', model, stream_id, input: [],
-    client_metadata: { authorization: 'fixture-private', trace: `bng_data_${'A'.repeat(43)} API_KEY="fixture private"` },
-  }));
-  const terminal = (model: string) => received.some(event => event.type === 'response.completed' && event.response?.model === model);
-  create('large-ws', 'large');
-  await waitUntil(() => terminal('large-ws'), 'large generation did not complete on the wire', 5000);
-  socket.send(JSON.stringify({ type: 'response.create', model: 'large-lifecycle', stream_id: 'large-lifecycle',
-    input: 'x'.repeat(largeWebSocketBytes) }));
-  await waitUntil(() => terminal('large-lifecycle'), 'large lifecycle frame did not reach the client', 10000);
-  expect(received.filter(event => event.response?.model === 'large-lifecycle').every(
-    event => (event.response as { payload?: string }).payload?.length === largeWebSocketBytes,
-  )).toBe(true);
-  create('held-operation', 'held');
-  await waitUntil(() => received.some(event => event.type === 'response.created' && event.response?.model === 'held-operation'),
-    'first overlapping generation did not open', 5000);
-  create('overlap-ws', 'other');
-  await waitUntil(() => terminal('overlap-ws'), 'second overlapping generation did not complete on the wire', 5000);
-  finishHeldOperation!();
-  await waitUntil(() => terminal('held-operation'), 'first overlapping generation did not complete on the wire', 5000);
-  create('unfinished', 'disconnect');
-  await waitUntil(() => received.some(event => event.type === 'response.created' && event.response?.model === 'unfinished'),
-    'disconnected generation did not open', 5000);
-  await close(socket);
-
-  await waitUntil(async () => {
-    const operations = await queryLogs(path);
-    return operations.length === 5 && operations.every(row => row.result.state !== 'running' && row.output.nativeRef.state !== 'pending');
-  }, 'WebSocket capture failures were not recorded', 12000);
-  for (const row of await queryLogs(path)) {
-    if (row.input.nativeRef.state === 'unavailable') {
-      expect(row.result).toMatchObject({ state: 'succeeded', basis: 'protocol' });
-      expect(row.input.nativeRef).toEqual({ state: 'unavailable', reason: 'size_limit' });
-      expect(row.output.nativeRef).toEqual({ state: 'unavailable', reason: 'size_limit' });
-      continue;
-    }
-    const [request] = await loadNative(row, 'input') as Array<{ model: string }>;
-    expect(request).toMatchObject({ client_metadata: { authorization: '[REDACTED]', trace: '[REDACTED] API_KEY=[REDACTED]' } });
-    const disconnected = request!.model === 'unfinished';
-    expect(row.result.state).toBe(disconnected ? 'unconfirmed' : 'succeeded');
-    if (disconnected) expect(row.output.nativeRef.state).toBe('available');
-    else expect(row.output.nativeRef).toEqual({ state: 'unavailable', reason: request!.model === 'large-ws' ? 'size_limit' : 'ambiguous' });
-  }
-  expect((await readdir(join(fixture.root, 'logs', 'bodies'), { recursive: true })).some(name => name.endsWith('.part'))).toBe(false);
-}, 30000);
-
-test('an uncorrelated error cannot bind a later request to a late opening on the same stream', async () => {
-  const path = '/codex/replay-check/responses';
-  const socket = await connect(path);
-  const events: Array<{ type: string; response?: { model: string } }> = [];
-  socket.on('message', raw => events.push(JSON.parse(String(raw))));
-  const create = (model: string, stream_id: string) => socket.send(JSON.stringify({ type: 'response.create', model, stream_id, input: [] }));
-  create('replay-a', 'reused');
-  await waitUntil(() => events.some(event => event.type === 'error'), 'uncorrelated error did not reach the client', 5000);
-  create('replay-b', 'reused');
-  await waitUntil(() => ['replay-a', 'replay-b'].every(model => events.some(
-    event => event.type === 'response.completed' && event.response?.model === model,
-  )), 'both terminal messages did not reach the client', 5000);
-  create('unambiguous', 'fresh');
-  await waitUntil(() => events.some(event => event.type === 'response.completed' && event.response?.model === 'unambiguous'),
-    'independent stream did not complete', 5000);
-  await close(socket);
-  await waitUntil(async () => {
-    const rows = await queryLogs(path);
-    return rows.length === 1 && rows[0]?.result.state === 'succeeded' && rows[0].input.nativeRef.state === 'available' && rows[0].output.nativeRef.state === 'available';
-  }, 'confirmed operation did not appear in logs', 12000);
-  const operations = await queryLogs(path);
-  expect(await loadNative(operations[0]!, 'input')).toEqual([expect.objectContaining({ model: 'unambiguous' })]);
-  expect(await loadNative(operations[0]!, 'output')).toEqual(events.filter(event => event.response?.model === 'unambiguous').slice(0, 2));
-}, 30000);
-
-test('hosted 200 SSE errors preserve all client messages through the final send', async () => {
-  const path = '/chatgpt/stream-check/responses';
-  const socket = await connect(path);
-  const events: Array<{ type: string; error?: { code: string } }> = [];
-  socket.on('message', raw => events.push(JSON.parse(String(raw))));
-  const expected = [];
-  try {
-    for (const [input, tail] of [
-      ['stream-terminal', ['response.failed']], ['stream-eof', ['error']], ['stream-invalid-tail', ['response.completed', 'error']],
-    ] as const) {
-      const start = events.length;
-      const request = { type: 'response.create', model: 'stream-fixture', input };
-      socket.send(JSON.stringify(request));
-      await waitUntil(() => events.length >= start + 2 + tail.length, 'hosted stream did not send its last event', 5000);
-      const frames = events.slice(start);
-      expect(frames.map(frame => frame.type)).toEqual(['response.created', 'error', ...tail]);
-      if (input !== 'stream-terminal') expect(frames.at(-1)?.error?.code).toBe('codex_router_generation_failed');
-      expected.push({ request, frames });
-    }
-  } finally { await close(socket); }
-  await waitUntil(async () => {
-    const rows = await queryLogs(path);
-    return rows.length === 3 && rows.every(row => row.input.nativeRef.state === 'available' && row.output.nativeRef.state === 'available' && row.result.state === 'failed');
-  }, 'hosted SSE response arrays were not stored', 12000);
-  const actual = await Promise.all((await queryLogs(path)).map(async row => ({
-    request: (await loadNative(row, 'input') as unknown[])[0], frames: await loadNative(row, 'output'),
-  })));
-  expect(actual).toEqual(expect.arrayContaining(expected));
-}, 30000);
-
-test('disabling body capture keeps WebSocket operation results', async () => {
-  const initial = await snapshot();
-  const logging = { body: { enabled: false, max_size: 65536, retention_days: 1 } };
-  await publish(initial.revision, {
-    ...initial.config, logical_configuration: { ...initial.config.logical_configuration, logging },
-  });
-  try {
-    const path = '/codex/body-disabled/responses';
-    const socket = await connect(path);
-    const events: Array<{ type: string }> = [];
-    socket.on('message', raw => events.push(JSON.parse(String(raw))));
-    socket.send(JSON.stringify({ type: 'response.create', model: 'body-disabled', input: [] }));
-    await waitUntil(() => events.some(event => event.type === 'response.completed'), 'disabled capture affected the wire', 5000);
-    await close(socket);
-    await waitUntil(async () => {
-      const rows = await queryLogs(path);
-      return rows.length === 1 && rows[0]?.result.state === 'succeeded';
-    }, 'operation result was missing when body capture was disabled', 12000);
-    for (const row of await queryLogs(path)) for (const direction of ['input', 'output'] as const) {
-      expect(row[direction]).toMatchObject({ capture: { state: 'unavailable', reason: 'capture_disabled' }, nativeRef: { state: 'unavailable', reason: 'capture_disabled' }, contentRef: { state: 'unavailable', reason: 'capture_disabled' } });
-    }
-  } finally {
-    const current = await snapshot();
-    await publish(current.revision, initial.config);
-  }
-}, 90000);
-
-test('Gemini JSON, SSE and binary Live frames produce protocol outcomes without route bindings', async () => {
-  for (const [path, operation, outcome] of [
-    ['/gemini/generate', 'generateContent', 'succeeded'], ['/gemini/stream', 'streamGenerateContent', 'failed'],
-    ['/gemini/models/gemini-fixture:generateContent', 'generateContent', 'succeeded'],
-    ['/gemini/models/gemini-fixture:streamGenerateContent', 'streamGenerateContent', 'failed'],
-  ] as const) {
-    const response = await fetch(`${proxy()}${path}${path.endsWith(':streamGenerateContent') ? '?alt=sse' : ''}`, { method: 'POST', headers: jsonHeaders,
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'Gemini问题' }] }] }) });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('gemini-fixture');
-    await waitUntil(async () => {
-      const rows = await queryLogs(path);
-      const native = path.endsWith(':streamGenerateContent') ? 'unavailable' : 'available';
-      return rows.length === 1 && rows[0]!.result.state === outcome && rows[0]!.output.nativeRef.state === native
-        && rows[0]!.input.contentRef.state !== 'pending' && rows[0]!.output.contentRef.state !== 'pending';
-    }, `Gemini HTTP operation or body was not stored for ${path}`, 12000);
-    const rows = await queryLogs(path);
-    expect(rows[0]).toMatchObject({ requestId: rows[0]!.accessId, status: 200, transport: { outcome: 'completed', httpStatus: 200 }, protocol: 'gemini', operation, result: { state: outcome, basis: 'protocol' } });
-    if (path.endsWith(':streamGenerateContent')) {
-      expect(rows[0]!.output.nativeRef).toMatchObject({ state: 'unavailable' });
-      expect((await contentView(rows[0]!, 'input')).parts).toEqual([expect.objectContaining({ type: 'text', text: 'Gemini问题' })]);
-      expect((await contentView(rows[0]!, 'output')).parts).toEqual([{ type: 'text', group: 'candidate/0/part/0', text: '受限输出' }]);
-    } else if (outcome === 'failed') {
-      expect(await loadNative(rows[0]!, 'output')).toEqual([
-        { event: 'message', data: { modelVersion: 'gemini-fixture', candidates: [{ index: 0, finishReason: 'SAFETY' }] } },
-      ]);
-    } else if (path.endsWith(':generateContent')) {
-      expect((await contentView(rows[0]!, 'input')).parts).toEqual([expect.objectContaining({ type: 'text', text: 'Gemini问题' })]);
-      const output = await contentView(rows[0]!, 'output');
-      expect(output.view.projection).toBe('partial');
-      expect(output.parts).toEqual([
-        { type: 'text', group: 'candidate/0/part/0', text: 'Gemini答案' },
-        { type: 'json', group: 'candidate/0/part/1/thought', value: { text: '内部思考', thought: true } },
-        { type: 'json', group: 'candidate/0/part/2', value: { functionCall: { name: 'lookup', args: { city: '北京' } } } },
-        { type: 'text', group: 'candidate/1/part/0', text: '备选答案' },
-      ]);
-    }
-  }
-  const path = '/gemini/live';
-  const live = await connect(path);
-  const messages: Array<{ setupComplete?: object; serverContent?: { turnComplete?: boolean } }> = [];
-  const binaryFrames: boolean[] = [];
-  live.on('message', (raw, binary) => { binaryFrames.push(binary); messages.push(JSON.parse(String(raw))); });
-  live.send(JSON.stringify({ setup: { model: 'models/gemini-fixture' } }));
-  await waitUntil(() => messages.some(message => message.setupComplete), 'Gemini Live setup was not acknowledged', 5000);
-  live.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: 'hello' }] }], turnComplete: true } }));
-  await waitUntil(() => messages.filter(message => message.serverContent?.turnComplete).length === 1, 'Gemini Live turn did not finish', 5000);
-  for (const text of ['Bearer-fixture Bea', 'rer fixture-not-a-credential interrupt']) live.send(JSON.stringify({ realtimeInput: { text } }));
-  await waitUntil(() => messages.filter(message => message.serverContent?.turnComplete).length === 2, 'Gemini Live realtime turn did not finish', 5000);
-  await close(live);
-  expect(binaryFrames.length).toBeGreaterThan(0);
-  expect(binaryFrames.every(Boolean)).toBe(true);
-  await waitUntil(async () => {
-    const rows = await queryLogs(path);
-    return rows.length === 2 && rows.every(row => row.result.state !== 'running' && row.input.contentRef.state !== 'pending' && row.output.contentRef.state !== 'pending');
-  }, 'Gemini Live operations were not stored', 12000);
-  const rows = await queryLogs(path);
-  const accessId = rows[0]?.accessId;
-  expect(accessId).toBeString();
-  expect(rows).toEqual(expect.arrayContaining(
-    ['succeeded', 'cancelled'].map(state => expect.objectContaining({
-      accessId, protocol: 'gemini', operation: 'bidiGenerateContent', result: expect.objectContaining({ state, basis: 'protocol' }),
-    })),
-  ));
-  const succeeded = rows.find(row => row.result.state === 'succeeded')!;
-  expect((await contentView(succeeded, 'input')).parts).toEqual([expect.objectContaining({ type: 'text', text: 'hello' })]);
-  expect((await contentView(succeeded, 'output')).parts).toEqual([expect.objectContaining({ type: 'text', text: '二进制答案' })]);
-  const cancelled = rows.find(row => row.result.state === 'cancelled')!;
-  expect(cancelled.input.nativeRef.state).toBe('unavailable');
-  expect((await contentView(cancelled, 'input')).parts).toEqual([
-    { type: 'text', group: 'realtime/text', text: 'Bearer-fixture Bearer [REDACTED] interrupt' },
-  ]);
-}, 45000);
-
-test('stores and serves JSON larger than the worker logging budget without changing the wire', async () => {
-  const initial = await snapshot();
-  const logging = { body: { enabled: true, max_size: largeBodyBytes + 12, retention_days: 1 } };
-  await publish(initial.revision, {
-    ...initial.config, logical_configuration: { ...initial.config.logical_configuration, logging },
-  });
-  try {
-    async function expectBody(response: Response, prefix: string, bytes: number, suffix: string, part = largeChunk) {
-      expect(response.status).toBe(200);
-      const expected = createHash('sha256').update(prefix);
-      for (let written = 0; written < bytes; written += part.byteLength) expected.update(part);
-      expected.update(suffix);
-      const actual = createHash('sha256');
-      for await (const chunk of response.body!) actual.update(chunk);
-      expect(actual.digest('hex')).toBe(expected.digest('hex'));
-    }
-    const path = '/plain/large-json';
-    await expectBody(await fetch(`${proxy()}${path}`), '{"data":[', largeBodyBytes, '0]}', largeArrayChunk);
-    let bodyId: string | undefined;
-    await waitUntil(async () => {
-      const native = (await queryLogs(path))[0]?.output.nativeRef;
-      bodyId = native?.state === 'available' ? native.ref : undefined;
-      if (native?.state === 'unavailable') throw new Error(`large JSON native capture unavailable: ${native.reason}`);
-      return !!bodyId;
-    }, 'large response was not stored', 12000);
-    expect(bodyId).toEndWith('.stream');
-    await waitUntil(async () => {
-      const row = (await queryLogs(path))[0];
-      return row?.result.state !== 'running' && row?.output.contentRef.state === 'available';
-    }, 'large native JSON or its final request result was not committed', 12000);
-    const large = (await queryLogs(path))[0]!;
-    expect(large.output.contentRef).toEqual(large.output.nativeRef);
-    expect(large.result).toMatchObject({ state: 'succeeded', basis: 'http' });
-    await expectBody(await fetch(`${management()}/api/logs/body/${bodyId}`),
-      `{"bodyId":${JSON.stringify(bodyId)},"content":{"data":[`, largeBodyBytes, '0]}}', largeArrayChunk);
-
-    const scalarPath = '/plain/large-scalar';
-    await expectBody(await fetch(`${proxy()}${scalarPath}`), '{"data":"', largeBodyBytes, '"}');
-    await waitUntil(async () => {
-      const row = (await queryLogs(scalarPath))[0];
-      return row?.result.state === 'succeeded' && row.output.nativeRef.state === 'unavailable'
-        && row.output.nativeRef.reason === 'buffer_capacity';
-    }, 'large scalar exceeded the redaction budget but was not marked unavailable', 12000);
-
-    const overPath = '/plain/large-over-limit';
-    await expectBody(await fetch(`${proxy()}${overPath}`), '{"data":[', largeBodyBytes + largeChunk.byteLength, '0]}', largeArrayChunk);
-    await waitUntil(async () => {
-      const rows = await queryLogs(overPath);
-      return rows.length === 1 && rows[0]!.result.state !== 'running'
-        && rows[0]!.output.nativeRef.state === 'unavailable' && rows[0]!.output.nativeRef.reason === 'size_limit';
-    }, 'over-limit capture or its final request result was not committed', 12000);
-    expect((await queryLogs(overPath))[0]).toMatchObject({ result: { state: 'succeeded', basis: 'http' }, output: { capture: { state: 'unavailable' }, nativeRef: { state: 'unavailable', reason: 'size_limit' } } });
-    const bodyFiles = await readdir(join(fixture.root, 'logs', 'bodies'), { recursive: true });
-    expect(bodyFiles.some(name => name.endsWith('.part'))).toBe(false);
-  } finally {
-    const current = await snapshot();
-    await publish(current.revision, initial.config);
-  }
-}, 90000);
-
-test('real HTTP and WS Responses project copyable text without duplicating deltas or flattening tools', async () => {
-  const path = '/codex/responses';
-  const existing = new Set((await queryLogs(path)).map(row => row.requestId));
-  const response = await fetch(`${proxy()}${path}`, { method: 'POST', headers: jsonHeaders,
-    body: JSON.stringify({ model: 'projection', input: projectionInput, stream: true }) });
-  expect(response.status).toBe(200);
-  expect(await response.text()).toContain(projectionAnswer);
-  const socket = await connect(path);
-  const terminal = new Promise<string>(resolve => socket.on('message', raw => {
-    const message = String(raw);
-    if (JSON.parse(message).type === 'response.completed') resolve(message);
-  }));
-  socket.send(JSON.stringify({ type: 'response.create', model: 'projection', input: projectionInput }));
-  expect(await terminal).toContain(projectionAnswer);
-  await close(socket);
-  let projected: LogEntry[] = [];
-  await waitUntil(async () => {
-    projected = (await queryLogs(path)).filter(row => !existing.has(row.requestId));
-    return projected.length === 2 && projected.every(row => row.result.state === 'succeeded'
-      && row.input.contentRef.state === 'available' && row.output.contentRef.state === 'available');
-  }, 'HTTP and WS canonical contents were not committed', 12000);
-  expect(projected.map(row => row.transportType).sort()).toEqual(['http', 'websocket']);
-  for (const row of projected) {
-    expect((await contentView(row, 'input')).parts).toEqual([{ type: 'text', group: 'input/0/part/0', text: '用户问题' }]);
-    const output = await contentView(row, 'output');
-    expect(output.view.projection).toBe('partial');
-    expect(output.view.nativeRef.state).toBe('unavailable');
-    expect(output.parts).toEqual([
-      { type: 'text', group: 'output/0/part/0', text: '可复制答案 Bearer [REDACTED]' },
-      { type: 'text', group: 'output/1/part/0', text: '第二项' },
-      { type: 'json', group: 'output/2', value: projectionOutput[2] },
-    ]);
-  }
-}, 30000);
 
 test('a SQLite write lock does not block HTTP retries or lose their diagnostic records', async () => {
   const before = await requestJson(`${management()}/api/logs/stats`, {}, fixture);

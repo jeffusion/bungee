@@ -26,15 +26,30 @@ test('discovery is authenticated and Cookie requests require Origin and CSRF bef
     expect((await invoke({cookie,origin:PUBLIC_ORIGIN,'x-csrf-token':csrf})).status).toBe(200);expect(calls).toBe(1);
 });
 
-test.each(['issuer-mismatch','unsafe-endpoint','oversize','redirect','unsupported-method','unsupported-alg','unsupported-pkce','network'] as const)('discovery rejects %s and saving a disabled connection applies the same validation',async fault=>{
-    const f=await authFixture({fetch:async()=>{
-        if(fault==='network')throw new Error('unavailable');
-        if(fault==='oversize')return new Response(' '.repeat(1024*1024+1));
-        if(fault==='redirect')return new Response(null,{status:302,headers:{location:'https://evil.example'}});
-        const m=metadata();if(fault==='issuer-mismatch')m.issuer='https://different.example';if(fault==='unsafe-endpoint')m.token_endpoint='http://remote.example/token';if(fault==='unsupported-method')m.token_endpoint_auth_methods_supported=['private_key_jwt'];if(fault==='unsupported-alg')m.id_token_signing_alg_values_supported=['HS256'];if(fault==='unsupported-pkce')m.code_challenge_methods_supported=['plain'];return Response.json(m);
-    }}),owner=await f.login();
-    const discover=await f.call(owner,'/login-connections/discover','POST',{mode:'issuer',url:'https://idp.example'});expect(discover.status).toBeGreaterThanOrEqual(400);
-    const save=await f.call(owner,'/login-connections','POST',{id:crypto.randomUUID(),label:'Disabled',provider:'oidc',configuration:{mode:'issuer',issuer:'https://idp.example'},clientId:'client'});expect(save.status).toBeGreaterThanOrEqual(400);expect(f.secrets.values.size).toBe(0);expect(await (await f.call(owner,'/login-connections')).json()).toEqual({publicOrigin:PUBLIC_ORIGIN, connections:[]});
+test('discovery rejects malformed/unsafe metadata and saving a disabled connection applies the same validation', async () => {
+    let fault: 'issuer-mismatch' | 'unsafe-endpoint' | 'oversize' | 'redirect' | 'unsupported-method' | 'unsupported-alg' | 'unsupported-pkce' | 'network' = 'network';
+    const f = await authFixture({ fetch: async () => {
+        if (fault === 'network') throw new Error('unavailable');
+        if (fault === 'oversize') return new Response(' '.repeat(1024 * 1024 + 1));
+        if (fault === 'redirect') return new Response(null, { status: 302, headers: { location: 'https://evil.example' } });
+        const m = metadata();
+        if (fault === 'issuer-mismatch') m.issuer = 'https://different.example';
+        if (fault === 'unsafe-endpoint') m.token_endpoint = 'http://remote.example/token';
+        if (fault === 'unsupported-method') m.token_endpoint_auth_methods_supported = ['private_key_jwt'];
+        if (fault === 'unsupported-alg') m.id_token_signing_alg_values_supported = ['HS256'];
+        if (fault === 'unsupported-pkce') m.code_challenge_methods_supported = ['plain'];
+        return Response.json(m);
+    } });
+    const owner = await f.login();
+    for (const nextFault of ['issuer-mismatch', 'unsafe-endpoint', 'oversize', 'redirect', 'unsupported-method', 'unsupported-alg', 'unsupported-pkce', 'network'] as const) {
+        fault = nextFault;
+        const discover = await f.call(owner, '/login-connections/discover', 'POST', { mode: 'issuer', url: 'https://idp.example' });
+        expect(discover.status).toBeGreaterThanOrEqual(400);
+        const save = await f.call(owner, '/login-connections', 'POST', { id: crypto.randomUUID(), label: 'Disabled', provider: 'oidc', configuration: { mode: 'issuer', issuer: 'https://idp.example' }, clientId: 'client' });
+        expect(save.status).toBeGreaterThanOrEqual(400);
+        expect(f.secrets.values.size).toBe(0);
+        expect(await (await f.call(owner, '/login-connections')).json()).toEqual({ publicOrigin: PUBLIC_ORIGIN, connections: [] });
+    }
 });
 
 test('discovery URL pins the submitted issuer and rechecks it when beginning a login',async()=>{
