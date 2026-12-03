@@ -1003,6 +1003,8 @@ export interface SSEEnvelope {
   raw?: string;
 }
 export interface Plugin {
+  /** Dispatch adapters may consume wire markers such as Chat Completions' [DONE]. */
+  readonly handlesNonJsonSSE?: true;
   bodyRequirements(context: PluginBodyRequirementContext): PluginBodyRequirements;
   resolveAdmissionModel?: import('./data-admission/worker').WorkerAdmissionPlugin['resolveAdmissionModel'];
   prepareAdmissionAttempt?: import('./data-admission/worker').WorkerAdmissionPlugin['prepareAdmissionAttempt'];

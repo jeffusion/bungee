@@ -23,6 +23,7 @@ const SENSITIVE_HEADERS = new Set([
   'set-cookie',
   'api-key',
   'x-api-key',
+  'x-goog-api-key',
 ]);
 
 /**

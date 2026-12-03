@@ -284,6 +284,7 @@ export interface PrecompiledHooks {
 }
 
 export interface InboundChain {
+  onProtocolFrame?: InboundChain['onStreamChunk'];
   onResponse: (res: Response, ctx: any) => Promise<Response>;
   onRawResponse?: (result: import('./plugin-control/contracts').RawResponseResult, ctx: any) => Promise<import('./plugin-control/contracts').RawResponseResult>;
   onStreamChunk: (chunk: any, ctx: any) => Promise<any[]>;
@@ -1128,6 +1129,9 @@ export class ScopedPluginRegistry {
     const dispatchAdapter = adapter ? this.buildPrecompiledHooks([{scope:{type:'route',routeId},config:{name:'gateway-dispatch-adapter'},priority:0,
       handler:{pluginName:'gateway-dispatch-adapter',config:{},bodyRequirements:adapter.bodyRequirements.bind(adapter),register:adapter.register.bind(adapter)}}], 'dispatch-adapter') : undefined;
     const inbound = this.buildInboundChain(routeId, upstreamId || '', serviceName, dispatchAdapter);
+    if (adapter?.handlesNonJsonSSE && dispatchAdapter) {
+      inbound.onProtocolFrame = (frame, context) => dispatchAdapter.hooks.onStreamChunk.promise(frame, context);
+    }
     const result: PhaseAwareHooks = { dispatchAdapter, routePhase, servicePhase, servicePhases, upstreamPhase, inbound, globalPrecompiled: this.globalPrecompiled, routePrecompiled: this.routePrecompiled.get(routeId) ?? null };
 
     if (cacheable) this.phaseAwareCache.set(cacheKey, result);
@@ -1596,7 +1600,7 @@ export class ScopedPluginRegistry {
       const invoke=<T>(run:()=>T):T=>context && this.serviceHost.rpc ? this.serviceHost.runInInvocation(context,{purpose:'request',callee,signal:input.signal,lease},run):run();
       const result=await invoke(()=>hooks.promise(input));
       if(!result)continue;
-      const wrapAdapter=(adapter:import('./plugin.types').Plugin):import('./plugin.types').Plugin=>({bodyRequirements:adapter.bodyRequirements.bind(adapter),register(target){
+      const wrapAdapter=(adapter:import('./plugin.types').Plugin):import('./plugin.types').Plugin=>({handlesNonJsonSSE:adapter.handlesNonJsonSSE,bodyRequirements:adapter.bodyRequirements.bind(adapter),register(target){
         const wrapped={...target};
         for(const name of ['onResponse','onStreamChunk','onFlushStream','onRawResponse','onError'] as const){
           const hook=target[name];

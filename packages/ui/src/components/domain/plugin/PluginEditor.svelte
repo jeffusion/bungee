@@ -33,13 +33,15 @@
   let editingPluginIndex = $state<number | null>(null);
   let pluginConfig = $state<Record<string, any>>({});
   let configErrors = $state<Record<string, string>>({});
+  let agyEditorSession = $state(0);
   let dialogOpener = $state<HTMLElement | null>(null);
   onMount(async () => {
     try {
       const [schemas, catalog] = await Promise.all([
         PluginsAPI.getEnabledSchemas(scope || 'route'), PluginsAPI.list(),
       ]);
-      availablePlugins = Object.values(schemas).filter(plugin => plugin.name !== 'request-body-redaction');
+      availablePlugins = Object.values(schemas).filter(plugin =>
+        plugin.name !== 'request-body-redaction' && (plugin.name !== 'agy-router' || scope === 'route'));
       globalPluginNames = new Set(catalog.filter(plugin => plugin.runtimeScope === 'global').map(plugin => plugin.name));
 
       if (availablePlugins.length === 0) {
@@ -85,6 +87,7 @@
       selectedPluginName = plugin.name;
       pluginConfig = JSON.parse(JSON.stringify(plugin.options || {}));
     }
+    if (selectedPluginName === 'agy-router') agyEditorSession++;
 
     configErrors = {};
   }
@@ -334,14 +337,16 @@
           {#if selectedPluginName && selectedPluginSchema.length > 0}
             <div class="border-t border-carbon-600 pt-3">
               <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
-              <DynamicPluginForm
-                pluginName={selectedPluginName || ''}
-                schema={selectedPluginSchema}
-                bind:value={pluginConfig}
-                bind:errors={configErrors}
-                onchange={handleConfigChange}
-                onvalidate={handleConfigValidate}
-              />
+              {#key selectedPluginName === 'agy-router' ? agyEditorSession : null}
+                <DynamicPluginForm
+                  pluginName={selectedPluginName || ''}
+                  schema={selectedPluginSchema}
+                  bind:value={pluginConfig}
+                  bind:errors={configErrors}
+                  onchange={handleConfigChange}
+                  onvalidate={handleConfigValidate}
+                />
+              {/key}
             </div>
           {:else if selectedPluginName}
             <div class="border-l-2 border-l-sky-500 bg-sky-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-sky-200">
@@ -362,7 +367,7 @@
               {editingPluginIndex !== null ? $_('plugin.update') : $_('common.add')}
             </Button>
 {/snippet}
-<IndustrialDialog bind:open={showAddDialog} width="42rem" scrollBody={selectedPluginName === 'codex-router' || selectedPluginSchema.some(field => field.type === 'model_mapping')}
+<IndustrialDialog bind:open={showAddDialog} width="42rem" scrollBody={selectedPluginName === 'codex-router' || selectedPluginName === 'agy-router' || selectedPluginSchema.some(field => field.type === 'model_mapping')}
   title={editingPluginIndex !== null ? $_('plugin.editPlugin') : $_('plugin.addPlugin')}
   description={$_('plugin.pluginConfiguration')} closeLabel={$_('common.close')}
   returnFocus={dialogOpener} body={editorBody} footer={editorFooter}

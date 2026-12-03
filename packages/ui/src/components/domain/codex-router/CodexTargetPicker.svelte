@@ -5,10 +5,10 @@
   import { Label } from '$components/ui/label';
   import type { CodexGatewayTarget } from './gateway-targets';
 
-  let { id, label, value, targets, loading = false, error = false, onchange }:
-    { id: string; label: string; value?: { type: 'route' | 'service'; id: string }; targets: CodexGatewayTarget[];
+  let { id, label, pluginName = 'codex-router', value, targets, loading = false, error = false, onchange }:
+    { id: string; label: string; pluginName?: string; value?: { type: 'route' | 'service'; id: string }; targets: CodexGatewayTarget[];
       loading?: boolean; error?: boolean; onchange: (target: { type: 'route' | 'service'; id: string }) => void } = $props();
-  const t = (key: string) => $isLoading ? '' : getPluginText(`editor.${key}`, 'codex-router', (key, options) => $_(key, options));
+  const t = (key: string) => $isLoading ? '' : getPluginText(`editor.${key}`, pluginName, (key, options) => $_(key, options));
   const typeOptions = $derived((['route', 'service'] as const).map(type => ({ value: type, label: t(type) })));
   const targetType = $derived(value?.type === 'route' || value?.type === 'service' ? value.type : '');
   const options = $derived.by(() => {
