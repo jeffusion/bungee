@@ -31,6 +31,8 @@ export interface DispatchRequestInput {
   readonly context: import('../hooks').MutableRequestContext;
   readonly targets: readonly GatewayDispatchTarget[];
   readonly principal?: import('../plugin-extensions').DataPrincipal;
+  /** Transport peer verified by ingress, independent of forwarded HTTP headers. */
+  readonly trustedPeer?: string | null;
   readonly signal: AbortSignal;
   readonly servingRevision?: number;
 }

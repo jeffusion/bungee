@@ -220,7 +220,7 @@ function cloneResponseWithBody(response: Response, body: ReadableStream<Uint8Arr
 
 function redactRequestHeaders(headers: Record<string, string>): Record<string, string> {
   const redacted = { ...headers };
-  for (const name of ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key']) {
+  for (const name of ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key', 'x-goog-api-key']) {
     if (name in redacted) redacted[name] = '[REDACTED]';
   }
   return redacted;
@@ -1110,13 +1110,17 @@ async function executeHttpRequestInternal(
     const entryRoute = route;
     const dispatchContext = createPhaseContext(requestSnapshot,requestId,entryRoute.path,undefined);
     const dispatchHooks = requestRegistry?.getRoutePrecompiledHooks?.(entryRoute.path);
-    if (runtimeContext?.auxiliary || dispatchHooks?.hooks.onDispatchRequest.hasCallbacks()) {
+    const dispatchNeedsJson = dispatchHooks?.hooks.onDispatchRequest.hasCallbacks() &&
+      collectPluginBodyRequirements([dispatchHooks], {
+        requestId, method: req.method, url, routeId: entryRoute.path, stage: 'route',
+      }).request !== 'none';
+    if (runtimeContext?.auxiliary || dispatchNeedsJson) {
       await readSnapshotJson(requestSnapshot,'internal-dispatch',true);
       dispatchContext.body = structuredClone(requestSnapshot.body);
     }
     for(const owner of requestRegistry?.getRoutePluginOwners?.(entryRoute.path,true) ?? [])retainOwner(owner.pluginName,owner.scopeKey);
     const dispatchWork=()=>gatewayHooks().onGatewayDispatch.promise({config,entry:entryRoute,context:dispatchContext,
-      signal:processingSignal,principal:trustedIdentity?.principal,servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection});
+      signal:processingSignal,principal:trustedIdentity?.principal,trustedPeer:getTrustedWorkerPeer(req),servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection});
     let dispatch:import('./contracts').GatewayDispatchDecision;
     if(runtimeContext?.auxiliary){
       const locked=resolveDispatchTarget(config,entryRoute,runtimeContext.auxiliary.target,dispatchContext,'responses');
@@ -1146,8 +1150,11 @@ async function executeHttpRequestInternal(
     if (dispatch.canonicalInput) runtimeContext?.onCanonicalInput?.(dispatch.canonicalInput);
     if (dispatch.diagnostics?.length) reqLogger.addStep('codex_router_conversion',{requestId,protocol:dispatch.protocol,diagnostics:dispatch.diagnostics});
     route = dispatch.route;
+    if (dispatch.target && !requestSnapshot.is_json_body) await readSnapshotJson(requestSnapshot, 'internal-dispatch-selected', true);
+    const entryBody = requestSnapshot.body;
     if (dispatch.target) {
       requestSnapshot.body = dispatch.context.body;
+      requestSnapshot.headers = { ...dispatch.context.headers };
       reqLogger.addStep('internal_dispatch',{entry:entryRoute.id ?? entryRoute.path,target:dispatch.target,model:dispatch.context.body?.model});
     }
     routeId = route.path;
@@ -1188,6 +1195,7 @@ async function executeHttpRequestInternal(
           throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
         }
         dispatch={...dispatch,...prepared};requestSnapshot.body=dispatch.context.body;
+        requestSnapshot.headers = { ...dispatch.context.headers };
         if(prepared.canonicalInput)runtimeContext?.onCanonicalInput?.(prepared.canonicalInput);
         if(prepared.diagnostics?.length)reqLogger.addStep('dispatch_conversion',{requestId,protocol:dispatch.protocol,diagnostics:prepared.diagnostics});
       }
@@ -1223,21 +1231,27 @@ async function executeHttpRequestInternal(
     requestPreparation = reqLogger.startPhase('request_preparation', snapshotEndedAt);
 
     // 构建表达式上下文（用于 upstream 条件过滤）
+    const expressionHeaders = dispatch.target ? requestSnapshot.headers : originalHeaders;
+    const expressionUrl = dispatch.target ? dispatch.context.url : url;
     const expressionContext: ExpressionContext = {
-      headers: originalHeaders,
+      headers: expressionHeaders,
       body: requestSnapshot.is_json_body ? requestSnapshot.body : undefined,
-      request: {headers:originalHeaders,body:requestSnapshot.is_json_body ? requestSnapshot.body : undefined},
-      url: { pathname: url.pathname, search: url.search, host: url.hostname, protocol: url.protocol },
+      request: {headers:expressionHeaders,body:requestSnapshot.is_json_body ? requestSnapshot.body : undefined},
+      url: { pathname: expressionUrl.pathname, search: expressionUrl.search, host: expressionUrl.hostname, protocol: expressionUrl.protocol },
       method: req.method,
       env: process.env as Record<string, string>,
     };
 
+    const entryExpressionContext = dispatch.target ? { ...expressionContext, headers: originalHeaders, body: entryBody,
+      request: { headers: originalHeaders, body: entryBody },
+      url: { pathname: url.pathname, search: url.search, host: url.hostname, protocol: url.protocol },
+    } : expressionContext;
     if (dispatch.target && entryRoute.id !== route.id && !runtimeContext?.skipEntryRate) {
-      const entryAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route:entryRoute,trustedPeer:getTrustedWorkerPeer(req),context:expressionContext,servingRevision:runtimeContext?.servingRevision,signal:processingSignal}), 'onGatewayAdmission');
+      const entryAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route:entryRoute,trustedPeer:getTrustedWorkerPeer(req),context:entryExpressionContext,servingRevision:runtimeContext?.servingRevision,signal:processingSignal}), 'onGatewayAdmission');
       if (!entryAdmission.allowed) throw new DataAdmissionError(entryAdmission.retryAfterMs === undefined ? 503 : 429,'entry_route_rate_limited');
     }
     const rateLimit = runtimeContext?.skipEntryRate && route.id === entryRoute.id ? {allowed:true as const} : requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({
-      route,trustedPeer:getTrustedWorkerPeer(req),context:expressionContext,
+      route,trustedPeer:getTrustedWorkerPeer(req),context:route.id === entryRoute.id ? entryExpressionContext : expressionContext,
       servingRevision:runtimeContext?.servingRevision,signal:req.signal,
     }), 'onGatewayAdmission');
     if (!rateLimit.allowed) {

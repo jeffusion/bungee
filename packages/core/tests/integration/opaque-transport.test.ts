@@ -132,6 +132,23 @@ test('typed SSE plugin N:M output and final flush retain explicit metadata',asyn
   expect(output).toContain('event: explicit-final');expect(output).not.toContain('event: do-not-infer');
   expect(output.match(/id: abc/g)).toHaveLength(3);
 });
+test('an opted-in adapter receives protocol markers outside ordinary object hooks', async () => {
+  const normal: unknown[] = [], markers: string[] = [];
+  const chain = {
+    async onResponse(response: Response) { return response; },
+    async onStreamChunk(event: import('@jeffusion/bungee-core/plugin').SSEEnvelope) { normal.push(event.json); return [event]; },
+    async onProtocolFrame(event: import('@jeffusion/bungee-core/plugin').SSEEnvelope) { markers.push(event.data); return []; },
+    async onFlushStream() { return []; },
+    async onError() {},
+  };
+  const owner = new BodySource(new Response('data: {"part":1}\n\ndata: [DONE]\n\n').body, 1024);
+  try {
+    const body = sharedSSEResponse(owner.take()!, owner.handle(), undefined, {} as any, chain);
+    expect(await new Response(body).text()).toBe('data: {"part":1}\n\n');
+    expect(normal).toEqual([{ part: 1 }]);
+    expect(markers).toEqual(['[DONE]']);
+  } finally { owner.dispose(); }
+});
 test('registered SSE callback with an empty declared demand keeps opaque bytes',async()=>{
   const {createPluginHooks}=await import('../../src/hooks');
   const {ScopedPluginRegistry,getScopedPluginRegistry,setScopedPluginRegistry}=await import('../../src/scoped-plugin-registry');

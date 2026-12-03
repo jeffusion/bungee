@@ -1,6 +1,7 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
   import { getPluginText } from '$utils/plugin-i18n';
+  import { AGY_MODEL_PREFIX, AGY_TARGET_PROTOCOLS } from '$components/domain/agy-router/model-bindings';
   import { createFormatter, isVirtualField } from '$utils/field-transform';
   import { loadCodexGatewayTargets, type CodexGatewayTarget } from '$components/domain/codex-router/gateway-targets';
   import {
@@ -25,7 +26,10 @@
   const translate = (label: string) => getPluginText(label, pluginName, $_);
   let targets = $state<CodexGatewayTarget[] | null>(null);
   let targetsFailed = $state(false);
-  const needsTargets = $derived(pluginName === 'codex-router' && (hasDisplayValue(config.models) || hasDisplayValue(config.collaborationRelay)));
+  const needsTargets = $derived(
+    (pluginName === 'codex-router' && (hasDisplayValue(config.models) || hasDisplayValue(config.collaborationRelay)))
+    || (pluginName === 'agy-router' && hasDisplayValue(config.models))
+  );
   $effect(() => {
     if (!needsTargets) return;
     let active = true;
@@ -133,6 +137,18 @@
    * 根据字段类型格式化显示值
    */
   function formatFieldValue(field: any, value: any): string {
+    if (pluginName === 'agy-router' && field.name === 'models' && Array.isArray(value)) {
+      return value.map(binding => {
+        if (!binding || typeof binding.alias !== 'string' || !binding.target || !['route', 'service'].includes(binding.target.type)) {
+          return displayConfigValue(binding);
+        }
+        const id = `${AGY_MODEL_PREFIX}${binding.alias}`;
+        const source = binding.label ? `${binding.label} (${id})` : id;
+        const protocol = AGY_TARGET_PROTOCOLS[binding.target.protocol as keyof typeof AGY_TARGET_PROTOCOLS] ?? binding.target.protocol;
+        return `${source} → ${binding.model} · ${protocol} · ${displayTarget(binding.target)} · ${binding.contextWindow} tokens`;
+      }).join('\n');
+    }
+
     if (pluginName === 'codex-router' && field.name === 'models') {
       return displayModelBindings(value, displayTarget, mode => translate(mode === 'add' ? 'editor.addModel' : 'editor.replaceModel'));
     }

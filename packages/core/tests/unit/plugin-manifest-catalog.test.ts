@@ -51,6 +51,7 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
   test('accepts every built-in and is deterministic across duplicate or reordered roots', async () => {
     const builtins = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] });
     expect(builtins.names()).toEqual([
+      'agy-router',
       'anthropic-request-sanitizer',
       'anthropic-tool-name-transformer',
       'chatgpt-oauth',

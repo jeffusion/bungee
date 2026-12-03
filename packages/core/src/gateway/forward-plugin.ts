@@ -173,7 +173,7 @@ function headersToRecord(headers: Headers): Record<string, string> {
 
 function headersForLog(headers: Headers, credentialHeaderNames: readonly string[] = []): Record<string, string> {
   const result: Record<string, string> = {};
-  const sensitive = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key',
+  const sensitive = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key', 'x-goog-api-key',
     ...credentialHeaderNames.map(name => name.toLowerCase())]);
   headers.forEach((value, key) => {
     result[key] = sensitive.has(key.toLowerCase())

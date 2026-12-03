@@ -1,0 +1,155 @@
+{
+  "name": "agy-router",
+  "version": "1.0.0",
+  "author": "Bungee Team",
+  "builtin": true,
+  "schemaVersion": 3,
+  "artifactKind": "runtime-plugin",
+  "main": "server/index.ts",
+  "runtimeScope": "scoped",
+  "capabilities": [
+    "hooks",
+    "dynamicRuntimeLoad"
+  ],
+  "uiExtensionMode": "none",
+  "engines": {
+    "bungee": "^6.0.0"
+  },
+  "metadata": {
+    "name": "metadata.name",
+    "description": "plugin.description",
+    "icon": "alt_route"
+  },
+  "configSchema": [
+    {
+      "name": "models",
+      "type": "array",
+      "label": "models.label",
+      "default": [],
+      "validation": {
+        "max": 100
+      },
+      "items": {
+        "name": "binding",
+        "type": "object",
+        "label": "editor.binding",
+        "properties": [
+          {
+            "name": "alias",
+            "type": "string",
+            "label": "editor.alias",
+            "required": true,
+            "validation": {
+              "max": 48
+            }
+          },
+          {
+            "name": "label",
+            "type": "string",
+            "label": "editor.label",
+            "validation": {
+              "trimmed": true,
+              "max": 512
+            }
+          },
+          {
+            "name": "model",
+            "type": "string",
+            "label": "editor.model",
+            "required": true,
+            "validation": {
+              "trimmed": true,
+              "max": 512
+            }
+          },
+          {
+            "name": "contextWindow",
+            "type": "number",
+            "label": "editor.context",
+            "required": true,
+            "validation": {
+              "min": 8192,
+              "max": 2000000
+            }
+          },
+          {
+            "name": "target",
+            "type": "gateway_target",
+            "label": "editor.target",
+            "required": true
+          }
+        ]
+      }
+    }
+  ],
+  "translations": {
+    "zh-CN": {
+      "metadata.name": "Antigravity 模型路由",
+      "plugin.description": "向 Antigravity 模型目录添加 Bungee 路由或服务",
+      "models.label": "模型绑定",
+      "editor.binding": "模型绑定",
+      "editor.alias": "模型别名",
+      "editor.aliasHint": "客户端使用带 agy-ext- 前缀的模型 ID。别名限 1–48 个小写英文字母、数字或连字符，首尾须为字母或数字。",
+      "editor.aliasInvalid": "请输入有效的模型别名，省略 agy-ext- 前缀。",
+      "editor.aliasConflict": "请为每条绑定使用不同的别名。",
+      "editor.label": "显示名称（可选）",
+      "editor.model": "上游模型 ID",
+      "editor.modelRequired": "请填写上游模型 ID。",
+      "editor.context": "上下文窗口（Token）",
+      "editor.contextInvalid": "请输入 8192 至 2000000 之间的整数。",
+      "editor.increase": "增加上下文窗口",
+      "editor.decrease": "减少上下文窗口",
+      "editor.target": "转发目标",
+      "editor.targetProtocol": "目标接收协议",
+      "editor.targetRequired": "请选择可用的转发目标和接收协议。",
+      "editor.targetsError": "无法读取转发目标，请重试。",
+      "editor.targetUnavailable": "目标不可用",
+      "editor.addModel": "新增模型",
+      "editor.noBindings": "尚未配置模型绑定。",
+      "editor.remove": "移除",
+      "editor.retry": "重试",
+      "editor.bindingLimit": "最多配置 100 条模型绑定。",
+      "editor.route": "路由",
+      "editor.service": "服务",
+      "editor.targetType": "目标类型",
+      "editor.targetTypePlaceholder": "选择目标类型",
+      "editor.routePlaceholder": "选择路由",
+      "editor.servicePlaceholder": "选择服务",
+      "editor.noOptions": "没有匹配的选项"
+    },
+    "en": {
+      "metadata.name": "Antigravity Router",
+      "plugin.description": "Add Bungee routes or services to the Antigravity model catalog",
+      "models.label": "Model bindings",
+      "editor.binding": "Model binding",
+      "editor.alias": "Model alias",
+      "editor.aliasHint": "Clients use the model ID with the agy-ext- prefix. Enter 1–48 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.",
+      "editor.aliasInvalid": "Enter a valid model alias without the agy-ext- prefix.",
+      "editor.aliasConflict": "Use a different alias for each model binding.",
+      "editor.label": "Display name (optional)",
+      "editor.model": "Upstream model ID",
+      "editor.modelRequired": "Enter the upstream model ID.",
+      "editor.context": "Context window (tokens)",
+      "editor.contextInvalid": "Enter an integer from 8192 to 2000000.",
+      "editor.increase": "Increase context window",
+      "editor.decrease": "Decrease context window",
+      "editor.target": "Forwarding target",
+      "editor.targetProtocol": "Target protocol",
+      "editor.targetRequired": "Select an available target and protocol.",
+      "editor.targetsError": "Could not load forwarding targets. Try again.",
+      "editor.targetUnavailable": "Target unavailable",
+      "editor.addModel": "Add model",
+      "editor.noBindings": "No model bindings configured.",
+      "editor.remove": "Remove",
+      "editor.retry": "Retry",
+      "editor.bindingLimit": "Configure up to 100 model bindings.",
+      "editor.route": "Route",
+      "editor.service": "Service",
+      "editor.targetType": "Target type",
+      "editor.targetTypePlaceholder": "Select target type",
+      "editor.routePlaceholder": "Select route",
+      "editor.servicePlaceholder": "Select service",
+      "editor.noOptions": "No matching options"
+    }
+  }
+}

@@ -210,11 +210,15 @@ WebSocket 正文开启且宿主有流式存储时提供 `bodies`。`bodies.start
 
 `onDispatchRequest` 只解析编译配置声明的 `gateway_target`，返回最终 target/protocol 及可选一次性 `prepareRequest`。宿主先执行入口和最终目标的只读访问授权，再调用准备回调，随后转换正文并进入正常上游链路。Ingress 插件通过 `authorize(target, policy)` 返回拒绝或 null；此阶段不调用 plan、生成准入票据或提交预算。实际发送前仍执行正式准入，每次最终模型映射和尝试都检查适用权限。
 
+HTTP 调度收到 ingress 验证的 `trustedPeer`，无法验证时为空。按声明预读 JSON，也可以由调度 Hook 在确有需要时通过共享 `bodyHandle` 读取。成功选中目标时，调度上下文的请求头成为目标规则执行前的输入，可用于移除原入口凭据。目标服务和上游仍可通过自身规则设置出站凭据。
+
 声明 `protocol` 的生成调度使用 `@jeffusion/bungee-llms/plugin-api` 的 `protocolRequestPath`：Responses 为 `/responses`，Chat Completions 为 `/v1/chat/completions`，Anthropic Messages 为 `/v1/messages`，Gemini 为 `/v1beta/models/{model}:generateContent` 或 `:streamGenerateContent`，流式 Gemini 设置 `alt=sse`。函数覆盖上述四种格式，具体插件的可选协议仍由其配置和转换能力限定。端点不继承入口路径。service 目标进入所选 Service 的正常分层选择，不执行入口的 `path_rewrite`；route 目标在端点前加目标 route.path，再执行该目标的路径规则。未声明协议的调度使用入口相对路径，同样只为 route 目标添加路由前缀。附属 Responses 请求使用相同端点规则。
 
 上游 URL 的路径作为网关基址前缀拼接。Responses 保留宿主及提供商插件的 `/responses` 入口契约：公共 OpenAI API 的上游基址包含 `/v1`；ChatGPT OAuth 上游基址使用 origin，由其插件改写到 `/v1/responses` 或原生 Codex 后端。其他三种端点已包含 API 版本，上游基址不应重复包含 `/v1` 或 `/v1beta`。
 
 准备回调获得可信 principal、固定 servingRevision、取消信号和 `executeAuxiliary`，WS 还提供宿主生成的连接身份及关闭信号。附属请求只能选择当前插件编译配置中已声明的 route/service；不能提供任意地址、凭据或可信身份，也不能再次内部转交或创建附属请求。它复用唯一 Gateway provider 和完整目标插件链，不通过监听端口绕回自身。
+
+调度适配器声明 `handlesNonJsonSSE: true` 时，共享 SSE 处理只把非 JSON 帧和协议结束标记交给该适配器的流式 Hook。截断帧在进入 Hook 前报错。普通响应转换继续保留原先的非 JSON 帧处理。
 
 同一已认证的 Responses WS 连接切换模型时，宿主可在 Chat Completions 调度的准备回调中提供 `crossModelHistory`，其中 `responseId` 对应当前请求的 `previous_response_id`，`items` 来自该连接的有界历史。准备回调必须解析引用、更新正文并返回 `canonicalInput` 才可发往目标。宿主不将该历史交给未匹配的调度、原生 Responses 目标或附属请求。
 

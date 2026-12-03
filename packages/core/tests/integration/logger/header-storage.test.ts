@@ -22,6 +22,7 @@ describe('header storage', () => {
       'Set-Cookie': 'session=secret',
       'API-Key': 'api-secret',
       'X-API-Key': 'x-api-secret',
+      'X-Goog-Api-Key': 'google-api-secret',
       'x-request-id': 'public-value',
     }, 'original-request');
 
@@ -35,6 +36,7 @@ describe('header storage', () => {
       'Set-Cookie': '[REDACTED]',
       'API-Key': '[REDACTED]',
       'X-API-Key': '[REDACTED]',
+      'X-Goog-Api-Key': '[REDACTED]',
       'x-request-id': 'public-value',
     };
     expect(JSON.parse(readFileSync(join(root, `${id}.json`), 'utf8'))).toEqual(expected);

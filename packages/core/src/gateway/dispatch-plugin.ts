@@ -9,10 +9,10 @@ import { protocolRequestPath, type LLMProtocol } from '@jeffusion/bungee-llms/pl
 export class DispatchPlugin implements Plugin {
   bodyRequirements() { return {request:'none' as const}; }
   register(hooks: PluginHooks): void {
-    hooks.onGatewayDispatch.tapPromise('builtin.dispatch', async ({config,entry,context,signal,principal,servingRevision,webSocketConnection}: GatewayDispatchInput): Promise<GatewayDispatchDecision> => {
+    hooks.onGatewayDispatch.tapPromise('builtin.dispatch', async ({config,entry,context,signal,principal,trustedPeer,servingRevision,webSocketConnection}: GatewayDispatchInput): Promise<GatewayDispatchDecision> => {
       const registry = getScopedPluginRegistry();
       const targets = registry?.getDeclaredDispatchTargets?.(entry.path) ?? [];
-      const dispatch = await registry?.dispatchRequest(entry.path,{context,signal,principal,servingRevision,webSocketConnection,targets},{kind:'gateway-request',revision:servingRevision,target:{requestId:context.requestId,attemptId:context.requestId,principal,routeId:entry.id ?? entry.path,serviceId:null,upstreamId:'dispatch',url:context.originalUrl.href,model:typeof context.body?.model==='string'?context.body.model:null,now:Date.now()}});
+      const dispatch = await registry?.dispatchRequest(entry.path,{context,signal,principal,trustedPeer,servingRevision,webSocketConnection,targets},{kind:'gateway-request',revision:servingRevision,target:{requestId:context.requestId,attemptId:context.requestId,principal,routeId:entry.id ?? entry.path,serviceId:null,upstreamId:'dispatch',url:context.originalUrl.href,model:typeof context.body?.model==='string'?context.body.model:null,now:Date.now()}});
       if (!dispatch) return {route:entry,effective:resolveEffectiveRoute(config,entry),context};
       if (!targets.some(target => target.type === dispatch.target.type && target.id === dispatch.target.id)) throw new DataAdmissionError(403,'dispatch_target_not_declared');
       signal.throwIfAborted();

@@ -55,12 +55,16 @@ export function sharedSSEResponse(input:ReadableStream<Uint8Array>,handle:BodyHa
           closed=true;streamState.clear();reader.releaseLock();controller.close();return;
         }
         const frame=part.value;
-        if(!isObjectBody(frame.json) || frame.data.trim()==='[DONE]' || frame.truncated){
+        const protocolFrame = !isObjectBody(frame.json) || frame.data.trim()==='[DONE]' || frame.truncated;
+        if(protocolFrame && !chain?.onProtocolFrame){
           controller.enqueue(encoder.encode(frame.raw??''));return;
         }
+        if(frame.truncated) throw new BodyProcessingError(502,'invalid_sse_plugin_envelope');
         // Canonical frame/JSON is immutable and shared with accounting; modification gets one local copy.
         const envelope:SSEEnvelope={...frame,json:structuredClone(frame.json),comments:frame.comments?[...frame.comments]:undefined};
-        const outputs=chain?await chain.onStreamChunk(envelope,metadata()):[envelope];index++;
+        const outputs=protocolFrame ? await chain!.onProtocolFrame!(envelope,metadata())
+          : chain ? await chain.onStreamChunk(envelope,metadata()) : [envelope];
+        index++;
         if(!outputs.length)continue;
         for(const output of outputs){
           if(!output || typeof output.data!=='string')throw new BodyProcessingError(502,'invalid_sse_plugin_envelope');
