@@ -87,6 +87,7 @@ import type { MasterSignalController, MasterSignalRuntime } from './signal-handl
 import { createMenuApi } from './menu-api';
 import { createConfigControlApi } from './control-api';
 import { hasUnreleasedMasterStatsResource, type MasterStatsApi } from './master-stats';
+import { logCleanupMethod } from '../api/handlers/logs';
 import { runtimeUpstreams } from './runtime-upstreams';
 import { serializeErrorChain } from './error-chain';
 import { PublicationTaskManager } from './publication-task-manager';
@@ -418,6 +419,7 @@ async function cleanupConstruction(resources: ConstructionResources): Promise<re
     try { await operation(); } catch (error) { errors.push(error); }
   };
   let listenerStopped = true;
+  resources.stats?.stopCleanup?.();
   if (resources.listener !== null) {
     resources.listener.stopAccepting?.();
     try { await resources.listener.stop(); }
@@ -645,10 +647,9 @@ export async function startMasterComposition(
       resources.statsResourceUnreleased = hasUnreleasedMasterStatsResource(error);
       throw error;
     }
-    if (resources.stats?.configureLogging !== undefined || resources.stats?.startCleanup !== undefined) {
+    if (resources.stats?.configureLogging !== undefined) {
       const authoritativeSnapshot = resources.repository.getSnapshot();
-      resources.stats.configureLogging?.(authoritativeSnapshot.aggregate.logical_configuration.logging);
-      resources.stats.startCleanup?.();
+      resources.stats.configureLogging(authoritativeSnapshot.aggregate.logical_configuration.logging);
     }
     const ownerEndTasks = new Set<Promise<void>>();
     const endRequestLogOwner = (fact: ConfirmedLogOwnerEnd): void => {
@@ -1471,6 +1472,24 @@ export async function startMasterComposition(
     let runtimeStarted = false;
     let runtimeStopping = false;
     let startupRecoveryFailure: Error | null = null;
+    let logCleanupReady = false;
+    let logCleanupStarted = false;
+    const logCleanupStartFailed = (error: unknown): void => {
+      logCleanupStarted = false;
+      if (!runtimeStopping) logger.warn({ error: serializeErrorChain(error) }, 'Log cleanup startup failed');
+    };
+    const startLogCleanupIfReady = (): void => {
+      if (logCleanupStarted || !runtimeReady || runtimeStopping || !resources.stats?.startCleanup) return;
+      try {
+        const { management, data } = updateReadiness();
+        if (!management || !data) return;
+        logCleanupReady = true;
+        logCleanupStarted = true;
+        void Promise.resolve(resources.stats.startCleanup()).catch(logCleanupStartFailed);
+      } catch (error) {
+        logCleanupStartFailed(error);
+      }
+    };
     const evidenceKey = (worker: Pick<ServingConfigWorker, 'revision' | 'content_hash' | 'plugin_catalog_hash'>): string =>
       `${worker.revision}:${worker.content_hash}:${worker.plugin_catalog_hash}`;
     const claimPublication = async (): Promise<ActiveConfigurationPublication | null> => {
@@ -2435,7 +2454,10 @@ export async function startMasterComposition(
       pluginCatalogHash: catalog.hash,
       now: dependencies.clock.now,
       scheduler: dependencies.configurationRecoveryScheduler,
-      onRecovered: () => { publicationBlocked = false; },
+      onRecovered: () => {
+        publicationBlocked = false;
+        startLogCleanupIfReady();
+      },
       onFatal: (error) => {
         if (!runtimeReady) startupRecoveryFailure = error;
         if (runtimeStarted) runtime?.reportAsynchronousFailure(new MasterRuntimeError('startup_incomplete', 'master recovery failed', error));
@@ -2460,6 +2482,7 @@ export async function startMasterComposition(
     communicationTimer.unref?.();
     const healthTimer = setInterval(() => {
       if (communicationStopped || !configurationStorageHealthy) return;
+      startLogCleanupIfReady();
       const ingressFresh = resources.ingressController?.trustedActiveAdmissionIfFresh?.();
       const healthy = runtimeReady && !runtimeStopping && pluginStorageHealthy && resources.stats?.healthy?.() !== false
         && managementAuth.available() && !!ingressFresh
@@ -2545,6 +2568,7 @@ export async function startMasterComposition(
     };
     const stopAcceptingRecovery = (): void => {
       runtimeStopping = true;
+      resources.stats?.stopCleanup?.();
       controlReconciliationStopped = true;
       ingressBootRecoveryGate.cancel();
       stopDataRecovery();
@@ -2883,7 +2907,16 @@ export async function startMasterComposition(
           serving_revision: servingRevision,
         };
       },
-      statsApi: resources.stats ?? undefined,
+      statsApi: resources.stats === null ? undefined : {
+        matches: path => resources.stats!.matches(path),
+        handle: request => {
+          if (request.method === 'POST' && logCleanupMethod(new URL(request.url).pathname) === 'POST') {
+            startLogCleanupIfReady();
+            if (!logCleanupReady) return Promise.resolve(Response.json({ error: 'observability_unavailable' }, { status: 503 }));
+          }
+          return resources.stats!.handle(request);
+        },
+      },
       onConfigurationCommitted: async (snapshot) => {
         resources.stats?.configureLogging?.(snapshot.aggregate.logical_configuration.logging);
         if (prospectiveSnapshot === null) await reconcileControl();
@@ -3159,6 +3192,7 @@ export async function startMasterComposition(
     publicShutdown = signals.shutdown;
     requestShutdown = signals.shutdown;
     await armDaemon();
+    startLogCleanupIfReady();
     const baseHandle = {
       shutdownForUpdate: coordinateShutdown,
       updateReadiness,

@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 import { Database } from 'bun:sqlite';
 import { dirname } from 'node:path';
-import { createMasterStats, type MasterStatsApi } from './master-stats';
-import { initializeAccessDatabaseForMaster } from '../access-database';
+import { createMasterLogStorage, createMasterStats, MasterStatsInitializationError, type MasterStatsApi } from './master-stats';
+import { initializeAccessDatabaseConnection, initializeAccessDatabaseForMaster } from '../access-database';
 import { MigrationManager } from '../migrations';
 import { AccessLogWriter } from '../logger/access-log-writer';
 import type { AccessLogTask } from './observability-client';
@@ -11,11 +11,14 @@ import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 import { readKernelBootSessionId } from './process-identity';
 import { kernelMonotonicNowMs } from './kernel-monotonic-clock';
 import { WORKER_RPC_ATTEMPT_TIMEOUT_MS } from '../data-admission/errors';
+import { LogCleanupService } from '../logger/log-cleanup';
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
 const scope = globalThis as unknown as DedicatedWorkerGlobalScope;
 let stats: MasterStatsApi | null = null;
 let database: Database | null = null;
+let cleanupDatabase: Database | null = null;
+let cleanup: LogCleanupService | null = null;
 let accessLog: AccessLogWriter | undefined;
 let accessFile: FileLogWriter | undefined;
 let accessLogLabel = 'Ingress';
@@ -54,7 +57,44 @@ async function closeAccessLog(): Promise<void> {
   if (errors.length) throw new AggregateError(errors, 'Access log close failed');
   accessLog = undefined; accessFile = undefined;
 }
+function openCleanup(path: string, retention: BigInt64Array): void {
+  if (cleanupDatabase) throw new Error('log_cleanup_already_open');
+  const database = cleanupDatabase = new Database(path, { create: false, readwrite: true });
+  try {
+    initializeAccessDatabaseConnection(database);
+    const { bodyStorage, headerStorage } = createMasterLogStorage(path);
+    const retentionBits = new DataView(new ArrayBuffer(8));
+    cleanup = new LogCleanupService({
+      database, bodyStorage, headerStorage,
+      readRetentionDays() {
+        retentionBits.setBigInt64(0, Atomics.load(retention, 0));
+        return retentionBits.getFloat64(0);
+      },
+    });
+  } catch (error) {
+    try { database.close(true); cleanupDatabase = null; }
+    catch (closeError) { throw new MasterStatsInitializationError(error, closeError); }
+    throw error;
+  }
+}
+
+async function closeCleanup(database: Database): Promise<void> {
+  const errors: unknown[] = [];
+  try { await cleanup?.stop(); } catch (error) { errors.push(error); }
+  await Promise.allSettled([...operations]);
+  try { database.close(true); } catch (error) { errors.push(error); }
+  if (errors.length) throw Object.assign(new AggregateError(errors, 'Log cleanup close failed'), { resourceUnreleased: true });
+  cleanup = null;
+  cleanupDatabase = null;
+}
+
 async function execute(method: string, args: readonly any[]): Promise<unknown> {
+  if (method === 'openCleanup') { openCleanup(args[0], args[1]); return null; }
+  if (cleanup) {
+    if (method === 'runCleanup') return cleanup.runCleanup();
+    if (method === 'startCleanup') { cleanup.start(); return null; }
+    throw new Error('unknown_log_cleanup_operation');
+  }
   if (method === 'migrate') {
     const settings = initializeAccessDatabaseForMaster(args[0]);
     const result = await new MigrationManager(args[0]).migrate();
@@ -164,8 +204,6 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     if (!adapter || !Object.hasOwn(adapter,operation) || !Array.isArray(values)) throw new Error('observation_capability_unavailable');
     return await adapter[operation]!(...values) ?? null;
   }
-  if (method === 'configure') {stats.configureLogging?.(args[0]);return null;}
-  if (method === 'cleanup') {stats.startCleanup?.();return null;}
   if (method === 'request') {
     if (bodies.size + creatingResponses >= 128) throw new Error('observability_response_capacity');
     creatingResponses++;
@@ -195,10 +233,14 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
 }
 scope.onmessage = event => {
   const {id,method,args} = event.data;
-  const reply = (work: Promise<unknown>) => work.then(value=>scope.postMessage({id,value}),error=>scope.postMessage({id,error:{code:'observability_storage_failure',message:error instanceof Error ? error.message : 'storage failure',resourceUnreleased:(error as any)?.resourceUnreleased===true}}));
+  const reply = (work: Promise<unknown>) => work.then(value=>scope.postMessage({id,value}),error=>scope.postMessage({id,error:{
+    code: method === 'runCleanup' && typeof error?.code === 'string' ? error.code : 'observability_storage_failure',
+    message:error instanceof Error ? error.message : 'storage failure',resourceUnreleased:error?.resourceUnreleased===true,
+  }}));
   if (closing) {void reply(Promise.reject(new Error('observability_closing')));return;}
   if (method === 'close') {
     closing = true;
+    if (cleanupDatabase) { void reply(closeCleanup(cleanupDatabase)); return; }
     void reply((async()=>{
       // End stream pulls before draining adapter tasks and acknowledging database close.
       await Promise.all([...bodies.values()].map(async body=>{body.lifetime.abort();await body.reader.cancel();}));

@@ -3,6 +3,7 @@ import { logger } from '../logger';
 import { DAEMON_UPDATES_PATH } from '@jeffusion/bungee-types';
 import { PLUGIN_STORAGE_RPC_PATH } from '../data-admission/rpc';
 import { isConfigurationMutationRequest } from '../master-runtime/control-api';
+import { logCleanupMethod, LOG_CLEANUP_WAIT_MS } from '../api/handlers/logs';
 import { attestManagementRequestSource } from './request-source';
 import { PLUGIN_PEER_WS_PATH, type PluginPeerConnectionData, type PluginPeerWebSocketServer } from '../plugin-services/peer-websocket';
 import {
@@ -274,6 +275,11 @@ export function createManagementListener(options: ManagementListenerOptions): Ma
           };
           const handledRequest = new Request(request, { signal: combined.signal });
           if (isConfigurationMutationRequest(handledRequest)) connection.timeout(request, 120);
+          else if (profile === 'management' && handledRequest.method === 'POST' &&
+            logCleanupMethod(new URL(handledRequest.url).pathname) === 'POST') {
+            // Leave time to authenticate and write the cleanup deadline response.
+            connection.timeout(request, LOG_CLEANUP_WAIT_MS / 1000 + 5);
+          }
           attestManagementRequestSource(handledRequest, connection.requestIP(request)?.address, options.trustedProxyAddresses);
           const response = await handleManagementRequest(handledRequest, options, context);
           return trackManagementResponse(response, settle);

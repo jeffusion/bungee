@@ -78,7 +78,6 @@ async function main(): Promise<void> {
         logQueryService: new LogQueryService(accessLogWriter.getDatabase()),
         bodyStorage: {} as any,
         headerStorage: {} as any,
-        cleanupService: {} as any,
       });
       const responseJson = async (response: Response | Promise<Response>) => {
         const resolved = await response;

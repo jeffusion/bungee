@@ -1,11 +1,13 @@
 import { afterEach, expect, test, spyOn } from 'bun:test';
-import { readFileSync, readdirSync, rmSync,mkdirSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync,mkdirSync, promises as files, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { MigrationManager, migrations } from '../../../src/migrations';
 import { migrateAccessDatabase } from '../../../src/migrations/migration-manager';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
+import { BodyStorageManager } from '../../../src/logger/body-storage';
 import { FileLogWriter, isReleasedFileLogDataLoss } from '../../../src/logger/file-log-writer';
+import { HeaderStorageManager } from '../../../src/logger/header-storage';
 import { LogQueryService, RESULT_STATES } from '../../../src/api/logs';
 import { LogsHandler } from '../../../src/api/handlers/logs';
 import { StatsHandler } from '../../../src/api/handlers/stats';
@@ -19,7 +21,7 @@ afterEach(async()=>{for(const writer of writers.splice(0))await writer.close();f
 async function fixture(){const root=makeCanonicalTempDir('bungee-transport');roots.push(root);const dbPath=join(root,'access.db');
   expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();const writer=new AccessLogWriter(dbPath);writers.push(writer);
   const db=writer.getDatabase();return{root,dbPath,writer,db,query:new LogQueryService(db)};}
-const handler=(query:LogQueryService)=>new LogsHandler({logQueryService:query,bodyStorage:{} as any,headerStorage:{} as any,cleanupService:{} as any});
+const handler=(query:LogQueryService)=>new LogsHandler({logQueryService:query,bodyStorage:{} as any,headerStorage:{} as any});
 function finish(writer:AccessLogWriter,id:string,state:'succeeded'|'failed'|'cancelled'|'incomplete'='succeeded',type:'http'|'websocket'='http'){
   writer.beginRequest(logInit(id,type==='websocket'?{transportType:type,ownerId:logOwner(2),accessId:`${id}-connection`,connectionId:`${id}-connection`}:{}));
   if(type==='http')writer.patchTransport(httpTransport(id));
@@ -500,6 +502,274 @@ test('retention physically removes facts behind a monotonic watermark, preserves
     cleanup.configure({retentionDays:10});await cleanup.runCleanup();expect(db.query('SELECT cutoff FROM request_log_retention').get()).toEqual({cutoff});expect(db.query('SELECT COUNT(*) AS count FROM request_log_owner_ends').get()).toEqual({count:1});
   }finally{clock.mockRestore();}
 });
+test('retention yields its write lock and resumes after a committed batch is interrupted', async () => {
+  const { db, dbPath, writer } = await fixture();
+  const now = 3 * 86400000;
+  const cutoff = now - 86400000;
+  const clock = spyOn(Date, 'now').mockReturnValue(now);
+  const cleanupDb = new Database(dbPath);
+  const peer = new Database(dbPath);
+  cleanupDb.run('PRAGMA busy_timeout=5000');
+  const fileCutoffs: number[] = [];
+  const cleanupFiles = async (cutoffTime: number) => {
+    fileCutoffs.push(cutoffTime);
+    return { deletedDirs: 0, deletedFiles: 0 };
+  };
+  const options = { database: cleanupDb, bodyStorage: { cleanup: cleanupFiles }, headerStorage: { cleanup: cleanupFiles } };
+  const cleanup = new LogCleanupService(options);
+  const logCount = () => db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM access_logs').get()!.count;
+  const factCount = () => db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM request_log_facts WHERE request_id LIKE 'expired-%'").get()!.count;
+  try {
+    db.run(`WITH RECURSIVE requests(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM requests WHERE id<300)
+      INSERT INTO access_logs(request_id,timestamp,method,path,duration,created_at)
+      SELECT 'expired-'||id,?,'GET','/test',1,0 FROM requests`, [cutoff - 1]);
+    db.run(`INSERT INTO request_log_facts(request_id,facts,received_at)
+      SELECT request_id,'{"init":{}}',? FROM access_logs`, [cutoff - 1]);
+    db.run(`INSERT INTO request_log_facts(rowid,request_id,facts,received_at)
+      VALUES (-9223372036854775808,'first-orphan','{}',?)`, [cutoff - 1]);
+    db.run(`WITH RECURSIVE orphans(id) AS (VALUES (0) UNION ALL SELECT id+1 FROM orphans WHERE id<130)
+      INSERT INTO request_log_facts(rowid,request_id,facts,received_at)
+      SELECT 9007199254740993+id,'large-orphan-'||id,'{}',? FROM orphans`, [cutoff - 1]);
+
+    peer.run('BEGIN IMMEDIATE');
+    const interrupted = cleanup.runCleanup().catch(error => error);
+    const joinedInterrupted = cleanup.runCleanup().catch(error => error);
+    expect(db.query('SELECT cutoff FROM request_log_retention').get()).toEqual({ cutoff: 0 });
+    expect(cleanupDb.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 });
+    peer.run('COMMIT');
+
+    const deadline = performance.now() + 2000;
+    while (logCount() === 300 && performance.now() < deadline) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    const remaining = logCount();
+    expect(remaining).toBeGreaterThan(0);
+    expect(remaining).toBeLessThan(300);
+    expect(factCount()).toBe(remaining);
+    expect(db.query('SELECT cutoff FROM request_log_retention').get()).toEqual({ cutoff });
+    peer.run('BEGIN IMMEDIATE');
+    peer.run('COMMIT');
+    const stopping = cleanup.stop();
+    await expect(cleanup.runCleanup()).rejects.toThrow('log_cleanup_stopped');
+    await stopping;
+    const interruption = await interrupted;
+    expect(interruption).toMatchObject({ code: 'log_cleanup_stopped' });
+    expect(await joinedInterrupted).toBe(interruption);
+    expect(logCount()).toBe(remaining);
+    expect(fileCutoffs).toEqual([]);
+
+    const deleted = Array.from({ length: 300 }, (_, index) => `expired-${index + 1}`).find(id =>
+      db.query('SELECT 1 FROM access_logs WHERE request_id=?').get(id) === null)!;
+    writer.beginRequest(logInit(deleted, { startedAt: cutoff - 1 }));
+    await writer.flush();
+    expect(logCount()).toBe(remaining);
+    expect(factCount()).toBe(remaining);
+
+    let retentionDays = 1;
+    const restarted = new LogCleanupService({ ...options, retentionDays: 10, readRetentionDays: () => retentionDays });
+    expect(restarted.getConfig().retentionDays).toBe(1);
+    const resumed = restarted.runCleanup();
+    retentionDays = 10;
+    expect(restarted.getConfig().retentionDays).toBe(10);
+    const joinedResumed = restarted.runCleanup();
+    const result = await resumed;
+    expect(result.deletedSqliteRecords).toBe(remaining);
+    expect(await joinedResumed).toBe(result);
+    expect(logCount()).toBe(0);
+    expect(db.query('SELECT COUNT(*) AS count FROM request_log_facts').get()).toEqual({ count: 0 });
+    expect(fileCutoffs).toEqual([cutoff, cutoff]);
+
+    db.run(`WITH RECURSIVE requests(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM requests WHERE id<130)
+      INSERT INTO access_logs(request_id,timestamp,method,path,duration,created_at)
+      SELECT 'retained-'||id,?,'GET','/test',1,0 FROM requests`, [now]);
+    db.run(`INSERT INTO request_log_facts(request_id,facts,received_at)
+      SELECT request_id,'{}',? FROM access_logs`, [now]);
+    const statements = spyOn(cleanupDb, 'run');
+    try {
+      expect(await restarted.runCleanup()).toMatchObject({ deletedSqliteRecords: 0 });
+      expect(statements.mock.calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE')).toHaveLength(1);
+    } finally { statements.mockRestore(); }
+    expect(logCount()).toBe(130);
+    expect(db.query('SELECT COUNT(*) AS count FROM request_log_facts').get()).toEqual({ count: 130 });
+  } finally {
+    if (peer.inTransaction) peer.run('ROLLBACK');
+    await cleanup.stop();
+    cleanupDb.close(true);
+    peer.close(true);
+    clock.mockRestore();
+  }
+});
+
+test('retention retries a reader-blocked DELETE-journal COMMIT up to the connection budget and stops during backoff', async () => {
+  const { db, dbPath } = await fixture();
+  expect(db.query('PRAGMA journal_mode=DELETE').get()).toEqual({ journal_mode: 'delete' });
+  const cleanupDb = new Database(dbPath);
+  const peer = new Database(dbPath);
+  cleanupDb.run('PRAGMA busy_timeout=305');
+  let monotonic = 0;
+  const wall = spyOn(Date, 'now').mockReturnValue(2 * 86400000);
+  const clock = spyOn(performance, 'now').mockImplementation(() => monotonic);
+  const retries: { delay: number; fire: () => void }[] = [];
+  const setTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(setTimer, {
+    apply(target, receiver, args) {
+      const handle = Reflect.apply(target, receiver, args);
+      const [callback, delay] = args;
+      if (typeof delay === 'number' && delay > 0 && delay <= 20) {
+        clearTimeout(handle);
+        retries.push({ delay, fire: callback });
+      }
+      return handle;
+    },
+  }));
+  async function fireRetry() {
+    const next = retries.shift()!;
+    expect(next).toBeDefined();
+    monotonic += next.delay;
+    next.fire();
+    await Promise.resolve();
+  }
+  const cleanFiles = async () => ({ deletedDirs: 0, deletedFiles: 0 });
+  const cleanup = new LogCleanupService({ database: cleanupDb, bodyStorage: { cleanup: cleanFiles }, headerStorage: { cleanup: cleanFiles } });
+  const retention = () => db.query('SELECT cutoff FROM request_log_retention').get();
+  const lockReader = () => {
+    peer.run('BEGIN');
+    peer.query('SELECT cutoff FROM request_log_retention').get();
+  };
+  try {
+    lockReader();
+    const run = cleanup.runCleanup().catch(error => error);
+    expect(cleanupDb.inTransaction).toBe(false);
+    expect(cleanupDb.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 305 });
+    expect(retention()).toEqual({ cutoff: 0 });
+    while (monotonic < 240) await fireRetry();
+    peer.run('COMMIT');
+    await fireRetry();
+    expect(await run).toMatchObject({ deletedSqliteRecords: 0 });
+    expect(retention()).toEqual({ cutoff: 86400000 });
+
+    lockReader();
+    const deadline = monotonic + 305;
+    const expires = cleanup.runCleanup().catch(error => error);
+    while (monotonic < deadline - 5) await fireRetry();
+    await fireRetry();
+    expect(await expires).toMatchObject({ code: 'SQLITE_BUSY' });
+    expect(monotonic).toBe(deadline);
+    expect(cleanupDb.inTransaction).toBe(false);
+    expect(cleanupDb.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 305 });
+
+    const stopped = cleanup.runCleanup().catch(error => error);
+    expect(retries).toHaveLength(1);
+    await cleanup.stop();
+    expect(await stopped).toMatchObject({ code: 'log_cleanup_stopped' });
+    expect(cleanupDb.inTransaction).toBe(false);
+  } finally {
+    if (peer.inTransaction) peer.run('ROLLBACK');
+    await cleanup.stop();
+    timer.mockRestore();
+    clock.mockRestore();
+    wall.mockRestore();
+    cleanupDb.close(true);
+    peer.close(true);
+  }
+});
+
+test('fractional retention preserves body and header references at the cutoff across UTC midnight', async () => {
+  const start = '2026-11-30T23:59:59Z';
+  const later = '2026-12-01T00:00:01Z';
+  const cutoffDate = '2026-11-29T11:59:59Z';
+  const retentionDays = 1.5;
+  const { root, db, writer, query } = await fixture();
+  const bodyDir = join(root, 'bodies');
+  const headerDir = join(root, 'headers');
+  const bodyStorage = new BodyStorageManager({}, bodyDir);
+  const headerStorage = new HeaderStorageManager({}, headerDir);
+  const cutoff = Date.parse(cutoffDate);
+  const clock = spyOn(Date, 'now').mockReturnValue(Date.parse(start));
+  const cleanup = new LogCleanupService({ database: db, bodyStorage, headerStorage, retentionDays });
+  const body = { result: 'retained' };
+  const headers = { 'x-test': 'retained' };
+  try {
+    const boundaryRef = `${cutoffDate.slice(0, 10)}/response-boundary`;
+    const expiredRef = '2026-11-28/response-expired';
+    for (const [id, timestamp, ref] of [['boundary', cutoff, boundaryRef], ['expired', Date.parse('2026-11-28'), expiredRef]] as const) {
+      for (const [directory, value] of [[bodyDir, body], [headerDir, headers]] as const) {
+        mkdirSync(join(directory, ref.slice(0, 10)), { recursive: true });
+        writeFileSync(join(directory, `${ref}.json`), JSON.stringify(value));
+      }
+      writer.writeAttempt({ scope: 'request', revision: 1, requestId: id, timestamp, method: 'GET', path: '/test',
+        status: 200, duration: 1, respBodyId: ref, respHeaderId: ref });
+    }
+    await writer.flush();
+    const run = cleanup.runCleanup();
+    clock.mockReturnValue(Date.parse(later));
+    expect(await run).toMatchObject({ deletedSqliteRecords: 1, deletedBodyDirs: 1, deletedBodyFiles: 1 });
+    expect(db.query('SELECT cutoff FROM request_log_retention').get()).toEqual({ cutoff });
+    expect(await query.getById('expired')).toBeNull();
+    const retained = await query.getById('boundary');
+    expect(retained).toMatchObject({ respBodyId: boundaryRef, respHeaderId: boundaryRef });
+    expect(await bodyStorage.load(retained!.respBodyId!)).toEqual({ found: true, value: body });
+    expect(await headerStorage.load(retained!.respHeaderId!)).toEqual(headers);
+    expect(await bodyStorage.load(expiredRef)).toEqual({ found: false });
+    expect(await headerStorage.load(expiredRef)).toBeNull();
+  } finally {
+    await cleanup.stop();
+    clock.mockRestore();
+  }
+});
+
+test('stopping during body cleanup waits for the in-flight unlink and skips header cleanup', async () => {
+  const { root, db } = await fixture();
+  const bodyDir = join(root, 'bodies');
+  const headerDir = join(root, 'headers');
+  const date = '2000-01-01';
+  const phaseDir = join(bodyDir, date);
+  for (const directory of [bodyDir, headerDir]) {
+    mkdirSync(join(directory, date), { recursive: true });
+    for (const name of ['a', 'b']) writeFileSync(join(directory, date, name), name);
+  }
+  const entered = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  const deletions: string[] = [];
+  const unlink = files.unlink;
+  const rmdir = files.rmdir;
+  const interception = spyOn(files, 'unlink').mockImplementation(async target => {
+    deletions.push(String(target));
+    if (String(target).startsWith(`${phaseDir}/`)) {
+      entered.resolve(String(target));
+      await release.promise;
+    }
+    await unlink(target);
+  });
+  const directories = spyOn(files, 'rmdir').mockImplementation((target, options) => {
+    deletions.push(String(target));
+    return rmdir(target, options);
+  });
+  const cleanup = new LogCleanupService({ database: db,
+    bodyStorage: new BodyStorageManager({}, bodyDir), headerStorage: new HeaderStorageManager({}, headerDir) });
+  let stopped = false;
+  const run = cleanup.runCleanup().catch(error => error);
+  try {
+    const inFlight = await Promise.race([entered.promise, run.then(outcome => { throw outcome; })]);
+    const performed = [...deletions];
+    const stopping = cleanup.stop().then(() => { stopped = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    expect(await Bun.file(inFlight).exists()).toBe(true);
+    release.resolve();
+    await stopping;
+    expect(await run).toMatchObject({ code: 'log_cleanup_stopped' });
+    expect(deletions).toEqual(performed);
+    expect(await files.readdir(phaseDir)).toHaveLength(1);
+    expect(await Bun.file(inFlight).exists()).toBe(false);
+    expect(await files.readdir(join(headerDir, date))).toHaveLength(2);
+  } finally {
+    release.resolve();
+    await cleanup.stop();
+    directories.mockRestore();
+    interception.mockRestore();
+  }
+});
 test('content API preserves candidate/part identity, typed evidence, raw JSON arrays, independent expiry and opaque unavailability reasons',async()=>{
   const {writer,query}=await fixture();for(const id of ['canonical','raw','null','expired','unavailable'])writer.beginRequest(logInit(id));
   writer.patchContent({requestId:'canonical',direction:'output',content:{capture:{state:'available'},projection:'partial',contentRef:{state:'available',ref:'canonical-ref'},nativeRef:{state:'available',ref:'native-expired'}}});
@@ -511,7 +781,7 @@ test('content API preserves candidate/part identity, typed evidence, raw JSON ar
     {mode:'append',part:{type:'json',group:'candidate-a/part-0',value:{reasoning:true}}},{mode:'append',part:{type:'text',group:'candidate-a/part-0',text:' duplicate'}},
     {mode:'replace',part:{type:'text',group:'candidate-a/part-0',text:'final'}},{mode:'append',part:{type:'blob',group:'candidate-a/part-1',ref:'blob-ref',mediaType:'audio/pcm'}}];
   const raw=[{mode:'append',part:{type:'text',text:'this is native JSON, not a contribution'}}];
-  const logs=new LogsHandler({logQueryService:query,bodyStorage:{load:async(ref:string)=>ref==='canonical-ref'?{found:true as const,value:canonical}:ref==='raw-ref'?{found:true as const,value:raw}:ref==='null-ref'?{found:true as const,value:null}:{found:false as const},cleanup:async()=>({deletedDirs:0,deletedFiles:0})},headerStorage:{} as any,cleanupService:{} as any});
+  const logs=new LogsHandler({logQueryService:query,bodyStorage:{load:async(ref:string)=>ref==='canonical-ref'?{found:true as const,value:canonical}:ref==='raw-ref'?{found:true as const,value:raw}:ref==='null-ref'?{found:true as const,value:null}:{found:false as const},cleanup:async()=>({deletedDirs:0,deletedFiles:0})},headerStorage:{} as any});
   const projected=await(await logs.getContent('canonical','output')).json();expect(projected.parts).toEqual([
     {type:'text',group:'candidate-a/part-0',text:'final'},{type:'text',group:'candidate-b/part-0',text:'other'},
     {type:'json',group:'candidate-a/part-0',value:{reasoning:true}},{type:'blob',group:'candidate-a/part-1',ref:'blob-ref',mediaType:'audio/pcm'}]);
