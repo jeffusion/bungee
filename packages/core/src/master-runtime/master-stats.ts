@@ -2,10 +2,9 @@ import { Database } from 'bun:sqlite';
 import { dirname, join } from 'node:path';
 import { StatsHandler } from '../api/handlers/stats';
 import { LogQueryService } from '../api/logs';
-import { LogsHandler, type LogsHandlerDependencies } from '../api/handlers/logs';
+import { LogsHandler, logCleanupMethod, type LogsHandlerDependencies } from '../api/handlers/logs';
 import { BodyStorageManager } from '../logger/body-storage';
 import { HeaderStorageManager } from '../logger/header-storage';
-import { LogCleanupService, type LogCleanupServiceOptions } from '../logger/log-cleanup';
 import { initializeAccessDatabaseConnection } from '../access-database';
 import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
 
@@ -24,7 +23,7 @@ export const DATABASE_STATS_PATHS = new Set([
 
 export const LOG_PATHS = new Set([
   '/api/logs', '/api/logs/stream', '/api/logs/export', '/api/logs/stats',
-  '/api/logs/stats/timeseries', '/api/logs/cleanup', '/api/logs/cleanup/config',
+  '/api/logs/stats/timeseries',
 ]);
 
 export interface MasterStatsApi {
@@ -39,7 +38,8 @@ export interface MasterStatsApi {
   healthy?(): boolean;
   configureLogging?(logging?: MasterLoggingConfig): void;
   endRequestLogOwner?(fact: ConfirmedLogOwnerEnd): Promise<void>;
-  startCleanup?(): void;
+  startCleanup?(): void | Promise<void>;
+  stopCleanup?(): void;
   close(): Promise<void>;
 }
 
@@ -59,13 +59,8 @@ export interface MasterStatsOptions {
   readonly accessDbPath?: string;
   readonly database?: Database;
   readonly openDatabase?: MasterStatsDatabaseFactory;
-  readonly bodyStorage?: LogsHandlerDependencies['bodyStorage'] &
-    Partial<Pick<BodyStorageManager, 'updateConfig'>>;
-  readonly headerStorage?: LogsHandlerDependencies['headerStorage'] &
-    Partial<Pick<HeaderStorageManager, 'updateConfig'>>;
-  readonly cleanupService?: Pick<LogCleanupService, 'runCleanup' | 'getConfig' | 'isActive'>
-    & Partial<Pick<LogCleanupService, 'configure' | 'start' | 'stop'>>;
-  readonly cleanupConfig?: LogCleanupServiceOptions['config'];
+  readonly bodyStorage?: LogsHandlerDependencies['bodyStorage'];
+  readonly headerStorage?: LogsHandlerDependencies['headerStorage'];
 }
 
 export class MasterStatsInitializationError extends AggregateError {
@@ -85,7 +80,15 @@ function notFound(): Response {
   return Response.json({ error: 'not_found' }, { status: 404, headers: JSON_HEADERS });
 }
 
-/** Access-log query, body/header storage and cleanup leaf, owned by the observation Worker. */
+export function createMasterLogStorage(accessDbPath?: string) {
+  const root = accessDbPath === undefined ? join(process.cwd(), 'logs') : dirname(accessDbPath);
+  return {
+    bodyStorage: new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(root, 'bodies')),
+    headerStorage: new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(root, 'headers')),
+  };
+}
+
+/** Access-log query and body/header reads owned by the observation Worker. */
 export function createMasterStats(path: string, openDatabase?: MasterStatsDatabaseFactory): MasterStatsApi;
 export function createMasterStats(options: MasterStatsOptions): MasterStatsApi;
 export function createMasterStats(
@@ -101,42 +104,27 @@ export function createMasterStats(
   }
 
   let database: Database | undefined = options.database;
-  let bodyStorage = options.bodyStorage;
-  let headerStorage = options.headerStorage;
-  let cleanupService = options.cleanupService;
-  let logQueryService:LogQueryService;
-  const storageRoot = accessDbPath === undefined ? join(process.cwd(), 'logs') : dirname(accessDbPath);
+  let logQueryService: LogQueryService;
   try {
     if (database === undefined) {
       database = (options.openDatabase ?? ((databasePath) => new Database(databasePath)))(accessDbPath!);
     }
     initializeAccessDatabaseConnection(database);
-    logQueryService=new LogQueryService(database);
-    bodyStorage ??= new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(storageRoot, 'bodies'));
-    headerStorage ??= new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(storageRoot, 'headers'));
-    cleanupService ??= new LogCleanupService({
-      database,
-      bodyStorage,
-      headerStorage,
-      config: options.cleanupConfig,
-    } as LogCleanupServiceOptions);
+    logQueryService = new LogQueryService(database);
   } catch (error) {
     try { database?.close(); }
     catch (cleanupError) { throw new MasterStatsInitializationError(error, cleanupError); }
     throw error;
   }
-  if (database === undefined || bodyStorage === undefined || headerStorage === undefined || cleanupService === undefined) {
-    throw new Error('master observability resources were not initialized');
-  }
 
+  const storage = createMasterLogStorage(accessDbPath);
   const stats = new StatsHandler(logQueryService);
   const shutdown = new AbortController();
   const logs = new LogsHandler({
     database,
     logQueryService,
-    bodyStorage,
-    headerStorage,
-    cleanupService,
+    bodyStorage: options.bodyStorage ?? storage.bodyStorage,
+    headerStorage: options.headerStorage ?? storage.headerStorage,
     shutdownSignal: shutdown.signal,
   });
 
@@ -164,6 +152,7 @@ export function createMasterStats(
   };
   const knownLogPath = (requestPath: string): boolean => {
     if (LOG_PATHS.has(requestPath)) return true;
+    if (logCleanupMethod(requestPath)) return false;
     if (!requestPath.startsWith('/api/logs/')) return false;
     const suffix = requestPath.slice('/api/logs/'.length);
     if (suffix.length === 0) return false;
@@ -177,7 +166,6 @@ export function createMasterStats(
   const knownPath = (requestPath: string): boolean => DATABASE_STATS_PATHS.has(requestPath)
     || knownLogPath(requestPath);
   const statsPath = (requestPath: string): boolean => DATABASE_STATS_PATHS.has(requestPath);
-  const logsPath = (requestPath: string): boolean => knownLogPath(requestPath);
 
   const handleStats = async (request: Request, requestPath: string): Promise<Response> => {
     switch (requestPath) {
@@ -204,8 +192,6 @@ export function createMasterStats(
     if (requestPath === '/api/logs/export') return { response: await logs.export(request), stream: false };
     if (requestPath === '/api/logs/stats') return { response: await logs.getStats(request), stream: false };
     if (requestPath === '/api/logs/stats/timeseries') return { response: await logs.getTimeSeriesStats(request), stream: false };
-    if (requestPath === '/api/logs/cleanup') return { response: await logs.triggerCleanup(), stream: false };
-    if (requestPath === '/api/logs/cleanup/config') return { response: logs.getCleanupConfig(), stream: false };
     if (requestPath.startsWith('/api/logs/body/')) return { response: await logs.getBodyById(decodeStorageId(requestPath.slice('/api/logs/body/'.length))!), stream: false };
     if (requestPath.startsWith('/api/logs/headers/')) return { response: await logs.loadHeader(decodeStorageId(requestPath.slice('/api/logs/headers/'.length))!), stream: false };
     if (requestPath.startsWith('/api/logs/chain/')) return { response: await logs.getChainDetail(requestPath.slice('/api/logs/chain/'.length)), stream: false };
@@ -229,19 +215,6 @@ export function createMasterStats(
   return Object.freeze({
     observationStorage() { return Object.freeze({withDatabase: <T>(operation: (database: Database) => T): T => operation(database!)}); },
     activeRequests(): number { return activeRequests; },
-    configureLogging(logging?: MasterLoggingConfig): void {
-      const retentionDays = logging?.body?.retention_days ?? 30;
-      const enabled = logging?.body?.enabled ?? true;
-      const maxSize = logging?.body?.max_size;
-      bodyStorage!.updateConfig?.({
-        enabled,
-        ...(maxSize === undefined ? {} : { maxSize }),
-        retentionDays,
-      });
-      headerStorage!.updateConfig?.({ enabled, retentionDays });
-      cleanupService!.configure?.({ retentionDays });
-    },
-    startCleanup(): void { cleanupService!.start?.(); },
     matches(requestPath: string): boolean {
       const normalized = requestPath;
       return normalized !== '/api/stats/upstreams/last-used' && knownPath(normalized);
@@ -250,9 +223,7 @@ export function createMasterStats(
       const requestPath = new URL(request.url).pathname;
       if (!knownPath(requestPath) || requestPath === '/api/stats/upstreams/last-used') return notFound();
       if (closed) return notFound();
-      const expectedMethod = statsPath(requestPath) || logsPath(requestPath) ?
-        (requestPath === '/api/logs/cleanup' ? 'POST' : 'GET') : 'GET';
-      if (request.method !== expectedMethod) {
+      if (request.method !== 'GET') {
         return Response.json({ error: 'method_not_allowed' }, { status: 405, headers: JSON_HEADERS });
       }
       activeRequests += 1;
@@ -274,12 +245,8 @@ export function createMasterStats(
       closed = true;
       shutdown.abort('master observability stopped');
       closePromise = (async () => {
-        let cleanupError: unknown;
-        try { await cleanupService!.stop?.(); } catch (error) { cleanupError = error; }
         await waitForIdle();
-        try { database!.close(true); }
-        catch (error) { throw cleanupError === undefined ? error : new AggregateError([cleanupError, error], 'master observability close failed'); }
-        if (cleanupError !== undefined) throw cleanupError;
+        database!.close(true);
       })();
       return closePromise;
     },

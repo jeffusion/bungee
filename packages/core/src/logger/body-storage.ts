@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import { logger } from '../logger';
+import { cleanupDatedLogFiles, LOG_RETENTION_DAY_MS } from './dated-log-files';
 import { BodyBufferLease, BodyProcessingError } from '../gateway/body-service';
 import type { JsonValue } from '../gateway/request-log-contracts';
 import { bodyResources } from '../gateway/body-resources';
@@ -212,73 +213,8 @@ export class BodyStorageManager {
   /**
    * 清理过期 body 数据
    */
-  async cleanup(): Promise<{ deletedDirs: number; deletedFiles: number }> {
-    const cutoffDate = new Date();
-    cutoffDate.setUTCHours(0, 0, 0, 0);
-    cutoffDate.setUTCDate(cutoffDate.getUTCDate() - this.config.retentionDays);
-
-    let deletedDirs = 0;
-    let deletedFiles = 0;
-
-    try {
-      let root: string;
-      try {
-        const stat = fs.lstatSync(this.bodiesDir);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) {
-          logger.warn({ directory: this.bodiesDir }, 'Skipping body cleanup: root is not a real directory');
-          return { deletedDirs, deletedFiles };
-        }
-        root = fs.realpathSync(this.bodiesDir);
-      } catch (error: any) {
-        if (error?.code === 'ENOENT') return { deletedDirs, deletedFiles };
-        logger.warn({ error, directory: this.bodiesDir }, 'Skipping body cleanup: root cannot be verified');
-        return { deletedDirs, deletedFiles };
-      }
-
-      const dirs = fs.readdirSync(this.bodiesDir);
-
-      for (const dir of dirs) {
-        // 只处理日期格式的目录
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dir)) {
-          continue;
-        }
-
-        const dirDate = new Date(dir);
-        if (dirDate < cutoffDate) {
-          const dirPath = path.join(this.bodiesDir, dir);
-          try {
-            const stat = fs.lstatSync(dirPath);
-            if (!stat.isDirectory() || stat.isSymbolicLink()) {
-              logger.warn({ directory: dirPath }, 'Skipping body cleanup entry: not a real directory');
-              continue;
-            }
-            const canonical = fs.realpathSync(dirPath);
-            const relative = path.relative(root, canonical);
-            if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
-              logger.warn({ directory: dirPath, canonical }, 'Skipping body cleanup entry outside root');
-              continue;
-            }
-            deletedFiles += fs.readdirSync(dirPath).length;
-            // Threat model: lstat/realpath blocks observed symlinks and escapes. The OS can
-            // still race this check before rmSync; failures are caught and the entry is skipped.
-            fs.rmSync(dirPath, { recursive: true });
-            deletedDirs++;
-          } catch (error) {
-            logger.warn({ error, directory: dirPath }, 'Skipping body cleanup entry after verification failure');
-          }
-        }
-      }
-
-      logger.info(
-        { deletedDirs, deletedFiles, retentionDays: this.config.retentionDays },
-        'Body cleanup completed'
-      );
-
-      return { deletedDirs, deletedFiles };
-    } catch (error) {
-      logger.warn({ error }, 'Body cleanup skipped after verification failure');
-      return { deletedDirs, deletedFiles };
-    }
+  cleanup(cutoffTime = Date.now() - this.config.retentionDays * LOG_RETENTION_DAY_MS, signal?: AbortSignal): Promise<{ deletedDirs: number; deletedFiles: number }> {
+    return cleanupDatedLogFiles(this.bodiesDir, cutoffTime, 'body', signal);
   }
 
   /**

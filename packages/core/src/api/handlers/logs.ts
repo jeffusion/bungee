@@ -4,7 +4,6 @@ import type { Database } from 'bun:sqlite';
 import { TRANSPORT_OUTCOMES } from '../../logger/transport-outcome';
 import type { BodyStorageManager } from '../../logger/body-storage';
 import type { HeaderStorageManager } from '../../logger/header-storage';
-import type { LogCleanupService } from '../../logger/log-cleanup';
 
 function getStrictIntegerParam(url: URL, name: string): number | undefined | null {
   const values = url.searchParams.getAll(name);
@@ -94,7 +93,6 @@ export interface LogsHandlerDependencies {
   readonly logQueryService: LogQueryService;
   readonly bodyStorage: Pick<BodyStorageManager, 'load' | 'cleanup'> & Partial<Pick<BodyStorageManager, 'openStream'>>;
   readonly headerStorage: Pick<HeaderStorageManager, 'load' | 'cleanup'>;
-  readonly cleanupService: Pick<LogCleanupService, 'runCleanup' | 'getConfig' | 'isActive'>;
   readonly shutdownSignal?: AbortSignal;
 }
 
@@ -517,37 +515,41 @@ export class LogsHandler {
     return new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
   }
 
-  /**
-   * POST /api/logs/cleanup
-   * Manually trigger log cleanup
-   */
-  async triggerCleanup(): Promise<Response> {
-    try {
-      const result = await this.dependencies.cleanupService.runCleanup();
+}
 
-      return new Response(JSON.stringify(result), {
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (error) {
-      console.error('Failed to trigger cleanup:', error);
-      return databaseFailure(error) ?? new Response(
-        JSON.stringify({ error: 'Failed to trigger cleanup' }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } }
-      );
+export const LOG_CLEANUP_WAIT_MS = 120_000;
+
+export function logCleanupMethod(path: string): 'POST' | 'GET' | undefined {
+  if (path === '/api/logs/cleanup') return 'POST';
+  if (path === '/api/logs/cleanup/config') return 'GET';
+}
+
+export async function handleLogCleanupRequest(
+  request: Request,
+  method: 'POST' | 'GET',
+  call: () => Promise<unknown>,
+): Promise<Response> {
+  if (request.method !== method) {
+    return Response.json({ error: 'method_not_allowed' }, { status: 405, headers: JSON_HEADERS });
+  }
+  try {
+    return new Response(JSON.stringify(await call()), { headers: { 'Content-Type': 'application/json' } });
+  } catch (error) {
+    if (request.signal.aborted) {
+      return Response.json({ error: 'client_closed_request' }, { status: 499, headers: JSON_HEADERS });
     }
+    if (error instanceof Error && error.message === 'log_cleanup_result_unknown') {
+      return Response.json({ error: error.message }, { status: 503, headers: JSON_HEADERS });
+    }
+    const code = (error as { code?: string })?.code;
+    if (method === 'GET' || code === 'observability_unavailable' || code === 'log_cleanup_stopped') {
+      return databaseFailure(error)
+        ?? Response.json({ error: 'observability_unavailable' }, { status: 503, headers: JSON_HEADERS });
+    }
+    console.error('Failed to trigger cleanup:', error);
+    return databaseFailure(error) ?? new Response(
+      JSON.stringify({ error: 'Failed to trigger cleanup' }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } },
+    );
   }
-
-  /**
-   * GET /api/logs/cleanup/config
-   * Get cleanup configuration
-   */
-  getCleanupConfig(): Response {
-    const config = this.dependencies.cleanupService.getConfig();
-    const isActive = this.dependencies.cleanupService.isActive();
-
-    return new Response(JSON.stringify({ ...config, isActive }), {
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
-
 }

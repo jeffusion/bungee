@@ -172,6 +172,47 @@ test('handler rejections return safe JSON and release their request lifetime',as
   } finally {diagnostic.mockRestore();await listener.stop();}
 });
 
+test('the real management server extends idle time only for the cleanup POST', async () => {
+  const timeouts: { method: string; path: string; seconds: number }[] = [];
+  const nativeServe = Bun.serve;
+  const serve = spyOn(Bun, 'serve').mockImplementation(new Proxy(nativeServe, {
+    apply(target, thisArg, args) {
+      const server = Reflect.apply(target, thisArg, args);
+      const timeout = server.timeout.bind(server);
+      server.timeout = (request: Request, seconds: number) => {
+        timeouts.push({ method: request.method, path: new URL(request.url).pathname, seconds });
+        timeout(request, seconds);
+      };
+      return server;
+    },
+  }));
+  const listener = createManagementListener({
+    profile: 'management', hostname: '127.0.0.1', port: 0,
+    controlApi: {
+      async handle(request) {
+        return Response.json({ method: request.method, path: new URL(request.url).pathname });
+      },
+    },
+  });
+  try {
+    listener.start();
+    listener.ready();
+    for (const [method, path] of [
+      ['GET', '/api/logs/cleanup'],
+      ['GET', '/api/logs/cleanup/config'],
+      ['POST', '/api/logs/cleanup/other'],
+      ['POST', '/api/logs/cleanup'],
+    ]) {
+      const response = await fetch(`http://127.0.0.1:${listener.port}${path}`, { method });
+      expect(await response.json()).toEqual({ method, path });
+    }
+    expect(timeouts).toEqual([{ method: 'POST', path: '/api/logs/cleanup', seconds: 125 }]);
+  } finally {
+    serve.mockRestore();
+    await listener.stop();
+  }
+});
+
 test('forces a long-lived management stream to settle within its shutdown grace period', async () => {
   let aborted = false;
   const events: string[] = [];

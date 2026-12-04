@@ -7,7 +7,6 @@ const logsHandler = new LogsHandler({
   logQueryService: {} as any,
   bodyStorage: {} as any,
   headerStorage: {} as any,
-  cleanupService: {} as any,
 });
 
 const emptyStats={totalRequests:0,successRequests:0,failedRequests:0,avgResponseTime:0,successRate:null,failureRate:null,

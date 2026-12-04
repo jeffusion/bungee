@@ -2,7 +2,9 @@ import type { MasterStatsApi, MasterLoggingConfig } from './master-stats';
 import type { ConfirmedLogOwnerEnd, RequestLogFactWriter } from '../gateway/request-log-contracts';
 import { logger } from '../logger';
 import type { AccessLogEntry } from '../logger/access-log-writer';
+import { DEFAULT_CLEANUP_CONFIG } from '../logger/log-cleanup';
 import { storageMessageBytes } from '../plugin-state/message-size';
+import { handleLogCleanupRequest, logCleanupMethod, LOG_CLEANUP_WAIT_MS } from '../api/handlers/logs';
 
 type FactMethod = Exclude<keyof RequestLogFactWriter, 'flush' | 'close'>;
 type QueuedFact = { [M in FactMethod]: { method: M; value: Parameters<RequestLogFactWriter[M]>[0] } }[FactMethod];
@@ -31,8 +33,8 @@ class ObservationTransport {
   private closing: Promise<void> | null = null;
   private readonly exited: Promise<void>;
   private resolveExit!: () => void;
-  private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; method: string; startedAt: number; posted: boolean; endpoint?: string }>();
-  constructor(url: string | URL, private readonly role: 'master-stats' | 'migration' | 'access-log', private readonly timeoutMs = 30_000) {
+  private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout>; method: string; startedAt: number; posted: boolean; endpoint?: string }>();
+  constructor(url: string | URL, private readonly role: 'master-stats' | 'migration' | 'access-log' | 'log-cleanup', private readonly timeoutMs = 30_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) throw new Error('invalid_observability_timeout');
     let resolveReady!: () => void;
     let rejectReady!: (error: Error) => void;
@@ -67,7 +69,7 @@ class ObservationTransport {
   call<T = any>(method: string, args: readonly unknown[] = []): Promise<T> {
     if (this.failed) return Promise.reject(this.failed);
     if (this.closing && method !== 'close') return Promise.reject(new Error('observability_client_closing'));
-    if (this.pending.size >= 128) return Promise.reject(new Error('observability_queue_full'));
+    if (this.pending.size >= 128 && method !== 'close') return Promise.reject(new Error('observability_queue_full'));
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const startedAt = Date.now();
@@ -79,7 +81,9 @@ class ObservationTransport {
             : pathname === '/api/stats' || pathname.startsWith('/api/stats/') ? 'stats' : 'other';
         } catch { endpoint = 'other'; }
       }
-      const timer = setTimeout(() => {
+      // HTTP cleanup requests have a response deadline separate from their Worker RPC.
+      const cleanupHttpCall = this.role === 'log-cleanup' && method === 'runCleanup';
+      const timer = cleanupHttpCall ? undefined : setTimeout(() => {
         if (this.failed) return;
         try {
           const now = Date.now();
@@ -141,13 +145,107 @@ function matches(path:string):boolean {
 }
 /** Supervision thread only serializes control messages; SQL and scans run in the leaf. */
 export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;requestTimeoutMs?:number;recoverRequestLogBoot?:boolean}={}):Promise<MasterStatsApi> {
-  const transport=new ObservationTransport(options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url),'master-stats',options.requestTimeoutMs);
+  const workerUrl = options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url);
+  const transport=new ObservationTransport(workerUrl,'master-stats',options.requestTimeoutMs);
   try {await transport.call('open',[path,options.recoverRequestLogBoot===true]);}catch(error){transport.terminate();throw error;}
   const adapters=new Map<string,Readonly<Record<string,(...args:any[])=>Promise<any>>>>();
-  const background=new Set<Promise<unknown>>();let backgroundError:unknown;
-  const enqueue=(method:string,args:readonly unknown[])=>{const task=transport.call(method,args);background.add(task);
-    void task.catch(error=>{backgroundError=error;}).finally(()=>background.delete(task));};
+  const retention = new BigInt64Array(new SharedArrayBuffer(8));
+  const retentionBits = new DataView(new ArrayBuffer(8));
+  let retentionDays = 30;
+  const configureLogging = (logging?: MasterLoggingConfig): void => {
+    // Retention permits fractional days. Publish the number's bits as one atomic field.
+    retentionDays = logging?.body?.retention_days ?? 30;
+    retentionBits.setFloat64(0, retentionDays);
+    Atomics.store(retention, 0, retentionBits.getBigInt64(0));
+  };
+  configureLogging();
+  let cleanupTransport: ObservationTransport | undefined;
+  let cleanupOpen: Promise<ObservationTransport> | undefined;
+  let cleanupClose: Promise<void> | undefined;
+  let cleanupStopped = false;
+  let cleanupActive = false;
+  let cleanupStart: Promise<void> | undefined;
+  type CleanupResult = { value: unknown } | { error: unknown };
+  type CleanupWaiter = (result: CleanupResult) => void;
+  let cleanupHttpJob: ((signal: AbortSignal) => Promise<unknown>) | undefined;
+  let cleanupHttpWaiters = 0;
+  const unavailable = () => Object.assign(new Error('log_cleanup_unavailable'), { code: 'observability_unavailable' });
+  const reportCleanupFailure = (message: string, error: unknown) => {
+    try { logger.error({ error }, message); } catch { /* Diagnostics cannot reject cleanup RPCs. */ }
+  };
+  const callCleanup = async (method: string, args: readonly unknown[] = []): Promise<unknown> => {
+    if (cleanupStopped) throw unavailable();
+    if (!cleanupOpen) {
+      let leaf: ObservationTransport;
+      try {
+        leaf = cleanupTransport = new ObservationTransport(workerUrl, 'log-cleanup', options.requestTimeoutMs);
+      } catch (error) {
+        reportCleanupFailure('Log cleanup connection unavailable', error);
+        throw unavailable();
+      }
+      cleanupOpen = leaf.call('openCleanup', [path, retention]).then(() => leaf, async error => {
+        reportCleanupFailure('Log cleanup connection unavailable', error);
+        if (leaf.healthy()) {
+          try {
+            await leaf.close();
+            cleanupTransport = undefined;
+            cleanupOpen = undefined;
+          } catch (closeError) {
+            reportCleanupFailure('Log cleanup connection release unconfirmed', closeError);
+          }
+        }
+        throw unavailable();
+      });
+    }
+    const leaf = await cleanupOpen;
+    if (cleanupStopped) throw unavailable();
+    return leaf.call(method, args);
+  };
+  const startCleanupHttpJob = () => {
+    const waiters = new Set<CleanupWaiter>();
+    const job = callCleanup('runCleanup');
+    let deadlineError: Error | undefined;
+    const notify = (result: CleanupResult) => {
+      for (const waiter of waiters) waiter(result);
+    };
+    const timer = setTimeout(() => {
+      deadlineError = new Error('log_cleanup_result_unknown');
+      notify({ error: deadlineError });
+    }, LOG_CLEANUP_WAIT_MS);
+    const finish = (result: CleanupResult) => {
+      clearTimeout(timer);
+      cleanupHttpJob = undefined;
+      notify(result);
+    };
+    // Keep the RPC registered through its own settlement, even after the last HTTP waiter leaves.
+    void job.then(value => finish({ value }), error => finish({ error }));
+    return (signal: AbortSignal): Promise<unknown> => {
+      if (deadlineError) return Promise.reject(deadlineError);
+      return new Promise((resolve, reject) => {
+        const abort = () => settle({ error: new Error('observability_request_cancelled') });
+        const settle: CleanupWaiter = result => {
+          waiters.delete(settle);
+          signal.removeEventListener('abort', abort);
+          cleanupHttpWaiters--;
+          if ('error' in result) reject(result.error);
+          else resolve(result.value);
+        };
+        cleanupHttpWaiters++;
+        waiters.add(settle);
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+      });
+    };
+  };
+  const stopCleanup = (): void => {
+    if (cleanupStopped) return;
+    cleanupStopped = true;
+    cleanupActive = false;
+    cleanupClose = cleanupTransport?.close();
+    void cleanupClose?.catch(() => undefined);
+  };
   let closed=false;
+  let closePromise: Promise<void> | undefined;
   return Object.freeze({matches,
     healthy:()=>!closed && transport.healthy(),
     async registerObservationAdapter(namespace:string,modulePath:string) {
@@ -156,11 +254,34 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
     },
     observationAdapter:namespace=>adapters.get(namespace),
     observe:(namespace,operation,args)=>transport.call('observe',[namespace,operation,args]),
-    configureLogging:(logging?:MasterLoggingConfig)=>enqueue('configure',[logging]),
+    configureLogging,
     endRequestLogOwner:(fact:ConfirmedLogOwnerEnd)=>transport.call<void>('endRequestLogOwner',[fact]),
-    startCleanup:()=>enqueue('cleanup',[]),
+    startCleanup() {
+      if (cleanupStopped) return;
+      return cleanupStart ??= callCleanup('startCleanup').then(() => {
+        if (!cleanupStopped) cleanupActive = true;
+      }, error => {
+        cleanupStart = undefined;
+        throw error;
+      });
+    },
+    stopCleanup,
     async handle(request:Request) {
       if(closed)return Response.json({error:'observability_unavailable'},{status:503});
+      const cleanupMethod = logCleanupMethod(new URL(request.url).pathname);
+      if (cleanupMethod === 'GET') {
+        return handleLogCleanupRequest(request, 'GET', async () => {
+          if (cleanupStopped || request.signal.aborted || (cleanupTransport && !cleanupTransport.healthy())) throw unavailable();
+          return { ...DEFAULT_CLEANUP_CONFIG, retentionDays, isActive: cleanupActive };
+        });
+      }
+      if (cleanupMethod === 'POST') {
+        return handleLogCleanupRequest(request, 'POST', () => {
+          if (cleanupStopped || request.signal.aborted || cleanupHttpWaiters >= 128) return Promise.reject(unavailable());
+          const wait = cleanupHttpJob ??= startCleanupHttpJob();
+          return wait(request.signal);
+        });
+      }
       const requestBody=request.body ? new Uint8Array(await request.arrayBuffer()) : null;
       if(requestBody && requestBody.byteLength>1024*1024)throw new Error('observability_request_too_large');
       const response=await transport.call('request',[{url:request.url,method:request.method,headers:headerEntries(request.headers),body:requestBody}]);
@@ -178,7 +299,22 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
       if(id===null)request.signal.removeEventListener('abort',cancel);
       return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
     },
-    async close(){closed=true;await Promise.allSettled([...background]);await transport.close();if(backgroundError)throw backgroundError;},
+    close() {
+      if (closePromise) return closePromise;
+      closed = true;
+      stopCleanup();
+      closePromise = (async () => {
+        const [statsResult, cleanupResult] = await Promise.allSettled([transport.close(), cleanupClose]);
+        if (statsResult.status === 'rejected' && cleanupResult.status === 'rejected') {
+          throw Object.assign(new AggregateError([statsResult.reason, cleanupResult.reason], 'Observability close failed'), {
+            resourceUnreleased: true,
+          });
+        }
+        if (statsResult.status === 'rejected') throw statsResult.reason;
+        if (cleanupResult.status === 'rejected') throw cleanupResult.reason;
+      })();
+      return closePromise;
+    },
   } satisfies MasterStatsApi);
 }
 /** Selection and migrations run in a short-lived leaf before any observation connection. */

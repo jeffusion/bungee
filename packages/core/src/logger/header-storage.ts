@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { logger } from '../logger';
+import { cleanupDatedLogFiles, LOG_RETENTION_DAY_MS } from './dated-log-files';
 
 export interface HeaderStorageConfig {
   enabled: boolean;
@@ -108,73 +109,8 @@ export class HeaderStorageManager {
   /**
    * 清理过期 header 数据
    */
-  async cleanup(): Promise<{ deletedDirs: number; deletedFiles: number }> {
-    const cutoffDate = new Date();
-    cutoffDate.setUTCHours(0, 0, 0, 0);
-    cutoffDate.setUTCDate(cutoffDate.getUTCDate() - this.config.retentionDays);
-
-    let deletedDirs = 0;
-    let deletedFiles = 0;
-
-    try {
-      let root: string;
-      try {
-        const stat = fs.lstatSync(this.headersDir);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) {
-          logger.warn({ directory: this.headersDir }, 'Skipping header cleanup: root is not a real directory');
-          return { deletedDirs, deletedFiles };
-        }
-        root = fs.realpathSync(this.headersDir);
-      } catch (error: any) {
-        if (error?.code === 'ENOENT') return { deletedDirs, deletedFiles };
-        logger.warn({ error, directory: this.headersDir }, 'Skipping header cleanup: root cannot be verified');
-        return { deletedDirs, deletedFiles };
-      }
-
-      const dirs = fs.readdirSync(this.headersDir);
-
-      for (const dir of dirs) {
-        // 只处理日期格式的目录
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dir)) {
-          continue;
-        }
-
-        const dirDate = new Date(dir);
-        if (dirDate < cutoffDate) {
-          const dirPath = path.join(this.headersDir, dir);
-          try {
-            const stat = fs.lstatSync(dirPath);
-            if (!stat.isDirectory() || stat.isSymbolicLink()) {
-              logger.warn({ directory: dirPath }, 'Skipping header cleanup entry: not a real directory');
-              continue;
-            }
-            const canonical = fs.realpathSync(dirPath);
-            const relative = path.relative(root, canonical);
-            if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) {
-              logger.warn({ directory: dirPath, canonical }, 'Skipping header cleanup entry outside root');
-              continue;
-            }
-            deletedFiles += fs.readdirSync(dirPath).length;
-            // Threat model: lstat/realpath blocks observed symlinks and escapes. The OS can
-            // still race this check before rmSync; failures are caught and the entry is skipped.
-            fs.rmSync(dirPath, { recursive: true });
-            deletedDirs++;
-          } catch (error) {
-            logger.warn({ error, directory: dirPath }, 'Skipping header cleanup entry after verification failure');
-          }
-        }
-      }
-
-      logger.info(
-        { deletedDirs, deletedFiles, retentionDays: this.config.retentionDays },
-        'Header cleanup completed'
-      );
-
-      return { deletedDirs, deletedFiles };
-    } catch (error) {
-      logger.warn({ error }, 'Header cleanup skipped after verification failure');
-      return { deletedDirs, deletedFiles };
-    }
+  cleanup(cutoffTime = Date.now() - this.config.retentionDays * LOG_RETENTION_DAY_MS, signal?: AbortSignal): Promise<{ deletedDirs: number; deletedFiles: number }> {
+    return cleanupDatedLogFiles(this.headersDir, cutoffTime, 'header', signal);
   }
 
   /**

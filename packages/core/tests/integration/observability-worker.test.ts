@@ -89,6 +89,99 @@ test('a locked access database leaves heartbeat and management health responsive
   } finally {lock?.close();await stats?.close().catch(()=>undefined);await rm(root,{recursive:true,force:true});}
 },20_000);
 
+test('cleanup waits on its own SQLite connection while observation registration and queries succeed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-cleanup-worker-'));
+  const path = join(root, 'access.db');
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  let database: Database | undefined;
+  let cleanupLeaf: Worker | undefined;
+  let observationLeaf: Worker | undefined;
+  let resolveCleanupPosted!: () => void;
+  const cleanupPosted = new Promise<void>(resolve => { resolveCleanupPosted = resolve; });
+  const originalPost = Worker.prototype.postMessage;
+  const post = spyOn(Worker.prototype, 'postMessage').mockImplementation(new Proxy(originalPost, {
+    apply(target, leaf: Worker, args) {
+      const result = Reflect.apply(target, leaf, args);
+      if (args[0]?.method === 'runCleanup') {
+        cleanupLeaf = leaf;
+        resolveCleanupPosted();
+      }
+      if (args[0]?.method === 'register') observationLeaf = leaf;
+      return result;
+    },
+  }));
+  try {
+    await migrateAccessDatabaseAsync(path);
+    stats = await createAsyncMasterStats(path);
+    const cleanupRequest = (method = 'POST') => new Request('http://localhost/api/logs/cleanup', { method });
+    const statusRequest = () => new Request('http://localhost/api/logs/cleanup/config');
+    stats.configureLogging!({ body: { retention_days: 7 } });
+    expect(await (await stats.handle(statusRequest())).json()).toMatchObject({ retentionDays: 7, isActive: false });
+    expect((await stats.handle(cleanupRequest('GET'))).status).toBe(405);
+    expect((await stats.handle(new Request(statusRequest(), { method: 'POST' }))).status).toBe(405);
+
+    database = new Database(path);
+    const insert = database.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at) VALUES(? ,? ,'GET','/cleanup',200,1,1)");
+    insert.run('expired', 1);
+    insert.run('retained', Date.now());
+    for (const directory of ['bodies', 'headers']) {
+      await mkdir(join(root, directory, '2000-01-01'), { recursive: true });
+      await writeFile(join(root, directory, '2000-01-01', 'expired.json'), '{}');
+    }
+    const adapter = join(root, 'read-count.ts');
+    await writeFile(adapter, 'export function createObservationAdapter(observation){return {count:()=>observation.withDatabase(db=>db.query("SELECT COUNT(*) AS count FROM access_logs").get().count)};}');
+
+    database.run('BEGIN IMMEDIATE');
+    let settled = false;
+    const cleanup = stats.handle(cleanupRequest()).finally(() => { settled = true; });
+    const repeated = stats.handle(cleanupRequest());
+    await cleanupPosted;
+    await stats.registerObservationAdapter!('cleanup-observer', adapter);
+    expect(await stats.observationAdapter!('cleanup-observer')!.count()).toBe(2);
+    expect(observationLeaf).toBeDefined();
+    expect(cleanupLeaf).not.toBe(observationLeaf);
+    expect(settled).toBe(false);
+    expect(stats.healthy!()).toBe(true);
+    database.run('ROLLBACK');
+
+    for (const response of await Promise.all([cleanup, repeated])) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        deletedSqliteRecords: 1, deletedFileLogFiles: 0, deletedBodyDirs: 1, deletedBodyFiles: 1,
+      });
+    }
+    expect(database.query('SELECT request_id FROM access_logs').all()).toEqual([{ request_id: 'retained' }]);
+    for (const directory of ['bodies', 'headers']) expect(await readdir(join(root, directory))).toEqual([]);
+
+    insert.run('expired-after-update', Date.now() - 86_400_000);
+    stats.configureLogging!({ body: { retention_days: 0.5 } });
+    expect(await (await stats.handle(statusRequest())).json()).toMatchObject({ retentionDays: 0.5 });
+    expect(await (await stats.handle(cleanupRequest())).json()).toMatchObject({ deletedSqliteRecords: 1 });
+
+    database.run('BEGIN IMMEDIATE');
+    const diagnostic = spyOn(console, 'error');
+    try {
+      const interrupted = stats.handle(cleanupRequest());
+      await stats.handle(statusRequest());
+      stats.stopCleanup!();
+      for (const response of await Promise.all([interrupted, stats.handle(cleanupRequest()), stats.handle(statusRequest())])) {
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ error: 'observability_unavailable' });
+      }
+      expect(diagnostic).not.toHaveBeenCalledWith('Failed to trigger cleanup:', expect.anything());
+    } finally { diagnostic.mockRestore(); }
+    expect(stats.healthy!()).toBe(true);
+    expect(await stats.observationAdapter!('cleanup-observer')!.count()).toBe(1);
+    database.run('ROLLBACK');
+    await stats.close();
+  } finally {
+    post.mockRestore();
+    database?.close();
+    await stats?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test('SQL maintenance scans in an arbitrary observation adapter do not block supervision timers',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-scan-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
@@ -202,6 +295,132 @@ test('a diagnostic logger failure cannot prevent timeout settlement',async()=>{
   } finally {timer.mockRestore();diagnostic.mockRestore();await stats.close().catch(()=>undefined);}
 });
 
+test('cancelled cleanup waiters release shared capacity while a late ACK still owns the cleanup RPC', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-cleanup-timeout-'));
+  const path = join(root, 'access.db');
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  let expire!: () => void;
+  let resolvePosted!: () => void;
+  const posted = new Promise<void>(resolve => { resolvePosted = resolve; });
+  let resolveAcknowledged!: () => void;
+  const acknowledged = new Promise<void>(resolve => { resolveAcknowledged = resolve; });
+  let sendCleanup!: () => void;
+  let cleanupCalls = 0;
+  const originalPost = Worker.prototype.postMessage;
+  const post = spyOn(Worker.prototype, 'postMessage').mockImplementation(new Proxy(originalPost, {
+    apply(target, leaf, args) {
+      if (args[0]?.method !== 'runCleanup' || ++cleanupCalls !== 1) return Reflect.apply(target, leaf, args);
+      const id = args[0].id;
+      leaf.addEventListener('message', (event: MessageEvent) => {
+        if (event.data.id === id) resolveAcknowledged();
+      });
+      sendCleanup = () => { Reflect.apply(target, leaf, args); };
+      resolvePosted();
+    },
+  }));
+  const originalTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(originalTimer, {
+    apply(target, thisArg, args) {
+      if (args[1] !== 120_000) return Reflect.apply(target, thisArg, args);
+      expire = args[0];
+      return Reflect.apply(target, thisArg, [() => {}, 300_000]);
+    },
+  }));
+  try {
+    await migrateAccessDatabaseAsync(path);
+    stats = await createAsyncMasterStats(path);
+    const status = () => new Request('http://localhost/api/logs/cleanup/config');
+    const cleanup = () => new Request('http://localhost/api/logs/cleanup', { method: 'POST' });
+    await stats.startCleanup!();
+    expect(await (await stats.handle(status())).json()).toMatchObject({ isActive: true });
+    const clients = Array.from({ length: 128 }, () => new AbortController());
+    const waiters = clients.map(client => stats!.handle(new Request(cleanup(), { signal: client.signal })));
+    await posted;
+    const expireCleanup = expire;
+    const overloaded = await stats.handle(cleanup());
+    expect(overloaded.status).toBe(503);
+    expect(await overloaded.json()).toEqual({ error: 'observability_unavailable' });
+    const configuration = await stats.handle(status());
+    expect(configuration.status).toBe(200);
+    expect(await configuration.json()).toMatchObject({ isActive: true });
+    for (const client of clients) client.abort();
+    expect((await Promise.all(waiters)).map(response => response.status)).toEqual(Array(128).fill(499));
+    expect(await (await stats.handle(status())).json()).toMatchObject({ isActive: true });
+    const rejoined = stats.handle(cleanup());
+    expect(cleanupCalls).toBe(1);
+    expireCleanup();
+    const response = await rejoined;
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'log_cleanup_result_unknown' });
+    expect(await (await stats.handle(status())).json()).toMatchObject({ isActive: true });
+    expect(await (await stats.handle(cleanup())).json()).toEqual({ error: 'log_cleanup_result_unknown' });
+    expect(cleanupCalls).toBe(1);
+    expect(stats.healthy!()).toBe(true);
+    expect((await stats.handle(new Request('http://localhost/api/stats'))).status).toBe(200);
+    sendCleanup();
+    await acknowledged;
+    timer.mockRestore();
+    expect((await stats.handle(status())).status).toBe(200);
+    expect((await stats.handle(cleanup())).status).toBe(200);
+    expect(cleanupCalls).toBe(2);
+    await stats.close();
+  } finally {
+    post.mockRestore();
+    timer.mockRestore();
+    await stats?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a failed cleanup open can retry after the original Worker acknowledges close and exits', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-cleanup-open-'));
+  const path = join(root, 'access.db');
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  let opens = 0;
+  const events: string[] = [];
+  let failedLeaf: Worker | undefined;
+  const originalPost = Worker.prototype.postMessage;
+  const post = spyOn(Worker.prototype, 'postMessage').mockImplementation(new Proxy(originalPost, {
+    apply(target, leaf, args) {
+      const call = args[0];
+      if (call?.method === 'close' && leaf === failedLeaf) {
+        leaf.addEventListener('message', (event: MessageEvent) => {
+          if (event.data.id === call.id && !event.data.error) events.push('close ACK');
+        });
+      }
+      if (call?.method !== 'openCleanup') return Reflect.apply(target, leaf, args);
+      opens++;
+      events.push('open');
+      if (opens !== 1) return Reflect.apply(target, leaf, args);
+      failedLeaf = leaf;
+      leaf.addEventListener('close', () => events.push('exit'));
+      return Reflect.apply(target, leaf, [{ ...call, args: [join(root, 'missing.db'), call.args[1]] }]);
+    },
+  }));
+  const diagnostics = spyOn(logger, 'error').mockImplementation(() => {});
+  try {
+    await migrateAccessDatabaseAsync(path);
+    stats = await createAsyncMasterStats(path);
+    const firstStart = Promise.resolve(stats.startCleanup!()).catch(error => error);
+    const response = await stats.handle(new Request('http://localhost/api/logs/cleanup', { method: 'POST' }));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'observability_unavailable' });
+    expect(await firstStart).toMatchObject({ message: 'log_cleanup_unavailable' });
+    expect(events).toEqual(['open', 'close ACK', 'exit']);
+    await stats.startCleanup!();
+    expect(events).toEqual(['open', 'close ACK', 'exit', 'open']);
+    expect(diagnostics).toHaveBeenCalledWith(expect.objectContaining({ error: expect.any(Error) }), 'Log cleanup connection unavailable');
+    expect(stats.healthy!()).toBe(true);
+    expect((await stats.handle(new Request('http://localhost/api/stats'))).status).toBe(200);
+    await stats.close();
+  } finally {
+    post.mockRestore();
+    diagnostics.mockRestore();
+    await stats?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('an explicit close rejection terminates the local Worker without becoming a resource acknowledgement',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-reject-'));
   const NativeWorker=globalThis.Worker;
@@ -226,6 +445,82 @@ test('an explicit close rejection terminates the local Worker without becoming a
     await rm(root,{recursive:true,force:true});
   }
 },5000);
+
+test.each(['rejected close', 'missing close ACK'] as const)(
+  'stats close preserves the cleanup Worker failure after %s', async fault => {
+    const root = await mkdtemp(join(tmpdir(), 'bungee-cleanup-close-'));
+    const NativeWorker = globalThis.Worker;
+    const workers: Worker[] = [];
+    const requestTimeoutMs = 12_345;
+    let cleanupExited = false;
+    let expireClose: (() => void) | undefined;
+    let restoreTimeout: (() => void) | undefined;
+    let restoreDiagnostic: (() => void) | undefined;
+    globalThis.Worker = class extends NativeWorker {
+      constructor(...args: ConstructorParameters<typeof NativeWorker>) {
+        super(...args);
+        if (workers.push(this) === 2) {
+          this.addEventListener('close', () => { cleanupExited = true; }, { once: true });
+        }
+      }
+    };
+    try {
+      const worker = join(root, 'cleanup-close.ts');
+      await writeFile(worker, `
+        setInterval(() => {}, 1000);
+        let cleanup = false;
+        onmessage = ({ data: { id, method } }) => {
+          if (method === 'openCleanup') cleanup = true;
+          else if (cleanup && method === 'close') {
+            ${fault === 'rejected close' ? `postMessage({ id, error: {
+              code: 'observability_storage_failure', message: 'cleanup close rejected',
+            } });` : ''}
+            return;
+          } else if (method !== (cleanup ? 'startCleanup' : 'open') && method !== 'close') {
+            throw new Error('Unexpected observation request: ' + method);
+          }
+          postMessage({ id, value: null });
+        };
+        postMessage({ type: 'ready' });
+      `);
+      const stats = await createAsyncMasterStats('/unused', { workerUrl: new URL('file://' + worker), requestTimeoutMs });
+      await stats.startCleanup!();
+      if (fault === 'missing close ACK') {
+        const diagnostic = spyOn(logger, 'error').mockImplementation(() => {});
+        restoreDiagnostic = () => diagnostic.mockRestore();
+        const nativeTimeout = globalThis.setTimeout;
+        const timeout = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(nativeTimeout, {
+          apply(target, thisArg, args) {
+            if (args[1] === requestTimeoutMs) expireClose ??= args[0];
+            return Reflect.apply(target, thisArg, args);
+          },
+        }));
+        restoreTimeout = () => timeout.mockRestore();
+        stats.stopCleanup!();
+      }
+      const closing = stats.close().catch(error => error);
+      if (fault === 'missing close ACK') {
+        await Promise.resolve();
+        expect(cleanupExited).toBe(false);
+        expect(expireClose).toBeDefined();
+        expireClose!();
+      }
+      const failure = await closing;
+      expect(failure).toMatchObject({
+        message: fault === 'rejected close' ? 'cleanup close rejected' : 'observability_result_unknown',
+        resourceUnreleased: true,
+      });
+      expect(cleanupExited).toBe(true);
+      expect(await stats.close().catch(error => error)).toBe(failure);
+    } finally {
+      globalThis.Worker = NativeWorker;
+      restoreTimeout?.();
+      restoreDiagnostic?.();
+      for (const worker of workers) NativeWorker.prototype.terminate.call(worker);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000,
+);
 
 test('registered observation namespace refuses unknown and inherited methods',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-methods-'));const path=join(root,'access.db');

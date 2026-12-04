@@ -1,8 +1,11 @@
 import { describe, expect, spyOn, test } from 'bun:test';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import { startMasterComposition, type MasterProcessDependencies, type MasterProcessCoordinator } from '../../../src/master-runtime/composition';
-import { handleManagementRequest, trackManagementResponse } from '../../../src/management-listener';
+import { handleManagementRequest, trackManagementResponse, type ManagementListenerOptions } from '../../../src/management-listener';
 import { MasterRuntime } from '../../../src/master-runtime/runtime';
 import { MasterStatsInitializationError } from '../../../src/master-runtime/master-stats';
 import type { ConfigPublicationWorkerProcess, PreparedWorkerAdmission, ServingConfigWorker } from '../../../src/config-publication';
@@ -15,6 +18,8 @@ import { runtimePluginState } from '../../helpers/runtime-plugin-state';
 import type { ControlProjection, RepositorySnapshot } from '../../../src/config-storage';
 import { throwIfPublicationCancelled } from '../../../src/config-publication/publication-runner';
 import * as processIdentity from '../../../src/master-runtime/process-identity';
+import type { AdmissionSet } from '../../../src/ingress';
+import { createAsyncMasterStats, migrateAccessDatabaseAsync } from '../../../src/master-runtime/observability-client';
 
 const HASH: Sha256Digest = `sha256:${'a'.repeat(64)}`;
 const ANONYMOUS_MANAGEMENT_PROTECTION = Object.freeze({required:false,selectedProvider:null,generation:0});
@@ -1279,6 +1284,94 @@ function recoveryDependencies(input: {
     admit: (workers: readonly ServingConfigWorker[]) => { admitted = workers; },
   };
 }
+
+test('log cleanup starts once data admission becomes ready and stops before management drains', async () => {
+  const harness = recoveryDependencies({ withIngress: true, realRuntime: true });
+  const { dependencies, events, serving } = harness;
+  const root = await mkdtemp(join(tmpdir(), 'bungee-cleanup-readiness-'));
+  const accessLogDbPath = join(root, 'access.db');
+  let management: ManagementListenerOptions | undefined;
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  let active: AdmissionSet | null = null;
+  const samples: Array<() => void> = [];
+  const nativeInterval = globalThis.setInterval;
+  const interval = spyOn(globalThis, 'setInterval').mockImplementation(new Proxy(nativeInterval, {
+    apply(target, thisArg, args) {
+      if (args[1] === 5_000) samples.push(args[0]);
+      return Reflect.apply(target, thisArg, args);
+    },
+  }));
+  let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+  const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+  try {
+    process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 1).toString('base64');
+    handle = await startMasterComposition({
+      ...dependencies,
+      context: { ...dependencies.context, accessLogDbPath },
+      migrateAccessDatabase: migrateAccessDatabaseAsync,
+      createIngressController: options => Object.assign(dependencies.createIngressController!(options), {
+        trustedActiveAdmissionIfFresh: () => active,
+      }),
+      createManagementListener: options => {
+        const listener = dependencies.createManagementListener(options);
+        if (options.profile !== 'management') return listener;
+        management = options;
+        return {
+          ...listener,
+          ready: () => { events.push('management.ready'); },
+          stop: async () => { events.push('management.drain'); },
+        };
+      },
+      createMasterStats: async path => {
+        const observation = stats = await createAsyncMasterStats(path);
+        return {
+          ...observation,
+          configureLogging: config => { events.push('cleanup.configure'); observation.configureLogging?.(config); },
+          startCleanup: () => { events.push('cleanup.start'); return observation.startCleanup?.(); },
+          stopCleanup: () => { events.push('cleanup.stop'); observation.stopCleanup?.(); },
+          close: async () => { await observation.close(); events.push('stats.close'); },
+        };
+      },
+      acquireInstanceLock: async () => ({ release: async () => { events.push('lock.release'); } }),
+    });
+    expect(handle.updateReadiness?.()).toMatchObject({ management: true, data: false });
+    expect(events).toContain('cleanup.configure');
+    expect(events).not.toContain('cleanup.start');
+    const status = () => handleManagementRequest(new Request('http://localhost/api/logs/cleanup/config'), management!);
+    const cleanup = () => handleManagementRequest(new Request('http://localhost/api/logs/cleanup', {
+      method: 'POST', headers: { origin: 'http://localhost' },
+    }), management!);
+    expect(await (await status()).json()).toMatchObject({ isActive: false });
+    expect((await cleanup()).status).toBe(503);
+    const database = new Database(accessLogDbPath, { readonly: true });
+    try { expect(database.query('SELECT cutoff FROM request_log_retention').get()).toEqual({ cutoff: 0 }); }
+    finally { database.close(true); }
+
+    active = {
+      websocket_max_connections: null, websocket_max_message_bytes: 1024,
+      master_generation: serving.process.identity.master_generation, admission_sequence: 1,
+      revision: serving.revision, content_hash: serving.content_hash, plugin_catalog_hash: serving.plugin_catalog_hash,
+      workers: [{ ...serving.process.identity, boot_nonce: serving.boot_nonce!, private_port: serving.private_port }],
+    };
+    expect(handle.updateReadiness?.()).toMatchObject({ management: true, data: true });
+    for (const sample of samples) { sample(); sample(); }
+    expect(events.filter(event => event === 'cleanup.start')).toHaveLength(1);
+    expect(events.indexOf('management.ready')).toBeLessThan(events.indexOf('cleanup.start'));
+    expect((await cleanup()).status).toBe(200);
+
+    await handle.shutdown();
+    expect(events.indexOf('cleanup.stop')).toBeLessThan(events.indexOf('management.drain'));
+    expect(events.indexOf('management.drain')).toBeLessThan(events.indexOf('stats.close'));
+    expect(events.indexOf('stats.close')).toBeLessThan(events.indexOf('lock.release'));
+  } finally {
+    if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+    interval.mockRestore();
+    await handle?.shutdown();
+    await stats?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test.each(['confirmed', 'unproven', 'failed'] as const)('bootstrap settles launch debt before publication claim with %s evidence', async (evidence) => {
   const harness = recoveryDependencies({ withIngress: true, realRuntime: true });

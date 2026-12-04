@@ -31,12 +31,21 @@ describe('body and header cleanup containment', () => {
       const dateDirectory = join(directory, oldDate);
       mkdirSync(dateDirectory);
       writeFileSync(join(dateDirectory, 'entry'), 'entry');
+      mkdirSync(join(dateDirectory, 'nested'));
+      writeFileSync(join(dateDirectory, 'nested', 'entry'), 'entry');
+      writeFileSync(join(dateDirectory, 'nested', 'entry-2'), 'entry');
+      const outside = root('cleanup-nested-outside');
+      const outsideFile = join(outside, 'outside-entry');
+      writeFileSync(outsideFile, 'outside');
+      symlinkSync(outside, join(dateDirectory, 'nested', 'link'), 'dir');
+      mkdirSync(join(directory, '2000-02-30'));
 
       const result = await create(directory).cleanup();
 
       expect(result.deletedDirs).toBe(1);
-      expect(result.deletedFiles).toBe(1);
-      expect(await Bun.file(join(dateDirectory, 'entry')).exists()).toBe(false);
+      expect(result.deletedFiles).toBe(4);
+      expect(await files.readdir(directory)).toEqual(['2000-02-30']);
+      expect(await Bun.file(outsideFile).text()).toBe('outside');
     }
   });
 
@@ -79,7 +88,7 @@ describe('body and header cleanup containment', () => {
     writeFileSync(join(dateDirectory, 'entry'), 'entry');
 
     // lstat + realpath rejects the hostile state observed by this test. A concurrent
-    // replacement between verification and rmSync remains an OS-level TOCTOU threat.
+    // replacement between verification and deletion remains an OS-level TOCTOU threat.
     symlinkSync(directory, join(directory, 'not-a-date-link'), 'dir');
     const result = await new BodyStorageManager({}, directory).cleanup();
 
