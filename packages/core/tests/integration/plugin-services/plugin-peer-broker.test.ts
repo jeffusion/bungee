@@ -340,7 +340,6 @@ async function connectWorker(
   workerHost.setDeclarations(graph.serviceDeclarations());
   workerBroker = new WorkerPeerBroker({
     services: workerHost,
-    directoryRefreshIntervalMs: 10,
     executorVerifyIntervalMs: 10,
     onExecutorVerified: options.onExecutorVerified,
     credential: kernelFacts(instance, nonce).credential,
