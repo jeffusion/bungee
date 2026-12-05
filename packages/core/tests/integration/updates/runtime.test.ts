@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { getAssetName, getBinaryName } from '../../../src/updates/names';
@@ -74,9 +74,14 @@ beforeAll(async () => {
   const statePath = join(dir, 'plugin-state.db');
   expect(await Bun.file(statePath).exists()).toBe(true);
   // The negative case reads the copied database before a Worker opens it.
+  const sealedPath = join(dir, 'plugin-state.sealed.db');
   const stateDb = new Database(statePath);
-  try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+  try { stateDb.query('VACUUM INTO ?').run(sealedPath); }
   finally { stateDb.close(); }
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    rmSync(statePath + suffix, { force: true });
+  }
+  renameSync(sealedPath, statePath);
   expect(['-wal', '-shm', '-journal'].every(suffix => !existsSync(statePath + suffix))).toBe(true);
   initializedDirectory=dir;
 },120_000);
