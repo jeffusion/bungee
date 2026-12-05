@@ -36,6 +36,9 @@ export class ComponentRecovery {
     return new ComponentRecovery(owner,bootId,{nowNs:kernelMonotonicNowNs,supervisor,timer,
       exit:code => process.exit(code),sleep:ms => new Promise(resolve => setTimeout(resolve,ms))});
   }
+  canRestart(): boolean {
+    return !this.disposed && this.options.supervisor && this.options.timer !== null;
+  }
   stop(reason: string): void {
     this.state = 'stopped'; this.reason = reason;
     // Docker must see a live stopped master, rather than another exited process.
@@ -77,6 +80,9 @@ export class ComponentRecovery {
   }
   observe(repository: ComponentRecoveryRepository, healthy: boolean): Promise<void> {
     if (this.state !== 'healthy') return Promise.resolve();
+    if (this.budget !== null && this.budget.tickets === 0 && (healthy || this.budget.healthy_owner === null)) {
+      return Promise.resolve();
+    }
     if (this.healthFlight !== null) return this.healthFlight;
     this.healthFlight = repository.observeRuntimeRecoveryHealth(this.sample(),healthy)
       .then(budget => {this.budget = budget;}).finally(() => {this.healthFlight = null;});

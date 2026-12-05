@@ -45,6 +45,12 @@ scope.onmessage = (event) => {
       scope.close();
       return;
     }
+    if (request.method === 'probe') {
+      if (request.args.length !== 0) throw new ConfigRepositoryError('invalid_command', 'storage probe request is invalid');
+      repository.getRuntimeEpoch();
+      scope.postMessage({ id, ok: true, result: null });
+      return;
+    }
     if (typeof request.method !== 'string' || !methods.has(request.method)) {
       throw new ConfigRepositoryError('invalid_command', 'storage method is not permitted');
     }

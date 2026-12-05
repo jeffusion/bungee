@@ -20,14 +20,19 @@ export type AsyncConfigRepositoryOptions = Pick<ConfigRepositoryOptions, 'compil
   readonly maxPendingBytes?: number;
   readonly requestTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
+  readonly probeTimeoutMs?: number;
+  readonly probeIntervalMs?: number;
+  readonly cleanupTimeoutMs?: number;
   readonly onWorkerFailure?: (error: ConfigRepositoryError) => void;
   /** Injected transports are useful for deterministic failure-boundary tests. */
   readonly workerFactory?: (url: string | URL) => ConfigurationStorageWorker;
 };
 type Pending = {
   readonly timer: ReturnType<typeof setTimeout>;
+  debt?: ReturnType<typeof setTimeout>;
   readonly bytes: number;
   sent: boolean;
+  settled: boolean;
   readonly method: StorageMethod | 'open' | 'close';
   readonly mutationId?: string;
   readonly resolve: (result: unknown) => void;
@@ -42,12 +47,17 @@ export class AsyncConfigRepository {
   private sequence = 0;
   private state: 'opening' | 'open' | 'closing' | 'closed' = 'opening';
   private readonly pending = new Map<number, Pending>();
+  private readonly probes = new Map<number, { resolve: () => void; reject: () => void; timer: ReturnType<typeof setTimeout> }>();
+  private probeRunning = false;
   private closePromise: Promise<void> | null = null;
   private readonly worker: ConfigurationStorageWorker;
   private readonly maxPending: number;
   private readonly maxBytes: number;
   private readonly requestTimeout: number;
   private readonly closeTimeout: number;
+  private readonly probeTimeout: number;
+  private readonly probeInterval: number;
+  private readonly cleanupTimeout: number;
   private pendingBytes = 0;
   private failure: ConfigRepositoryError | null = null;
 
@@ -60,6 +70,9 @@ export class AsyncConfigRepository {
     this.maxBytes=bounded(options.maxPendingBytes,8*1024*1024,64*1024*1024);
     this.requestTimeout=bounded(options.requestTimeoutMs,30000,300000);
     this.closeTimeout=bounded(options.closeTimeoutMs,10000,300000);
+    this.probeTimeout=bounded(options.probeTimeoutMs,5000,300000);
+    this.probeInterval=bounded(options.probeIntervalMs,1000,300000);
+    this.cleanupTimeout=bounded(options.cleanupTimeoutMs,15000,300000);
     const url = options.workerUrl ?? new URL('./storage-worker.ts', import.meta.url);
     this.worker = options.workerFactory ? options.workerFactory(url) : new Worker(url, { name: 'configuration-storage' });
     this.worker.addEventListener('message', (event: MessageEvent<StorageResponse>) => this.receive(event.data));
@@ -159,6 +172,37 @@ export class AsyncConfigRepository {
     return this.send(method, args) as Promise<StorageResult<M>>;
   }
 
+  private probe(): Promise<void> {
+    if (this.failure || this.state !== 'open') return Promise.reject(this.failure ?? new ConfigRepositoryError('repository_failure', 'configuration storage is closed'));
+    const id = ++this.sequence;
+    if (!Number.isSafeInteger(id)) return Promise.reject(new ConfigRepositoryError('repository_failure', 'storage request IDs exhausted'));
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { this.probes.delete(id); reject(); }, this.probeTimeout);
+      this.probes.set(id, { resolve, reject: () => reject(), timer });
+      try { this.worker.postMessage({ id, method: 'probe', args: [] }); }
+      catch { clearTimeout(timer); this.probes.delete(id); reject(); }
+    });
+  }
+
+  private async checkProgress(id: number): Promise<void> {
+    if (!this.pending.has(id) || this.failure || this.state !== 'open' || this.probeRunning) return;
+    this.probeRunning = true;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!this.pending.has(id) || this.failure || this.state !== 'open') return;
+        try { await this.probe(); return; }
+        catch { if (this.failure || this.state !== 'open') return; }
+        if (!this.pending.has(id)) return;
+        if (attempt === 0) await new Promise(resolve => setTimeout(resolve, this.probeInterval));
+      }
+      if (!this.pending.has(id) || this.failure || this.state !== 'open') return;
+      this.fail(new ConfigRepositoryError('repository_failure', 'configuration storage request deadline exceeded'));
+      this.worker.terminate();
+    } finally {
+      this.probeRunning = false;
+    }
+  }
+
   private send(method: Pending['method'], args: readonly unknown[]): Promise<unknown> {
     let bytes:number;try{bytes=Buffer.byteLength(JSON.stringify(args)??'');}catch{return Promise.reject(new ConfigRepositoryError('invalid_command','storage request is not serializable'));}
     if (method !== 'close' && (this.pending.size >= this.maxPending || bytes > this.maxBytes-this.pendingBytes)) {
@@ -169,12 +213,29 @@ export class AsyncConfigRepository {
     const mutationId = method === 'commitPrepared' ? (args[0] as { mutationId: string }).mutationId
       : method === 'setManagementProviderOffline' ? args[1] as string : undefined;
     return new Promise((resolve, reject) => {
-      const timer=setTimeout(()=>{this.fail(new ConfigRepositoryError('repository_failure', `configuration storage ${method==='close'?'close':'request'} deadline exceeded`));this.worker.terminate();},method==='close'?this.closeTimeout:this.requestTimeout);
-      const request:Pending={ method, mutationId, resolve, reject, timer, bytes, sent:false };
-      this.pending.set(id, request);this.pendingBytes+=bytes;
-      try { this.worker.postMessage({ id, method, args }); request.sent=true; }
+      const request: Pending = { method, mutationId, resolve, reject, timer: undefined as unknown as ReturnType<typeof setTimeout>, bytes, sent: false, settled: false };
+      const timer = setTimeout(() => {
+        if (this.failure || request.settled) return;
+        if (method === 'open' || method === 'close' || !READ_METHODS.has(method)) {
+          this.fail(new ConfigRepositoryError('repository_failure', `configuration storage ${method === 'close' ? 'close' : 'request'} deadline exceeded`));
+          this.worker.terminate();
+          return;
+        }
+        request.settled = true;
+        reject(new ConfigRepositoryError('repository_failure', 'configuration storage request deadline exceeded'));
+        // Retain queue capacity until the worker settles the physical read, and verify worker liveness.
+        request.debt = setTimeout(() => {
+          if (!this.pending.has(id) || this.failure || this.state !== 'open') return;
+          this.fail(new ConfigRepositoryError('repository_failure', 'configuration storage request deadline exceeded'));
+          this.worker.terminate();
+        }, this.cleanupTimeout);
+        void this.checkProgress(id);
+      }, method === 'close' ? this.closeTimeout : this.requestTimeout);
+      (request as { timer: ReturnType<typeof setTimeout> }).timer = timer;
+      this.pending.set(id, request); this.pendingBytes += bytes;
+      try { this.worker.postMessage({ id, method, args }); request.sent = true; }
       catch {
-        this.pending.delete(id);clearTimeout(timer);this.pendingBytes-=bytes;
+        this.pending.delete(id); clearTimeout(timer); this.pendingBytes -= bytes;
         reject(new ConfigRepositoryError('repository_failure', 'configuration storage request could not be sent'));
       }
     });
@@ -186,9 +247,17 @@ export class AsyncConfigRepository {
         || typeof response.error.message !== 'string'))) {
       this.fail(); this.worker.terminate(); return;
     }
+    const probe = this.probes.get(response.id);
+    if (probe) {
+      this.probes.delete(response.id); clearTimeout(probe.timer);
+      if (response.ok) probe.resolve(); else probe.reject();
+      return;
+    }
     const request = this.pending.get(response.id);
     if (!request) return;
-    this.pending.delete(response.id);clearTimeout(request.timer);this.pendingBytes-=request.bytes;
+    this.pending.delete(response.id); clearTimeout(request.timer); if (request.debt !== undefined) clearTimeout(request.debt); this.pendingBytes -= request.bytes;
+    if (request.settled) return;
+    request.settled = true;
     if (response.ok) request.resolve(response.result);
     else request.reject(new ConfigRepositoryError(response.error.code, response.error.message, undefined, response.error.recovery));
   }
@@ -196,12 +265,17 @@ export class AsyncConfigRepository {
   private rejectPending(): void {
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
+      if (request.debt !== undefined) clearTimeout(request.debt);
+      if (request.settled) continue;
+      request.settled = true;
       const writing = request.sent && request.method !== 'open' && request.method !== 'close' && !READ_METHODS.has(request.method);
       request.reject(writing
         ? new ConfigurationStorageResultUnknownError(request.method as StorageMethod, request.mutationId)
         : this.failure ?? new ConfigRepositoryError('repository_failure', 'configuration storage worker exited or closed'));
     }
-    this.pending.clear();this.pendingBytes=0;
+    this.pending.clear(); this.pendingBytes = 0;
+    for (const probe of this.probes.values()) { clearTimeout(probe.timer); probe.reject(); }
+    this.probes.clear();
   }
 
   private fail(error = new ConfigRepositoryError('repository_failure','configuration storage worker exited')): void {

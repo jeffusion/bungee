@@ -127,7 +127,7 @@ class ObservationTransport {
     this.terminate();
     await this.waitForExit();
   }
-  private async waitForExit(): Promise<void> {
+  async waitForExit(): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([this.exited, new Promise<never>((_, reject) => {
@@ -325,8 +325,16 @@ export async function migrateAccessDatabaseAsync(path:string,workerUrl=resolveOb
 
 /** Keep SQLite lock waits and file rotation off the public listener. */
 export async function createAsyncAccessLog(path: string, directory: string,
-  options: { role?: 'worker' | 'ingress'; optionalStorage?: boolean; ingressOwner?: {lockId: string; ownerId: string} } = {}): Promise<AsyncAccessLog> {
-  const transport = new ObservationTransport(resolveObservabilityWorkerUrl(import.meta.url),'access-log');
+  options: {
+    role?: 'worker' | 'ingress';
+    optionalStorage?: boolean;
+    ingressOwner?: { lockId: string; ownerId: string };
+    workerUrl?: string | URL;
+    requestTimeoutMs?: number;
+    reconnectDelayMs?: number;
+  } = {}): Promise<AsyncAccessLog> {
+  const workerUrl = options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url);
+  let transport = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs);
   const label = options.role === 'worker' ? 'Worker' : 'Ingress';
   let available: { database: boolean; file: boolean };
   try { available = await transport.call('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner]); }
@@ -342,12 +350,19 @@ export async function createAsyncAccessLog(path: string, directory: string,
 
   const queue: { task: AccessLogTask; bytes: number }[] = [];
   let retainedBytes = 0;
+  let pendingUnknownBytes = 0;
   let lost = 0;
   let reportedLost = 0;
   let inFlight: Promise<void> | undefined;
+  let reconnectPromise: Promise<void> | undefined;
+  let reconnectAbandoned = false;
+  let reconnectAttempts = 0;
+  let reconnectWake: (() => void) | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let failure: unknown;
   let closing = false;
   let closePromise: Promise<void> | undefined;
+  const baseReconnectDelayMs = options.reconnectDelayMs ?? 1_000;
   const diagnose = (message: string, detail: unknown): void => {
     try { console.error(message, detail); } catch { /* diagnostics cannot own storage settlement */ }
   };
@@ -357,29 +372,108 @@ export async function createAsyncAccessLog(path: string, directory: string,
       diagnose(`${label} access log admission lost entries:`, lost);
     }
   };
+  const cancelReconnectWait = (): void => {
+    if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+    const wake = reconnectWake;
+    reconnectWake = undefined;
+    wake?.();
+  };
+  const waitReconnectDelay = (delayMs: number): Promise<void> => new Promise<void>(resolve => {
+    if (closing || delayMs <= 0) { resolve(); return; }
+    reconnectWake = resolve;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      reconnectWake = undefined;
+      resolve();
+    }, delayMs);
+    reconnectTimer.unref?.();
+  });
+  const scheduleReconnect = (failedTransport: ObservationTransport): void => {
+    if (closing || reconnectAbandoned || reconnectPromise) return;
+    reconnectPromise = (async () => {
+      let currentFailed: ObservationTransport | null = failedTransport;
+      try {
+        while (!closing) {
+          if (currentFailed !== null) {
+            try {
+              await currentFailed.terminateAndWaitForExit();
+            } catch (exitError) {
+              // Never open a replacement worker while the previous worker's exit is unconfirmed.
+              reconnectAbandoned = true;
+              failure ??= exitError;
+              diagnose(`${label} access log worker exit unconfirmed; recovery halted:`, exitError);
+              return;
+            }
+            if (pendingUnknownBytes > 0) {
+              retainedBytes = Math.max(0, retainedBytes - pendingUnknownBytes);
+              pendingUnknownBytes = 0;
+            }
+            currentFailed = null;
+          }
+          const delayMs = Math.min(30_000, baseReconnectDelayMs * (2 ** Math.min(reconnectAttempts, 5)));
+          await waitReconnectDelay(delayMs);
+          if (closing) return;
+          const next = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs);
+          try {
+            const nextAvailable = await next.call<{ database: boolean; file: boolean }>(
+              'openAccessLog',
+              [path, directory, options.optionalStorage === true, label],
+            );
+            if (closing) {
+              await next.close().catch(() => next.terminateAndWaitForExit().catch(() => undefined));
+              return;
+            }
+            transport = next;
+            available = nextAvailable;
+            reconnectAttempts = 0;
+            return;
+          } catch (openError) {
+            reconnectAttempts++;
+            diagnose(`${label} access log worker recovery failed:`, openError);
+            currentFailed = next;
+          }
+        }
+      } finally {
+        reconnectPromise = undefined;
+        if (!closing && transport.healthy() && queue.length) void drain().catch(() => undefined);
+      }
+    })();
+  };
   const drain = (): Promise<void> => {
     if (inFlight) return inFlight;
     inFlight = (async () => {
       while (queue.length && transport.healthy()) {
+        const activeTransport = transport;
         const batch = queue.splice(0, 256);
+        const batchBytes = batch.reduce((sum, entry) => sum + entry.bytes, 0);
         try {
-          const result = await transport.call<{ lost: number }>('writeAccessLogFacts', [batch.map(entry => entry.task)]);
+          const result = await activeTransport.call<{ lost: number }>('writeAccessLogFacts', [batch.map(entry => entry.task)]);
           lost += result.lost;
           reportLoss();
-        }
-        catch (error) {
+          retainedBytes = Math.max(0, retainedBytes - batchBytes);
+        } catch (error) {
           failure ??= error;
           diagnose(`${label} access log delivery failed:`, error);
-        } finally {
-          // Unknown transport results retain their reservation until this client closes.
-          if (transport.healthy()) retainedBytes -= batch.reduce((sum, entry) => sum + entry.bytes, 0);
+          if (activeTransport.healthy()) {
+            retainedBytes = Math.max(0, retainedBytes - batchBytes);
+          } else {
+            // Unknown transport results retain their reservation until the old worker exit is confirmed.
+            pendingUnknownBytes += batchBytes;
+            lost += batch.length;
+            reportLoss();
+            if (!closing) scheduleReconnect(activeTransport);
+            return;
+          }
         }
       }
-      if (queue.length) throw new Error('access_log_storage_unavailable');
+      if (queue.length && !transport.healthy() && !reconnectPromise) {
+        if (!closing && !reconnectAbandoned) scheduleReconnect(transport);
+        else throw new Error('access_log_storage_unavailable');
+      }
     })().catch(error => {
-        failure ??= error;
-        diagnose(`${label} access log delivery failed:`, error);
-        throw error;
+      failure ??= error;
+      diagnose(`${label} access log delivery failed:`, error);
+      throw error;
     }).finally(() => {
       inFlight = undefined;
       if (queue.length && transport.healthy()) void drain().catch(() => undefined);
@@ -388,7 +482,8 @@ export async function createAsyncAccessLog(path: string, directory: string,
   };
   const enqueue = (task: AccessLogTask): boolean => {
     try {
-      if (closing || queue.length >= 4096 || !transport.healthy()
+      const canRecover = !reconnectAbandoned && (transport.healthy() || reconnectPromise !== undefined);
+      if (closing || queue.length >= 4096 || !canRecover
         || (task.method === 'writeFinalAttempt' ? !available.file : !available.database)) throw new Error('access_log_admission_unavailable');
       const payloadBytes = storageMessageBytes([task]);
       // Charge sender/leaf clone payloads until ACK; this is not an estimate of total JS heap.
@@ -403,7 +498,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
       return false;
     }
     // Control facts must cross the leaf promptly, before the persisted settlement deadline.
-    void drain().catch(() => undefined);
+    if (transport.healthy()) void drain().catch(() => undefined);
     return true;
   };
   return {
@@ -420,16 +515,19 @@ export async function createAsyncAccessLog(path: string, directory: string,
     writeFinalAttempt: value => enqueue({method:'writeFinalAttempt',value}),
     async flush() {
       reportLoss(true);
+      if (reconnectPromise) await reconnectPromise;
       await drain();
-      if (available.database) await transport.call<void>('flushAccessLog');
+      if (available.database && transport.healthy()) await transport.call<void>('flushAccessLog');
       if (failure) throw failure;
     },
     close() {
       if (closePromise) return closePromise;
       closing = true;
+      cancelReconnectWait();
       return closePromise = (async () => {
         reportLoss(true);
         const errors: unknown[] = [];
+        try { if (reconnectPromise) await reconnectPromise; } catch (error) { errors.push(error); }
         try { await drain(); } catch (error) { errors.push(error); }
         try { await transport.close(); } catch (error) { errors.push(error); }
         if (failure && !errors.includes(failure)) errors.push(failure);

@@ -644,6 +644,9 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
         await failureStopped;
         expect(runtimeRecovery!.state).toBe('stopped');
         expect(managementOptions.health().management).toBe(false);
+        const stoppedResponse = await managementOptions.controlApi.handle(new Request('http://localhost/api/auth/mode'));
+        expect(stoppedResponse.status).toBe(503);
+        expect(await stoppedResponse.json()).toEqual({ error: 'runtime_stopped', reason: runtimeRecovery!.reason });
       } finally {stopObserver.mockRestore();}
       await handle.shutdown();handle=undefined;
       return;
@@ -1256,5 +1259,119 @@ test.each(['prepared', 'lease'] as const)('retains control dependencies for %s r
     release();await handle?.shutdown();configuration?.close();delete (globalThis as any).__controlReference;
     if(previousSecret===undefined)delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;else process.env.BUNGEE_PLUGIN_SECRETS_KEY=previousSecret;
     await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('config_storage worker failure acquires a restart ticket via a temporary repository instead of deadlocking', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-config-recovery-'));
+  const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+  process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 9).toString('base64');
+  let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+  let configuration: ConfigRepository | undefined;
+  let runtimeRecovery: ComponentRecovery | undefined;
+  try {
+    await mkdir(join(root, 'dummy-plugin'), { recursive: true });
+    await writeFile(join(root, 'dummy-plugin', 'manifest.json'), JSON.stringify({
+      name: 'dummy-plugin', version: '1.0.0', schemaVersion: 3, artifactKind: 'runtime-plugin', main: 'index.js',
+      capabilities: ['hooks', 'dynamicRuntimeLoad'], uiExtensionMode: 'none', engines: { bungee: '^6.0.0' }, configSchema: [],
+    }));
+    await writeFile(join(root, 'dummy-plugin', 'index.js'), 'export default class DummyPlugin {};');
+    const catalog = await PluginManifestCatalog.build({ scanDirectories: [root] });
+    configuration = ConfigRepository.open(join(root, 'config.db'), { compileOptions: catalog.toCompileOptions() });
+    const current = configuration.getSnapshot();
+    const events: string[] = [];
+    let onPrimaryFailure: ((error: ConfigRepositoryError) => void) | undefined;
+    let openCalls = 0;
+    let exitResolve!: () => void;
+    const exited = new Promise<void>(resolve => { exitResolve = resolve; });
+    runtimeRecovery = new ComponentRecovery(MASTER_GENERATION, 'fixture-boot', {
+      nowNs: () => 1_000_000_000n,
+      supervisor: true,
+      timer: { arm: () => { events.push('armed'); }, dispose: () => { events.push('disposed'); } },
+      exit: (code) => { events.push(`exit:${code}`); exitResolve(); },
+      sleep: async () => {},
+    });
+    const makeRepo = (kind: 'primary' | 'recovery') => ({
+      getSnapshot: () => current,
+      getManagementProtection: () => ANONYMOUS_MANAGEMENT_PROTECTION,
+      refreshControlProjection: async () => ({ snapshot: current, managementProtection: ANONYMOUS_MANAGEMENT_PROTECTION }),
+      getServingSnapshot: async () => null,
+      appendServingSnapshot: async () => {},
+      getActivePublication: async () => null,
+      ...PUBLICATION_REPOSITORY_STUBS,
+      getCurrentOperationState: async () => null,
+      getCurrentRecovery: async () => null,
+      getPublicationRecoveryBarrier: async () => null,
+      getRuntimeRecoveryStartupGate: async () => ({
+        kind: 'ready' as const,
+        budget: {
+          tickets: 0, last_ticket_id: null, retry_boot_id: null, retry_at_ns: null,
+          healthy_owner: null, healthy_boot_id: null, healthy_since_ns: null, healthy_last_ns: null,
+        },
+      }),
+      consumeRuntimeRecoveryRestartTicket: async (ticketId: string, sample: any) => {
+        events.push(`ticket:${kind}`);
+        return configuration!.consumeRuntimeRecoveryRestartTicket(ticketId, sample);
+      },
+      observeRuntimeRecoveryHealth: async () => {
+        events.push(`observe:${kind}`);
+        return {
+          tickets: 0, last_ticket_id: null, retry_boot_id: null, retry_at_ns: null,
+          healthy_owner: null, healthy_boot_id: null, healthy_since_ns: null, healthy_last_ns: null,
+        };
+      },
+      close: async () => { events.push(`close:${kind}`); },
+    });
+    const dependencies = {
+      runtimeRecovery,
+      context: { cwd: root, moduleDirectory: root, executable: process.execPath, entry: join(root, 'main.ts'), pid: process.pid, accessLogDbPath: join(root, 'access.db') },
+      clock: { now: Date.now },
+      readOptions: () => ({ configDbPath: join(root, 'config.db'), configDbLockPath: join(root, 'config.lock'), workerCount: 1, host: '127.0.0.1', port: 0, managementHost: '127.0.0.1', managementPort: 0, masterControlPort: 3011, startupApplyTimeoutMs: 100, drainTimeoutMs: 100, shutdownTimeoutMs: 100 }),
+      acquireInstanceLock: async () => ({ release: async () => { events.push('release-lock'); } }),
+      migrateAccessDatabase: async () => {},
+      createPluginPathResolver: () => ({}),
+      buildPluginCatalog: async () => catalog,
+      openRepository: async (_path: string, options?: { onWorkerFailure?: (error: ConfigRepositoryError) => void }) => {
+        openCalls++;
+        if (openCalls === 1) {
+          onPrimaryFailure = options?.onWorkerFailure;
+          return makeRepo('primary');
+        }
+        events.push('open:recovery');
+        return makeRepo('recovery');
+      },
+      openPluginState: async (path: string, options: import('../../../src/plugin-state/client').PluginStateOpenOptions) => PluginStateClient.open(path, { ...options, initialize: true }),
+      resolveAuthToken: () => undefined,
+      createAdmission: () => ({ snapshot: () => [], acquire: () => ({ worker: null, release: () => {} }), clear() {}, prepare: async () => ({ commit: async () => {}, abort: async () => {} }) }),
+      resolveWorkerLaunch: () => ({ source: 'source', executable: process.execPath, args: [] }),
+      createMasterGeneration: () => MASTER_GENERATION,
+      createWorkerFactory: () => ({ pids: () => [], snapshot: () => [], owns: () => false, spawn: () => { throw new Error('unexpected_spawn'); }, subscribeExit: () => () => {}, subscribeUnavailable: () => () => {}, disconnectAll() {}, markCommitted() {}, setRateLimitSession() {}, shutdownAll: async () => [] }),
+      createCoordinator: () => ({ recoverAndPublish: async () => null, startCurrent: async () => ({ kind: 'startup_failed', serving: [], failures: [] }), publish: async () => ({ kind: 'converged', serving: [] }) }),
+      createManagementListener: () => ({ port: 3011, start() {}, ready() {}, stop: async () => {} }),
+      createRuntime: (options: any) => new MasterRuntime(options),
+      installSignalHandlers: (runtime: any) => ({ shutdown: () => runtime.shutdown(), remove() {} }),
+    } as unknown as MasterProcessDependencies;
+
+    handle = await startMasterComposition(dependencies);
+    expect(onPrimaryFailure).toBeDefined();
+    onPrimaryFailure!(new ConfigRepositoryError('repository_failure', 'configuration storage worker exited'));
+    await exited;
+
+    expect(events).toContain('open:recovery');
+    expect(events).toContain('ticket:recovery');
+    expect(events).toContain('close:recovery');
+    expect(events).toContain('armed');
+    expect(events).toContain('exit:1');
+    expect(events.indexOf('ticket:recovery')).toBeLessThan(events.indexOf('close:recovery'));
+    expect(events.indexOf('close:recovery')).toBeLessThan(events.indexOf('armed'));
+    expect(events.indexOf('armed')).toBeLessThan(events.indexOf('exit:1'));
+    expect(configuration.getRuntimeRecoveryBudget().tickets).toBe(1);
+    handle = undefined;
+  } finally {
+    runtimeRecovery?.dispose();
+    await handle?.shutdown().catch(() => undefined);
+    configuration?.close();
+    if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY; else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+    await rm(root, { recursive: true, force: true });
   }
 });

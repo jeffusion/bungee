@@ -257,9 +257,10 @@ describe('configuration storage execution boundary', () => {
 
 describe('real configuration storage deadline and close failure evidence',()=>{
   const silentUrl=new URL('../fixtures/config-storage-silent-worker.ts',import.meta.url);
-  test('silence bounds the production queue and expires reads without reporting database release',async()=>{
+  test('silence bounds the production queue and expires reads before failing on unsettled debt without reporting database release',async()=>{
     let notifications=0;
-    const deadlines: Array<() => void> = [];
+    const readDeadlines: Array<() => void> = [];
+    const debtDeadlines: Array<() => void> = [];
     const originalSetTimeout = globalThis.setTimeout;
     // Worker startup and SQLite audits must finish before the silent-read deadline is exercised.
     const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(originalSetTimeout, {
@@ -268,23 +269,109 @@ describe('real configuration storage deadline and close failure evidence',()=>{
         const [callback, delay, ...callbackArgs] = args;
         if (delay === 250 && typeof callback === 'function') {
           clearTimeout(handle);
-          deadlines.push(() => callback(...callbackArgs));
+          readDeadlines.push(() => callback(...callbackArgs));
+        } else if (delay === 120 && typeof callback === 'function') {
+          clearTimeout(handle);
+          debtDeadlines.push(() => callback(...callbackArgs));
         }
         return handle;
       },
     }));
     try {
-      const client=await AsyncConfigRepository.open(path(),{workerUrl:silentUrl,requestTimeoutMs:250,maxPendingRequests:1,
+      const client=await AsyncConfigRepository.open(path(),{workerUrl:silentUrl,requestTimeoutMs:250,cleanupTimeoutMs:120,maxPendingRequests:1,
         onWorkerFailure:()=>{notifications++;}});clients.push(client);
       let settled = false;
       const read=client.getOperation('silent').catch(error=>error).finally(() => { settled = true; });
       await expect(client.getCurrentRecovery()).rejects.toMatchObject({code:'queue_full'});
       expect(settled).toBe(false);expect(notifications).toBe(0);
-      expect(deadlines).toHaveLength(2);deadlines[1]!();
-      expect(await read).toMatchObject({code:'repository_failure'});expect(notifications).toBe(1);
+      expect(readDeadlines).toHaveLength(2);readDeadlines[1]!();
+      // Read expiry rejects only the caller and keeps queue capacity charged until physical settlement or debt expiry.
+      expect(await read).toMatchObject({code:'repository_failure'});expect(notifications).toBe(0);
+      await expect(client.getCurrentRecovery()).rejects.toMatchObject({code:'queue_full'});
+      expect(debtDeadlines).toHaveLength(1);debtDeadlines[0]!();
+      expect(notifications).toBe(1);
       await expect(client.close()).rejects.toMatchObject({code:'repository_failure'});
       await expect(client.close()).rejects.toMatchObject({code:'repository_failure'});
     } finally { timer.mockRestore(); }
+  });
+  test('transient read timeout keeps a healthy worker alive once the delayed read and probe settle', async () => {
+    class DelayedReadWorker extends FakeWorker {
+      delayedReadId: number | null = null;
+      override postMessage(request: any): void {
+        super.postMessage(request);
+        if (request.method === 'getOperation') {
+          if (this.delayedReadId === null) this.delayedReadId = request.id;
+          else queueMicrotask(() => this.emit('message', { data: { id: request.id, ok: true, result: null } }));
+        }
+        if (request.method === 'probe') {
+          queueMicrotask(() => this.emit('message', { data: { id: request.id, ok: true, result: null } }));
+        }
+      }
+      settleDelayedRead(): void {
+        if (this.delayedReadId === null) throw new Error('missing delayed read');
+        const id = this.delayedReadId;
+        this.emit('message', { data: { id, ok: true, result: null } });
+      }
+    }
+    const worker = new DelayedReadWorker();
+    let notifications = 0;
+    const readDeadlines: Array<() => void> = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(originalSetTimeout, {
+      apply(target, thisArg, args) {
+        const handle = Reflect.apply(target, thisArg, args);
+        const [callback, delay, ...callbackArgs] = args;
+        if (delay === 250 && typeof callback === 'function') {
+          clearTimeout(handle);
+          readDeadlines.push(() => callback(...callbackArgs));
+        }
+        return handle;
+      },
+    }));
+    try {
+      const client = await AsyncConfigRepository.open('fixture', {
+        workerFactory: () => worker,
+        requestTimeoutMs: 250,
+        cleanupTimeoutMs: 5_000,
+        maxPendingRequests: 1,
+        onWorkerFailure: () => { notifications++; },
+      });
+      clients.push(client);
+      const slowRead = client.getOperation('slow').catch(error => error);
+      expect(readDeadlines).toHaveLength(2);
+      readDeadlines[1]!();
+      expect(await slowRead).toMatchObject({ code: 'repository_failure' });
+      expect(notifications).toBe(0);
+      await expect(client.getOperation('blocked-by-debt')).rejects.toMatchObject({ code: 'queue_full' });
+      worker.settleDelayedRead();
+      await Promise.resolve();
+      expect(notifications).toBe(0);
+      expect(await client.getOperation('after-recovery')).toBeNull();
+      expect(notifications).toBe(0);
+    } finally { timer.mockRestore(); }
+  });
+  test('unresponsive worker fails once consecutive probes fail after a read timeout', async () => {
+    class WedgedWorker extends FakeWorker {
+      terminated = false;
+      override terminate(): void { this.terminated = true; super.terminate(); }
+    }
+    const worker = new WedgedWorker();
+    let notifications = 0;
+    const client = await AsyncConfigRepository.open('fixture', {
+      workerFactory: () => worker,
+      requestTimeoutMs: 25,
+      probeTimeoutMs: 20,
+      probeIntervalMs: 10,
+      cleanupTimeoutMs: 5_000,
+      onWorkerFailure: () => { notifications++; },
+    });
+    clients.push(client);
+    await expect(client.getOperation('wedged')).rejects.toMatchObject({ code: 'repository_failure' });
+    const deadline = Date.now() + 2_000;
+    while (notifications === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(notifications).toBe(1);
+    expect(worker.terminated).toBe(true);
+    await expect(client.close()).rejects.toMatchObject({ code: 'repository_failure' });
   });
   test('close shares one request, refuses new work and expires without false release',async()=>{
     let notifications=0;
