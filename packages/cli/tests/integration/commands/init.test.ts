@@ -38,7 +38,7 @@ test('init persists its generated key and remains idempotent without environment
   const second = await initialize(db);
   expect(second.code, second.stderr).toBe(0);
   expect(await readPluginSecretsKey(db)).toBe(key);
-}, 30_000);
+});
 
 test('init persists environment input and gives the explicit parameter precedence', async () => {
   const environment = randomBytes(32).toString('base64'), parameter = randomBytes(32).toString('base64');
@@ -54,4 +54,4 @@ test('init persists environment input and gives the explicit parameter precedenc
   expect(conflict.code).toBe(1);
   expect(conflict.stdout + conflict.stderr).not.toContain(environment);
   expect(await readPluginSecretsKey(parameterDb)).toBe(parameter);
-}, 30_000);
+});

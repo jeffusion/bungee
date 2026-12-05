@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { symlink, rm, writeFile } from 'node:fs/promises';
+import { chmod, symlink, rm, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DaemonMetadataV1 } from '@jeffusion/bungee-types';
-import { createLaunchingDaemonMetadataFile, readDaemonMetadataFile, transitionDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
+import { createLaunchingDaemonMetadataFile, readDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
 import { encodeDaemonMetadataV1 } from '@jeffusion/bungee-types';
 import { forceStopDaemon } from '../../../src/daemon/force-stop';
 import { TargetProcessMissingError } from '../../../src/daemon/process-identity';
@@ -20,17 +20,18 @@ async function armedFixture(directory: string, state: 'armed' | 'starting' = 'ar
     boot_nonce: '44444444-4444-4444-8444-444444444444', shutdown_secret: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8',
     executable: process.execPath, entrypoint: null, pid: null, instance_id: null, management_host: null, management_port: null,
   };
-  await createLaunchingDaemonMetadataFile(path, launching, optionsFor(directory));
   const starting: DaemonMetadataV1 = { ...launching, state: 'starting', pid: 4242 };
-  await transitionDaemonMetadataFile(path, {
-    expectedBootNonce: launching.boot_nonce, expectedState: 'launching', expectedShutdownSecret: launching.shutdown_secret, next: starting,
-  }, optionsFor(directory));
-  if (state === 'starting') return starting;
-  const armed: DaemonMetadataV1 = { ...starting, state: 'armed', instance_id: '55555555-5555-4555-8555-555555555555', management_host: managementHost, management_port: managementPort };
-  await transitionDaemonMetadataFile(path, {
-    expectedBootNonce: starting.boot_nonce, expectedState: 'starting', expectedShutdownSecret: starting.shutdown_secret, next: armed,
-  }, optionsFor(directory));
-  return armed;
+  const target: DaemonMetadataV1 = state === 'starting' ? starting : { ...starting, state: 'armed',
+    instance_id: '55555555-5555-4555-8555-555555555555', management_host: managementHost, management_port: managementPort };
+  await chmod(directory, 0o700);
+  await writeFile(path, encodeDaemonMetadataV1(target), { mode: 0o600 });
+  if (process.platform === 'win32') {
+    const { windowsAcl } = optionsFor(directory);
+    const { currentSid } = await windowsAcl.read(directory);
+    await windowsAcl.set(directory, currentSid, 'directory');
+    await windowsAcl.set(path, currentSid, 'file');
+  }
+  return target;
 }
 
 function streamResponse(body: string, status = 202, onCancel?: () => void, onConsumed?: () => void): Response {
@@ -51,8 +52,9 @@ describe('DaemonManager stop', () => {
     let alive = true;
     let bodyConsumed = false;
     let request: { url: string; init: RequestInit } | undefined;
+    let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'),
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'),
       probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
       httpRequest: async (url, init) => {
         request = { url, init };
@@ -143,8 +145,9 @@ describe('DaemonManager stop', () => {
     directories.push(directory);
     const metadata = await armedFixture(directory, 'armed', '127.0.0.1', 18089);
     let alive = true; let requestUrl = '';
+    let clock = 0;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
       httpRequest: async (url) => { requestUrl = url; alive = false; return streamResponse(JSON.stringify({ status: 'accepted', boot_nonce: metadata.boot_nonce, instance_id: metadata.instance_id, pid: metadata.pid })); },
     });
     await manager.stop();
@@ -174,8 +177,9 @@ describe('DaemonManager stop', () => {
     const metadata = await armedFixture(directory);
     let forceCalled = false;
     const replacement = { ...metadata, state: 'launching' as const, boot_nonce: '66666666-6666-4666-8666-666666666666', shutdown_secret: 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE', launcher_pid: process.pid, pid: null, instance_id: null, management_host: null, management_port: null };
+    let clock = 0;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => 'exact', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => 'exact', findProcess: async () => 'none',
       httpRequest: async () => { await rm(join(directory, 'daemon.json')); await createLaunchingDaemonMetadataFile(join(directory, 'daemon.json'), replacement, optionsFor(directory)); return streamResponse('{"status":"accepted"}'); },
       forceStop: async () => { forceCalled = true; },
     });
@@ -188,8 +192,9 @@ describe('DaemonManager stop', () => {
       const directory = makeCanonicalTempDir('bungee-c2-user', { daemonSafe: true });
       directories.push(directory); await armedFixture(directory);
       let forceCalled = false;
+      let clock = 0;
       const manager = createTestManager(undefined, undefined, {
-        runtimeDirectory: directory, probeProcess: async () => 'exact', probeCurrentUser: async () => userProbe, findProcess: async () => 'none',
+        runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, probeProcess: async () => 'exact', probeCurrentUser: async () => userProbe, findProcess: async () => 'none',
         forceStop: async () => { forceCalled = true; },
       });
       await expect(manager.stop()).rejects.toThrow('Cannot safely inspect the daemon process');
@@ -224,8 +229,9 @@ describe('DaemonManager stop', () => {
     await armedFixture(directory);
     let forceCalled = false;
     let rpcCalls = 0;
+    let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, probeProcess: async () => 'unknown', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, probeProcess: async () => 'unknown', findProcess: async () => 'none',
       httpRequest: async () => { rpcCalls += 1; return new Response('teapot', { status: 418 }); },
       forceStop: async () => { forceCalled = true; },
     });
@@ -529,8 +535,9 @@ describe('DaemonManager stop', () => {
       launcher_pid: process.pid, pid: null, instance_id: null, management_host: null, management_port: null,
     };
     const path = join(directory, 'daemon.json');
+    let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'),
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'),
       probeProcess: async () => {
         await writeFile(path, encodeDaemonMetadataV1(replacement));
         return 'dead';
@@ -546,8 +553,9 @@ describe('DaemonManager stop', () => {
     directories.push(directory);
     await armedFixture(directory);
     let spawns = 0;
+    let clock = 0;
     const manager = createTestManager(() => { spawns += 1; return { pid: 5252, unref() {} }; }, undefined, {
-      runtimeDirectory: directory, probeProcess: async () => 'exact', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, probeProcess: async () => 'exact', findProcess: async () => 'none',
       httpRequest: async () => new Response('not found', { status: 404 }), forceStop: async () => { throw new Error('forced stop failed'); },
     });
     manager['stopTimeoutMs'] = 0;

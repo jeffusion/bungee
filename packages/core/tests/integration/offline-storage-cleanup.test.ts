@@ -1,6 +1,7 @@
 import {withRecoveryTerminal, identityRecoveryAnswers} from '../../../../tests/helpers/recovery-terminal';
-import { expect, test, spyOn } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
+import { copyFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as stopped from '../../src/master-runtime/stopped-instance-lock';
@@ -10,6 +11,44 @@ import { recoverOfflineAction } from '../../src/master-runtime/offline-recovery'
 import { withOfflineStorageSession } from '../../src/master-runtime/offline-storage-session';
 import { PluginStateClient } from '../../src/plugin-state/client';
 import { AsyncConfigRepository } from '../../src/config-storage/async-config-repository';
+
+const originalPluginsDir = process.env.PLUGINS_DIR;
+const originalIncludeSystemPlugins = process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS;
+let tempPluginsDir: string | undefined;
+let storageTemplateDir: string | undefined;
+beforeAll(async () => {
+  tempPluginsDir = await mkdtemp(join(tmpdir(), 'bungee-offline-close-plugins-'));
+  const builtPlugin = fileURLToPath(new URL('../../dist/plugins/user-auth', import.meta.url));
+  await cp(builtPlugin, join(tempPluginsDir, 'user-auth'), { recursive: true });
+  process.env.PLUGINS_DIR = tempPluginsDir;
+  process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS = 'false';
+  storageTemplateDir = await mkdtemp(join(tmpdir(), 'bungee-offline-close-storage-'));
+  await initializeConfigurationDatabase({ configDbPath: join(storageTemplateDir, 'bungee.db') });
+  expect((await readdir(storageTemplateDir)).filter(file => /-(wal|shm|journal)$/.test(file))).toEqual([]);
+});
+afterAll(async () => {
+  if (originalPluginsDir === undefined) delete process.env.PLUGINS_DIR;
+  else process.env.PLUGINS_DIR = originalPluginsDir;
+  if (originalIncludeSystemPlugins === undefined) delete process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS;
+  else process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS = originalIncludeSystemPlugins;
+  if (tempPluginsDir) await rm(tempPluginsDir, { recursive: true, force: true });
+  if (storageTemplateDir) await rm(storageTemplateDir, { recursive: true, force: true });
+});
+
+const nativeHash = Bun.password.hash.bind(Bun.password);
+let restoreHash: (() => void) | undefined;
+beforeEach(() => {
+  const hash = spyOn(Bun.password, 'hash').mockImplementation(plain =>
+    nativeHash(plain, { algorithm: 'argon2id', memoryCost: 1024, timeCost: 1 }));
+  restoreHash = () => hash.mockRestore();
+});
+afterEach(() => { restoreHash?.(); restoreHash = undefined; });
+
+async function copyInitializedStorage(path: string): Promise<void> {
+  if (!storageTemplateDir) throw new Error('missing offline storage template');
+  await copyFile(join(storageTemplateDir, 'bungee.db'), path);
+  await copyFile(join(storageTemplateDir, 'plugin-state.db'), join(path, '..', 'plugin-state.db'));
+}
 
 async function fixture(operation: (path: string, locks: MasterInstanceLock[]) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-offline-close-'));
@@ -54,7 +93,7 @@ test('initialization retains all locks after a plugin close failure and still cl
 
 test('offline recovery preserves its original error and the locks when config close is unconfirmed', async () => {
   await fixture(async path => {
-    await initializeConfigurationDatabase({ configDbPath: path });
+    await copyInitializedStorage(path);
     const openConfig = AsyncConfigRepository.open;
     const config = spyOn(AsyncConfigRepository, 'open').mockImplementation(async (...args) => {
       const client = await openConfig(...args); const close = client.close.bind(client);
@@ -80,9 +119,10 @@ test('invalid secret material opens no plugin Worker and permits corrected offli
       await expect(withRecoveryTerminal(() => recoverOfflineAction(path, {plugin:'user-auth',action:'reset'}), identityRecoveryAnswers('admin','tiny','Operator recovery'))).rejects.toThrow();
       if (previous === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
       else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previous;
-      await initializeConfigurationDatabase({ configDbPath: path });
+      await copyInitializedStorage(path);
       await expect(withRecoveryTerminal(() => recoverOfflineAction(path, {plugin:'user-auth',action:'reset'}), identityRecoveryAnswers('admin','tiny','Operator recovery'))).rejects.toThrow('invalid_password');
-      await initializeConfigurationDatabase({ configDbPath: path });
+      const lock = await acquireMasterInstanceLock(path + '.lock');
+      await lock.release();
     } finally {
       if (previous === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
       else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previous;
@@ -109,7 +149,7 @@ test('rejected storage open keeps the locks and independently cleans up every ac
 
 test('identity action waits for every storage close ACK before returning and releasing locks',async()=>{
  await fixture(async path=>{
-  await initializeConfigurationDatabase({configDbPath:path});
+  await copyInitializedStorage(path);
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const openPlugin=PluginStateClient.open,openConfig=AsyncConfigRepository.open;
   let configClosed=false,returned=false;
@@ -131,4 +171,4 @@ test('identity action waits for every storage close ACK before returning and rel
    const lock=await acquireMasterInstanceLock(path+'.lock');await lock.release();
   }finally{release.resolve();try{await pending;}finally{plugin.mockRestore();config.mockRestore();}}
  });
-},15000);
+});

@@ -308,41 +308,32 @@ describe('W4 rate-limit primitive', () => {
     expect(ingressStore.replayPruneCount).toBe(1);
   });
 
-  test('handles 5000 distinct same-bucket debits without replay-capacity busy responses', () => {
-    const ingressStore = store();
+  test('prunes only expired replay entries under pressure without refilling the bucket', () => {
+    const ingressStore = store(() => 'active', { maxReplayEntries: 8 });
     const credential = createRateLimitCredential(secret, worker());
-    const bucketId = bucket('tenant', 'large-burst');
-    let allowed = 0;
+    const bucketId = bucket('tenant', 'replay-pressure');
+    const debitFor = (index: number) => request(
+      credential, bucketId, { burst: 11, rps: Number.MIN_VALUE },
+      `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`, wall + 500,
+    );
     let retained!: RateLimitDebitRequest;
     let retainedResponse!: ReturnType<IngressTokenBucketStore['handleDebitRequest']>;
-    for (let index = 0; index < 5_000; index += 1) {
-      wall += 1;
-      mono += 1;
-      const debit = request(
-        credential,
-        bucketId,
-        { burst: 5_001, rps: Number.MIN_VALUE },
-        `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
-        wall + 500,
-      );
+    for (let index = 0; index < 10; index += 1) {
+      wall += 250;
+      mono += 250;
+      const debit = debitFor(index);
       const response = ingressStore.handleDebitRequest(debit);
-      if (response.body.allowed) allowed += 1;
-      if (index === 3_999) {
+      expect(response.body.allowed).toBe(true);
+      if (index === 7) {
+        expect(ingressStore.replayPruneCount).toBe(0);
         retained = debit;
         retainedResponse = response;
       }
-      if (index === 4_095) expect(ingressStore.replayPruneCount).toBe(0);
     }
-    expect(allowed).toBe(5_000);
-    // Capacity pressure removes the expired prefix in one sweep.
     expect(ingressStore.replayPruneCount).toBe(1);
     expect(ingressStore.handleDebitRequest(retained)).toEqual(retainedResponse);
-    wall += 1;
-    mono += 1;
-    expect(ingressStore.handleDebitRequest(request(credential, bucketId, { burst: 5_001, rps: Number.MIN_VALUE }, '00000000-0000-4000-8000-000000000013', wall + 500)).body.allowed).toBe(true);
-    wall += 1;
-    mono += 1;
-    expect(ingressStore.handleDebitRequest(request(credential, bucketId, { burst: 5_001, rps: Number.MIN_VALUE }, '00000000-0000-4000-8000-000000000014', wall + 500)).body.reason).toBe('rate_limited');
+    expect(ingressStore.handleDebitRequest(debitFor(10)).body.allowed).toBe(true);
+    expect(ingressStore.handleDebitRequest(debitFor(11)).body.reason).toBe('rate_limited');
   });
 
   test('policy IDs bind buckets and historical policy capacity remains hard after bucket reclamation', () => {

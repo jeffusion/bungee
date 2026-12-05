@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AsyncConfigRepository, ConfigRepository, ConfigRepositoryError,
@@ -17,7 +17,23 @@ const snapshot = { revision: 1, content_hash: hashConfigurationContent(aggregate
 const clients: AsyncConfigRepository[] = [];
 const backends: ConfigRepository[] = [];
 const roots: string[] = [];
-const path = () => { const root = mkdtempSync(join(tmpdir(), 'async-configuration-')); roots.push(root); return join(root, 'config.db'); };
+let templateRoot: string | undefined;
+let templateDbPath: string;
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'async-configuration-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+  expect(['-journal', '-wal', '-shm'].every(suffix => !existsSync(templateDbPath + suffix))).toBeTrue();
+});
+afterAll(() => { if (templateRoot !== undefined) rmSync(templateRoot, { force: true, recursive: true }); });
+
+const path = () => {
+  const root = mkdtempSync(join(tmpdir(), 'async-configuration-'));
+  roots.push(root);
+  const dbPath = join(root, 'config.db');
+  copyFileSync(templateDbPath, dbPath);
+  return dbPath;
+};
 const command = (mutationId = 'async-commit') => ({ mutation_id: mutationId, expected_revision: 1,
   aggregate, kind: 'config' as const, created_at: 1, target_worker_slots: [0] });
 async function open(dbPath = path()) { const client = await AsyncConfigRepository.open(dbPath); clients.push(client); return client; }
@@ -198,14 +214,14 @@ describe('configuration storage execution boundary', () => {
     await expect(losingClient.commit(input, publication)).rejects.toMatchObject({
       code: 'result_unknown', mutationId: input.mutation_id,
     });
-    const restarted = await open(dbPath);
+    const restarted = ConfigRepository.open(dbPath); backends.push(restarted);
     expect(restarted.getSnapshot().revision).toBe(2);
-    expect(await restarted.getActivePublication()).toMatchObject({ operation: {
+    expect(restarted.getActivePublication()).toMatchObject({ operation: {
       mutation_id: input.mutation_id, prepare_started: true, state: 'publishing',
     } });
-    expect(await restarted.getPublicationServingSet(input.mutation_id, 0)).toMatchObject({ workers: [worker] });
-    expect(await restarted.getPublicationRetirement(input.mutation_id)).toMatchObject({ state: 'pending', members: [] });
-    expect(await restarted.getWorkerLaunch(identity.worker_instance_id)).toMatchObject({ allocation: {
+    expect(restarted.getPublicationServingSet(input.mutation_id, 0)).toMatchObject({ workers: [worker] });
+    expect(restarted.getPublicationRetirement(input.mutation_id)).toMatchObject({ state: 'pending', members: [] });
+    expect(restarted.getWorkerLaunch(identity.worker_instance_id)).toMatchObject({ allocation: {
       mutation_id: input.mutation_id, worker_slot: 0, attempt_no: 1,
     } });
   });
@@ -228,7 +244,10 @@ describe('configuration storage execution boundary', () => {
 
   test('bounded queue rejects overflow, close rejects pending work, and subsequent calls fail', async () => {
     const worker = new FakeWorker();
-    const client = await AsyncConfigRepository.open('fixture', { workerFactory: () => worker, maxPendingRequests: 1 }); clients.push(client);
+    const client = await AsyncConfigRepository.open('fixture', { workerFactory: () => worker, maxPendingRequests: 1, maxPendingBytes: 256 }); clients.push(client);
+    await expect(client.commit(command('x'.repeat(127)))).rejects.toMatchObject({code:'queue_full'});
+    expect(worker.requests.map(request => request.method)).toEqual(['open']);
+    expect(client.getSnapshot().revision).toBe(1);
     const pending = client.getOperation('missing').catch(error => error);
     await expect(client.getCurrentRecovery()).rejects.toMatchObject({ code: 'queue_full' });
     await client.close(); expect(await pending).toMatchObject({ code: 'repository_failure' });
@@ -376,15 +395,27 @@ describe('real configuration storage deadline and close failure evidence',()=>{
   test('close shares one request, refuses new work and expires without false release',async()=>{
     let notifications=0;
     const client=await AsyncConfigRepository.open(path(),{workerUrl:silentUrl,closeTimeoutMs:60,onWorkerFailure:()=>{notifications++;}});clients.push(client);
-    const close=client.close();expect(client.close()).toBe(close);
+    const deadlines: Array<() => void> = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(originalSetTimeout, {
+      apply(target, thisArg, args) {
+        const handle = Reflect.apply(target, thisArg, args);
+        const [callback, delay, ...callbackArgs] = args;
+        if (delay === 60 && typeof callback === 'function') {
+          clearTimeout(handle);
+          deadlines.push(() => callback(...callbackArgs));
+        }
+        return handle;
+      },
+    }));
+    let close: Promise<void>;
+    try { close=client.close(); } finally { timer.mockRestore(); }
+    expect(client.close()).toBe(close);
     await expect(client.getOperation('late')).rejects.toMatchObject({code:'repository_failure'});
+    expect(notifications).toBe(0);
+    expect(deadlines).toHaveLength(1);deadlines[0]!();
     await expect(close).rejects.toMatchObject({code:'repository_failure'});expect(notifications).toBe(1);
     expect(client.close()).toBe(close);await expect(client.close()).rejects.toMatchObject({code:'repository_failure'});
-  });
-  test('real production client refuses oversized queued bytes before issuing a mutation',async()=>{
-    const client=await AsyncConfigRepository.open(path(),{maxPendingBytes:256});clients.push(client);
-    await expect(client.commit(command('x'.repeat(127)))).rejects.toMatchObject({code:'queue_full'});
-    expect(client.getSnapshot().revision).toBe(1);
   });
   test('real write blocked in SQLite times out as unknown while control timers continue',async()=>{
     const dbPath=path();let notifications=0;

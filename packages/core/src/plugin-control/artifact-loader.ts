@@ -1,11 +1,21 @@
+import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { builtinModules } from 'node:module';
 import { basename, dirname, extname, resolve } from 'node:path';
-import * as ts from 'typescript';
+import type * as TypeScript from 'typescript';
 import { resolveMetafileInputPath } from '../plugin-manifest-catalog/manifest-filesystem';
 import { externalRuntimeDependencyIdentity, hashRuntimeIdentity, pluginRuntimeBuildSource } from '../plugin-manifest-catalog/runtime-identity';
 import type { PluginManifestRecord } from '../plugin-manifest-catalog/types';
 import type { ControlPlugin } from './contracts';
+
+// Cache only the AST predicate. Each load still captures and verifies the full artifact.
+const VERIFIED_CONTROL_SOURCES = new Set<string>();
+const MAX_VERIFIED_CONTROL_SOURCES = 256;
+
+let tsPromise: Promise<typeof TypeScript> | undefined;
+function loadTypeScript(): Promise<typeof TypeScript> {
+  return tsPromise ??= import('typescript');
+}
 
 type BuildInput = {
   readonly imports: readonly { readonly path: string; readonly external?: boolean; readonly original?: string; readonly kind?: string }[];
@@ -33,7 +43,7 @@ function loaderFor(path: string): string {
   }
 }
 
-function isStaticSpecifier(node: ts.Expression | undefined): boolean {
+function isStaticSpecifier(ts: typeof TypeScript, node: TypeScript.Expression | undefined): boolean {
   return node !== undefined && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node));
 }
 
@@ -50,7 +60,7 @@ function resolveCapturedInput(
   return matches[0] ?? candidate;
 }
 
-function scriptKindFor(path: string): ts.ScriptKind {
+function scriptKindFor(ts: typeof TypeScript, path: string): TypeScript.ScriptKind {
   switch (extname(path).toLowerCase()) {
     case '.ts': return ts.ScriptKind.TS;
     case '.tsx': return ts.ScriptKind.TSX;
@@ -59,31 +69,34 @@ function scriptKindFor(path: string): ts.ScriptKind {
   }
 }
 
-function rejectUnlockedDynamicLoads(content: Uint8Array, path: string): void {
+async function rejectUnlockedDynamicLoads(content: Uint8Array, path: string): Promise<void> {
   if (extname(path).toLowerCase() === '.json') return;
+  const cacheKey = JSON.stringify([path, createHash('sha256').update(content).digest('hex')]);
+  if (VERIFIED_CONTROL_SOURCES.has(cacheKey)) return;
+  const ts = await loadTypeScript();
   const source = new TextDecoder().decode(content);
-  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, scriptKindFor(path));
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, false, scriptKindFor(ts, path));
   const aliases = new Set<string>(['require']);
-  const unwrap = (expression: ts.Expression): ts.Expression => {
+  const unwrap = (expression: TypeScript.Expression): TypeScript.Expression => {
     while (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression)
       || ts.isTypeAssertionExpression(expression) || ts.isNonNullExpression(expression)
       || ts.isSatisfiesExpression(expression)) expression = expression.expression;
     return expression;
   };
-  const isRequireProperty = (expression: ts.Expression): boolean => {
+  const isRequireProperty = (expression: TypeScript.Expression): boolean => {
     const value = unwrap(expression);
     return ts.isPropertyAccessExpression(value) && value.name.text === 'require'
-      || ts.isElementAccessExpression(value) && isStaticSpecifier(value.argumentExpression)
-        && (value.argumentExpression as ts.StringLiteral).text === 'require';
+      || ts.isElementAccessExpression(value) && isStaticSpecifier(ts, value.argumentExpression)
+        && (value.argumentExpression as TypeScript.StringLiteral).text === 'require';
   };
-  const isRequireReference = (expression: ts.Expression): boolean => {
+  const isRequireReference = (expression: TypeScript.Expression): boolean => {
     const value = unwrap(expression);
     return ts.isIdentifier(value) && aliases.has(value.text) || isRequireProperty(value);
   };
   let changed = true;
   while (changed) {
     changed = false;
-    const collect = (node: ts.Node): void => {
+    const collect = (node: TypeScript.Node): void => {
       if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer !== undefined) {
         for (const binding of node.name.elements) {
           const property = binding.propertyName ?? binding.name;
@@ -105,13 +118,13 @@ function rejectUnlockedDynamicLoads(content: Uint8Array, path: string): void {
     };
     collect(file);
   }
-  const visit = (node: ts.Node): void => {
+  const visit = (node: TypeScript.Node): void => {
     if (ts.isCallExpression(node)) {
       const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       const callee = unwrap(node.expression);
       const requireMethod = ts.isPropertyAccessExpression(callee) ? callee.name.text
-        : ts.isElementAccessExpression(callee) && isStaticSpecifier(callee.argumentExpression)
-          ? (callee.argumentExpression as ts.StringLiteral).text : null;
+        : ts.isElementAccessExpression(callee) && isStaticSpecifier(ts, callee.argumentExpression)
+          ? (callee.argumentExpression as TypeScript.StringLiteral).text : null;
       if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
         && isRequireReference(callee.expression)
         && (requireMethod === null || ['call', 'apply', 'bind'].includes(requireMethod))) {
@@ -122,14 +135,19 @@ function rejectUnlockedDynamicLoads(content: Uint8Array, path: string): void {
       const specifier = node.arguments[0];
       // Bun's generated import.meta.require alias is invisible to its metafile.
       // Only literal builtins may bypass the bundler's dependency capture.
-      if ((isDynamicImport || isDirectRequire || isAliasedRequire) && !isStaticSpecifier(specifier)
-        || isAliasedRequire && !isBuiltin((specifier as ts.StringLiteral).text)) {
+      if ((isDynamicImport || isDirectRequire || isAliasedRequire) && !isStaticSpecifier(ts, specifier)
+        || isAliasedRequire && !isBuiltin((specifier as TypeScript.StringLiteral).text)) {
         throw new Error(`control artifact has an unlocked dynamic load in ${path}`);
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(file);
+  if (VERIFIED_CONTROL_SOURCES.size >= MAX_VERIFIED_CONTROL_SOURCES) {
+    const oldest = VERIFIED_CONTROL_SOURCES.values().next();
+    if (!oldest.done) VERIFIED_CONTROL_SOURCES.delete(oldest.value);
+  }
+  VERIFIED_CONTROL_SOURCES.add(cacheKey);
 }
 
 async function resolveDependencyFile(candidate: string): Promise<string | undefined> {
@@ -196,7 +214,7 @@ export async function loadImmutableControlArtifact(record: PluginManifestRecord)
             builder.onLoad({ filter: /.*/ }, async ({ path }) => {
               const content = await readFile(path);
               const buildSource = pluginRuntimeBuildSource(path);
-              if (enforceControlPolicy) rejectUnlockedDynamicLoads(buildSource === undefined ? content : new TextEncoder().encode(buildSource), path);
+              if (enforceControlPolicy) await rejectUnlockedDynamicLoads(buildSource === undefined ? content : new TextEncoder().encode(buildSource), path);
               snapshots.set(resolveMetafileInputPath(path, absWorkingDirectory), content);
               return { contents: buildSource ?? content, loader: loaderFor(path) };
             });

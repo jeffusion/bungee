@@ -1,5 +1,5 @@
 import { kernelMonotonicNowNs } from '../../src/master-runtime/kernel-monotonic-clock';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_PUBLICATION_POLICY } from '@jeffusion/bungee-types';
 import { WorkerControllerClient, WorkerControllerClientError, type WorkerControllerClientTimers } from '../../src/master-runtime/supervised-worker-client';
@@ -160,6 +160,7 @@ async function realShutdownFixture(options: {
   readonly timeoutMs?: number;
   readonly fetcher?: typeof fetch;
   readonly clock?: () => number;
+  readonly timers?: WorkerControllerClientTimers;
 } = {}) {
   const kernelBootId = KERNEL_BOOT_ID;
   const credential = deriveWorkerSupervisionCredential(
@@ -205,6 +206,7 @@ async function realShutdownFixture(options: {
     timeoutMs: options.timeoutMs ?? 500, leaseDurationMs: options.leaseDurationMs ?? 5_000,
     renewBeforeMs: options.renewBeforeMs ?? 1_000,
     fetch: options.fetcher,
+    timers: options.timers,
   });
   return { worker, client, credential, drainReady, releaseDrain, get stopCalls() { return stopCalls; },
     get forceCalls() { return forceCalls; }, get shutdownCalls() { return shutdownCalls; } };
@@ -241,13 +243,26 @@ function assertIdentity(snapshot: WorkerRuntimeSnapshot) {
 }
 
 describe('worker runtime signed HTTP integration', () => {
-  test('keeps supervision leases alive during a real HTTP drain longer than the old 10-second window', async () => {
-    let leaseRequests = 0;
+  test('keeps supervision leases alive across multiple signed renewals during a real HTTP drain', async () => {
+    const clock = virtualTimers();
+    const leaseDurationMs = 4_000;
+    const renewBeforeMs = 1_000;
+    let leaseResponses = 0;
+    let leaseResponse = Promise.withResolvers<void>();
     const fetcher = (async (input: URL | RequestInfo, init?: RequestInit) => {
-      if (new URL(String(input)).pathname === '/__supervision/lease') leaseRequests += 1;
-      return fetch(input, init);
+      const response = await fetch(input, init);
+      if (new URL(String(input)).pathname === '/__supervision/lease' && response.ok) {
+        leaseResponses += 1;
+        leaseResponse.resolve();
+      }
+      return response;
     }) as typeof fetch;
-    const fixture = await realShutdownFixture({ leaseDurationMs: 2_000, fetcher });
+    const epoch = Date.now();
+    const fixture = await realShutdownFixture({ leaseDurationMs, renewBeforeMs, fetcher, timers: clock.timers });
+    const wall = spyOn(Date, 'now').mockImplementation(() => epoch + clock.now);
+    const monotonic = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const states: WorkerControllerClient['state'][] = [];
+    const unsubscribe = fixture.client.subscribeControlState((state) => states.push(state));
     try {
       await fixture.client.attach();
       await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
@@ -257,9 +272,23 @@ describe('worker runtime signed HTTP integration', () => {
       const started = await fixture.client.command(command);
       expect(started.evidence).toMatchObject({ kind: 'draining', message: { drain_id: command.drain_id, policy: command.policy } });
       await fixture.drainReady;
-      await new Promise((resolve) => setTimeout(resolve, 11_000));
+      const baselineLeases = leaseResponses;
+      await withTimeout((async () => {
+        for (let renewal = 0; renewal < 4; renewal += 1) {
+          leaseResponse = Promise.withResolvers<void>();
+          clock.advance(leaseDurationMs - renewBeforeMs - 1);
+          expect((await fixture.client.status()).phase).toBe('draining');
+          expect(leaseResponses).toBe(baselineLeases + renewal);
+          clock.advance(1);
+          await leaseResponse.promise;
+          // Status queues behind the renewal, so the signed reply has been accepted.
+          expect((await fixture.client.status()).phase).toBe('draining');
+          expect(leaseResponses).toBe(baselineLeases + renewal + 1);
+        }
+      })(), 3_000);
       await fixture.client.lease();
-      expect(leaseRequests).toBeGreaterThan(2);
+      expect(leaseResponses).toBe(baselineLeases + 5);
+      expect(states).not.toContain('recovering');
       fixture.releaseDrain();
       let finalStatus = await fixture.client.status();
       for (let attempt = 0; attempt < 50 && finalStatus.evidence.kind !== 'drained'; attempt += 1) {
@@ -268,12 +297,17 @@ describe('worker runtime signed HTTP integration', () => {
       }
       expect(finalStatus.evidence).toMatchObject({ kind: 'drained', message: { drain_id: command.drain_id, policy: command.policy } });
     } finally {
+      unsubscribe();
       fixture.client.disconnect(false);
+      monotonic.mockRestore();
+      wall.mockRestore();
       await fixture.worker.stop();
     }
-  }, 20_000);
+  });
 
   test('continues the same drain task when the HTTP ACK is lost and confirms it by signed status', async () => {
+    const clock = virtualTimers();
+    const requestTimeoutMs = 120;
     let drainRequests = 0;
     const delayedFetch: typeof fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
       const response = await fetch(input, init);
@@ -281,11 +315,13 @@ describe('worker runtime signed HTTP integration', () => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as any : null;
       if (url.pathname === '/__supervision/command' && body?.body?.command === 'drain-worker') {
         drainRequests += 1;
-        await new Promise((resolve) => setTimeout(resolve, 700));
+        // Deliver the command over HTTP, then let the client's deadline expire before it sees the ACK.
+        clock.advance(requestTimeoutMs);
       }
       return response;
     }) as typeof fetch;
-    const fixture = await realShutdownFixture({ fetcher: delayedFetch });
+    const fixture = await realShutdownFixture({ timeoutMs: requestTimeoutMs, fetcher: delayedFetch, timers: clock.timers });
+    const monotonic = spyOn(performance, 'now').mockImplementation(() => clock.now);
     const listeners = new Set<(message: unknown) => void>();
     const exits = new Set<(evidence: { readonly exited: true; readonly pid: number }) => void>();
     const terminations: string[] = [];
@@ -316,7 +352,7 @@ describe('worker runtime signed HTTP integration', () => {
               const status = await fixture.client.status();
               if (status.evidence.message) for (const listener of listeners) listener(status.evidence.message);
               if (status.evidence.kind === 'drained' || status.evidence.kind === 'drain-failed') return;
-              await new Promise((resolve) => setTimeout(resolve, 50));
+              await new Promise((resolve) => setTimeout(resolve, 15));
             }
           })();
           throw error;
@@ -371,35 +407,60 @@ describe('worker runtime signed HTTP integration', () => {
       expect(terminations).toEqual(['graceful']);
     } finally {
       stopPolling = true;
+      monotonic.mockRestore();
       fixture.client.disconnect(false);
       await fixture.worker.stop();
     }
-  }, 10_000);
+  });
 
-  test('renews a lease that reaches its deadline during the C control window', async () => {
-    let leaseRequests = 0;
+  test('defers lease renewal during the C control window and resumes after the drain ACK', async () => {
+    const clock = virtualTimers();
+    let leaseRequests = 0, leaseResponses = 0;
+    const secondLeaseCompleted = Promise.withResolvers<void>();
+    const leaseDurationMs = 4_000, renewBeforeMs = 1_000;
     const fetcher: typeof fetch = (async (input, init) => {
       const path = new URL(String(input)).pathname;
-      if (path === '/__supervision/lease') leaseRequests += 1;
+      if (path === '/__supervision/lease') {
+        leaseRequests += 1;
+        const response = await fetch(input, init);
+        if (response.ok && ++leaseResponses >= 2) secondLeaseCompleted.resolve();
+        return response;
+      }
       if (path === '/__supervision/command' && typeof init?.body === 'string'
-        && (JSON.parse(init.body) as any).body?.command === 'drain-worker') await Bun.sleep(1_600);
+        && (JSON.parse(init.body) as any).body?.command === 'drain-worker') {
+        // Cross the ordinary renewal point, not lease expiry or the command deadline.
+        clock.advance(leaseDurationMs - renewBeforeMs + 30);
+        expect(leaseRequests).toBe(1);
+      }
       return fetch(input, init);
     }) as typeof fetch;
-    const fixture = await realShutdownFixture({ leaseDurationMs: 2_000, renewBeforeMs: 500, timeoutMs: 5_000, fetcher });
+    const epoch = Date.now();
+    const fixture = await realShutdownFixture({ leaseDurationMs, renewBeforeMs, timeoutMs: 4_000, fetcher, timers: clock.timers });
+    const wall = spyOn(Date, 'now').mockImplementation(() => epoch + clock.now);
+    const monotonic = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const states: WorkerControllerClient['state'][] = [];
+    const unsubscribe = fixture.client.subscribeControlState((state) => states.push(state));
     try {
       await fixture.client.attach();
       await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
-      const drain = await withTimeout(fixture.client.drain(drainBody(fixture.client)), 3_000);
+      const drain = await withTimeout(fixture.client.drain(drainBody(fixture.client)), 2_000);
       expect(drain.phase).toBe('draining');
-      for (let attempt = 0; attempt < 50 && leaseRequests < 2; attempt += 1) await Bun.sleep(10);
-      expect(leaseRequests).toBeGreaterThanOrEqual(2);
+      clock.advance(1);
+      await withTimeout(secondLeaseCompleted.promise, 1_500);
+      const status = await withTimeout(fixture.client.status(), 1_000);
+      expect(status.phase).toBe('draining');
+      expect(leaseResponses).toBeGreaterThanOrEqual(2);
       expect(fixture.client.state).toBe('attached');
+      expect(states).not.toContain('recovering');
     } finally {
+      unsubscribe();
       await fixture.client.shutdown().catch(() => undefined);
       fixture.client.disconnect(false);
+      monotonic.mockRestore();
+      wall.mockRestore();
       await fixture.worker.stop();
     }
-  }, 6_000);
+  });
 
   test('reports D timeout after explicit HTTP force-stop and preserves drain failure through shutdown', async () => {
     const fixture = await realShutdownFixture();
@@ -735,7 +796,7 @@ describe('worker runtime signed HTTP integration', () => {
         await stop(fixture);
       }
     }
-  }, 8_000);
+  });
 
   test('rejects signed runtime replies with wrong authority, correlation, body hash, or full identity, plus a bad MAC', async () => {
     const fixture = await workerFixture();
@@ -773,7 +834,7 @@ describe('worker runtime signed HTTP integration', () => {
     } finally {
       await stop(fixture);
     }
-  }, 10_000);
+  });
 
   test('rejects duplicate JSON and oversized runtime response bodies over real loopback HTTP', async () => {
     const fixture = await workerFixture();
@@ -803,7 +864,7 @@ describe('worker runtime signed HTTP integration', () => {
     } finally {
       await stop(fixture);
     }
-  }, 8_000);
+  });
 
   test('uses one 750ms absolute runtime deadline across queue waiting and does not retry', async () => {
     const fixture = await workerFixture();
@@ -857,33 +918,43 @@ describe('worker runtime signed HTTP integration', () => {
 
   test('times out, aborts, disconnects, and releases a body resolved after a hostile transport ignores AbortSignal', async () => {
     const fixture = await workerFixture();
+    const clock = virtualTimers();
+    const originalNow = Date.now, epoch = originalNow();
     let resolveLate: ((response: Response) => void) | undefined;
     let closeLate: (() => void) | undefined;
     let lateResolved = false;
     let bodyCancels = 0;
+    const started = Promise.withResolvers<void>(), cancelled = Promise.withResolvers<void>();
     const lateBody = new ReadableStream<Uint8Array>({
       start(controller) { closeLate = () => { try { controller.close(); } catch {} }; },
-      cancel() { bodyCancels += 1; },
+      cancel() { bodyCancels += 1; cancelled.resolve(); },
     });
     const hostileFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).endsWith('/__supervision/runtime')) return fetch(input, init);
       // hostile fetch is intentional: a real network peer cannot reliably be made to ignore AbortSignal and resolve late.
-      return new Promise<Response>((resolve) => { resolveLate = resolve; });
+      return new Promise<Response>((resolve) => { resolveLate = resolve; started.resolve(); });
     }) as typeof fetch;
-    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, hostileFetch);
+    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, hostileFetch, 10_000, clock.timers);
     try {
       await serve(fixture);
-      const pending = client.runtimeSnapshot();
-      const outcome = await withTimeout(pending.then(() => null, (error) => error), 1_200);
+      Date.now = () => epoch + clock.now;
+      let settled = false;
+      const pending = client.runtimeSnapshot().catch(error => error).then(value => { settled = true; return value; });
+      await withTimeout(started.promise, 1_200);
+      clock.advance(749); await Bun.sleep(0);
+      expect(settled).toBe(false);
+      clock.advance(1);
+      const outcome = await withTimeout(pending, 1_200);
       expect(outcome).toMatchObject({ code: 'timeout' });
       client.disconnect(false);
       if (!lateResolved) {
         resolveLate?.(new Response(lateBody));
         lateResolved = true;
       }
-      await Bun.sleep(20);
+      await withTimeout(cancelled.promise, 1_200);
       expect(bodyCancels).toBe(1);
     } finally {
+      Date.now = originalNow;
       client.disconnect(false);
       if (!lateResolved) resolveLate?.(new Response(lateBody));
       closeLate?.();
@@ -893,6 +964,8 @@ describe('worker runtime signed HTTP integration', () => {
 
   test('does not let expired runtime probes bypass a pending control request or add per-probe delay after it releases', async () => {
     const fixture = await workerFixture();
+    const clock = virtualTimers();
+    const originalNow = Date.now, epoch = originalNow();
     let releaseControl!: () => void;
     let controlStarted!: () => void;
     const controlGate = new Promise<void>((resolve) => { releaseControl = resolve; });
@@ -909,26 +982,32 @@ describe('worker runtime signed HTTP integration', () => {
       if (path === '/__supervision/lease') leaseRequests += 1;
       return fetch(input, init);
     }) as typeof fetch;
-    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher);
+    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher, 10_000, clock.timers);
     try {
       await serve(fixture);
+      Date.now = () => epoch + clock.now;
       const control = client.status();
       await controlReady;
-      const expired = Array.from({ length: 8 }, () => client.runtimeSnapshot().catch((error) => error));
+      let settled = 0;
+      const expired = Array.from({ length: 8 }, () => client.runtimeSnapshot().catch(error => error)
+        .then(value => { settled += 1; return value; }));
       const laterControl = client.lease();
-      await Bun.sleep(800);
+      clock.advance(749); await Bun.sleep(0);
+      expect(settled).toBe(0);
+      clock.advance(1);
       expect(runtimeRequests).toBe(0);
       expect(leaseRequests).toBe(0);
       expect((client as any).sequence).toBe(10_001);
-      const releasedAt = Date.now();
+      const releasedAt = performance.now();
       releaseControl();
       await control;
       expect((await Promise.all(expired)).every((error: any) => error?.code === 'timeout')).toBeTrue();
       await withTimeout(laterControl, 700);
       expect(leaseRequests).toBe(1);
-      expect(Date.now() - releasedAt).toBeLessThan(500);
+      expect(performance.now() - releasedAt).toBeLessThan(500);
       await client.drain(drainBody(client));
     } finally {
+      Date.now = originalNow;
       releaseControl?.();
       client.disconnect(false);
       await stop(fixture);
@@ -938,38 +1017,45 @@ describe('worker runtime signed HTTP integration', () => {
   test('releases the control lane when runtime fetch, read, or cleanup never settles', async () => {
     for (const mode of ['fetch', 'read', 'cancel'] as const) {
       const fixture = await workerFixture();
+      const clock = virtualTimers();
+      const originalNow = Date.now, epoch = originalNow();
+      const blocked = Promise.withResolvers<void>();
       const fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
         if (!String(input).endsWith('/__supervision/runtime')) return fetch(input, init);
-        if (mode === 'fetch') return new Promise<Response>(() => undefined);
+        if (mode === 'fetch') { blocked.resolve(); return new Promise<Response>(() => undefined); }
         const reader = {
-          read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined),
+          read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => { blocked.resolve(); }),
           cancel: () => mode === 'cancel' ? new Promise<void>(() => undefined) : undefined,
         };
         return Promise.resolve({ ok: true, status: 200, body: { getReader: () => reader } } as unknown as Response);
       }) as typeof fetch;
-      const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher);
+      const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher, 10_000, clock.timers);
       try {
         await serve(fixture);
-        // Bun 1.4.2 on Windows stalls `.rejects` matchers on unsettled timer-driven
-        // promises; capture the rejection with a plain await instead.
-        const captureRejection = async (promise: Promise<unknown>): Promise<unknown> => {
-          try { await promise; } catch (caught) { return caught; }
-          throw new Error('expected the promise to reject');
-        };
-        const error = await captureRejection(withTimeout(client.runtimeSnapshot(), 1_200));
+        Date.now = () => epoch + clock.now;
+        let settled = false;
+        const pending = client.runtimeSnapshot().catch(error => error).then(value => { settled = true; return value; });
+        await withTimeout(blocked.promise, 1_200);
+        clock.advance(749); await Bun.sleep(0);
+        expect(settled).toBe(false);
+        clock.advance(1);
+        const error = await withTimeout(pending, 1_200);
         expect(error).toMatchObject({ code: 'timeout' });
         await withTimeout(client.status(), 700);
         await withTimeout(client.lease(), 700);
         await withTimeout(client.drain(drainBody(client)), 700);
       } finally {
+        Date.now = originalNow;
         client.disconnect(false);
         await stop(fixture);
       }
     }
-  }, 6_000);
+  });
 
   test('fences a late valid high-sequence runtime reply around normal status reads', async () => {
     const fixture = await workerFixture();
+    const clock = virtualTimers();
+    const originalNow = Date.now, epoch = originalNow();
     let release!: () => void;
     let lateReady!: () => void;
     const ready = new Promise<void>((resolve) => { lateReady = resolve; });
@@ -982,21 +1068,27 @@ describe('worker runtime signed HTTP integration', () => {
       lateReady();
       return new Promise<Response>((resolve) => { release = () => resolve(Response.json({ message, body: value.body })); });
     }) as typeof fetch;
-    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher);
+    const client = runtimeClient(`http://127.0.0.1:${fixture.worker.port}`, fixture, fetcher, 10_000, clock.timers);
     try {
       await serve(fixture);
-      const late = client.runtimeSnapshot().catch((error) => error);
-      await ready;
+      Date.now = () => epoch + clock.now;
+      let settled = false;
+      const late = client.runtimeSnapshot().catch(error => error).then(value => { settled = true; return value; });
+      await withTimeout(ready, 1_200);
+      clock.advance(749); await Bun.sleep(0);
+      expect(settled).toBe(false);
+      clock.advance(1);
       expect(await withTimeout(late, 1_200)).toMatchObject({ code: 'timeout' });
       await client.status();
       const watermark = (client as any).statusSequence;
       const cached = client.cachedStatus;
       release();
-      await Bun.sleep(20);
+      await Bun.sleep(0);
       expect((client as any).statusSequence).toBe(watermark);
       expect(client.cachedStatus).toBe(cached);
       await client.status();
     } finally {
+      Date.now = originalNow;
       release?.();
       client.disconnect(false);
       await stop(fixture);
@@ -1064,7 +1156,7 @@ describe('worker runtime signed HTTP integration', () => {
         await stop(fixture);
       }
     }
-  }, 8_000);
+  });
 
   test('keeps a blocked control tail ordered and accepts a lower lease sequence from its separate direction', async () => {
     const fixture = await workerFixture();

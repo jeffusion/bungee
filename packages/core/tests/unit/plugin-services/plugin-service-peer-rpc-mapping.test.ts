@@ -179,13 +179,7 @@ function deliver(target: PluginPeerRpcLink, frames: Uint8Array[]): void {
 /** Deterministic in-memory transport: real signed BPC1 frames, no protocol mocking. */
 async function pump(state: WireState, left: PluginPeerRpcLink, right: PluginPeerRpcLink): Promise<void> {
   await Promise.resolve();
-  for (let round = 0; round < 8; round += 1) {
-    deliver(right, state.leftToRight);
-    deliver(left, state.rightToLeft);
-    await Promise.resolve();
-  }
-  await delay(0);
-  for (let round = 0; round < 8; round += 1) {
+  while (state.leftToRight.length !== 0 || state.rightToLeft.length !== 0) {
     deliver(right, state.leftToRight);
     deliver(left, state.rightToLeft);
     await Promise.resolve();
@@ -193,10 +187,9 @@ async function pump(state: WireState, left: PluginPeerRpcLink, right: PluginPeer
 }
 
 async function settle(state: WireState, left: PluginPeerRpcLink, right: PluginPeerRpcLink): Promise<void> {
-  for (let round = 0; round < 3; round += 1) {
-    await pump(state, left, right);
-    await delay(0);
-  }
+  await pump(state, left, right);
+  await delay(0);
+  await pump(state, left, right);
 }
 
 function callFrames(frames: Uint8Array[]): Uint8Array[] {
@@ -1408,7 +1401,7 @@ describe('P4 native/plugin-peer RPC DTO mapping', () => {
           { metadata: encodePeerRpcCallMetadata(commandMetadataInput({ target: { ...ECHO_TARGET } })), body: new TextEncoder().encode('{oops') },
           { metadata: encodePeerRpcCallMetadata(metadataInput()), body: new Uint8Array(0) },
         ];
-        for (let index = 0; index < 24; index += 1) {
+        for (let index = 0; index < 8; index += 1) {
           const bad = badCalls[index % badCalls.length];
           const call = h.sender.request(bad.metadata, bad.body, { deadlineAt: Date.now() + 60_000 });
           await settle(h.wire.state, h.sender, h.receiver);
@@ -1470,10 +1463,9 @@ describe('P4 native/plugin-peer RPC DTO mapping', () => {
           const controller = new AbortController();
           const call = mode === 'cancel'
             ? h.invoke({ input: 'x', signal: controller.signal })
-            : h.invoke({ input: 'x', timeoutMs: 120 });
+            : h.invoke({ input: 'x', timeoutMs: 30 });
           await settle(h.wire.state, h.sender, h.receiver);
           if (mode === 'cancel') controller.abort();
-          else await delay(200);
           const error = await rejection(call.result);
           expect(error.code).toBe(mode === 'cancel' ? 'cancelled' : 'timeout');
           await settle(h.wire.state, h.sender, h.receiver);

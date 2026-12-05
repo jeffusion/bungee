@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import type { MutableRequestContext, RawResponseContext } from '../../../../packages/core/src/hooks';
 import { responseBodyFixture } from '../helpers/shared-body-fixture';
@@ -196,11 +196,25 @@ test('HTTP error capture deadline cancels the central reader and returns the ori
   const adapter = new ChatgptOauthAdapter();
   const context = request();
   adapter.beforeRequest(context);
-  const response = new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled++; } }), { status: 429 });
-  const result = await adapter.rawResponse({ response, completion: completed() }, rawContext(context, response));
-  expect(result.response.status).toBe(429);
-  expect(await result.completion).toEqual({ status: 'failed', code: 'upstream_http_error' });
-  expect(cancelled).toBe(1);
+  const reading = Promise.withResolvers<void>();
+  const body = new ReadableStream<Uint8Array>({ pull() { reading.resolve(); }, cancel() { cancelled++; } }, { highWaterMark: 0 });
+  const response = new Response(body, { status: 429 });
+  const deadline = new AbortController();
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+  try {
+    let settled = false;
+    const pending = adapter.rawResponse({ response, completion: completed() }, rawContext(context, response)).finally(() => { settled = true; });
+    await reading.promise;
+    expect(timeout).toHaveBeenCalledWith(1000);
+    expect(settled).toBe(false);
+    deadline.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+    const result = await pending;
+    expect(result.response.status).toBe(429);
+    expect(await result.completion).toEqual({ status: 'failed', code: 'upstream_http_error' });
+    expect(cancelled).toBe(1);
+  } finally {
+    timeout.mockRestore();
+  }
 }, 3000);
 
 test('attempt cancellation interrupts nonstream event aggregation and releases the owner', async () => {

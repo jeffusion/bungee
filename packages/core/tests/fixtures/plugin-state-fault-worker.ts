@@ -27,7 +27,7 @@ scope.postMessage = (message:any) => {
     holdDelivery(`${storagePath}.source-${sequence}`,message);return;
   }
   if(message.type==='response'&&delayed.has(message.id)){const delay=delayed.get(message.id)!;delayed.delete(message.id);setTimeout(()=>post(message),delay);return;}
-  if(message.type==='callback'&&faultMode==='late-callback'){setTimeout(()=>post(message),180);return;}
+  if(message.type==='callback'&&faultMode==='late-callback'){setTimeout(()=>post(message),120);return;}
   if(message.type==='callback'&&faultMode==='close-callback'){holdDelivery(`${storagePath}.callback`,message);return;}
   if(message.type==='response' && message.id===crashId && !message.error){scope.close();return;}
   post(message);
@@ -42,7 +42,7 @@ scope.onmessage = (event:any) => {
       scope.faultMode = faultModes.find(mode => path.includes(mode)) ?? 'silent';
     }
     faultMode=scope.faultMode;
-    if(faultMode==='late-cap'&&['durable','journal'].includes(request.method))delayed.set(request.id,400);
+    if(faultMode==='late-cap'&&['durable','journal'].includes(request.method))delayed.set(request.id,280);
     if(faultMode==='late-source'&&request.method==='current')heldSources.set(request.id,++sourceSequence);
     // Setup must stay healthy; arm probe loss only after the suspect read starts.
     if(faultMode==='drop-probe'&&request.method==='durable')delayed.set(request.id,120);

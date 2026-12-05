@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AsyncConfigRepository, ConfigRepository, type ConfigurationCompileOptions, type ConfigRepositoryOptions,
@@ -18,11 +18,22 @@ const catalog: ConfigurationCompileOptions = {
   managementProviders: new Set(['identity-one', 'identity-two']),
 };
 const empty = { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } as const;
-function path(): string {
+let templateRoot: string | undefined;
+let templateDbPath: string;
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-management-protection-template-'));
+  templateDbPath = join(templateRoot, 'bungee.db');
+  ConfigRepository.open(templateDbPath).close();
+  expect(['-wal', '-shm', '-journal'].every(suffix => !existsSync(templateDbPath + suffix))).toBeTrue();
+});
+afterAll(() => { if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true }); });
+function path(fresh = false): string {
   const root = mkdtempSync(join(tmpdir(), 'bungee-management-protection-')); roots.push(root);
-  return join(root, 'bungee.db');
+  const dbPath = join(root, 'bungee.db');
+  if (!fresh) copyFileSync(templateDbPath, dbPath);
+  return dbPath;
 }
-function open(dbPath = path(), options: ConfigRepositoryOptions = {}): ConfigRepository {
+function open(dbPath = ':memory:', options: ConfigRepositoryOptions = {}): ConfigRepository {
   const repository = ConfigRepository.open(dbPath, { compileOptions: catalog, ...options });
   backends.push(repository); return repository;
 }
@@ -92,7 +103,7 @@ describe('durable management protection', () => {
   });
 
   test('migration 4 failure rolls back DDL and migration history without changing menus before a successful reopen', () => {
-    const dbPath = path(); const db = new Database(dbPath, { strict: true });
+    const dbPath = path(true); const db = new Database(dbPath, { strict: true });
     migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 3));
     const layout = [{kind: 'page', pageId: 'builtin:dashboard', visible: false}] as const;
     db.run('UPDATE ui_menu_layout SET revision=9,layout_json=? WHERE id=1', [JSON.stringify(layout)]);
@@ -245,7 +256,7 @@ describe('durable management protection', () => {
     await client.setManagementProviderOffline('identity-two', 'worker-reenable', 202);
     expect((await ordinary.refreshControlProjection()).managementProtection.selectedProvider).toBe('identity-two');
     await ordinary.close(); clients.splice(clients.indexOf(ordinary), 1);
-    const reopened = await AsyncConfigRepository.open(dbPath); clients.push(reopened);
+    const reopened = ConfigRepository.open(dbPath); backends.push(reopened);
     expect(reopened.getControlProjection()).toEqual(client.getControlProjection());
   });
 });

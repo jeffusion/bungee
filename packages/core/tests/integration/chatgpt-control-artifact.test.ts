@@ -5,10 +5,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Database } from 'bun:sqlite';
 import {initializePluginStateDatabase} from '../../src/plugin-state/schema';
-import { ConfigRepository } from '../../src/config-storage';
-import { PluginPathResolver } from '../../src/plugin-path-resolver';
-import { PluginManifestCatalog } from '../../src/plugin-manifest-catalog/catalog';
-import { loadPluginManifestRecord } from '../../src/plugin-manifest-catalog/manifest-filesystem';
+import { finalizePluginManifestRecord, loadPluginManifestRecord } from '../../src/plugin-manifest-catalog/manifest-filesystem';
 import {
   createPluginControlHost,
   parsePluginSecretsKey,
@@ -25,21 +22,19 @@ setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
 const repositoryRoots: string[] = [];
 const artifactRoots: string[] = [];
-const repositories: ConfigRepository[] = [];
-const pluginDatabases = new Map<ConfigRepository,Database>();
-function pluginDatabase(repository:ConfigRepository):Database {return pluginDatabases.get(repository)!;}
+const pluginDatabases: Database[] = [];
 const hosts: PluginControlHost[] = [];
 const KEY_A: SecretKeyMaterial = { keyId: 'BUNGEE_PLUGIN_SECRETS_KEY:v1', key: new Uint8Array(32).fill(1) };
 const KEY_B: SecretKeyMaterial = { keyId: 'BUNGEE_PLUGIN_SECRETS_KEY:v1', key: new Uint8Array(32).fill(2) };
 const REPOSITORY_ROOT = resolve(import.meta.dir, '../../../..');
 
-function openRepository(): ConfigRepository {
+function openPluginDatabase(): Database {
   const root = mkdtempSync(join(tmpdir(), 'bungee-chatgpt-control-'));
   repositoryRoots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'));
-  repositories.push(repository);
-  const db=new Database(join(root,'plugin-state.db'),{create:true});initializePluginStateDatabase(db);pluginDatabases.set(repository,db);
-  return repository;
+  const database = new Database(join(root, 'plugin-state.db'), { create: true });
+  pluginDatabases.push(database);
+  initializePluginStateDatabase(database);
+  return database;
 }
 
 function createTrackedPluginControlHost(options: Parameters<typeof createPluginControlHost>[0]): PluginControlHost {
@@ -56,32 +51,16 @@ function createTrackedPluginControlHost(options: Parameters<typeof createPluginC
 
 let recordPromise: Promise<PluginManifestRecord> | undefined;
 function chatgptRecord(): Promise<PluginManifestRecord> {
-  return recordPromise ??= (async () => {
-    const oldIncludeSystemPlugins = process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS;
-    const oldPluginsDir = process.env.PLUGINS_DIR;
-    process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS = 'false';
-    process.env.PLUGINS_DIR = join(REPOSITORY_ROOT, 'plugins');
-    try {
-      const resolver = new PluginPathResolver(join(REPOSITORY_ROOT, 'packages/core/src'), REPOSITORY_ROOT);
-      const catalog = await PluginManifestCatalog.build({ pathResolver: resolver });
-      const record = catalog.get('chatgpt-oauth');
-      if (record === undefined) throw new Error('chatgpt-oauth is missing from the repository plugin catalog');
-      return record;
-    } finally {
-      if (oldIncludeSystemPlugins === undefined) delete process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS;
-      else process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS = oldIncludeSystemPlugins;
-      if (oldPluginsDir === undefined) delete process.env.PLUGINS_DIR;
-      else process.env.PLUGINS_DIR = oldPluginsDir;
-    }
-  })();
+  const root = join(REPOSITORY_ROOT, 'plugins');
+  return recordPromise ??= loadPluginManifestRecord(join(root, 'chatgpt-oauth'), root).then(finalizePluginManifestRecord);
 }
 
 function keyMaterial(material: SecretKeyMaterial): string {
   return Buffer.from(material.key).toString('base64');
 }
 
-async function writeRealAccount(repository: ConfigRepository, material: SecretKeyMaterial): Promise<void> {
-  const factory = createDatabaseSecretStoreFactory(pluginDatabase(repository), material);
+async function writeRealAccount(database: Database, material: SecretKeyMaterial): Promise<void> {
+  const factory = createDatabaseSecretStoreFactory(database, material);
   const store = factory.create('chatgpt-oauth');
   await new AccountStore(store).create('artifact-test', {
     accessToken: 'artifact-access',
@@ -99,11 +78,11 @@ async function expectSecretError(action: () => Promise<unknown>, code: SecretSto
 
 afterEach(async () => {
   const ownedHosts = hosts.splice(0);
-  const ownedRepositories = repositories.splice(0);
+  const ownedDatabases = pluginDatabases.splice(0);
   const ownedRepositoryRoots = repositoryRoots.splice(0);
   const ownedArtifactRoots = artifactRoots.splice(0);
   for (const host of ownedHosts) await host.dispose();
-  for (const repository of ownedRepositories) {pluginDatabases.get(repository)?.close();pluginDatabases.delete(repository);repository.close();}
+  for (const database of ownedDatabases) database.close();
   for (const root of ownedRepositoryRoots) rmSync(root, { recursive: true, force: true });
   for (const root of ownedArtifactRoots) rmSync(root, { recursive: true, force: true });
 });
@@ -113,11 +92,11 @@ describe('ChatGPT control artifact readiness lane', () => {
     const record = await chatgptRecord();
     expect(record.pluginPath).toBe(join(REPOSITORY_ROOT, 'plugins/chatgpt-oauth'));
     expect(record.manifest.control?.entry).toBe('server/control.ts');
-    const repository = openRepository();
+    const database = openPluginDatabase();
     const host = createTrackedPluginControlHost({
       records: [record],
-      secretStores: createDatabaseSecretStoreFactory(pluginDatabase(repository), parsePluginSecretsKey(keyMaterial(KEY_A))),
-      storage: createDatabasePluginStorageFactory(pluginDatabase(repository)),
+      secretStores: createDatabaseSecretStoreFactory(database, parsePluginSecretsKey(keyMaterial(KEY_A))),
+      storage: createDatabasePluginStorageFactory(database),
     });
 
     await host.activate('chatgpt-oauth');
@@ -127,11 +106,11 @@ describe('ChatGPT control artifact readiness lane', () => {
 
   test('fails repository artifact activation when the secrets key is missing', async () => {
     const record = await chatgptRecord();
-    const repository = openRepository();
+    const database = openPluginDatabase();
     const host = createTrackedPluginControlHost({
       records: [record],
-      secretStores: createDatabaseSecretStoreFactory(pluginDatabase(repository), undefined),
-      storage: createDatabasePluginStorageFactory(pluginDatabase(repository)),
+      secretStores: createDatabaseSecretStoreFactory(database, undefined),
+      storage: createDatabasePluginStorageFactory(database),
     });
 
     await expect(host.activate('chatgpt-oauth')).rejects.toMatchObject({ code: 'start_failed', cause: { code: 'key_unavailable' } });
@@ -140,11 +119,11 @@ describe('ChatGPT control artifact readiness lane', () => {
 
   test('fails repository artifact activation when key B opens an account envelope written with key A', async () => {
     const record = await chatgptRecord();
-    const repository = openRepository();
-    await writeRealAccount(repository, KEY_A);
+    const database = openPluginDatabase();
+    await writeRealAccount(database, KEY_A);
     const host = createTrackedPluginControlHost({
-      records: [record], secretStores: createDatabaseSecretStoreFactory(pluginDatabase(repository), KEY_B),
-      storage: createDatabasePluginStorageFactory(pluginDatabase(repository)),
+      records: [record], secretStores: createDatabaseSecretStoreFactory(database, KEY_B),
+      storage: createDatabasePluginStorageFactory(database),
     });
 
     await expect(host.activate('chatgpt-oauth')).rejects.toMatchObject({
@@ -155,15 +134,15 @@ describe('ChatGPT control artifact readiness lane', () => {
 
   test('fails repository artifact readiness when the real account envelope is damaged', async () => {
     const record = await chatgptRecord();
-    const repository = openRepository();
-    await writeRealAccount(repository, KEY_A);
-    pluginDatabase(repository).run(
+    const database = openPluginDatabase();
+    await writeRealAccount(database, KEY_A);
+    database.run(
       'UPDATE secret_store_objects SET envelope=? WHERE namespace=? AND key=?',
       [new Uint8Array([1, 2, 3]), 'chatgpt-oauth', 'accounts.v1'],
     );
     const host = createTrackedPluginControlHost({
-      records: [record], secretStores: createDatabaseSecretStoreFactory(pluginDatabase(repository), KEY_A),
-      storage: createDatabasePluginStorageFactory(pluginDatabase(repository)),
+      records: [record], secretStores: createDatabaseSecretStoreFactory(database, KEY_A),
+      storage: createDatabasePluginStorageFactory(database),
     });
 
     await expect(host.activate('chatgpt-oauth')).rejects.toMatchObject({
@@ -182,11 +161,11 @@ describe('ChatGPT control artifact readiness lane', () => {
     writeFileSync(dependencyPath, `${readFileSync(dependencyPath, 'utf8')}\n// artifact dependency mismatch\n`);
     const copiedBase = await loadPluginManifestRecord(copyDir, copyRoot);
     const mismatched: PluginManifestRecord = { ...copiedBase, runtimeHash: record.runtimeHash };
-    const repository = openRepository();
+    const database = openPluginDatabase();
     const host = createTrackedPluginControlHost({
       records: [mismatched],
-      secretStores: createDatabaseSecretStoreFactory(pluginDatabase(repository), KEY_A),
-      storage: createDatabasePluginStorageFactory(pluginDatabase(repository)),
+      secretStores: createDatabaseSecretStoreFactory(database, KEY_A),
+      storage: createDatabasePluginStorageFactory(database),
     });
 
     await expect(host.activate('chatgpt-oauth')).rejects.toMatchObject({
@@ -197,9 +176,9 @@ describe('ChatGPT control artifact readiness lane', () => {
 
   test('revokes the real artifact SecretStore handle on dispose without leaking it', async () => {
     const record = await chatgptRecord();
-    const repository = openRepository();
-    const factory = createDatabaseSecretStoreFactory(pluginDatabase(repository), KEY_A);
-    const host = createTrackedPluginControlHost({ records: [record], secretStores: factory, storage: createDatabasePluginStorageFactory(pluginDatabase(repository)) });
+    const database = openPluginDatabase();
+    const factory = createDatabaseSecretStoreFactory(database, KEY_A);
+    const host = createTrackedPluginControlHost({ records: [record], secretStores: factory, storage: createDatabasePluginStorageFactory(database) });
     const handle: PluginControlHandle = await host.activate('chatgpt-oauth');
 
     await host.dispose();

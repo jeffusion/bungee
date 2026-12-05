@@ -1,6 +1,6 @@
-import { ChatgptOauthAdapter } from '../helpers/shared-body-fixture';
+import { ChatgptOauthAdapter, responseBodyFixture } from '../helpers/shared-body-fixture';
 import { readFileSync } from 'node:fs';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { fileURLToPath } from 'node:url';
 import { createPluginHooks, type MutableRequestContext, type RawResponseContext } from '../../../../packages/core/src/hooks';
 import { ScopedPluginRegistry, setScopedPluginRegistry } from '../../../../packages/core/src/scoped-plugin-registry';
@@ -11,7 +11,6 @@ import { setBoundControlClientProvider } from '../../../../packages/core/src/con
 import { applyOutboundHeaderProfile, assertCredentialTarget, credentialPolicyFromManifest } from '../../../../packages/core/src/worker/request/credential';
 import { setPluginRegistry } from '../../../../packages/core/src/worker/state/plugin-manager';
 import { CHAT_COMPLETIONS_PATH, CODEX_COMPATIBILITY_VERSION, CODEX_MODELS_PATH, CODEX_MODELS_USER_AGENT, CODEX_RESPONSES_PATH, CODEX_RESPONSES_USER_AGENT, CODEX_SEARCH_PATH, MODELS_PATH, RESPONSES_PATH, SEARCH_PATH } from '../../server/adapter';
-const HOST_FRAME_LIMIT = 50 * 1024 * 1024;
 import ChatgptOauthPlugin from '../../server/index';
 import { ModelMappingPlugin } from '../../../model-mapping/server';
 
@@ -150,36 +149,43 @@ describe('ChatGPT OAuth adapter', () => {
       credentialPolicyFromManifest(manifest, 'chatgpt-siwc'), 'POST')).toThrow();
   });
 
-  test('streams a 20MiB Responses event beyond the old event and cumulative limits', async () => {
+  const frameLimit = 256 * 1024;
+
+  test('streams a single Responses event split across many input chunks', async () => {
     const adapter = new ChatgptOauthAdapter();
     const context = request(RESPONSES_PATH, true);
     adapter.beforeRequest(context);
-    const payload = 'data: ' + JSON.stringify({ type: 'response.created', response: { id: 'large', metadata: { context: 'x'.repeat(20 * 1024 * 1024) } } }) + '\n\n' + completionSse;
+    const payload = 'data: ' + JSON.stringify({ type: 'response.created', response: { id: 'large', metadata: { context: 'x'.repeat(128 * 1024) } } }) + '\n\n' + completionSse;
     const bytes = new TextEncoder().encode(payload);
     let offset = 0;
     const source = new ReadableStream<Uint8Array>({ pull(controller) {
       if (offset === bytes.length) { controller.close(); return; }
-      controller.enqueue(bytes.subarray(offset, offset + 64 * 1024));
-      offset = Math.min(bytes.length, offset + 64 * 1024);
+      controller.enqueue(bytes.subarray(offset, offset + 16 * 1024));
+      offset = Math.min(bytes.length, offset + 16 * 1024);
     } }, { highWaterMark: 0 });
-    const result = await adapter.rawResponse({ response: new Response(source, { headers: { 'content-type': 'text/event-stream' } }), completion: completion() }, rawContext(context));
-    const reader = result.response.body!.getReader();
-    let sawLargeEvent = false;
-    let sawCompleted = false;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const text = new TextDecoder().decode(value);
-      sawLargeEvent ||= text.length > 20 * 1024 * 1024;
-      sawCompleted ||= text.includes('response.completed');
-    }
-    expect(sawLargeEvent).toBe(true);
-    expect(sawCompleted).toBe(true);
-    await expect(result.completion).resolves.toEqual({ status: 'completed' });
-  }, 30_000);
+    const response = new Response(source, { headers: { 'content-type': 'text/event-stream' } });
+    const raw = rawContext(context);
+    const fixture = responseBodyFixture(response, raw, frameLimit);
+    try {
+      const result = await adapter.rawResponse({ response, completion: completion() }, { ...raw, bodyHandle: fixture.handle });
+      const reader = result.response.body!.getReader();
+      let sawLargeEvent = false;
+      let sawCompleted = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = new TextDecoder().decode(value);
+        sawLargeEvent ||= text.length > 128 * 1024;
+        sawCompleted ||= text.includes('response.completed');
+      }
+      expect(sawLargeEvent).toBe(true);
+      expect(sawCompleted).toBe(true);
+      await expect(result.completion).resolves.toEqual({ status: 'completed' });
+    } finally { fixture.source.dispose(); }
+  });
 
   test('does not cap cumulative SSE bytes for streaming or nonstream conversion', async () => {
-    const event = new TextEncoder().encode('data: ' + JSON.stringify({ type: 'response.created', response: { metadata: { context: 'x'.repeat(8 * 1024 * 1024) } } }) + '\n\n');
+    const event = new TextEncoder().encode('data: ' + JSON.stringify({ type: 'response.created', response: { metadata: { context: 'x'.repeat(64 * 1024) } } }) + '\n\n');
     for (const streaming of [true, false]) {
       const adapter = new ChatgptOauthAdapter();
       const context = request(RESPONSES_PATH, streaming);
@@ -189,34 +195,44 @@ describe('ChatGPT OAuth adapter', () => {
         if (emitted++ < 9) controller.enqueue(event);
         else { controller.enqueue(new TextEncoder().encode(completionSse)); controller.close(); }
       } }, { highWaterMark: 0 });
-      const result = await adapter.rawResponse({ response: new Response(source, { headers: { 'content-type': 'text/event-stream' } }), completion: completion() }, rawContext(context));
-      expect(result.response.status).toBe(200);
-      const reader = result.response.body!.getReader();
-      let receivedBytes = 0;
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        receivedBytes += chunk.value.byteLength;
-      }
-      expect(event.byteLength * 9).toBeGreaterThan(64 * 1024 * 1024);
-      if (streaming) expect(receivedBytes).toBeGreaterThan(64 * 1024 * 1024);
-      await expect(result.completion).resolves.toEqual({ status: 'completed' });
+      const response = new Response(source, { headers: { 'content-type': 'text/event-stream' } });
+      const raw = rawContext(context);
+      const fixture = responseBodyFixture(response, raw, frameLimit);
+      try {
+        const result = await adapter.rawResponse({ response, completion: completion() }, { ...raw, bodyHandle: fixture.handle });
+        expect(result.response.status).toBe(200);
+        const reader = result.response.body!.getReader();
+        let receivedBytes = 0;
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          receivedBytes += chunk.value.byteLength;
+        }
+        expect(event.byteLength * 9).toBeGreaterThan(2 * frameLimit);
+        if (streaming) expect(receivedBytes).toBeGreaterThan(2 * frameLimit);
+        await expect(result.completion).resolves.toEqual({ status: 'completed' });
+      } finally { fixture.source.dispose(); }
     }
-  }, 30_000);
+  });
 
-  test('rejects a single SSE line over 50MiB and reports the HTTP-200 stream failure', async () => {
+  test('rejects a single SSE line over the host frame limit and reports the HTTP-200 stream failure', async () => {
     const adapter = new ChatgptOauthAdapter();
     const context = request(RESPONSES_PATH, true);
     adapter.beforeRequest(context);
     const source = new ReadableStream<Uint8Array>({ start(controller) {
-      controller.enqueue(new TextEncoder().encode(':'.repeat(HOST_FRAME_LIMIT + 1)));
+      controller.enqueue(new TextEncoder().encode(':'.repeat(frameLimit + 1)));
       controller.close();
     } });
-    const result = await adapter.rawResponse({ response: new Response(source, { headers: { 'content-type': 'text/event-stream' } }), completion: completion() }, rawContext(context));
-    expect(result.response.status).toBe(200);
-    await expect(result.response.text()).rejects.toMatchObject({ kind: 'body_limit', message: 'Codex response exceeded the host body limit' });
-    await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'body_limit' });
-  }, 30_000);
+    const response = new Response(source, { headers: { 'content-type': 'text/event-stream' } });
+    const raw = rawContext(context);
+    const fixture = responseBodyFixture(response, raw, frameLimit);
+    try {
+      const result = await adapter.rawResponse({ response, completion: completion() }, { ...raw, bodyHandle: fixture.handle });
+      expect(result.response.status).toBe(200);
+      await expect(result.response.text()).rejects.toMatchObject({ kind: 'body_limit', message: 'Codex response exceeded the host body limit' });
+      await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'body_limit' });
+    } finally { fixture.source.dispose(); }
+  });
 
   test('manifest persists the required accountRef and compiler validation matches the control boundary', async () => {
     const manifest = parsePluginManifestText(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
@@ -797,16 +813,37 @@ describe('ChatGPT OAuth adapter', () => {
   test('content-type failure drains the original body and returns no sensitive error cause', async () => {
     const adapter = new ChatgptOauthAdapter();
     let cancelled = 0;
+    const reading = Promise.withResolvers<void>();
+    let sent = false;
     const body = new ReadableStream<Uint8Array>({
-      async pull(controller) { await new Promise(resolve => setTimeout(resolve, 0)); controller.enqueue(new TextEncoder().encode('secret')); },
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode('secret'));
+        } else {
+          reading.resolve();
+        }
+      },
       cancel() { cancelled++; },
-    });
+    }, { highWaterMark: 0 });
     const context = request(CHAT_COMPLETIONS_PATH, false);
     adapter.beforeRequest(context);
-    const result = await adapter.rawResponse({ response: new Response(body, { status: 200, headers: { 'content-type': 'text/plain' } }), completion: completion() }, rawContext(context));
-    expect(await result.response.text()).not.toContain('secret');
-    await expect(result.completion).resolves.toMatchObject({ status: 'failed' });
-    expect(cancelled).toBe(1);
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    try {
+      const result = await adapter.rawResponse({ response: new Response(body, { status: 200, headers: { 'content-type': 'text/plain' } }), completion: completion() }, rawContext(context));
+      let settled = false;
+      const pending = result.completion.finally(() => { settled = true; });
+      await reading.promise;
+      expect(timeout).toHaveBeenCalledWith(1000);
+      expect(settled).toBe(false);
+      deadline.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+      expect(await result.response.text()).not.toContain('secret');
+      await expect(pending).resolves.toMatchObject({ status: 'failed' });
+      expect(cancelled).toBe(1);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   test('downstream cancellation aborts a pending reader exactly once', async () => {

@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { stat } from 'node:fs/promises';
+import { copyFile, readdir, stat } from 'node:fs/promises';
 import { MigrationManager } from '../../../src/migrations';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
+import { initializeAccessDatabaseForMaster } from '../../../src/access-database';
 import { RequestLogger } from '../../../src/logger/request-logger';
 import { LogCleanupService } from '../../../src/logger/log-cleanup';
 import { acquireInstanceLock } from '../../../src/instance-lock';
@@ -17,10 +18,20 @@ import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-tem
 import { logInit, logBinding, httpTransport, closedObservation,logOwner } from '../../helpers/request-log-facts';
 
 const roots: string[] = [], writers: AccessLogWriter[] = [];
+let templateRoot: string | undefined;
+let templatePath: string;
+beforeAll(async () => {
+  templateRoot = makeCanonicalTempDir('bungee-access-writer-template');
+  templatePath = join(templateRoot, 'access.db');
+  expect((await new MigrationManager(templatePath).migrate()).success).toBeTrue();
+  expect(await readdir(templateRoot)).toEqual(['access.db']);
+});
+afterAll(() => { if (templateRoot) rmSync(templateRoot, { recursive: true, force: true }); });
 afterEach(async () => { for (const writer of writers.splice(0)) await writer.close(); for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}); });
-async function fixture(kernelBootId?: string) {
+async function fixture(kernelBootId?: string, journal: 'production' | 'delete' = 'production') {
   const root=makeCanonicalTempDir('bungee-access-writer'); roots.push(root); const dbPath=join(root,'access.db');
-  expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();
+  await copyFile(templatePath, dbPath);
+  if (journal === 'production') initializeAccessDatabaseForMaster(dbPath);
   const writer=new AccessLogWriter(dbPath,4096,kernelBootId); writers.push(writer);
   return {writer,dbPath,db:writer.getDatabase(),query:new LogQueryService(writer.getDatabase())};
 }
@@ -407,7 +418,7 @@ describe('AccessLogWriter persistent fact reducer', () => {
     }finally{clock.mockRestore();}
   });
   test('does not transition journal mode while a migrated database has an active reader',async()=>{
-    const {dbPath}=await fixture();const reader=new Database(dbPath,{readonly:true,strict:true});reader.run('BEGIN');reader.query('SELECT COUNT(*) FROM access_logs').get();
+    const {dbPath}=await fixture(undefined, 'delete');const reader=new Database(dbPath,{readonly:true,strict:true});reader.run('BEGIN');reader.query('SELECT COUNT(*) FROM access_logs').get();
     const mode=reader.query<any,[]>('PRAGMA journal_mode').get().journal_mode;
     const writer=new AccessLogWriter(dbPath);writers.push(writer);
     try {expect(writer.getDatabase().query<any,[]>('PRAGMA journal_mode').get().journal_mode).toBe(mode);}
@@ -415,7 +426,7 @@ describe('AccessLogWriter persistent fact reducer', () => {
   });
   const probe=new Database(':memory:');const journal=selectAccessJournalMode(readSqliteVersion(probe));probe.close();
   test.skipIf(journal!=='wal')('preserves safe WAL and NORMAL synchronous',async()=>{
-    const {dbPath,writer}=await fixture();await writer.close();writers.splice(writers.indexOf(writer),1);
+    const {dbPath,writer}=await fixture(undefined, 'delete');await writer.close();writers.splice(writers.indexOf(writer),1);
     const setup=new Database(dbPath);setup.run('PRAGMA journal_mode=WAL');setup.close();
     const reopened=new AccessLogWriter(dbPath);writers.push(reopened);
     expect(reopened.getDatabase().query<any,[]>('PRAGMA journal_mode').get().journal_mode).toBe('wal');

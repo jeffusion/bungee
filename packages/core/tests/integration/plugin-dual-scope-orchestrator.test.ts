@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import { ScopedPluginRegistry } from '../../src/scoped-plugin-registry';
 import { join } from 'node:path';
 import { PluginRuntimeOrchestrator } from '../../src/plugin-runtime-orchestrator';
 import { cleanupCatalogRoots, manifest, tempRoot, writePlugin } from '../helpers/plugin-manifest-catalog';
@@ -29,6 +30,11 @@ export default class Consumer {
 }
 `);
   const orchestrator=new PluginRuntimeOrchestrator(root,['dual-provider','dual-consumer']);
+  const initialize = ScopedPluginRegistry.prototype.initializeFromConfig;
+  const registry = spyOn(ScopedPluginRegistry.prototype, 'initializeFromConfig').mockImplementation(function (this: ScopedPluginRegistry, ...args) {
+    this.setRetryOptions({ retryDelayMs: 0 });
+    return initialize.apply(this, args);
+  });
   try {
     const first=await orchestrator.applyConfig({plugins:[{name:'dual-consumer'}],routes:[{path:'/r',plugins:[{name:'dual-provider',options:{source:'a'}}],endpoints:[{target:'http://test'}]}]});
     expect(first.runtime).toEqual({success:3,failed:0});
@@ -44,5 +50,8 @@ export default class Consumer {
     expect(()=>read()).toThrow('revoked');
     const nextConsumer=orchestrator.getScopedRegistry()!.getGlobalInstances().find(instance=>instance.handler.pluginName==='dual-consumer')!;
     expect((nextConsumer.handler as unknown as {read():number}).read()).toBe(42);
-  } finally {await orchestrator.destroy();}
+  } finally {
+    registry.mockRestore();
+    await orchestrator.destroy();
+  }
 });

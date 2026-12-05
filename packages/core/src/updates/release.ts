@@ -42,10 +42,11 @@ export function parseRelease(value: unknown, assetName = getAssetName()): Update
   return { version, published_at: release.published_at, url, asset };
 }
 
-export async function fetchLatestRelease(http: typeof fetch = fetch, binaryName = getBinaryName()): Promise<UpdateRelease> {
+export async function fetchLatestRelease(http: typeof fetch = fetch, binaryName = getBinaryName(), signal?: AbortSignal): Promise<UpdateRelease> {
+  const timeout = AbortSignal.timeout(15_000);
   const response = await http(RELEASE_API, {
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Bungee-Updates' },
-    signal: AbortSignal.timeout(15_000), redirect: 'error',
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout, redirect: 'error',
   });
   if (!response.ok) throw new UpdateError(response.status === 403 || response.status === 429 ? 'release_rate_limited' : 'release_check_failed', 503);
   const text = await response.text();

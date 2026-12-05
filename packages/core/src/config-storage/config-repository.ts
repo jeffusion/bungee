@@ -33,7 +33,7 @@ import {
 } from './operation-store';
 import { OPERATION_SELECT, operationFromRow, type OperationRow, readOperationWorkers } from './operation-records';
 import { prepareCommitCommand } from './prepared-command';
-import { readRepositorySnapshot, verifyRepositoryIntegrity } from './repository-snapshot';
+import { readRepositorySnapshot, verifyAndReadRepositorySnapshot, verifyRepositoryIntegrity } from './repository-snapshot';
 import { applyRequestLogsDefault, settleRequestLogsDefault } from './request-logs-default';
 import { appendServingSnapshot, getServingSnapshot } from './serving-snapshot';
 import {
@@ -112,7 +112,7 @@ export type PreparedConfigurationPublication = {
   readonly workers: readonly retirementStore.PublicationServingMember[];
   readonly retired: readonly retirementStore.PublicationRetirementMember[];
 };
-function configureConnection(db: Database): void {
+function configureConnection(db: Database, inMemory = false): void {
   const encoding = sqliteGet<{ readonly encoding: string }, []>(db, 'PRAGMA encoding')?.encoding;
   if (encoding !== 'UTF-8') {
     throw new ConfigRepositoryError('connection_invariant', 'SQLite database encoding must be UTF-8');
@@ -125,7 +125,7 @@ function configureConnection(db: Database): void {
   const synchronous = sqliteGet<{ readonly synchronous: number }, []>(db, 'PRAGMA synchronous')?.synchronous;
   const foreignKeys = sqliteGet<{ readonly foreign_keys: number }, []>(db, 'PRAGMA foreign_keys')?.foreign_keys;
   const busyTimeout = sqliteGet<{ readonly timeout: number }, []>(db, 'PRAGMA busy_timeout')?.timeout;
-  if (journal !== 'delete' || synchronous !== 2 || foreignKeys !== 1 || busyTimeout !== 5000) {
+  if (journal !== (inMemory ? 'memory' : 'delete') || synchronous !== 2 || foreignKeys !== 1 || busyTimeout !== 5000) {
     throw new ConfigRepositoryError('connection_invariant', 'SQLite connection invariants were not applied');
   }
 }
@@ -163,12 +163,12 @@ export class ConfigRepository {
   static open(dbPath: string, options: ConfigRepositoryOptions = {}): ConfigRepository {
     let db: Database | undefined;
     try {
-      mkdirSync(dirname(dbPath), { recursive: true });
+      const inMemory = dbPath === ':memory:';
+      if (!inMemory) mkdirSync(dirname(dbPath), { recursive: true });
       db = new Database(dbPath, { create: true, readwrite: true, strict: true });
-      configureConnection(db);
+      configureConnection(db, inMemory);
       migrateConfigurationDatabase(db, undefined, options);
-      verifyRepositoryIntegrity(db);
-      const repository = new ConfigRepository(db, options, freezeSnapshot(readRepositorySnapshot(db)));
+      const repository = new ConfigRepository(db, options, freezeSnapshot(verifyAndReadRepositorySnapshot(db)));
       repository.removeUnavailablePlugins();
       repository.getSnapshot();
       repository.getSupervisionState();

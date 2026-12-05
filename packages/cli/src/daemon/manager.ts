@@ -425,7 +425,7 @@ export class DaemonManager {
       let metadata: DaemonMetadataV1;
       try { metadata = await readDaemonMetadataFile(this.metadataFile, this.fileOptions()); }
       catch (error) {
-        if (error instanceof DaemonFileError && error.code === 'race') { await this.sleep(100); continue; }
+        if (error instanceof DaemonFileError && error.code === 'race') { await this.sleep(25); continue; }
         throw new Error(`Daemon startup metadata is unavailable: ${errorText(error)}`);
       }
       if (metadata.boot_nonce !== bootNonce) throw new Error('Daemon startup boot nonce was replaced');
@@ -451,7 +451,7 @@ export class DaemonManager {
       } else {
         throw new Error(`Daemon metadata entered illegal state: ${metadata.state}`);
       }
-      await this.sleep(100);
+      await this.sleep(25);
     }
     throw new Error(`Daemon did not become armed within ${this.startTimeoutMs / 1000} seconds; metadata retained`);
   }
@@ -673,7 +673,7 @@ export class DaemonManager {
         if (owner.status === 'gone') return;
         throw this.ownerGoneFailure(owner);
       }
-      await this.sleep(50);
+      await this.sleep(25);
     }
     throw new Error('Forced daemon stop did not prove process exit');
   }

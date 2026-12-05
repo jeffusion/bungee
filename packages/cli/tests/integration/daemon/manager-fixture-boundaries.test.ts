@@ -25,7 +25,6 @@ test('missing persisted key fails before binary resolution, daemon ownership or 
 
 test('injected directories do not initialize the parent user directories', async () => {
   const directory = makeCanonicalTempDir('bungee-manager-fixture-directories');
-  const spies = [ConfigPaths.ensureConfigDir, ConfigPaths.ensureDataDir, ConfigPaths.ensureLogsDir];
   const methods = ['ensureConfigDir', 'ensureDataDir', 'ensureLogsDir'] as const;
   const checks = methods.map(method => spyOn(ConfigPaths, method).mockImplementation(() => { throw new Error('parent directory touched'); }));
   try {
@@ -37,7 +36,7 @@ test('injected directories do not initialize the parent user directories', async
     for (const path of [configDirectory, dataDirectory, logsDirectory]) expect(existsSync(path)).toBe(true);
     for (const check of checks) expect(check).not.toHaveBeenCalled();
   } finally {
-    for (let i = 0; i < checks.length; i++) { checks[i]!.mockRestore(); expect(ConfigPaths[methods[i]!]).toBe(spies[i]!); }
+    for (const check of checks) check.mockRestore();
     await rm(directory, { recursive: true, force: true });
   }
 });

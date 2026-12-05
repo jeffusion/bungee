@@ -2109,10 +2109,15 @@ export class ScopedPluginRegistry {
 
       try {
         const destroyPromise = instance.handler.destroy();
-        const timeoutPromise = new Promise<void>((_, reject) =>
-          setTimeout(() => reject(new Error(`Destroy timeout after ${timeoutMs}ms`)), timeoutMs)
-        );
-        await Promise.race([destroyPromise, timeoutPromise]);
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<void>((_, reject) => {
+            timeout = setTimeout(() => reject(new Error(`Destroy timeout after ${timeoutMs}ms`)), timeoutMs);
+          });
+          await Promise.race([destroyPromise, timeoutPromise]);
+        } finally {
+          clearTimeout(timeout);
+        }
       } catch (error) {
         // Destroy failure is cleanup evidence: propagate, never report a clean
         // registry after a handler or its timeout did not settle.

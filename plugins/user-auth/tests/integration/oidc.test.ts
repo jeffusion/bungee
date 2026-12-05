@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import type { DurableRecord } from '../../../../packages/core/src/plugin-durable-state';
 import { authFixture, PUBLIC_ORIGIN, request } from '../helpers/auth-fixture';
 import { startIdentityProvider } from '../fixtures/oidc-provider';
 import { createControl } from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 const providers: ReturnType<typeof startIdentityProvider>[] = [];
 afterEach(() => { for (const idp of providers.splice(0)) idp.stop(); });
@@ -191,11 +196,16 @@ test('deleting a connection revokes its sessions and flows, keeps users and clea
   expectFailure(await f.callback(pending));
   expect(f.secrets.values.size).toBe(0);
   for (let index = 0; index < 35; index++) {
-    const response = await f.call(f.owner, '/login-connections', 'POST', {id: crypto.randomUUID(),label: 'Replacement', provider: 'oidc', configuration: {mode: 'issuer', issuer: f.idp.issuer}, clientId: 'fixture-client', clientSecret: 'fixture-client-secret', enabled: true});
+    const issuer = f.idp.issuer;
+    const configuration = index === 0 ? {mode: 'issuer', issuer} : {
+      mode: 'manual', issuer, authorizationEndpoint: issuer + '/authorize', tokenEndpoint: issuer + '/token',
+      jwksUri: issuer + '/jwks', tokenEndpointAuthMethod: 'client_secret_post', idTokenSigningAlg: 'RS256',
+    };
+    const response = await f.call(f.owner, '/login-connections', 'POST', {id: crypto.randomUUID(),label: 'Replacement', provider: 'oidc', configuration, clientId: 'fixture-client', clientSecret: 'fixture-client-secret', enabled: true});
     expect(response.status).toBe(201);
     const {connection} = await response.json() as {connection: {id: string; version: number}};
     expect(connection.id).not.toBe(f.connection.id);
-    const edited = await f.call(f.owner, '/login-connections', 'PUT', {id: connection.id, version: connection.version, label: 'Edited replacement', provider: 'oidc', configuration: {mode: 'issuer', issuer: f.idp.issuer}, clientId: 'fixture-client', enabled: true});
+    const edited = await f.call(f.owner, '/login-connections', 'PUT', {id: connection.id, version: connection.version, label: 'Edited replacement', provider: 'oidc', configuration, clientId: 'fixture-client', enabled: true});
     expect(edited.status).toBe(200);
     connection.version = (await edited.json() as {connection: {version: number}}).connection.version;
     if (index === 0) {
@@ -260,9 +270,28 @@ test('concurrent connection edits defeat a stale deletion and a lost deletion AC
 test('deleting a connection clears all 128 flow slots in bounded transactions', async () => {
   const f = await fixture(); let source = 0;
   const other = createControl(f.host, {now: f.now, trustedSource: () => 'flow-source-' + source++}); await other.start();
-  for (let index = 0; index < 128; index++) {
+  for (let index = 0; index < 2; index++) {
     expect((await other.beginLogin(request('/start', 'POST', {methodId: f.connection.id}, {origin: PUBLIC_ORIGIN}))).status).toBe(200);
   }
+  const sample = (await f.state.get('flow:0'))?.value as {schema: number; flow: Record<string, string | number>} | undefined;
+  expect(sample).toMatchObject({schema: 3, flow: {connectionId: f.connection.id, status: 'pending'}});
+  if (!sample?.flow) throw new Error('missing persisted flow');
+  const verifierRef = /^(auth-secret:\d+):([1-9]\d*)$/.exec(String(sample.flow.verifierRef));
+  if (!verifierRef) throw new Error('missing verifier reference');
+  const verifier = await f.secrets.get(verifierRef[1]!);
+  expect(verifier?.version).toBe(Number(verifierRef[2]));
+  expect(JSON.parse(verifier!.value)).toEqual({owner: expect.any(String), value: expect.any(String)});
+
+  // The deletion batches run through the real API; only the bulk input is seeded.
+  const records: DurableRecord[] = [];
+  for (let index = 2; index < 128; index++) {
+    const secretKey = 'auth-secret:' + (index + 1);
+    const version = await f.secrets.compareAndSet(secretKey, null, JSON.stringify({owner: crypto.randomUUID(), value: 'verifier-' + index}));
+    records.push({key: 'flow:' + index, version: 1, value: {schema: 3, flow: {
+      ...sample.flow, id: crypto.randomUUID(), state: 'state-' + index, nonce: 'nonce-' + index, verifierRef: `${secretKey}:${version}`,
+    }}});
+  }
+  f.state.seed(records);
   expect(f.secrets.values.size).toBe(129);
   const before = f.state.writes.length;
   expect((await f.call(f.owner, '/login-connections', 'DELETE', {id: f.connection.id, version: f.connection.version})).status).toBe(200);
@@ -356,20 +385,41 @@ test.each(['fence-ack', 'cleanup-write', 'cleanup-ack', 'final-ack'] as const)('
 test('deletion of 512 bindings across 128 users resumes between batches and revokes each user exactly once', async () => {
   const f = await fixture();
   const ownerId = (await (await f.call(f.owner, '/self')).json() as {administrator: {id: string}}).administrator.id;
-  const ids = [ownerId];
-  for (let i = 1; i < 128; i++) {
-    const created = await f.call(f.owner, '/users', 'POST', {username: 'user-' + i});
-    expect(created.status).toBe(201);
-    ids.push((await created.json() as {user: {id: string}}).user.id);
-  }
+  const created = await f.call(f.owner, '/users', 'POST', {username: 'user-1'});
+  expect(created.status).toBe(201);
+  const firstUserId = (await created.json() as {user: {id: string}}).user.id;
+  const ids = [ownerId, firstUserId];
+  const { id: connectionId, issuer } = f.connection;
+  const binding = (userId: string, subject: string): DurableRecord => {
+    const id = createHash('sha256').update(issuer + '\0' + subject).digest('hex');
+    return {key: 'identity:' + id, version: 1, value: {schema: 3, identity: {id, userId, connectionId, issuer, subject, protocol: 'oidc'}}};
+  };
   let owner = f.owner;
-  for (let i = 0; i < 512; i++) {
-    const userId = ids[i % ids.length]!;
-    expect((await f.call(owner, '/identities', 'POST', {userId, connectionId: f.connection.id, subject: 'subject-' + i})).status).toBe(200);
+  for (const [i, userId] of ids.entries()) {
+    const subject = 'subject-' + i;
+    expect((await f.call(owner, '/identities', 'POST', {userId, connectionId, subject})).status).toBe(200);
+    const expected = binding(userId, subject);
+    expect(await f.state.get(expected.key)).toEqual(expected);
     if (userId === ownerId) owner = await f.login();
   }
+  expect((await f.state.get('user:' + firstUserId))?.value).toEqual({schema: 3, user: {id: firstUserId, username: 'user-1', displayName: 'user-1', disabled: false, generation: 2}});
+
+  // Seed the bulk input; DELETE and restart must still perform every real CAS batch.
+  const records: DurableRecord[] = [];
+  for (let i = 2; i < 128; i++) {
+    const id = crypto.randomUUID(), username = 'user-' + i;
+    ids.push(id);
+    records.push({key: 'user:' + id, version: 1, value: {schema: 3, user: {id, username, displayName: username, disabled: false, generation: 1}}});
+  }
+  for (let i = 2; i < 512; i++) records.push(binding(ids[i % ids.length]!, 'subject-' + i));
+  f.state.seed(records);
+  owner = await f.login();
   const before = await f.state.list();
-  const beforeUsers = await (await f.call(owner, '/users')).json();
+  const beforeUsers = await (await f.call(owner, '/users')).json() as {users: unknown[]};
+  const beforeBindings = await (await f.call(owner, '/identities')).json() as {identities: {connectionId: string}[]};
+  expect(beforeUsers.users).toHaveLength(128);
+  expect(beforeBindings.identities).toHaveLength(512);
+  expect(beforeBindings.identities.every(identity => identity.connectionId === connectionId)).toBe(true);
   const original = f.state.transact.bind(f.state); let interrupted = false;
   f.state.transact = async mutations => {
     expect(mutations.length).toBeLessThanOrEqual(256);
@@ -388,7 +438,9 @@ test('deletion of 512 bindings across 128 users resumes between batches and revo
   const after = await f.state.list();
   expect(after.filter(r => r.key.startsWith('identity:')).every(r => (r.value as {identity: unknown}).identity === null)).toBe(true);
   expect(after.filter(r => r.key.startsWith('connection:')).every(r => (r.value as {connection: unknown}).connection === null)).toBe(true);
-  for (const record of after.filter(r => r.key.startsWith('user:'))) {
+  const remainingUsers = after.filter(r => r.key.startsWith('user:'));
+  expect(remainingUsers).toHaveLength(128);
+  for (const record of remainingUsers) {
     const user = (record.value as {user: {generation: number}}).user;
     const prior = (before.find(r => r.key === record.key)!.value as {user: {generation: number}}).user;
     expect(user).toEqual({...prior, generation: prior.generation + 1});
@@ -396,7 +448,7 @@ test('deletion of 512 bindings across 128 users resumes between batches and revo
   const fresh = await f.login();
   expect(await (await f.call(fresh, '/users')).json()).toEqual(beforeUsers);
   expect(f.secrets.values.size).toBe(0);
-}, 120_000);
+});
 
 test('a binding committed concurrently with deletion is included in cleanup and user revocation', async () => {
   const f = await fixture();

@@ -458,7 +458,7 @@ describe('P4 plugin peer frame loopback WebSocket', () => {
       socket.close();
       await waitForClose(socket);
     }
-  }, 15000);
+  });
 
   test('carries an exact 8 KiB header and an exact 64 KiB body in both directions', async () => {
     const socket = await openSocket(serverUrl());
@@ -485,7 +485,7 @@ describe('P4 plugin peer frame loopback WebSocket', () => {
       socket.close();
       await waitForClose(socket);
     }
-  }, 15000);
+  });
 
   test('rejects a structurally valid but unauthenticated frame over the socket', async () => {
     const socket = await openSocket(serverUrl());
@@ -500,5 +500,5 @@ describe('P4 plugin peer frame loopback WebSocket', () => {
       socket.close();
       await waitForClose(socket);
     }
-  }, 15000);
+  });
 });

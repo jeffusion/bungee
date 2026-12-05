@@ -1,9 +1,6 @@
 import { configurationRepositoryFixture } from '../helpers/config-repository';
 import { createManagementAuthFixture } from '../helpers/management-auth';
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { afterEach, describe, expect, test } from 'bun:test';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import { ConfigRepository, ConfigRepositoryError, hashConfigurationContent, parseNormalizeCompileAggregate } from '../../src/config-storage';
 import { createConfigControlApi, type ConfigControlApiOptions } from '../../src/master-runtime/control-api';
@@ -16,11 +13,8 @@ import {
 } from '../../src/config-worker/private-transport';
 import { TEST_WORKER_TRANSPORT_SECRET } from '../fixtures/config-worker-private-transport';
 import { servingWorker } from '../fixtures/public-listener';
-import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 
-setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
-const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 const publicationManagers: PublicationTaskManager[] = [];
 let TOKEN = '';
@@ -54,9 +48,7 @@ function fixture(
   useProvider = true,
 ) {
   let publicationMode = publication;
-  const root = mkdtempSync(join(tmpdir(), 'bungee-control-api-'));
-  roots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   repositories.push(repository);
   const admission = new WorkerAdmissionRegistry();
   const publishCalls: string[] = [];
@@ -162,7 +154,6 @@ afterEach(async () => {
   await Promise.all(publicationManagers.splice(0).map((manager) => manager.stop()));
   for (const credential of credentials.splice(0)) credential.dispose();
   for (const repository of repositories.splice(0)) repository.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('configuration control with an explicit management provider', () => {
@@ -1367,6 +1358,7 @@ describe('configuration control with an explicit management provider', () => {
       hostname: '127.0.0.1',
       port: 0,
       controlApi: api,
+      shutdownTimeoutMs: 100,
     });
     listener.start();
     listener.ready();
@@ -1374,16 +1366,16 @@ describe('configuration control with an explicit management provider', () => {
 
     try {
       const setup = await fetch(`http://127.0.0.1:${listener.port}/api/config`, {
-        method: 'PUT', headers: { authorization: `Bearer ${TOKEN}` },
+        method: 'PUT', headers: { connection: 'close', authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify({
           expected_revision: 1,
           aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] },
           mutation_id: 'listener-anonymous-setup',
         }),
       });
-      const config = await fetch(`http://127.0.0.1:${listener.port}/api/config`, { headers: { authorization: `Bearer ${TOKEN}` } });
-      const exported = await fetch(`http://127.0.0.1:${listener.port}/api/config/export`, { headers: { authorization: `Bearer ${TOKEN}` } });
-      const proxy = await fetch(`http://127.0.0.1:${listener.port}/proxy`);
+      const config = await fetch(`http://127.0.0.1:${listener.port}/api/config`, { headers: { connection: 'close', authorization: `Bearer ${TOKEN}` } });
+      const exported = await fetch(`http://127.0.0.1:${listener.port}/api/config/export`, { headers: { connection: 'close', authorization: `Bearer ${TOKEN}` } });
+      const proxy = await fetch(`http://127.0.0.1:${listener.port}/proxy`, { headers: { connection: 'close' } });
 
       expect(setup.status).toBe(202);
       expect(config.status).toBe(200);
@@ -1399,6 +1391,7 @@ describe('configuration control with an explicit management provider', () => {
       });
       expect(exported.status).toBe(200);
       expect(proxy.status).toBe(404);
+      await Promise.all([setup.arrayBuffer(), exported.arrayBuffer(), proxy.arrayBuffer()]);
     } finally {
       await listener.stop();
     }
@@ -1411,6 +1404,7 @@ describe('configuration control with an explicit management provider', () => {
       hostname: '127.0.0.1',
       port: 0,
       controlApi: api,
+      shutdownTimeoutMs: 100,
     });
     listener.start();
     listener.ready();
@@ -1421,6 +1415,7 @@ describe('configuration control with an explicit management provider', () => {
       const enabled = await fetch(`${base}/api/config`, {
         method: 'PUT',
         headers: {
+          connection: 'close',
           authorization: `Bearer ${TOKEN}`,
           'x-bungee-next-authorization': `Bearer ${TOKEN}`,
         },
@@ -1434,6 +1429,7 @@ describe('configuration control with an explicit management provider', () => {
       const committed = await fetch(`${base}/api/config`, {
         method: 'PUT',
         headers: {
+          connection: 'close',
           authorization: `Bearer ${TOKEN}`,
           'x-bungee-next-authorization': `Bearer ${NEXT_TOKEN}`,
         },
@@ -1450,24 +1446,24 @@ describe('configuration control with an explicit management provider', () => {
       credential.sessions.revoke(credential.current.id);
       // When
       const candidatePoll = await fetch(`${base}/api/config/operations/rotate-configured-auth`, {
-        headers: { authorization: `Bearer ${NEXT_TOKEN}` },
+        headers: { connection: 'close', authorization: `Bearer ${NEXT_TOKEN}` },
       });
-      const anonymousVerify = await fetch(`${base}/api/auth/verify`);
+      const anonymousVerify = await fetch(`${base}/api/auth/verify`, { headers: { connection: 'close' } });
       const staleLogin = await fetch(`${base}/api/auth/login`, {
-        method: 'POST', body: JSON.stringify({ token: TOKEN }),
+        method: 'POST', headers: { connection: 'close' }, body: JSON.stringify({ token: TOKEN }),
       });
       const currentLogin = await fetch(`${base}/api/auth/login`, {
-        method: 'POST', body: JSON.stringify({ token: NEXT_TOKEN }),
+        method: 'POST', headers: { connection: 'close' }, body: JSON.stringify({ token: NEXT_TOKEN }),
       });
       const proxy = await fetch(`${base}/api/test`, {
-        headers: { 'x-bungee-internal-authenticated-management': 'spoofed' },
+        headers: { connection: 'close', 'x-bungee-internal-authenticated-management': 'spoofed' },
       });
-      const namespacedAnonymous = await fetch(`${base}/api/stats/not-a-management-endpoint`);
+      const namespacedAnonymous = await fetch(`${base}/api/stats/not-a-management-endpoint`, { headers: { connection: 'close' } });
       const namespacedUnknown = await fetch(`${base}/api/stats/not-a-management-endpoint`, {
-        headers: { authorization: `Bearer ${NEXT_TOKEN}` },
+        headers: { connection: 'close', authorization: `Bearer ${NEXT_TOKEN}` },
       });
       const legacyLastUsed = await fetch(`${base}/api/stats/upstreams/last-used`, {
-        headers: { authorization: `Bearer ${NEXT_TOKEN}` },
+        headers: { connection: 'close', authorization: `Bearer ${NEXT_TOKEN}` },
       });
 
       // Then
@@ -1485,6 +1481,8 @@ describe('configuration control with an explicit management provider', () => {
       expect(namespacedAnonymous.status).toBe(404);
       expect(namespacedUnknown.status).toBe(404);
       expect(legacyLastUsed.status).toBe(404);
+      await Promise.all([enabled, committed, staleLogin, namespacedAnonymous, namespacedUnknown, legacyLastUsed]
+        .map(response => response.arrayBuffer()));
     } finally {
       await listener.stop();
       await publicationTasks.stop();

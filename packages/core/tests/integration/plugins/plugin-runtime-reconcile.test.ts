@@ -1,5 +1,6 @@
 import { writeRuntimeTestManifest } from '../../helpers/runtime-manifest';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { ScopedPluginRegistry } from '../../../src/scoped-plugin-registry';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -326,6 +327,11 @@ describe('plugin runtime reconcile orchestrator', () => {
     writeInvalidReplacementModule(badPluginPath, 'runtime-reconcile-plugin');
 
     const orchestrator = new PluginRuntimeOrchestrator(root, ['runtime-reconcile-plugin']);
+    const initialize = ScopedPluginRegistry.prototype.initializeFromConfig;
+    const registry = spyOn(ScopedPluginRegistry.prototype, 'initializeFromConfig').mockImplementation(function (this: ScopedPluginRegistry, ...args) {
+      this.setRetryOptions({ retryDelayMs: 0 });
+      return initialize.apply(this, args);
+    });
 
     try {
       const firstApply = await orchestrator.applyConfig(createConfig(goodPluginPath));
@@ -352,6 +358,7 @@ describe('plugin runtime reconcile orchestrator', () => {
         reason: expect.stringContaining("static 'version' property"),
       });
     } finally {
+      registry.mockRestore();
       await orchestrator.destroy();
     }
   });

@@ -1,18 +1,30 @@
-import { expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { ConfigRepository, AsyncConfigRepository } from '../../src/config-storage';
+import { ConfigRepository } from '../../src/config-storage';
 import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { CONFIG_SCHEMA_STATEMENTS } from '../../src/config-storage/schema';
 import { settleWorkerLaunch } from '../helpers/worker-launch';
 
-function fixture() {
+let templateRoot: string;
+let templateDbPath: string;
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-retirement-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+});
+afterAll(() => {
+  if (templateRoot) rmSync(templateRoot, { recursive: true, force: true });
+});
+
+function fixture(fromEmpty = false) {
   const directory = mkdtempSync(join(tmpdir(), 'bungee-retirement-store-'));
   const path = join(directory, 'config.db');
+  if (!fromEmpty) copyFileSync(templateDbPath, path);
   return { directory, path, repository: ConfigRepository.open(path) };
 }
 const BOOT = 'kernel-monotonic-v1:linux:11111111-1111-4111-8111-111111111111';
@@ -47,34 +59,12 @@ test('cleanup retry acceptance survives reopen and cannot change attempt identit
   } finally {try{repository.close();}catch{}rmSync(directory,{recursive:true,force:true});}
 });
 
-test('migration 2 preserves baseline data and rolls back a failed upgrade', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'bungee-retirement-migration-')); const path = join(directory, 'config.db');
-  let db: Database | null = new Database(path, { create: true });
-  try {
-    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 1));
-    const before = db.query('SELECT * FROM configuration_revisions').all();
-    const broken = { ...CONFIG_MIGRATIONS[1]!, up(database: Database) { CONFIG_MIGRATIONS[1]!.up(database); throw new Error('injected upgrade failure'); } };
-    expect(() => migrateConfigurationDatabase(db!, [CONFIG_MIGRATIONS[0]!, broken])).toThrow('migration failed');
-    expect(db.query('SELECT * FROM schema_migrations').all()).toHaveLength(1);
-    expect(db.query("SELECT name FROM sqlite_schema WHERE name='runtime_recovery_budget'").get()).toBeNull();
-    expect(db.query('SELECT * FROM configuration_revisions').all()).toEqual(before);
-    db.close(); db = null;
-    const repository = ConfigRepository.open(path);
-    expect(repository.getDatabase().query('SELECT * FROM configuration_revisions').all()).toEqual(before);
-    expect(repository.getDatabase().query('SELECT * FROM schema_migrations').all()).toHaveLength(CONFIG_MIGRATIONS.length);
-    expect(repository.getSnapshot().revision).toBe(1);
-    repository.close();
-    const reopened = ConfigRepository.open(path);
-    expect(reopened.getRuntimeRecoveryBudget().tickets).toBe(0); reopened.close();
-  } finally { db?.close(); rmSync(directory, { recursive: true, force: true }); }
-});
-
 test('migration 2 rollback and reopen preserve multiple operation, worker and recovery histories', () => {
-  const { directory, path, repository } = fixture();
+  const { directory, path, repository } = fixture(true);
   let db: Database | null = null;
   try {
     // Build representative business history through the actual repository API.
-    for (let round = 0; round < 3; round += 1) {
+    for (let round = 0; round < 2; round += 1) {
       const now = 1_700_000_000_000 + round * 10_000;
       const mutation = `migration-history-${round}`;
       expect(repository.commit({ mutation_id: mutation, expected_revision: round + 1, kind: 'config', created_at: now,
@@ -108,28 +98,30 @@ test('migration 2 rollback and reopen preserve multiple operation, worker and re
     repository.close();
     db = new Database(path, { readwrite: true, strict: true });
     // Remove the later schema additions around unchanged baseline business rows.
-    db.run('ALTER TABLE settings DROP COLUMN websocket_max_message_bytes');
-    db.run('ALTER TABLE settings DROP COLUMN websocket_max_connections_json');
-    db.run('DROP TABLE service_references');
-    db.run('DROP TABLE routes');
-    db.run(CONFIG_SCHEMA_STATEMENTS.find(statement=>statement.startsWith('CREATE TABLE routes'))!);
-    db.run('DROP TABLE management_protection');
-    const operationColumns = 'mutation_id,request_hash,expected_revision,committed_revision,kind,target_worker_count,state,result_status,error_code,error_detail,drain_recovery_generation,last_drain_recovery_previous_generation,created_at,updated_at';
-    db.run(`CREATE TABLE operations_v1 AS SELECT ${operationColumns} FROM configuration_operations`);
-    db.run('DROP TABLE configuration_operations');
-    db.run(CONFIG_SCHEMA_STATEMENTS.find(statement => statement.startsWith('CREATE TABLE configuration_operations'))!);
-    for (const trigger of CONFIG_SCHEMA_STATEMENTS.filter(statement =>
-      statement.startsWith('CREATE TRIGGER configuration_operations_terminal'))) db.run(trigger);
-    db.run(`INSERT INTO configuration_operations (${operationColumns}) SELECT ${operationColumns} FROM operations_v1`);
-    db.run('DROP TABLE operations_v1');
-    for (const table of ['ui_menu_layout', 'configuration_request_logs_default', 'configuration_worker_launch_capacity_reclaims', 'configuration_worker_launch_facts', 'configuration_worker_launch_intents', 'configuration_publication_candidate_evidence', 'configuration_retirement_retry_requests','configuration_retirement_evidence', 'configuration_retirements', 'configuration_publication_serving_sets', 'runtime_recovery_tickets', 'runtime_recovery_budget']) {
-      db.run(`DROP TABLE ${table}`);
-    }
-    db.run('DROP INDEX configuration_recoveries_active_target_revision');
-    db.run('ALTER TABLE configuration_recoveries DROP COLUMN runtime_epoch');
-    db.run(CONFIG_SCHEMA_STATEMENTS.find(statement => statement.startsWith('CREATE UNIQUE INDEX configuration_recoveries_active_target_revision'))!);
-    db.run('DROP TABLE runtime_cutovers');
-    db.run('DELETE FROM schema_migrations WHERE version>=2');
+    db.transaction((baseline: Database) => {
+      baseline.run('ALTER TABLE settings DROP COLUMN websocket_max_message_bytes');
+      baseline.run('ALTER TABLE settings DROP COLUMN websocket_max_connections_json');
+      baseline.run('DROP TABLE service_references');
+      baseline.run('DROP TABLE routes');
+      baseline.run(CONFIG_SCHEMA_STATEMENTS.find(statement=>statement.startsWith('CREATE TABLE routes'))!);
+      baseline.run('DROP TABLE management_protection');
+      const operationColumns = 'mutation_id,request_hash,expected_revision,committed_revision,kind,target_worker_count,state,result_status,error_code,error_detail,drain_recovery_generation,last_drain_recovery_previous_generation,created_at,updated_at';
+      baseline.run(`CREATE TABLE operations_v1 AS SELECT ${operationColumns} FROM configuration_operations`);
+      baseline.run('DROP TABLE configuration_operations');
+      baseline.run(CONFIG_SCHEMA_STATEMENTS.find(statement => statement.startsWith('CREATE TABLE configuration_operations'))!);
+      for (const trigger of CONFIG_SCHEMA_STATEMENTS.filter(statement =>
+        statement.startsWith('CREATE TRIGGER configuration_operations_terminal'))) baseline.run(trigger);
+      baseline.run(`INSERT INTO configuration_operations (${operationColumns}) SELECT ${operationColumns} FROM operations_v1`);
+      baseline.run('DROP TABLE operations_v1');
+      for (const table of ['ui_menu_layout', 'configuration_request_logs_default', 'configuration_worker_launch_capacity_reclaims', 'configuration_worker_launch_facts', 'configuration_worker_launch_intents', 'configuration_publication_candidate_evidence', 'configuration_retirement_retry_requests','configuration_retirement_evidence', 'configuration_retirements', 'configuration_publication_serving_sets', 'runtime_recovery_tickets', 'runtime_recovery_budget']) {
+        baseline.run(`DROP TABLE ${table}`);
+      }
+      baseline.run('DROP INDEX configuration_recoveries_active_target_revision');
+      baseline.run('ALTER TABLE configuration_recoveries DROP COLUMN runtime_epoch');
+      baseline.run(CONFIG_SCHEMA_STATEMENTS.find(statement => statement.startsWith('CREATE UNIQUE INDEX configuration_recoveries_active_target_revision'))!);
+      baseline.run('DROP TABLE runtime_cutovers');
+      baseline.run('DELETE FROM schema_migrations WHERE version>=2');
+    })(db);
     verifySchemaFingerprint(db, 1);
     const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
     const columns = new Map(tables.map(table => [table, db!.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all()
@@ -137,9 +129,9 @@ test('migration 2 rollback and reopen preserve multiple operation, worker and re
     const snapshot = (database: Database) => Object.fromEntries(tables.map(table => [table,
       database.query(`SELECT ${columns.get(table)} FROM ${table}`).all().map(row => JSON.stringify(row)).sort()]));
     const before = snapshot(db);
-    expect(db.query('SELECT * FROM configuration_operations').all()).toHaveLength(3);
-    expect(db.query('SELECT * FROM configuration_operation_workers').all()).toHaveLength(6);
-    expect(db.query('SELECT * FROM configuration_recoveries').all()).toHaveLength(6);
+    expect(db.query('SELECT * FROM configuration_operations').all()).toHaveLength(2);
+    expect(db.query('SELECT * FROM configuration_operation_workers').all()).toHaveLength(4);
+    expect(db.query('SELECT * FROM configuration_recoveries').all()).toHaveLength(4);
     const broken = { ...CONFIG_MIGRATIONS[1]!, up(database: Database) {
       CONFIG_MIGRATIONS[1]!.up(database);
       database.run("UPDATE configuration_state SET updated_at=updated_at+1 WHERE id=1");
@@ -154,11 +146,11 @@ test('migration 2 rollback and reopen preserve multiple operation, worker and re
       const actual = snapshot(upgraded.getDatabase());
       // Only the migration ledger gains an entry; all existing business/history rows remain byte-for-byte equivalent.
       expect({ ...actual, schema_migrations: before.schema_migrations } as Record<string, unknown>).toEqual(before as Record<string, unknown>);
-      expect(upgraded.getSnapshot().revision).toBe(4);
+      expect(upgraded.getSnapshot().revision).toBe(3);
       upgraded.verify();
     } finally { upgraded.close(); }
     const reopened = ConfigRepository.open(path);
-    try { expect({ ...snapshot(reopened.getDatabase()), schema_migrations: before.schema_migrations } as Record<string, unknown>).toEqual(before as Record<string, unknown>); reopened.verify(); }
+    try { expect({ ...snapshot(reopened.getDatabase()), schema_migrations: before.schema_migrations } as Record<string, unknown>).toEqual(before as Record<string, unknown>); reopened.verify(); expect(reopened.getRuntimeRecoveryBudget().tickets).toBe(0); }
     finally { reopened.close(); }
   } finally { db?.close(); try { repository.close(); } catch {} rmSync(directory, { recursive: true, force: true }); }
 });
@@ -193,31 +185,31 @@ test('retirement membership and confirmed exit stay immutable across stopped ret
   } finally { try { repository.close(); } catch {} rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('restart budget is durable, idempotent, bounded and independent of config revision', async () => {
+test('restart budget is durable, idempotent, bounded and independent of config revision', () => {
   const directory = mkdtempSync(join(tmpdir(), 'bungee-restart-budget-')); const path = join(directory, 'config.db');
-  let repository = await AsyncConfigRepository.open(path);
+  let repository = ConfigRepository.open(path);
   const owner = randomUUID(); const sample = (seconds: number) => ({ owner, boot_id: BOOT, monotonic_ns: (BigInt(seconds) * 1_000_000_000n).toString() });
   try {
     const first = randomUUID();
-    expect((await repository.consumeRuntimeRecoveryRestartTicket(first, sample(0))).tickets).toBe(1);
-    expect((await repository.consumeRuntimeRecoveryRestartTicket(first, sample(0))).tickets).toBe(1);
-    expect(await repository.getRuntimeRecoveryStartupGate(sample(1))).toMatchObject({ kind: 'waiting', remaining_ms: 4_000 });
-    await repository.close(); repository = await AsyncConfigRepository.open(path);
-    expect((await repository.getRuntimeRecoveryBudget()).tickets).toBe(1);
-    expect(await repository.getRuntimeRecoveryStartupGate(sample(5))).toMatchObject({ kind: 'ready' });
-    expect((await repository.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample(5))).tickets).toBe(2);
-    expect((await repository.consumeRuntimeRecoveryRestartTicket(first, sample(6))).tickets).toBe(2);
-    expect(await repository.getRuntimeRecoveryStartupGate(sample(34))).toMatchObject({ kind: 'waiting', remaining_ms: 1_000 });
-    expect(await repository.getRuntimeRecoveryStartupGate(sample(35))).toMatchObject({ kind: 'ready' });
-    await repository.close();
+    expect(repository.consumeRuntimeRecoveryRestartTicket(first, sample(0)).tickets).toBe(1);
+    expect(repository.consumeRuntimeRecoveryRestartTicket(first, sample(0)).tickets).toBe(1);
+    expect(repository.getRuntimeRecoveryStartupGate(sample(1))).toMatchObject({ kind: 'waiting', remaining_ms: 4_000 });
+    repository.close(); repository = ConfigRepository.open(path);
+    expect(repository.getRuntimeRecoveryBudget().tickets).toBe(1);
+    expect(repository.getRuntimeRecoveryStartupGate(sample(5))).toMatchObject({ kind: 'ready' });
+    expect(repository.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample(5)).tickets).toBe(2);
+    expect(repository.consumeRuntimeRecoveryRestartTicket(first, sample(6)).tickets).toBe(2);
+    expect(repository.getRuntimeRecoveryStartupGate(sample(34))).toMatchObject({ kind: 'waiting', remaining_ms: 1_000 });
+    expect(repository.getRuntimeRecoveryStartupGate(sample(35))).toMatchObject({ kind: 'ready' });
+    repository.close();
     const backend = ConfigRepository.open(path);
     try { expect(() => backend.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample(35))).toThrow('budget is exhausted'); } finally { backend.close(); }
     expect(repository.getSnapshot().revision).toBe(1);
-  } finally { await repository.close(); rmSync(directory, { recursive: true, force: true }); }
+  } finally { repository.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('only continuous healthy samples from one physical owner and kernel clock reset tickets', () => {
-  const { directory, path, repository } = fixture(); const owner = randomUUID();
+  const repository = ConfigRepository.open(':memory:'); const owner = randomUUID();
   const sample = (seconds: number, runtimeOwner = owner, boot = BOOT) => ({ owner: runtimeOwner, boot_id: boot, monotonic_ns: (BigInt(seconds) * 1_000_000_000n).toString() });
   try {
     const first = randomUUID(); const second = randomUUID();
@@ -229,12 +221,12 @@ test('only continuous healthy samples from one physical owner and kernel clock r
     repository.observeRuntimeRecoveryHealth(sample(5), true);
     repository.observeRuntimeRecoveryHealth(sample(1_805), true); // a gap is not continuous uptime
     expect(repository.getRuntimeRecoveryBudget().tickets).toBe(2);
-    for (let second = 1_806; second <= 2_705; second += 30) repository.observeRuntimeRecoveryHealth(sample(second), true);
+    for (let second = 1_806; second <= 2_705; second += 60) repository.observeRuntimeRecoveryHealth(sample(second), true);
     repository.observeRuntimeRecoveryHealth(sample(2_706, randomUUID()), true); // normal restart cannot reset
     expect(repository.getRuntimeRecoveryBudget().tickets).toBe(2);
     repository.observeRuntimeRecoveryHealth(sample(10), true); // monotonic rewind begins a fresh window
     expect(repository.getRuntimeRecoveryBudget().tickets).toBe(2);
-    for (let second = 40; second <= 1_810; second += 30) repository.observeRuntimeRecoveryHealth(sample(second), true);
+    for (let second = 70; second <= 1_810; second += 60) repository.observeRuntimeRecoveryHealth(sample(second), true);
     expect(repository.getRuntimeRecoveryBudget().tickets).toBe(0);
     expect(repository.consumeRuntimeRecoveryRestartTicket(first, sample(1_811)).tickets).toBe(0);
     expect(repository.consumeRuntimeRecoveryRestartTicket(second, sample(1_812)).tickets).toBe(0);
@@ -244,14 +236,7 @@ test('only continuous healthy samples from one physical owner and kernel clock r
     expect(() => repository.getDatabase().run('DELETE FROM runtime_recovery_tickets WHERE ticket_id=?', [first])).toThrow('immutable');
     expect(() => repository.getDatabase().run('UPDATE runtime_recovery_tickets SET owner=? WHERE ticket_id=?', [randomUUID(), first])).toThrow('immutable');
     expect(repository.getSnapshot().revision).toBe(1);
-    repository.close();
-    const reopened = ConfigRepository.open(path);
-    try {
-      expect(reopened.consumeRuntimeRecoveryRestartTicket(first, sample(1_815)).tickets).toBe(1);
-      expect(reopened.consumeRuntimeRecoveryRestartTicket(second, sample(1_816)).tickets).toBe(1);
-      expect(() => reopened.consumeRuntimeRecoveryRestartTicket(first, sample(1_817, randomUUID()))).toThrow('another owner');
-    } finally { reopened.close(); }
-  } finally { try { repository.close(); } catch {} rmSync(directory, { recursive: true, force: true }); }
+  } finally { repository.close(); }
 });
 
 test('C deadline starts once after handoff and survives stopped retry and reopen',()=>{

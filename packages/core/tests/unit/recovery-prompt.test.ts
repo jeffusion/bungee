@@ -1,4 +1,5 @@
 import {expect,test} from 'bun:test';
+import {readRecoveryInput} from '../../src/master-runtime/offline-recovery';
 import {collectRecoveryAnswers, readRecoveryAnswers} from '../../src/master-runtime/recovery-prompt';
 import {withRecoveryTerminal} from '../../../../tests/helpers/recovery-terminal';
 
@@ -122,4 +123,15 @@ test('an action may declare no input fields',async()=>{
  let asked=false;
  expect(await collectRecoveryAnswers([],async()=>{asked=true;return '';})).toEqual({});
  expect(asked).toBe(false);
+});
+
+test('recovery input accepts 8192 bytes and closes oversized iterators before parsing',async()=>{
+ const json='{"kind":"identity"}';
+ const body=Buffer.from(json+' '.repeat(8192-Buffer.byteLength(json)));
+ async function* valid(){yield body.subarray(0,4096);yield body.subarray(4096);}
+ await expect(readRecoveryInput(valid())).resolves.toEqual({kind:'identity'});
+ let closed=false,readBeyondLimit=false;
+ async function* oversized(){try{yield Buffer.alloc(8193);readBeyondLimit=true;}finally{closed=true;}}
+ await expect(readRecoveryInput(oversized())).rejects.toThrow('recovery_input_too_large');
+ expect(closed).toBe(true);expect(readBeyondLimit).toBe(false);
 });

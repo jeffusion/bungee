@@ -1,10 +1,14 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative } from 'node:path';
-import { getAsset } from './assets';
 import { createPluginSandboxPolicy } from './plugin-sandbox-policy';
 import type { PluginManifestCatalog } from '../plugin-manifest-catalog';
 import type { PluginManifestRecord } from '../plugin-manifest-catalog/types';
 import type { RepositorySnapshot } from '../config-storage/repository-types';
+
+let assetsPromise: Promise<typeof import('./assets')> | undefined;
+function loadAssets(): Promise<typeof import('./assets')> {
+  return assetsPromise ??= import('./assets');
+}
 
 type SnapshotProvider = () => RepositorySnapshot | Promise<RepositorySnapshot>;
 
@@ -162,6 +166,7 @@ async function servePluginAsset(
 }
 
 async function bundledUI(request: Request, requestPath: string): Promise<Response> {
+  const { getAsset } = await loadAssets();
   const asset = getAsset(requestPath) ?? ((requestPath === '/' || requestPath === '/index.html') ? getAsset('/') : null);
   if (asset !== null) {
     return responseForAsset(request, asset, {
@@ -204,6 +209,7 @@ export function createMasterUIHandler(options: MasterUIHandlerOptions): MasterUI
 
     const decodedPath = decodePath(pathname);
     if (decodedPath === null) return response(request, 'Not Found', { status: 404 });
+    const { getAsset } = await loadAssets();
     if (decodedPath !== '/' && decodedPath !== '/index.html' && getAsset(decodedPath) === null) {
       return response(request, 'Not Found', { status: 404 });
     }

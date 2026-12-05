@@ -49,7 +49,7 @@ test('a real worker binding consumes its global OAuth provider over typed peer R
     if(child&&child.exitCode===null){child.kill();await child.exited;}
     await control.dispose();await host.dispose('chatgpt-oauth','global',services);await host.rpc?.dispose();await broker.dispose();await listener.stop();
   }
-},20000);
+});
 
 test('two real proxy routes sharing one OAuth endpoint preserve exact caller scope and retained leases', async () => {
   const worker={master_generation:crypto.randomUUID(),worker_instance_id:crypto.randomUUID(),worker_slot:0,boot_nonce:crypto.randomUUID()};
@@ -105,4 +105,4 @@ test('two real proxy routes sharing one OAuth endpoint preserve exact caller sco
     if(child&&child.exitCode===null){child.kill();await child.exited;}
     await control.dispose();await host.dispose('chatgpt-oauth','global',services);await host.rpc?.dispose();await broker.dispose();await listener.stop();
   }
-},30000);
+});

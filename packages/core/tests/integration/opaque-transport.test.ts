@@ -1,10 +1,10 @@
 import { describe, test, expect } from 'bun:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { handleRequest } from '../../packages/core/src/worker/request/handler';
-import { BodySource } from '../../packages/core/src/worker/request/body-source';
-import { prepareResponse } from '../../packages/core/src/worker/response/processor';
-import { sharedSSEResponse } from '../../packages/core/src/gateway/sse-response';
+import { handleRequest } from '../../src/worker/request/handler';
+import { BodySource } from '../../src/worker/request/body-source';
+import { prepareResponse } from '../../src/worker/response/processor';
+import { sharedSSEResponse } from '../../src/gateway/sse-response';
 import type { AppConfig } from '@jeffusion/bungee-types';
 const encoder = new TextEncoder();
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -91,13 +91,13 @@ test('Content-Length rejects before dispatch; raw chunked limit cancels source',
   try{await expect(new Response(source.take()).arrayBuffer()).rejects.toMatchObject({status:413});expect(cancelled).toBe(true);}finally{source.dispose();}
 });
 test('necessary async decoders reserve configured slots and the next fails capacity',async()=>{
-  const {decodeStream}=await import('../../packages/core/src/worker/request/body-source');
-  const {bodyResources}=await import('../../packages/core/src/gateway/body-resources');
+  const {decodeStream}=await import('../../src/worker/request/body-source');
+  const {bodyResources}=await import('../../src/gateway/body-resources');
   const sources=Array.from({length:bodyResources.mandatoryDecoders},()=>decodeStream(new ReadableStream<Uint8Array>(),'gzip',1024).getReader());
   try{expect(()=>decodeStream(new ReadableStream<Uint8Array>(),'zstd',1024)).toThrow('body_decoder_capacity');}finally{await Promise.all(sources.map(reader=>reader.cancel()));}
 });
 test('generic raw completion records cancel and read failure without fabricating bytes',async()=>{
-  const {completionStream}=await import('../../packages/core/src/worker/response/processor');
+  const {completionStream}=await import('../../src/worker/response/processor');
   let outcome:unknown;let cancelled=false;const state={interrupted:false,cancelled:false,complete(value:unknown){outcome=value;}};
   const stream=completionStream(new ReadableStream<Uint8Array>({pull(controller){controller.enqueue(encoder.encode('first'));},cancel(){cancelled=true;}}),state);
   const reader=stream.getReader();expect(new TextDecoder().decode((await reader.read()).value)).toBe('first');await reader.cancel();expect(cancelled).toBe(true);expect(outcome).toEqual({status:'cancelled'});
@@ -105,8 +105,8 @@ test('generic raw completion records cancel and read failure without fabricating
   await expect(new Response(failed).text()).rejects.toThrow('upstream disconnected');expect(outcome).toEqual({status:'failed',code:'stream_read_failed'});
 });
 test('shared body pool rejects retained allocations at the configured worker budget and releases capacity',async()=>{
-  const {BodyBufferLease}=await import('../../packages/core/src/worker/request/body-source');
-  const {bodyResources}=await import('../../packages/core/src/gateway/body-resources');
+  const {BodyBufferLease}=await import('../../src/worker/request/body-source');
+  const {bodyResources}=await import('../../src/gateway/body-resources');
   const occupying=new BodyBufferLease();occupying.add(bodyResources.workerMemoryBytes-64*1024);
   const owners=[new BodySource(new Response(new Uint8Array(128*1024)).body,50*1024*1024)];
   try{await expect(owners[0]!.buffer('replay')).rejects.toMatchObject({status:503,code:'body_buffer_capacity'});}finally{for(const owner of owners)owner.dispose();occupying.dispose();}
@@ -133,8 +133,8 @@ test('typed SSE plugin N:M output and final flush retain explicit metadata',asyn
   expect(output.match(/id: abc/g)).toHaveLength(3);
 });
 test('registered SSE callback with an empty declared demand keeps opaque bytes',async()=>{
-  const {createPluginHooks}=await import('../../packages/core/src/hooks');
-  const {ScopedPluginRegistry,getScopedPluginRegistry,setScopedPluginRegistry}=await import('../../packages/core/src/scoped-plugin-registry');
+  const {createPluginHooks}=await import('../../src/hooks');
+  const {ScopedPluginRegistry,getScopedPluginRegistry,setScopedPluginRegistry}=await import('../../src/scoped-plugin-registry');
   const previous=getScopedPluginRegistry();let invocations=0;const hooks=createPluginHooks();
   const handler={pluginName:'disabled-observer',config:{},bodyRequirements(){return {request:'none' as const};},register(){}};
   const phase={handlers:[handler],hooks,hasStreamCallbacks:true,hasResponseCallbacks:false,hasInterceptCallbacks:false,metadata:{createdAt:0,pluginCount:1,pluginNames:['disabled-observer'],scope:'route'}};

@@ -1,15 +1,20 @@
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, type KeyPairKeyObjectResult } from 'node:crypto';
 import type { LoginProvider } from '../../shared/login-connections';
 const CONSUMERS = '9188040d-6c67-4c5b-b112-36a304b66dad';
 export const TENANT = '11111111-2222-4333-8444-555555555555';
 export const OTHER_TENANT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const keysByAuthority = new Map<string, KeyPairKeyObjectResult>();
 /** Deterministic transport fixture; exercises openid-client and real RSA signatures. */
 export function loginProvider(provider: Exclude<LoginProvider, 'oidc'>, accountType = 'common', tenantId = TENANT) {
     const authority = provider === 'google' ? 'https://accounts.google.com' : provider === 'github' ? 'https://github.com' : 'https://login.microsoftonline.com/' + (accountType === 'tenant' ? tenantId : accountType) + '/v2.0';
     const authorizationEndpoint = provider === 'github' ? authority + '/login/oauth/authorize' : authority + '/authorize';
     const tokenEndpoint = provider === 'github' ? authority + '/login/oauth/access_token' : authority + '/token';
     const jwksUri = authority + '/keys';
-    const keys = generateKeyPairSync('rsa', {modulusLength: 2048});
+    let keys = keysByAuthority.get(authority);
+    if (keys === undefined) {
+        keys = generateKeyPairSync('rsa', {modulusLength: 2048});
+        keysByAuthority.set(authority, keys);
+    }
     const codes = new Map<string, {nonce: string | null; challenge: string; redirectUri: string; clientId: string}>();
     const mutation = {
         tenantId: accountType === 'consumers' ? CONSUMERS : tenantId,

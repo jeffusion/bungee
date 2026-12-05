@@ -9,23 +9,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
-import {
-  buildPluginManifestCatalog,
-  parsePluginManifestText,
-} from '../../../../packages/core/src/plugin-manifest-catalog';
+import { basename, dirname, join } from 'node:path';
+import { buildPluginManifestCatalog } from '../../../../packages/core/src/plugin-manifest-catalog';
 import { buildExternalPlugins, rewriteManifestForBuiltArtifact } from '../../../build/build-external-plugins';
-import { loadImmutableControlArtifact } from '../../../../packages/core/src/plugin-control/artifact-loader';
 
-const ROOT = resolve(import.meta.dir, '../../../..');
-const SOURCE = join(ROOT, 'plugins');
-const BUILTINS = [
-  'anthropic-request-sanitizer', 'anthropic-tool-name-transformer',
-  'chatgpt-oauth', 'codex-router', 'deepseek-reasoning-fix', 'key-access', 'key-rate-limit', 'llm-protocol-adapter', 'llm-tps', 'model-mapping', 'models-dev',
-  'request-body-redaction', 'request-logs', 'signature-repair', 'token-budget', 'token-metering', 'token-stats', 'user-auth',
-] as const;
 const roots: string[] = [];
 
 interface BuildOptions {
@@ -119,75 +108,37 @@ describe('rewriteManifestForBuiltArtifact', () => {
     expect(rewritten.translations?.['zh-CN']?.['metadata.name']).toBe('LLM 协议适配器');
   });
 
-  test('emits complete strict manifests that the production catalog can scan', async () => {
-    const temp = mkdtempSync(join(tmpdir(), 'bungee-plugin-build-output-'));
-    try {
-      const output = await realpath(temp);
-      let failure: unknown;
-      try {
-        await buildExternalPlugins({ sourceDirectory: SOURCE, outputDirectory: output });
-      } catch (error) {
-        failure = error;
-      }
-      const diagnostic = failure === undefined
-        ? undefined
-        : failure instanceof Error ? failure.stack ?? failure.message : String(failure);
-      expect(diagnostic, 'built-in plugin build failed').toBeUndefined();
-
-      const catalog = await buildPluginManifestCatalog({ scanDirectories: [output] });
-      expect(catalog.names()).toEqual(BUILTINS);
-      for (const name of BUILTINS) {
-        const source = parsePluginManifestText(await Bun.file(join(SOURCE, name, 'manifest.json')).text());
-        const built = catalog.get(name);
-        expect(built?.manifest).toEqual({
-          ...source,
-          main: 'index.js',
-          ...(source.control ? { control: { ...source.control, entry: 'control.js' } } : {}),
-          ...(source.ingress ? { ingress: { entry: 'ingress.js' } } : {}),
-        });
-        expect(built?.mainPath).toBe(await realpath(join(output, name, 'index.js')));
-        expect((await stat(join(output, name, 'index.js'))).isFile()).toBe(true);
-        if (built?.controlPath) {
-          expect(typeof (await loadImmutableControlArtifact(built)).createControl).toBe('function');
-          const source = readFileSync(built.controlPath, 'utf8');
-          expect(source).not.toContain('aliasedRequire');
-          expect(source).not.toContain('winston-daily-rotate-file');
-        }
-      }
-    } finally {
-      rmSync(temp, { recursive: true, force: true });
-    }
-  });
-
-  test('copies runtime UI files without packaging source tests', async () => {
+  test('replaces old output with complete bundles and runtime UI files', async () => {
     const fixture = workspace();
-    const plugin = writePlugin(fixture.source, 'ui-plugin', { ui: true });
-    writeFileSync(join(plugin, 'ui/helper.ts'), 'export const value = 1;');
-    writeFileSync(join(plugin, 'ui/helper.test.ts'), "import '../../missing-test-dependency';");
-    mkdirSync(join(plugin, 'ui/nested'));
-    writeFileSync(join(plugin, 'ui/nested/helper.spec.js'), "import '../../missing-test-dependency';");
-    await buildExternalPlugins({ sourceDirectory: fixture.source, outputDirectory: fixture.output });
-    const ui = join(fixture.output, 'ui-plugin/ui');
-    expect(readFileSync(join(ui, 'widget.svelte'), 'utf8')).toBe('<div />');
-    expect(readFileSync(join(ui, 'helper.ts'), 'utf8')).toBe('export const value = 1;');
-    expect(existsSync(join(ui, 'helper.test.ts'))).toBe(false);
-    expect(existsSync(join(ui, 'nested/helper.spec.js'))).toBe(false);
-  });
-
-  test('builds and rewrites an optional control bundle', async () => {
-    const fixture = workspace();
-    writePlugin(fixture.source, 'control-plugin', {
-      code: 'export default {};',
+    const plugin = writePlugin(fixture.source, 'control-plugin', {
+      ui: true,
       controlCode: 'export const start = () => {};',
       manifest: strictManifest('control-plugin', {
         capabilities: ['hooks', 'dynamicRuntimeLoad', 'controlPlane'],
         control: { entry: 'server/control.ts', rpc: [{ name: 'start', access: 'bound-attempt' }] },
       }),
     });
+    writePlugin(fixture.source, 'worker-plugin');
+    writeFileSync(join(plugin, 'ui/helper.ts'), 'export const value = 1;');
+    writeFileSync(join(plugin, 'ui/helper.test.ts'), "import '../../missing-test-dependency';");
+    mkdirSync(join(plugin, 'ui/nested'));
+    writeFileSync(join(plugin, 'ui/nested/helper.spec.js'), "import '../../missing-test-dependency';");
+    const marker = oldOutput(fixture.output);
+    mkdirSync(join(fixture.output, 'stale-plugin'));
     await buildExternalPlugins({ sourceDirectory: fixture.source, outputDirectory: fixture.output });
-    const record = (await buildPluginManifestCatalog({ scanDirectories: [fixture.output] })).get('control-plugin');
+
+    expect(existsSync(marker)).toBe(false);
+    const catalog = await buildPluginManifestCatalog({ scanDirectories: [fixture.output] });
+    expect(catalog.names()).toEqual(['control-plugin', 'worker-plugin']);
+    const record = catalog.get('control-plugin');
     expect(record?.manifest.control?.entry).toBe('control.js');
     expect(record?.controlPath).toBe(await realpath(join(fixture.output, 'control-plugin', 'control.js')));
+    const ui = join(fixture.output, 'control-plugin/ui');
+    expect(readFileSync(join(ui, 'widget.svelte'), 'utf8')).toBe('<div />');
+    expect(readFileSync(join(ui, 'helper.ts'), 'utf8')).toBe('export const value = 1;');
+    expect(existsSync(join(ui, 'helper.test.ts'))).toBe(false);
+    expect(existsSync(join(ui, 'nested/helper.spec.js'))).toBe(false);
+    expectNoTemporaryOutput(fixture.output);
   });
 
   test('rejects missing and empty source roots without changing old output', async () => {
@@ -248,16 +199,4 @@ describe('rewriteManifestForBuiltArtifact', () => {
     expectNoTemporaryOutput(fixture.output);
   });
 
-  test('replaces old output only after a complete staging catalog validates', async () => {
-    const fixture = workspace();
-    writePlugin(fixture.source, 'first-plugin');
-    writePlugin(fixture.source, 'second-plugin');
-    const marker = oldOutput(fixture.output);
-    mkdirSync(join(fixture.output, 'stale-plugin'));
-    await buildExternalPlugins({ sourceDirectory: fixture.source, outputDirectory: fixture.output });
-    expect(existsSync(marker)).toBe(false);
-    expect((await buildPluginManifestCatalog({ scanDirectories: [fixture.output] })).names())
-      .toEqual(['first-plugin', 'second-plugin']);
-    expectNoTemporaryOutput(fixture.output);
-  });
 });

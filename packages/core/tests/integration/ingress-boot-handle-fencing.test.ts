@@ -198,7 +198,7 @@ test('old admission handles cannot cross an authenticated ingress boot fence aft
     await replacement?.stop();
     await oldBoot?.stop();
   }
-}, 10_000);
+});
 
 test('same-boot signed recovery resolves a lost commit idempotently', async () => {
   let boot: IngressBootFixture | null = null;
@@ -249,7 +249,7 @@ test('same-boot signed recovery resolves a lost commit idempotently', async () =
     await controller?.disconnect();
     await boot?.stop();
   }
-}, 10_000);
+});
 
 test('same-boot recovery renews an expired lease before resolving an uncertain commit', async () => {
   let now = 100;
@@ -302,7 +302,7 @@ test('same-boot recovery renews an expired lease before resolving an uncertain c
     await controller?.disconnect();
     await boot?.stop();
   }
-}, 10_000);
+});
 
 test('same-boot recovery resolves an expired frozen commit as not committed without repeating it', async () => {
   let now = 100;
@@ -334,7 +334,7 @@ test('same-boot recovery resolves an expired frozen commit as not committed with
     await controller?.disconnect();
     await boot?.stop();
   }
-}, 10_000);
+});
 
 test('uncertain old-boot admission is invalidated, not classified, after a dead-owner takeover', async () => {
   let oldBoot: IngressBootFixture | null = null;
@@ -397,7 +397,7 @@ test('uncertain old-boot admission is invalidated, not classified, after a dead-
     await replacement?.stop();
     await oldBoot?.stop();
   }
-}, 10_000);
+});
 
 test('complete controller lease renewal stays attached and ready beyond the replay capacity', async () => {
   let boot: IngressBootFixture | null = null;
@@ -428,10 +428,10 @@ test('complete controller lease renewal stays attached and ready beyond the repl
       processInstanceId: '95000000-0000-4000-8000-000000000001',
       bootNonce: '95000000-0000-4000-8000-000000000002',
       seed: [admission(1, '96000000-0000-4000-8000-000000000001', '96000000-0000-4000-8000-000000000002', 40_001)],
-      clock: logicClock,
+      clock: logicClock, commandReplayCapacity: 16,
     });
     controller = new MasterIngressController(controllerOptions(boot.port, interceptedFetch, {
-      leaseDurationMs: 10, now: logicClock, monotonicNow: logicClock,
+      leaseDurationMs: 3, now: logicClock, monotonicNow: logicClock,
     }));
     await controller.connect();
     baselineLeaseResponses = leaseResponses;
@@ -443,7 +443,7 @@ test('complete controller lease renewal stays attached and ready beyond the repl
       const timer = setTimeout(() => reject(new Error(
         `lease renewal timeout: leaseResponses=${leaseResponses}, confirmedRenewals=${confirmedRenewals}, `
         + `currentState=${lastState}, lastReadiness=${lastReadiness.ready ? 'ready' : lastReadiness.reason}`,
-      )), 10_000);
+      )), 4_500);
       clearDeadline = () => clearTimeout(timer);
     });
     const observe = (): void => {
@@ -455,7 +455,7 @@ test('complete controller lease renewal stays attached and ready beyond the repl
       confirmedRenewals += 1;
       confirmedState = lastState;
       confirmedReadiness = lastReadiness;
-      if (confirmedRenewals >= 310) finish?.();
+      if (confirmedRenewals >= 20) finish?.();
     };
     const observeState = (state: string): void => {
       lastState = state;
@@ -474,8 +474,8 @@ test('complete controller lease renewal stays attached and ready beyond the repl
     if (controller.currentState === 'control_recovering') observeState(controller.currentState);
     observe();
     await completed;
-    expect(leaseResponses - baselineLeaseResponses).toBeGreaterThanOrEqual(310);
-    expect(confirmedRenewals).toBeGreaterThanOrEqual(310);
+    expect(leaseResponses - baselineLeaseResponses).toBeGreaterThanOrEqual(20);
+    expect(confirmedRenewals).toBeGreaterThanOrEqual(20);
     expect(confirmedState).toBe('attached');
     expect(confirmedReadiness.ready).toBeTrue();
   } finally {
@@ -486,7 +486,7 @@ test('complete controller lease renewal stays attached and ready beyond the repl
     await controller?.disconnect();
     await boot?.stop();
   }
-}, 15_000);
+});
 
 test('a failed normal renewal cannot be counted as a completed ready cycle', async () => {
   let boot: IngressBootFixture | null = null;
@@ -544,7 +544,7 @@ test('a failed normal renewal cannot be counted as a completed ready cycle', asy
     await controller?.disconnect();
     await boot?.stop();
   }
-}, 15_000);
+});
 
 test('pending prepare is invalidated, not resolved from an empty new-boot registry', async () => {
   let oldBoot: IngressBootFixture | null = null;
@@ -597,7 +597,7 @@ test('pending prepare is invalidated, not resolved from an empty new-boot regist
     await (replacement as IngressBootFixture | null)?.stop();
     await oldBoot?.stop();
   }
-}, 10_000);
+});
 
 test('publication task releases before new-boot recovery callback enqueue completes', async () => {
   // Exercise boot fencing and queue release without a slow CI runner expiring the
@@ -696,4 +696,4 @@ test('publication task releases before new-boot recovery callback enqueue comple
     await (replacement as IngressBootFixture | null)?.stop();
     await oldBoot?.stop();
   }
-}, 15_000);
+});

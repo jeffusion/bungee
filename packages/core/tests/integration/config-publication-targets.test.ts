@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ConfigurationAggregate, Sha256Digest } from '@jeffusion/bungee-types';
@@ -43,8 +43,28 @@ function databasePath(): string {
   return join(root, 'config.db');
 }
 
-function open(): { readonly repository: ConfigRepository; readonly dbPath: string } {
+let templateRoot: string | undefined;
+let templateDbPath: string;
+
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-publication-targets-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+});
+
+afterAll(() => {
+  if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true });
+});
+
+function open(): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:');
+  repositories.push(repository);
+  return { repository };
+}
+
+function openFileRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
   const dbPath = databasePath();
+  copyFileSync(templateDbPath, dbPath);
   const repository = ConfigRepository.open(dbPath);
   repositories.push(repository);
   return { repository, dbPath };
@@ -301,9 +321,7 @@ describe('persisted publication targets', () => {
 
 describe('publication target migration', () => {
   function versionSevenDatabase(): Database {
-    const root = mkdtempSync(join(tmpdir(), 'bungee-publication-migration-'));
-    roots.push(root);
-    const db = new Database(join(root, 'config.db'), { create: true, readwrite: true, strict: true });
+    const db = new Database(':memory:', { strict: true });
     migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.filter(migration => migration.version <= 7));
     replaceActiveMaterialization(db, VALUE);
     db.run(`INSERT INTO configuration_revisions(revision,content_hash,kind,created_at) VALUES (2,?,'config',?)`,
@@ -816,37 +834,37 @@ describe('worker launch storage', () => {
 });
 
 describe('publication safety barriers', () => {
-  test('a stopped Docker cutover preserves draining history and lets the new catalog claim revision 109', async () => {
-    const { repository, dbPath } = open();
-    for (let expected = 1; expected < 105; expected += 1) commit(repository, `saved-${expected + 1}`, expected, CREATED_AT, []);
-    commit(repository, 'owner-106', 105, CREATED_AT, [0, 1]);
+  test('a stopped Docker cutover preserves draining history and lets the new catalog claim revision 9', async () => {
+    const { repository, dbPath } = openFileRepository();
+    for (let expected = 1; expected < 5; expected += 1) commit(repository, `saved-${expected + 1}`, expected, CREATED_AT, []);
+    commit(repository, 'owner-6', 5, CREATED_AT, [0, 1]);
     claim(repository);
-    repository.beginPublication('owner-106', CREATED_AT + 1);
+    repository.beginPublication('owner-6', CREATED_AT + 1);
     const serving = [identity('1060', 0), identity('1061', 1)];
-    for (const { worker_slot: slot } of serving) repository.beginWorkerAttempt('owner-106', slot, 0, 'initial', CREATED_AT + 2);
+    for (const { worker_slot: slot } of serving) repository.beginWorkerAttempt('owner-6', slot, 0, 'initial', CREATED_AT + 2);
     for (const worker of serving) {
       const slot = worker.worker_slot;
       repository.registerWorkerLaunch(worker, guard(worker.worker_instance_id, String(1062 + slot)),
-        allocation('owner-106', slot), CREATED_AT + 3);
-      repository.recordWorkerResult('owner-106', slot, { kind: 'converged', attempt_no: 1, applied_revision: 106 }, CREATED_AT + 4);
+        allocation('owner-6', slot), CREATED_AT + 3);
+      repository.recordWorkerResult('owner-6', slot, { kind: 'converged', attempt_no: 1, applied_revision: 6 }, CREATED_AT + 4);
       repository.recordWorkerLaunchAdmitted(worker.worker_instance_id, CREATED_AT + 4);
     }
-    expect(repository.enterPublicationPrepare('owner-106', 106, CREATED_AT + 5).kind).toBe('granted');
-    repository.markDraining('owner-106', CREATED_AT + 5);
+    expect(repository.enterPublicationPrepare('owner-6', 6, CREATED_AT + 5).kind).toBe('granted');
+    repository.markDraining('owner-6', CREATED_AT + 5);
     const members = [0, 1].map(slot => ({
       identity: identity(String(1050 + slot), slot), boot_nonce: uuid(String(1052 + slot)), pid: 20 + slot,
-      private_port: 3_010 + slot, revision: 105, content_hash: repository.getSnapshot().content_hash,
+      private_port: 3_010 + slot, revision: 5, content_hash: repository.getSnapshot().content_hash,
       plugin_catalog_hash: CATALOG, publication: null, guard: null, drain_id: uuid(String(1054 + slot)),
       deadline_boot_id: 'fixture-kernel', start_deadline_ns: null,
     }));
-    repository.freezePublicationRetirement('owner-106', 0, members, CREATED_AT + 5);
-    repository.stopPublicationRetirement('owner-106', 'exit_unknown', CREATED_AT + 6);
+    repository.freezePublicationRetirement('owner-6', 0, members, CREATED_AT + 5);
+    repository.stopPublicationRetirement('owner-6', 'exit_unknown', CREATED_AT + 6);
     const unconfirmed = identity('1064');
     repository.registerWorkerLaunch(unconfirmed, guard(unconfirmed.worker_instance_id, '1065'), null, CREATED_AT + 6);
-    for (let expected = 106; expected < 109; expected += 1) commit(repository, `saved-${expected + 1}`, expected, CREATED_AT + 7, [0, 1]);
+    for (let expected = 6; expected < 9; expected += 1) commit(repository, `saved-${expected + 1}`, expected, CREATED_AT + 7, [0, 1]);
     const saved = repository.getSnapshot();
-    const history = repository.getOperationState('owner-106');
-    const retirement = repository.getPublicationRetirement('owner-106');
+    const history = repository.getOperationState('owner-6');
+    const retirement = repository.getPublicationRetirement('owner-6');
     repository.consumeRuntimeRecoveryRestartTicket(uuid('1066'), { owner: uuid('1'), boot_id: 'fixture-kernel', monotonic_ns: '0' });
     expect(() => repository.claimPublicationTarget(OTHER_CATALOG, CREATED_AT + 8)).toThrow('catalog identity is immutable');
     const stoppedContainerId = '1'.repeat(64);
@@ -860,7 +878,7 @@ describe('publication safety barriers', () => {
       finally { await activeLock.release(); }
 
       const cutover = await prepareStoppedDockerCutover(dbPath, stoppedContainerId);
-      expect(cutover).toMatchObject({ runtime_epoch: 1, saved_revision: 109, stopped_container_id: stoppedContainerId });
+      expect(cutover).toMatchObject({ runtime_epoch: 1, saved_revision: 9, stopped_container_id: stoppedContainerId });
       const restarted = ConfigRepository.open(dbPath);
       try {
         expect(restarted.getSnapshot()).toEqual(saved);
@@ -869,19 +887,19 @@ describe('publication safety barriers', () => {
         expect(restarted.getWorkerLaunchInventory()).toEqual([]);
         expect(restarted.getRuntimeRecoveryBudget().tickets).toBe(0);
         expect(restarted.getDatabase().query('SELECT ticket_id FROM runtime_recovery_tickets').all()).toEqual([{ ticket_id: uuid('1066') }]);
-        expect(restarted.getOperationState('owner-106')).toEqual(history);
-        expect(restarted.getPublicationRetirement('owner-106')).toEqual(retirement);
-        expect(restarted.getPublicationRetirement('owner-106')?.evidence).toEqual(members.map(({ identity: worker }) =>
+        expect(restarted.getOperationState('owner-6')).toEqual(history);
+        expect(restarted.getPublicationRetirement('owner-6')).toEqual(retirement);
+        expect(restarted.getPublicationRetirement('owner-6')?.evidence).toEqual(members.map(({ identity: worker }) =>
           expect.objectContaining({ member_id: worker.worker_instance_id, exit_state: 'unknown', cleanup_state: 'unknown' })));
         expect(restarted.getWorkerLaunch(unconfirmed.worker_instance_id)).toMatchObject({ exited: false, cleanup_released: false });
         expect(() => restarted.recordWorkerLaunchExit(unconfirmed.worker_instance_id, { kind: 'exited', cleanup: 'released' }, CREATED_AT + 9)).toThrow(ConfigRepositoryError);
-        expect(() => restarted.markPublicationRetirementReleased('owner-106', CREATED_AT + 9)).toThrow(ConfigRepositoryError);
-        expect(commit(restarted, 'owner-106', 105, CREATED_AT, [0, 1])).toEqual({ kind: 'duplicate', operation: history?.operation });
+        expect(() => restarted.markPublicationRetirementReleased('owner-6', CREATED_AT + 9)).toThrow(ConfigRepositoryError);
+        expect(commit(restarted, 'owner-6', 5, CREATED_AT, [0, 1])).toEqual({ kind: 'duplicate', operation: history?.operation });
         expect(restarted.claimPublicationTarget(OTHER_CATALOG, CREATED_AT + 10)).toMatchObject({
-          operation: { mutation_id: 'saved-109', state: 'committed' }, snapshot: saved, plugin_catalog_hash: OTHER_CATALOG,
+          operation: { mutation_id: 'saved-9', state: 'committed' }, snapshot: saved, plugin_catalog_hash: OTHER_CATALOG,
         });
-        expect(restarted.getOperation('saved-107')?.state).toBe('superseded');
-        expect(restarted.getOperation('saved-108')?.state).toBe('superseded');
+        expect(restarted.getOperation('saved-7')?.state).toBe('superseded');
+        expect(restarted.getOperation('saved-8')?.state).toBe('superseded');
         restarted.verify();
       } finally { restarted.close(); }
 
@@ -889,7 +907,7 @@ describe('publication safety barriers', () => {
       const reopened = ConfigRepository.open(dbPath);
       try {
         expect(reopened.getRuntimeEpoch()).toBe(1);
-        expect(reopened.getActivePublication()?.operation.mutation_id).toBe('saved-109');
+        expect(reopened.getActivePublication()?.operation.mutation_id).toBe('saved-9');
       } finally { reopened.close(); }
     } finally {
       if (accessLockPath === undefined) delete process.env.BUNGEE_ACCESS_DB_PATH;
@@ -942,7 +960,7 @@ describe('publication safety barriers', () => {
   });
 
   test('cutover preserves existing serving authority replay and rejects new archived authority', () => {
-    const { repository } = open();
+    const { repository } = openFileRepository();
     commit(repository, 'frozen-r2', 1, CREATED_AT, []);
     claim(repository);
     repository.beginPublication('frozen-r2', CREATED_AT + 1);
@@ -961,9 +979,8 @@ describe('publication safety barriers', () => {
   });
 
   test('cutover rolls back atomically and permits startup at the saved revision with an archived recovery', () => {
-    const { dbPath, repository } = open();
-    repository.close();
-    repositories.splice(repositories.indexOf(repository), 1);
+    const dbPath = databasePath();
+    copyFileSync(templateDbPath, dbPath);
     const offline = ConfigRepository.open(dbPath, { offline: true });
     repositories.push(offline);
     commit(offline, 'recovery-source', 1, CREATED_AT, []);

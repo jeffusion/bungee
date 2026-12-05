@@ -354,12 +354,12 @@ describe('P4 authenticated paired RPC link', () => {
       expect(abortedTerminal).toBe(false);
       expect(left.status().outboundPending).toBe(1); // retained until a real terminal or host proof
 
-      const timed = left.request({}, new Uint8Array([2]), { deadlineAt: Date.now() + 300 });
+      const timed = left.request({}, new Uint8Array([2]), { deadlineAt: Date.now() + 40 });
       let timedTerminal = false;
       void timed.terminal.then(() => { timedTerminal = true; });
       deliver(right, wire.state.leftToRight); // admit the call right away, then let the deadline fire
-      await delay(500);
       expect((await rejectionOf(timed.result)).code).toBe('timeout');
+      await delay(0);
       expect(timedTerminal).toBe(false);
       expect(right.status().inboundActive).toBe(2);
     } finally {

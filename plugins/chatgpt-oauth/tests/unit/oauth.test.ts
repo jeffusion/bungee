@@ -1,5 +1,5 @@
 // Deterministic protocol fixtures only: these tests never call a real account endpoint.
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   CODEX_DEVICE_TOKEN_URL,
   CODEX_DEVICE_USER_CODE_URL,
@@ -35,11 +35,25 @@ describe('Codex OAuth protocol', () => {
     };
     const device = await requestDeviceCode({ fetchImpl });
     expect(device.intervalMs).toBe(250);
-    const token = await pollDeviceToken(device, { fetchImpl, maxDurationMs: 2000 });
-    expect(token.authorizationCode).toBe('auth-code');
-    expect(pollCount).toBe(3);
-    expect(requests.filter((request) => request.url === CODEX_DEVICE_TOKEN_URL)).toHaveLength(3);
-    expect(requests.every((request) => request.redirect === 'error')).toBe(true);
+    const setTimer = globalThis.setTimeout;
+    let pollSleeps = 0;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(setTimer, {
+      apply(target, receiver, args) {
+        if (args[1] !== 250) return Reflect.apply(target, receiver, args);
+        pollSleeps++;
+        return Reflect.apply(target, receiver, [args[0], 0, ...args.slice(2)]);
+      },
+    }));
+    try {
+      const token = await pollDeviceToken(device, { fetchImpl, maxDurationMs: 2000 });
+      expect(token.authorizationCode).toBe('auth-code');
+      expect(pollCount).toBe(3);
+      expect(requests.filter((request) => request.url === CODEX_DEVICE_TOKEN_URL)).toHaveLength(3);
+      expect(requests.every((request) => request.redirect === 'error')).toBe(true);
+      expect(pollSleeps).toBe(2);
+    } finally {
+      timer.mockRestore();
+    }
   });
 
   test('redirect responses are rejected without following them', async () => {
@@ -75,8 +89,22 @@ describe('Codex OAuth protocol', () => {
       if (String(input) === CODEX_DEVICE_TOKEN_URL && pollCount++ === 0) return response(403, { error: 'pending' });
       return response(200, { authorization_code: 'auth-code', code_verifier: 'verifier' });
     };
-    await pollDeviceToken({ deviceAuthId: 'd', userCode: 'u', intervalMs: 250 }, { fetchImpl, signal: signal as unknown as AbortSignal, maxDurationMs: 1000 });
-    expect(signal.added).toBe(signal.removed);
+    const setTimer = globalThis.setTimeout;
+    let pollSleeps = 0;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(setTimer, {
+      apply(target, receiver, args) {
+        if (args[1] !== 250) return Reflect.apply(target, receiver, args);
+        pollSleeps++;
+        return Reflect.apply(target, receiver, [args[0], 0, ...args.slice(2)]);
+      },
+    }));
+    try {
+      await pollDeviceToken({ deviceAuthId: 'd', userCode: 'u', intervalMs: 250 }, { fetchImpl, signal: signal as unknown as AbortSignal, maxDurationMs: 1000 });
+      expect(signal.added).toBe(signal.removed);
+      expect(pollSleeps).toBe(1);
+    } finally {
+      timer.mockRestore();
+    }
   });
 
   test('device polling is bounded and cancellable', async () => {

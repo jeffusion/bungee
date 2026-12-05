@@ -10,6 +10,7 @@ import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AppConfig } from '@jeffusion/bungee-types';
 import type { AttemptObservationEvent, PluginLogger } from '../../../../packages/core/src/hooks';
 import type { PluginStorage } from '../../../../packages/core/src/plugin.types.ts';
@@ -27,9 +28,8 @@ import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../../../packages/core/
 
 setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
-const databases: Array<{ db: Database; directory: string }> = [];
+const databases: Array<{ db: Database; directory: string | undefined }> = [];
 const registries: InstanceType<typeof ScopedPluginRegistry>[] = [];
-const registryRoots: string[] = [];
 const storageKeys: string[] = [];
 const originalFetch = globalThis.fetch;
 
@@ -47,9 +47,9 @@ const offlineFetch = Object.assign(
   { preconnect: () => undefined },
 ) satisfies typeof fetch;
 
-function createStorage(): { db: Database; storage: StatsTestStorage; directory: string } {
-  const directory = fs.mkdtempSync(path.join(tmpdir(), 'token-stats-integration-'));
-  const db = new Database(path.join(directory, 'access.db'), { create: true, readwrite: true, strict: true });
+function createStorage({ file = false } = {}): { db: Database; storage: StatsTestStorage; directory: string | undefined } {
+  const directory = file ? fs.mkdtempSync(path.join(tmpdir(), 'token-stats-integration-')) : undefined;
+  const db = new Database(directory === undefined ? ':memory:' : path.join(directory, 'access.db'), { create: true, readwrite: true, strict: true });
   db.run('PRAGMA foreign_keys = ON');
   initializeTokenStatsTestDatabase(db);
   databases.push({ db, directory });
@@ -60,13 +60,12 @@ afterEach(async () => {
   globalThis.fetch = originalFetch;
   setScopedPluginRegistry(null);
   for (const registry of registries.splice(0)) await registry.destroy();
-  for (const root of registryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
   const globals = globalThis as typeof globalThis & Record<string, unknown>;
   for (const key of storageKeys.splice(0)) delete globals[key];
   for (const { db, directory } of databases.splice(0)) {
     // Finalize all statements before deleting the file; Windows cannot unlink an open database.
     db.close(true);
-    fs.rmSync(directory, { recursive: true, force: true });
+    if (directory !== undefined) fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -93,13 +92,14 @@ function attemptRow(overrides: Partial<import('../../../../packages/core/src/plu
 interface GatewayFixture {
   db: Database;
   storage: StatsTestStorage;
-  directory: string;
+  directory: string | undefined;
   registry: InstanceType<typeof ScopedPluginRegistry>;
   config: AppConfig;
   observations: AttemptObservationEvent[];
 }
 
 async function createGatewayFixture(options: {
+  file?: boolean;
   failover?: boolean;
   retry?: boolean;
   multiScope?: boolean;
@@ -107,58 +107,17 @@ async function createGatewayFixture(options: {
   intercept?: boolean;
   crossProviderFailover?: boolean;
 } = {}): Promise<GatewayFixture> {
-  const storageFixture = createStorage();
-  const root = fs.mkdtempSync(path.join(tmpdir(), 'token-stats-gateway-'));
-  registryRoots.push(root);
+  const storageFixture = createStorage({ file: options.file });
   const storageKey = `__tokenStatsGatewayStorage_${crypto.randomUUID().replaceAll('-', '')}`;
   const observationsKey = `${storageKey}_observations`;
   storageKeys.push(storageKey);
   storageKeys.push(observationsKey);
   (globalThis as typeof globalThis & Record<string, unknown>)[storageKey] = storageFixture.storage;
   (globalThis as typeof globalThis & Record<string, unknown>)[observationsKey] = [];
-  const tokenStatsPath = path.resolve('plugins/token-stats/server/index.ts');
-  const bindingPath = path.join(root, 'token-stats-binding.ts');
-  fs.writeFileSync(bindingPath, `
-import TokenStatsPlugin from ${JSON.stringify(tokenStatsPath)};
-import TokenMeteringPlugin from ${JSON.stringify(path.resolve('plugins/token-metering/server/index.ts'))};
-import { PluginServiceHost } from ${JSON.stringify(path.resolve('packages/core/src/plugin-services.ts'))};
-const storageKey = ${JSON.stringify(storageKey)};
-const observationsKey = ${JSON.stringify(observationsKey)};
-export default class TokenStatsBinding {
-  static name = 'token-stats';
-  static version = '3.0.0';
-  static async createHandler(config, initContext) {
-    const plugin = new TokenStatsPlugin();
-    const root = globalThis;
-    const services = new PluginServiceHost();
-    const provider = new TokenMeteringPlugin();
-    await provider.init({ ...initContext, scope: { type: 'global' }, storage: root[storageKey], services: services.createContext('token-metering') });
-    services.markReady('token-metering');
-    await plugin.init({ ...initContext, storage: root[storageKey], services: services.createContext('token-stats', 'global', { 'token-metering': '^1.0.0' }) });
-    return {
-      pluginName: 'token-stats',
-      bodyRequirements(ctx) { return { ...provider.bodyRequirements(ctx), request: config.crossProviderFailover ? 'json-write' : 'none', response: config.splitChunks ? ['sse-json'] : [] }; },
-      register(hooks) {
-        provider.register(hooks);
-        plugin.register(hooks);
-        hooks.onAttemptObservation.tapPromise('integration-observation-capture', async (event) => globalThis[observationsKey].push(event));
-        if (config.crossProviderFailover) hooks.onBeforeRequest.tapPromise('integration-provider-switch', async (ctx) => {
-          ctx.body = ctx.upstreamId === 'upstream-a'
-            ? { anthropic_version: '2023-06-01', model: 'claude-3-7-sonnet-20250219', max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] }
-            : { model: 'gpt-4o-mini', input: 'hello' };
-          return ctx;
-        });
-        if (config.splitChunks) hooks.onStreamChunk.tapPromise('test-n-to-m-transformer', async (chunk) => [chunk, structuredClone(chunk)]);
-        if (config.intercept) hooks.onInterceptRequest.tapPromise('test-local-intercept', async () => ({ action: 'respond', response: new Response('local response') }));
-      },
-      async destroy() { await plugin.onDestroy?.(); await provider.onDestroy?.(); },
-    };
-  }
-}
-`);
+  const bindingPath = fileURLToPath(new URL('../fixtures/token-stats-binding.ts', import.meta.url));
 
   const binding = (splitChunks = false, intercept = false) => ({
-    name: 'token-stats', path: bindingPath, options: { splitChunks, intercept, crossProviderFailover: options.crossProviderFailover },
+    name: 'token-stats', path: bindingPath, options: { storageKey, observationsKey, splitChunks, intercept, crossProviderFailover: options.crossProviderFailover },
   });
   const endpoints = [
     { id: 'upstream-a', target: 'http://token-stats-a.test', priority: 1, plugins: options.multiScope ? [binding(options.splitChunks, options.intercept)] : [] },
@@ -174,7 +133,7 @@ export default class TokenStatsBinding {
     }],
   };
   const config = rawConfig as unknown as AppConfig;
-  const registry = new ScopedPluginRegistry(root);
+  const registry = new ScopedPluginRegistry();
   registries.push(registry);
   const previousFetch = globalThis.fetch;
   globalThis.fetch = offlineFetch;
@@ -299,7 +258,7 @@ describe('Token Stats SQLite metering integration', () => {
 
   test('real gateway retryable HTTP failover emits one row per attempt across scoped owners', async () => {
     const { db, storage, directory, registry, config, observations } = await createGatewayFixture({
-      failover: true, multiScope: true, crossProviderFailover: true,
+      file: true, failover: true, multiScope: true, crossProviderFailover: true,
     });
     const targets: string[] = [];
     let calls = 0;
@@ -357,6 +316,7 @@ describe('Token Stats SQLite metering integration', () => {
     });
     control.dispose();
 
+    if (directory === undefined) throw new Error('Expected a disk-backed statistics database');
     const secondDb = new Database(path.join(directory, 'access.db'), { readwrite: true, strict: true });
     try {
       const persistedStorage = withTokenStatsMetering(new SQLitePluginStorage(secondDb, 'token-stats'));

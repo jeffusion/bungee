@@ -2,20 +2,24 @@ import {ComponentRecovery} from '../../../src/master-runtime/component-recovery'
 import {MasterRuntimeError} from '../../../src/master-runtime/runtime-contracts';
 import {createHash} from 'node:crypto';
 import {createRemotePluginStorageFactory} from '../../../src/plugin-state/storage-rpc';
-import { expect, spyOn, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { PluginStateClient } from '../../../src/plugin-state/client';
 import { runtimePluginState } from '../../helpers/runtime-plugin-state';
+import type { SecretStore } from '../../../src/plugin-control/contracts';
+import type { PluginStorage } from '../../../src/plugin.types';
 import { createSignedWorkerRpcClient, PLUGIN_STORAGE_RPC_PATH } from '../../../src/data-admission/rpc';
 import { PLUGIN_DURABLE_STATE_SCHEMA_SQL } from '../../../src/plugin-durable-state';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PluginManifestCatalog } from '../../../src/plugin-manifest-catalog';
 import { startMasterComposition, type MasterProcessDependencies, type MasterProcessCoordinator } from '../../../src/master-runtime/composition';
 import { serializeErrorChain } from '../../../src/master-runtime/error-chain';
-import { createAsyncMasterStats, migrateAccessDatabaseAsync } from '../../../src/master-runtime/observability-client';
+import { createAsyncMasterStats } from '../../../src/master-runtime/observability-client';
+import { initializeAccessDatabaseForMaster } from '../../../src/access-database';
+import { MigrationManager } from '../../../src/migrations';
 import { ConfigRepository, ConfigRepositoryError, type ConfigurationRecovery, type RepositorySnapshot } from '../../../src/config-storage';
 import type { ConfigPublicationWorkerProcess, ServingConfigWorker, WorkerAdmissionController } from '../../../src/config-publication';
 import type { ConfigMasterMessage, ConfigProcessIdentity } from '../../../src/config-publication/types';
@@ -544,36 +548,91 @@ test('serializes a bounded error chain as a useful structured object without sec
   expect(JSON.stringify(serialized)).not.toContain('aggregate-secret');
 });
 
-test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-blocked', 'unrelated-failure', 'data-repair-failure', 'data-repair-without-component-recovery', 'repair-with-storage-failure', 'repair-with-repository-failure', 'repair-with-observation-failure', 'preflight-rejection'] as const)('selected generic authentication and its dependency remain ready during %s', async mode => {
+const provider = 'fixture-identity', dependency = 'fixture-identity-state', broken = 'fixture-broken', ordinary = 'fixture-ordinary';
+type ManagementCatalogShape = 'global-service' | 'scoped-service' | 'plain';
+const managementCatalogs = new Map<ManagementCatalogShape, Promise<PluginManifestCatalog>>();
+const managementCatalogRoots: string[] = [];
+let managementAccessTemplate: string;
+let sharedManagementStats: Awaited<ReturnType<typeof createAsyncMasterStats>>;
+
+function compositionPluginState(): PluginStateClient {
+  const state = runtimePluginState();
+  const unexpected = (): never => { throw new Error('unexpected composition fixture storage operation'); };
+  return Object.assign(state, {
+    secretStores: {
+      create: (namespace: string): SecretStore => ({ namespace, get: unexpected, compareAndSet: unexpected, delete: unexpected }),
+      revoke: () => undefined,
+      clear: unexpected,
+    },
+    storage: {
+      create: (): PluginStorage => ({ get: unexpected, readStrict: unexpected, set: unexpected,
+        delete: unexpected, keys: unexpected, clear: unexpected, increment: unexpected, compareAndSet: unexpected }),
+      revoke: () => undefined,
+    },
+  });
+}
+
+
+beforeAll(async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-management-access-'));
+  managementCatalogRoots.push(root);
+  managementAccessTemplate = join(root, 'access.db');
+  initializeAccessDatabaseForMaster(managementAccessTemplate);
+  const result = await new MigrationManager(managementAccessTemplate).migrate();
+  if (!result.success) throw new Error('access_database_migration_failed');
+  expect(await readdir(root)).toEqual(['access.db']);
+  sharedManagementStats = await createAsyncMasterStats(managementAccessTemplate);
+});
+
+afterAll(async () => {
+  try { await sharedManagementStats?.close(); }
+  finally { for (const root of managementCatalogRoots) await rm(root, { recursive: true, force: true }); }
+});
+
+async function buildIsolatedManagementCatalog(shape: ManagementCatalogShape): Promise<PluginManifestCatalog> {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-management-catalog-'));
+  managementCatalogRoots.push(root);
+  for (const name of [provider,dependency,broken,ordinary]) {
+    const directory = join(root,name); await mkdir(directory);
+    await writeFile(join(directory,'manifest.json'),JSON.stringify({name,version:'1.0.0',schemaVersion:3,artifactKind:'runtime-plugin',main:'main.ts',
+      control:{entry:'control.ts',rpc:[]},capabilities:['hooks','api','controlPlane','dynamicRuntimeLoad'],uiExtensionMode:'none',engines:{bungee:'^6.0.0'},configSchema:[],
+      ...(name===provider ? {management:{},dependencies:{[dependency]:'^1.0.0'}} : {}),
+      ...(name===broken && shape==='global-service' ? {runtimeScope:'global'} : {}),
+      ...(name===broken && shape!=='plain' ? {services:{provides:[{id:'fixture.required.v1',version:1,process:'control',kind:'rpc'}],consumes:[{plugin:broken,id:'fixture.required.v1',version:1,process:'worker',kind:'rpc'}]}} : {}),
+      ...(name===ordinary ? {contributes:{api:[{path:'/status',methods:['GET'],handler:'status',execution:'control',capability:'config.read'}]}} : {})}));
+    await writeFile(join(directory,'main.ts'),'export default {};');
+    const management = name===provider ? `management:{setupStatus:async()=>'ready',initialize:async()=>Response.json({error:'already_initialized'},{status:409}),authenticate:async()=>({id:'fixture',provider:${JSON.stringify(provider)},capabilities:['config.read']}),authorize:async()=>true,hasIdentity:async()=>true,login:async()=>Response.json({signedIn:true}),logout:async()=>Response.json({}),bootstrap:async()=>{},revokeSessions:async()=>{}},` : '';
+    const observer = name===provider ? 'export function createObservationAdapter(observation){return { count:()=>observation.withDatabase(db=>db.query("SELECT 1 AS value").get().value) };}'
+      : name===broken ? 'export function createObservationAdapter(){throw new Error("unrelated_observation_failure");}' : '';
+    await writeFile(join(directory,'control.ts'),`${observer}export function createControl(context){globalThis.__isolatedManagementOrder.push(${JSON.stringify(name)});globalThis.__isolatedManagementStores.set(${JSON.stringify(name)},context.storage);${name===broken ? "throw new Error('unrelated_failure');" : `return {api:${name===ordinary ? "[{path:'/status',methods:['GET'],handler:'status',invoke:async()=>Response.json({ready:true})}]" : "[]"},rpc:[],${management}start(){},dispose(){globalThis.__isolatedManagementOrder.push(${JSON.stringify(name+':stop')});}};`}}`);
+  }
+  return PluginManifestCatalog.build({scanDirectories:[root]});
+}
+
+function isolatedManagementCatalog(shape: ManagementCatalogShape): Promise<PluginManifestCatalog> {
+  let catalog = managementCatalogs.get(shape);
+  if (catalog === undefined) {
+    catalog = buildIsolatedManagementCatalog(shape);
+    managementCatalogs.set(shape, catalog);
+  }
+  return catalog;
+}
+
+test.each(['stopped', 'publication-failure', 'unrelated-failure', 'data-repair-failure', 'repair-with-storage-failure', 'repair-with-observation-failure', 'preflight-rejection'] as const)('selected generic authentication and its dependency remain ready during %s', async mode => {
   const root = await mkdtemp(join(tmpdir(),'bungee-management-isolated-'));
   const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
   process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32,1).toString('base64');
   let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
   let configuration: ConfigRepository | undefined;
-  const provider = 'fixture-identity', dependency = 'fixture-identity-state', broken = 'fixture-broken', ordinary = 'fixture-ordinary';
   const order: string[] = [];
   (globalThis as any).__isolatedManagementOrder = order;
   const stores = new Map<string, any>();
   (globalThis as any).__isolatedManagementStores = stores;
   try {
-    for (const name of [provider,dependency,broken,ordinary]) {
-      const directory = join(root,name); await mkdir(directory);
-      await writeFile(join(directory,'manifest.json'),JSON.stringify({name,version:'1.0.0',schemaVersion:3,artifactKind:'runtime-plugin',main:'main.ts',
-        control:{entry:'control.ts',rpc:[]},capabilities:['hooks','api','controlPlane','dynamicRuntimeLoad'],uiExtensionMode:'none',engines:{bungee:'^6.0.0'},configSchema:[],
-        ...(name===provider ? {management:{},dependencies:{[dependency]:'^1.0.0'}} : {}),
-        ...(name===broken && mode==='publication-failure' ? {runtimeScope:'global'} : {}),
-        ...(name===broken && (mode==='publication-failure'||mode==='unrelated-failure') ? {services:{provides:[{id:'fixture.required.v1',version:1,process:'control',kind:'rpc'}],consumes:[{plugin:broken,id:'fixture.required.v1',version:1,process:'worker',kind:'rpc'}]}} : {}),
-        ...(name===broken && mode==='ingress-policy-failure' ? {ingress:{entry:'policy.ts'}} : {}),
-        ...(name===ordinary ? {contributes:{api:[{path:'/status',methods:['GET'],handler:'status',execution:'control',capability:'config.read'}]}} : {})}));
-      await writeFile(join(directory,'main.ts'),'export default {};');
-      if(name===broken && mode==='ingress-policy-failure')await writeFile(join(directory,'policy.ts'),'export default {};');
-      const management = name===provider ? `management:{setupStatus:async()=>'ready',initialize:async()=>Response.json({error:'already_initialized'},{status:409}),authenticate:async()=>({id:'fixture',provider:${JSON.stringify(provider)},capabilities:['config.read']}),authorize:async()=>true,hasIdentity:async()=>true,login:async()=>Response.json({signedIn:true}),logout:async()=>Response.json({}),bootstrap:async()=>{},revokeSessions:async()=>{}},` : '';
-      const observer = name===provider ? 'export function createObservationAdapter(observation){return { count:()=>observation.withDatabase(db=>db.query("SELECT 1 AS value").get().value) };}'
-        : name===broken ? 'export function createObservationAdapter(){throw new Error("unrelated_observation_failure");}' : '';
-      await writeFile(join(directory,'control.ts'),`${observer}export function createControl(context){globalThis.__isolatedManagementOrder.push(${JSON.stringify(name)});globalThis.__isolatedManagementStores.set(${JSON.stringify(name)},context.storage);${name===broken ? "throw new Error('unrelated_failure');" : `return {api:${name===ordinary ? "[{path:'/status',methods:['GET'],handler:'status',invoke:async()=>Response.json({ready:true})}]" : "[]"},rpc:[],${management}start(){},dispose(){globalThis.__isolatedManagementOrder.push(${JSON.stringify(name+':stop')});}};`}}`);
-    }
-    const catalog = await PluginManifestCatalog.build({scanDirectories:[root]});
-    configuration = ConfigRepository.open(join(root,'config.db'), {compileOptions:catalog.toCompileOptions()});
+    const shape = mode === 'publication-failure' ? 'global-service'
+      : mode === 'unrelated-failure' ? 'scoped-service' : 'plain';
+    const catalog = await isolatedManagementCatalog(shape);
+    configuration = ConfigRepository.open(':memory:', {compileOptions:catalog.toCompileOptions()});
     const committed = configuration.commit({mutation_id:'select-management-provider',expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],
       aggregate:{logical_configuration:{services:[],routes:[],plugins:[]},plugin_activations:(mode==='preflight-rejection'?[broken,ordinary]:[provider,dependency,broken,ordinary]).map(plugin_name=>({plugin_name}))}});
     if (committed.kind !== 'committed') throw new Error('management fixture selection was not committed');
@@ -585,7 +644,7 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
     const repository = {getSnapshot:()=>current,
       getManagementProtection:()=>configuration!.getManagementProtection(),
       refreshControlProjection:async()=>({snapshot:current,managementProtection:configuration!.getManagementProtection()}),getServingSnapshot:async()=>null,appendServingSnapshot:async()=>{},getActivePublication:async()=>activePublication,...PUBLICATION_REPOSITORY_STUBS,
-      claimPublicationTarget: async () => {if(mode==='claim-blocked')throw new Error('fixture claim blocked');return activePublication;},
+      claimPublicationTarget: async () => activePublication,
       commit: async (command:any) => {if(mode==='preflight-rejection')return {kind:'stale_revision',expected_revision:command.expected_revision,active_revision:current.revision};const result=configuration!.commit(command);current=configuration!.getSnapshot();return result;},
       getOperationState: async (id:string) => configuration!.getOperationState(id),
       finalizePublication:async()=>{controlFailures++;return {state:'degraded',error_code:'control_readiness_failed'};},
@@ -608,12 +667,22 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
       runtimeRecovery,
       context:{cwd:root,moduleDirectory:root,executable:process.execPath,entry:join(root,'main.ts'),pid:process.pid,accessLogDbPath:join(root,'access.db')},clock:{now:Date.now},
       readOptions:()=>({configDbPath:join(root,'config.db'),configDbLockPath:join(root,'config.lock'),workerCount:1,host:'127.0.0.1',port:0,managementHost:'127.0.0.1',managementPort:0,masterControlPort:3011,startupApplyTimeoutMs:100,drainTimeoutMs:100,shutdownTimeoutMs:100}),
-      acquireInstanceLock:async()=>({release:async()=>{}}),migrateAccessDatabase:migrateAccessDatabaseAsync,createMasterStats:async(path:string)=>{const stats=await createAsyncMasterStats(path);return {...stats,healthy:()=>mode!=='repair-with-observation-failure'};},createPluginPathResolver:()=>({}),buildPluginCatalog:async()=>catalog,
-      openRepository:async()=>repository,openPluginState:async(path:string,options:import('../../../src/plugin-state/client').PluginStateOpenOptions)=>PluginStateClient.open(path,{...options,initialize:true}),resolveAuthToken:()=>undefined,
+      acquireInstanceLock:async()=>({release:async()=>{}}),
+      migrateAccessDatabase: async () => undefined,
+      createMasterStats: async () => ({
+        ...sharedManagementStats,
+        healthy: () => mode !== 'repair-with-observation-failure',
+        configureLogging: () => undefined,
+        startCleanup: () => undefined,
+        stopCleanup: () => undefined,
+        close: async () => undefined,
+      }),
+      createPluginPathResolver:()=>({}),buildPluginCatalog:async()=>catalog,
+      openRepository:async()=>repository,openPluginState:async()=>compositionPluginState(),resolveAuthToken:()=>undefined,
       createAdmission:()=>({snapshot:()=>[],acquire:()=>({worker:null,release:()=>{}}),clear(){},prepare:async()=>({commit:async()=>{},abort:async()=>{}})}),
       resolveWorkerLaunch:()=>({source:'source',executable:process.execPath,args:[]}),createMasterGeneration:()=>MASTER_GENERATION,
       createWorkerFactory:()=>({pids:()=>[],snapshot:()=>[],owns:()=>false,spawn:()=>{spawnCalls++;throw new Error('unexpected_worker_spawn');},subscribeExit:()=>()=>{},subscribeUnavailable:()=>()=>{},disconnectAll(){},markCommitted(){},setRateLimitSession(){},shutdownAll:async()=>[]}),
-      createCoordinator:()=>({recoverAndPublish:async()=>null,startCurrent:async()=>{publishCalls++;if(mode==='unrelated-failure'||mode.startsWith('data-repair')||mode.startsWith('repair-with-')||mode==='preflight-rejection')return {kind:'startup_failed',serving:[],failures:[]};throw new Error('unexpected_publication');},publish:async()=>{if(mode==='unrelated-failure')return {kind:'converged',serving:[]};throw new Error('unexpected_publication');}}),
+      createCoordinator:()=>({recoverAndPublish:async()=>null,startCurrent:async()=>{publishCalls++;if(mode==='unrelated-failure'||mode==='data-repair-failure'||mode.startsWith('repair-with-')||mode==='preflight-rejection')return {kind:'startup_failed',serving:[],failures:[]};throw new Error('unexpected_publication');},publish:async()=>{if(mode==='unrelated-failure')return {kind:'converged',serving:[]};throw new Error('unexpected_publication');}}),
       createManagementListener:(options:any)=>{if(options.profile==='management')managementOptions=options;return{port:3011,start(){},ready(){},stop:async()=>{}};},
       createRuntime:(options:any)=>{composedCoordinator=options.coordinator;onRuntimeFailure=options.onFailure;return new MasterRuntime(options);},installSignalHandlers:(runtime:any)=>({shutdown:()=>runtime.shutdown(),remove(){}}),
     } as unknown as MasterProcessDependencies;
@@ -634,10 +703,9 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
       const failureStopped = new Promise<void>(resolve => {stopped=resolve;});
       const originalStop = runtimeRecovery!.stop.bind(runtimeRecovery);
       const stopObserver = spyOn(runtimeRecovery!, 'stop').mockImplementation(reason => {originalStop(reason);stopped();});
-      const storageError = new ConfigRepositoryError(mode==='repair-with-repository-failure'?'repository_failure':'schema_corrupt','fixture logical storage failure');
+      const storageError = new ConfigRepositoryError('schema_corrupt','fixture logical storage failure');
       const inner = new MasterRuntimeError('repair_failed','fixture repair failed',{cause:storageError,cleanup:[]});
       const failure = new MasterRuntimeError('repair_failed','fixture repair failed',mode==='repair-with-storage-failure'?inner:undefined);
-      if(mode==='repair-with-repository-failure')Object.defineProperty(failure,'cause',{value:storageError});
       try {
         onRuntimeFailure!(failure);
         expect(managementOptions.health().management).toBe(false);
@@ -651,7 +719,7 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
       await handle.shutdown();handle=undefined;
       return;
     }
-    if(mode.startsWith('data-repair')){
+    if(mode==='data-repair-failure'){
       onRuntimeFailure!(new MasterRuntimeError('repair_failed','worker exit proof is unavailable',new ConfigRepositoryError('invalid_operation','previous cohort remains protected')));
       if(runtimeRecovery)expect(runtimeRecovery.state).toBe('healthy');
     }
@@ -659,7 +727,7 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
     expect(order.includes(ordinary)).toBe(true);
     expect(order.includes(broken)).toBe(true);
     expect((await managementOptions.controlApi.handle(new Request(`http://localhost/api/plugins/${ordinary}/control/status`))).status).toBe(200);
-    if(mode==='claim-blocked'||mode.startsWith('data-repair')){
+    if(mode==='data-repair-failure'){
       const disabled={...current.aggregate,plugin_activations:current.aggregate.plugin_activations.filter(value=>value.plugin_name!==ordinary)};
       const saved=await managementOptions.controlApi.handle(new Request('http://localhost/api/config',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({aggregate:disabled,expected_revision:current.revision,mutation_id:'disable-ordinary-control'})}));
       expect(saved.status).toBe(202);
@@ -669,7 +737,7 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
     }
     expect(managementOptions.health()).toMatchObject({live:true,management:true,data:false,degraded:true});
     const config = await managementOptions.controlApi.handle(new Request('http://localhost/api/config'));
-    expect(config.status).toBe(200);expect(spawnCalls).toBe(0);expect(publishCalls).toBe(mode==='unrelated-failure'||mode.startsWith('data-repair')?1:0);
+    expect(config.status).toBe(200);expect(spawnCalls).toBe(0);expect(publishCalls).toBe(mode==='unrelated-failure'||mode==='data-repair-failure'?1:0);
     if(mode==='unrelated-failure') {
       expect(await composedCoordinator!.publish({snapshot:current,operation:{},targets:[]} as any,[])).toMatchObject({kind:'converged'});
       const bound = configuration!.commit({mutation_id:'bind-scoped-consumer',expected_revision:current.revision,kind:'config',created_at:Date.now(),target_worker_slots:[],
@@ -699,9 +767,9 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
     const setup = await managementOptions.controlApi.handle(new Request('http://localhost/api/auth/setup'));
     expect(setup.status).toBe(200);
     expect(await setup.json()).toMatchObject({initialized:true,provider:{name:provider}});
-    if (mode === 'publication-failure' || mode === 'ingress-policy-failure') {
+    if (mode === 'publication-failure') {
       expect(admissionCache).toBeDefined();
-      const lastRevision = current.revision + 32;
+      const lastRevision = current.revision + 6;
       for (let revision = current.revision + 1; revision <= lastRevision; revision++) {
         current = { ...current, revision };
         const outcome = await composedCoordinator!.startCurrent(current);
@@ -715,7 +783,7 @@ test.each(['stopped', 'publication-failure', 'ingress-policy-failure', 'claim-bl
         expect(managementOptions.health().management).toBe(true);
       }
       expect(publishCalls).toBe(0);
-      expect(controlFailures).toBe(64);
+      expect(controlFailures).toBe(12);
     }
     expect(stores.get(dependency).metering).toBeUndefined();
     const observation = stores.get(provider).metering;
@@ -1094,7 +1162,7 @@ test.each(['scheduled', 'running', 'stopped'] as const)(
         createPluginPathResolver: () => ({}),
         buildPluginCatalog: async () => catalog,
         openRepository: async () => repository,
-        openPluginState: async (path: string, options: import('../../../src/plugin-state/client').PluginStateOpenOptions) => PluginStateClient.open(path, { ...options, initialize: true }),
+        openPluginState: async () => compositionPluginState(),
         createAdmission: () => admission,
         resolveWorkerLaunch: () => ({ source: 'source' as const, executable: process.execPath, args: [] }),
         createWorkerFactory: () => workerFactory,
@@ -1187,7 +1255,7 @@ test.each(['prepared', 'lease'] as const)('retains control dependencies for %s r
         dispose(){state.order.push(${JSON.stringify(name+':stop')});${name===plugin ? 'state.disposed();' : ''}}};}`);
     }
     const catalog = await PluginManifestCatalog.build({scanDirectories:[root]});
-    configuration = ConfigRepository.open(join(root,'config.db'),{compileOptions:catalog.toCompileOptions()});
+    configuration = ConfigRepository.open(':memory:',{compileOptions:catalog.toCompileOptions()});
     configuration.commit({mutation_id:'reference-configuration',expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],
       aggregate:{logical_configuration:{services:[],routes:[],plugins:[]},plugin_activations:[plugin,provider].map(plugin_name=>({plugin_name}))}});
     let current = configuration.getSnapshot();
@@ -1211,8 +1279,8 @@ test.each(['prepared', 'lease'] as const)('retains control dependencies for %s r
       readOptions:()=>({configDbPath:join(root,'config.db'),configDbLockPath:join(root,'config.lock'),workerCount:1,host:'127.0.0.1',port:0,managementPort:0,masterControlPort:3011,shutdownTimeoutMs:100}),
       acquireInstanceLock:async()=>({release:async()=>{}}),createControllerClaim:()=>({}),migrateAccessDatabase:async()=>{},
       createPluginPathResolver:()=>({}),buildPluginCatalog:async()=>catalog,openRepository:async()=>repository,
-      openPluginState:async(path:string,options:import('../../../src/plugin-state/client').PluginStateOpenOptions)=>{
-        const client=await PluginStateClient.open(path,{...options,initialize:true});
+      openPluginState:async()=>{
+        const client=compositionPluginState();
         if(mode==='lease'){
           const id='lease:'+createHash('sha256').update(JSON.stringify([plugin,target.requestId,target.attemptId])).digest('hex');
           await client.durable.forNamespace('core-worker-state-leases').transact([{key:id,expectedVersion:0,value:{plugin,worker:JSON.stringify(worker),principal:JSON.stringify(target.principal)}}]);

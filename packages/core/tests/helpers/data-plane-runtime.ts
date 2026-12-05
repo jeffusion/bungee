@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { makeCanonicalTempDir } from '../../../../tests/helpers/canonical-temp';
+import { initializeAccessDatabaseForMaster } from '../../src/access-database';
 
 /** Call before importing request/logging modules, which capture their default paths. */
 export async function createDataPlaneRuntime() {
@@ -40,6 +41,7 @@ export async function createDataPlaneRuntime() {
     const { MigrationManager } = await import('../../src/migrations/migration-manager');
     const result = await new MigrationManager(paths.dataPlaneAccessDb).migrate();
     if (!result.success) throw new Error(`Data-plane schema migration failed: ${result.error ?? 'unknown error'}`);
+    initializeAccessDatabaseForMaster(paths.dataPlaneAccessDb);
     const { accessLogWriter } = await import('../../src/logger/access-log-writer');
     cleanup.push(() => accessLogWriter.close());
     const { fileLogWriter } = await import('../../src/logger/file-log-writer');

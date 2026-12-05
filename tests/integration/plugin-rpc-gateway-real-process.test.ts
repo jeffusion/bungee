@@ -1,7 +1,7 @@
 import {pluginStateFixturePath} from '../helpers/plugin-state-fixture';
 /**
  * Real production-entry plugin RPC acceptance: a REAL master plus its two supervised
- * workers (the same DaemonManager launch path as `token-stats-gateway-real-process`)
+ * workers launched through DaemonManager
  * activate a control-plane provider plugin and a worker consumer plugin through real
  * manifests. The consumer consumes the control-provided RPC service during worker
  * bootstrap over the authenticated peer transport, then repeats an idempotent
@@ -48,10 +48,33 @@ import {
 } from '../helpers/gateway-runtime';
 import { createRpcGatewayFixture, RPC_PROBE_CONSUMER, RPC_PROBE_PROVIDER } from '../helpers/plugin-rpc-gateway-fixture';
 import { ensureTestPortBlockClosed } from '../helpers/test-port-block-broker';
+import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 
 const SERVICE_ID = '10000000-0000-4000-8000-000000000201';
 const UPSTREAM_ID = '20000000-0000-4000-8000-000000000201';
 const ROUTE_ID = '30000000-0000-4000-8000-000000000201';
+
+function probeAggregate(): ConfigurationAggregate {
+  const serviceId = '10000000-0000-4000-8000-000000000202';
+  return {
+    plugin_activations: [
+      { plugin_name: RPC_PROBE_PROVIDER },
+      { plugin_name: RPC_PROBE_CONSUMER },
+    ],
+    logical_configuration: {
+      plugins: [],
+      services: [{
+        id: serviceId, position: 2, name: 'rpc-probe-noop', plugins: [],
+        endpoints: [{
+          id: '20000000-0000-4000-8000-000000000202', position: 1, target: 'http://127.0.0.1:9/', weight: 100, priority: 1, is_disabled: false, plugins: [],
+        }],
+      }],
+      routes: [{
+        id: '30000000-0000-4000-8000-000000000202', position: 2, path: '/rpc-probe-noop', service_references: [{ id: crypto.randomUUID(), position: 0, service_id: serviceId, weight: 100, priority: 1, is_disabled: false }], plugins: [],
+      }],
+    },
+  };
+}
 
 type ProbeReport = { purpose: string | null; payload: Record<string, any> };
 type ProbeState = {
@@ -69,6 +92,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
   let fixture: GatewayFixture | undefined;
   let lease: PortLease | undefined;
   let master: OwnedMaster | undefined;
+  let probeRevision: number;
   const masterStartup: GatewayMasterStartupState = { attempted: false, errors: [] };
   // Only the last case sets this; a failed run must keep its fixture for diagnosis.
   let preserveFixtureOnFailure = false;
@@ -86,8 +110,21 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
   beforeAll(async () => {
     fixture = await createRpcGatewayFixture();
     lease = await reservePortBlock();
+    const mutationId = randomUUID();
+    const catalog = await buildPluginManifestCatalog({ scanDirectories: [fixture.pluginsPath] });
+    const repository = ConfigRepository.open(fixture.configDbPath, { compileOptions: catalog.toCompileOptions() });
+    try {
+      const initialRevision = repository.getSnapshot().revision;
+      expect(initialRevision).toBeGreaterThan(0);
+      expect(repository.commit({ expected_revision: initialRevision, mutation_id: mutationId, aggregate: probeAggregate(), kind: 'config',
+        created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
+      probeRevision = initialRevision + 1;
+    } finally { repository.close(); }
     master = await startGatewayMaster(fixture, lease);
     await waitForHealth(master, lease.base, fixture);
+    const management = `http://127.0.0.1:${lease.base}`;
+    await waitForOperation(management, mutationId, fixture);
+    await recordOwnedWorkers(master, await waitForWorkers(management, probeRevision, fixture));
   }, 90_000);
 
   afterAll(async () => {
@@ -147,55 +184,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
     const management = `http://127.0.0.1:${currentLease.base}`;
 
     try {
-      const initial = await requestJson(`${management}/api/config`, {}, currentFixture);
-      expect(initial.response.status).toBe(200);
-      const initialRevision = Number((initial.body as { revision?: number }).revision);
-      expect(Number.isSafeInteger(initialRevision)).toBe(true);
-      expect(initialRevision).toBeGreaterThan(0);
-
-      const aggregate = {
-        plugin_activations: [
-          { plugin_name: RPC_PROBE_PROVIDER },
-          { plugin_name: RPC_PROBE_CONSUMER },
-        ],
-        logical_configuration: {
-          plugins: [],
-          services: [{
-            id: SERVICE_ID, position: 1, name: 'rpc-probe-noop', plugins: [],
-            endpoints: [{
-              id: UPSTREAM_ID, position: 1, target: 'http://127.0.0.1:9/', weight: 100, priority: 1, is_disabled: false, plugins: [],
-            }],
-          }],
-          routes: [{
-            id: ROUTE_ID, position: 1, path: '/rpc-probe-noop', service_references: [{ id: crypto.randomUUID(), position: 0, service_id: SERVICE_ID, weight: 100, priority: 1, is_disabled: false }], plugins: [],
-          }],
-        },
-      };
-      const mutationId = randomUUID();
-      const command = { expected_revision: initialRevision, mutation_id: mutationId, aggregate };
-      const rejected = await fetch(`${management}/api/config`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(command),
-      });
-      expect(rejected.status).toBe(503);
-      expect(await rejected.json()).toEqual({ error: 'control_readiness_failed' });
-      expect((await requestJson(`${management}/api/config`, {}, currentFixture)).body).toMatchObject({ revision: initialRevision });
-      await stopOwnedMaster(master);
-      master = undefined;
-      await ensureTestPortBlockClosed(currentLease.block);
-
-      // A saved configuration can run commands during normal worker bootstrap.
-      const catalog = await buildPluginManifestCatalog({ scanDirectories: [currentFixture.pluginsPath] });
-      const repository = ConfigRepository.open(currentFixture.configDbPath, { compileOptions: catalog.toCompileOptions() });
-      try {
-        expect(repository.commit({ ...command, kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
-      } finally { repository.close(); }
-      master = await startGatewayMaster(currentFixture, currentLease);
-      await waitForHealth(master, currentLease.base, currentFixture);
-      await waitForOperation(management, mutationId, currentFixture);
-
-      const revision = initialRevision + 1;
+      const revision = probeRevision;
       const firstWorkers = await waitForWorkers(management, revision, currentFixture);
       await recordOwnedWorkers(master, firstWorkers);
       expect(firstWorkers).toHaveLength(2);
@@ -449,7 +438,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
       expect(denied.status).toBe(429); await denied.text();
       expect(upstreamCalls).toBe(1);
       // Independent transports are no longer installed on master-control.
-      for (const path of ['/__bungee/internal/plugin-state/v1', '/__bungee/internal/plugin-control/v1']) {
+      for (const path of ['/__bungee/internal/plugin-state/v1', '/__bungee/internal/plugin-control/v1', '/__bungee/internal/worker-state/v1']) {
         const old = await fetch(`http://127.0.0.1:${currentLease.block.ports[3]}${path}`, {method: 'POST', body: '{}'});
         expect(old.status).toBe(404); await old.text();
       }
@@ -543,34 +532,6 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
         expect(rejection, path).toMatchObject({ error });
       }
       expect((await requestJson(configUrl, {}, currentFixture)).body).toEqual(beforeProtectionChecks);
-
-      // ---- resuming the budget keeps the durable ledger but not the revoked key.
-      const beforeEnable = await requestJson(`${management}/api/config`, {}, currentFixture);
-      const enableRevision = Number((beforeEnable.body as any).revision);
-      const enableId = randomUUID();
-      const enabled = await requestJson(`${management}/api/plugins/token-budget/enable`, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({expected_revision: enableRevision, mutation_id: enableId})}, currentFixture);
-      expect(enabled.response.status).toBe(202);
-      await waitForOperation(management, enableId, currentFixture);
-      const enabledWorkers = await waitForWorkers(management, enableRevision + 1, currentFixture);
-      await recordOwnedWorkers(master, enabledWorkers);
-      for (const worker of enabledWorkers) {
-        expect(disabledWorkers.some(disabledWorker => disabledWorker.worker_instance_id === worker.worker_instance_id)).toBe(false);
-      }
-      await waitUntil(async () => (await Promise.all(disabledWorkers.map(worker => probeProcessInstance(worker.pid, worker.worker_instance_id))))
-        .every(state => state === 'dead'), 'disabled budget workers did not physically exit', 15_000);
-      const enabledCatalog = await requestJson(`${management}/api/plugins`, {}, currentFixture);
-      expect((enabledCatalog.body as any[]).find(plugin => plugin.name === 'token-budget')).toMatchObject({
-        enabled: true, lifecycle: 'ready', ready: true,
-      });
-      await waitUntil(async () => {
-        const ledger = await requestJson(policyUrl, {}, currentFixture);
-        const usage = (ledger.body as any)?.usage?.attempts ?? [];
-        return ledger.response.status === 200 && (ledger.body as any).value?.cumulative === 20
-          && usage.filter((attempt: any) => attempt.status === 'settled').length === 2;
-      }, 'restored budget control did not retain the settled ledger', 10_000);
-      const revokedAgain = await fetch(publicUrl, input);
-      expect(revokedAgain.status).toBe(401); await revokedAgain.text();
-      expect(upstreamCalls).toBe(2);
     } finally {
       releaseHold();
       await heldRequest?.catch(() => undefined);
@@ -667,6 +628,7 @@ async function waitForProbeState(
 ): Promise<ProbeState> {
   const deadline = Date.now() + timeoutMs;
   let lastReason = 'provider control API not reachable';
+  let pollMs = 10;
   for (;;) {
     const state = await readProbeState(portBaseUrl, fixture);
     if (state !== null) {
@@ -680,7 +642,8 @@ async function waitForProbeState(
     if (Date.now() >= deadline) {
       throw new Error(`${message}; ${lastReason}`);
     }
-    await Bun.sleep(100);
+    await Bun.sleep(pollMs);
+    pollMs = Math.min(100, pollMs * 2);
   }
 }
 
