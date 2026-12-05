@@ -1,3 +1,12 @@
+## [6.19.3](https://github.com/jeffusion/bungee/compare/v6.19.2...v6.19.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* **test:** 封存 plugin-state 模板库以兼容 macOS SQLite WAL ([61d7d78](https://github.com/jeffusion/bungee/commit/61d7d78f79acddc6425e8335209146f557e5a2e2))
+* **test:** 用 VACUUM INTO 封存 plugin-state 模板避免 macOS 残留 shm ([cf746db](https://github.com/jeffusion/bungee/commit/cf746db79cc15a2c05c38cf31229cef960a052f3))
+* **test:** 避免 Worker 目录轮询与 64 并发 RPC 用例争抢链路槽位 ([36e7d4f](https://github.com/jeffusion/bungee/commit/36e7d4f8177c7a433bee44d802c491214211cf80))
+
 ## [6.19.2](https://github.com/jeffusion/bungee/compare/v6.19.1...v6.19.2) (2026-12-05)
 
 
