@@ -1,3 +1,10 @@
+## [6.19.1](https://github.com/jeffusion/bungee/compare/v6.19.0...v6.19.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **core:** 隔离日志清理并保护观测 Worker ([c3f1ffa](https://github.com/jeffusion/bungee/commit/c3f1ffa359d2bdc302f7f15aca7d63d09f135562))
+
 # [6.19.0](https://github.com/jeffusion/bungee/compare/v6.18.0...v6.19.0) (2026-12-02)
 
 
