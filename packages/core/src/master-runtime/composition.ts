@@ -558,39 +558,89 @@ export async function startMasterComposition(
   let daemonControl: ReturnType<typeof createDaemonShutdownHandler> | null = null;
   let configurationStorageHealthy = true;
   let pluginStorageHealthy = true;
+  let configLockAcquired = false;
+  let recoveryCompileOptions: import('../config-storage/plugin-schema').ConfigurationCompileOptions | undefined;
+  let recoveryFlight: Promise<void> | null = null;
   let shutdownForRecovery = async () => {
     const errors = await cleanupConstruction(resources);
     if (errors.length) throw new AggregateError(errors,'component recovery cleanup is unconfirmed');
   };
   let freezeForRecovery = () => {};
+  const openTemporaryRecoveryRepository = async (recovery: ComponentRecovery): Promise<MasterProcessRepository | null> => {
+    const configPath = dependencies.readOptions().configDbPath;
+    for (const delayMs of [0, 1_000, 2_000]) {
+      if (!recovery.canRestart()) return null;
+      if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+      if (!recovery.canRestart()) return null;
+      try {
+        return await dependencies.openRepository(configPath,
+          recoveryCompileOptions === undefined ? {} : { compileOptions: recoveryCompileOptions });
+      } catch (error) {
+        logger.warn({ error: serializeErrorChain(error) }, 'Temporary configuration storage open for recovery failed');
+        if (error instanceof ConfigRepositoryError && error.code === 'schema_corrupt') return null;
+      }
+    }
+    return null;
+  };
   const requestComponentRecovery = (reason: string): Promise<void> => {
     const recovery = dependencies.runtimeRecovery;
     if (recovery === undefined) return Promise.resolve();
+    if (recoveryFlight !== null) return recoveryFlight;
     freezeForRecovery();
     const repository = resources.repository;
     let policy=resolvePublicationPolicy(undefined);
-    try {if(configurationStorageHealthy && repository!==null) policy=resolvePublicationPolicy(repository.getSnapshot().aggregate.logical_configuration.publication);} catch { recovery.stop('restart_budget_unavailable');return Promise.resolve(); }
+    try {if(repository!==null) policy=resolvePublicationPolicy(repository.getSnapshot().aggregate.logical_configuration.publication);} catch { /* Use default publication policy when the in-memory snapshot is unavailable. */ }
     const defaultDeadline = kernelMonotonicNowNs() + BigInt(policy.drain_timeout_ms + policy.worker_exit_timeout_ms) * 1_000_000n;
-    return (async () => {
+    recoveryFlight = (async () => {
+      let temporaryRepository: MasterProcessRepository | null = null;
+      const closeTemporaryRepository = async (): Promise<void> => {
+        const temp = temporaryRepository;
+        if (temp === null) return;
+        temporaryRepository = null;
+        try { await temp.close(); }
+        catch (error) { logger.warn({ error: serializeErrorChain(error) }, 'Temporary recovery configuration storage close failed'); }
+      };
+      let recoveryRepository: MasterProcessRepository | null = configurationStorageHealthy ? repository : null;
+      if (recoveryRepository === null && configLockAcquired && recovery.canRestart()) {
+        temporaryRepository = await openTemporaryRecoveryRepository(recovery);
+        recoveryRepository = temporaryRepository;
+      }
       let deadline = defaultDeadline;
-      if (repository !== null && configurationStorageHealthy) {
+      if (recoveryRepository !== null) {
         try {
-          const active = await repository.getActivePublication();
-          const retirement = active === null ? null : await repository.getPublicationRetirement(active.operation.mutation_id);
+          const active = await recoveryRepository.getActivePublication();
+          const retirement = active === null ? null : await recoveryRepository.getPublicationRetirement(active.operation.mutation_id);
           for (const member of retirement?.members ?? []) {
             const evidence = retirement!.evidence.find(item => item.member_id === member.identity.worker_instance_id);
             if (evidence?.exit_state === 'confirmed') continue;
             const boot = evidence?.exit_boot_id ?? member.deadline_boot_id;
-            if (boot !== recovery.bootId) { recovery.stop('clock_domain_unknown'); return; }
+            if (boot !== recovery.bootId) { await closeTemporaryRepository(); recovery.stop('clock_domain_unknown'); return; }
             const start=evidence?.start_deadline_ns??member.start_deadline_ns;
             const candidate = evidence?.exit_deadline_ns ? BigInt(evidence.exit_deadline_ns)
               : start!==null ? BigInt(start) + BigInt(policy.drain_timeout_ms + policy.worker_exit_timeout_ms) * 1_000_000n : defaultDeadline;
             if (candidate > deadline) deadline = candidate;
           }
-        } catch { recovery.stop('restart_budget_unavailable'); return; }
+        } catch { await closeTemporaryRepository(); recovery.stop('restart_budget_unavailable'); return; }
       }
-      await recovery.fail(reason,configurationStorageHealthy ? repository : null,shutdownForRecovery,deadline);
+      const ticketRepository: import('./component-recovery').ComponentRecoveryRepository | null = recoveryRepository === null
+        ? null
+        : temporaryRepository === null
+          ? recoveryRepository
+          : {
+            getRuntimeRecoveryStartupGate: (...args) => recoveryRepository!.getRuntimeRecoveryStartupGate(...args),
+            observeRuntimeRecoveryHealth: (...args) => recoveryRepository!.observeRuntimeRecoveryHealth(...args),
+            consumeRuntimeRecoveryRestartTicket: async (...args) => {
+              try { return await recoveryRepository!.consumeRuntimeRecoveryRestartTicket(...args); }
+              finally { await closeTemporaryRepository(); }
+            },
+          };
+      try {
+        await recovery.fail(reason, ticketRepository, shutdownForRecovery, deadline);
+      } finally {
+        await closeTemporaryRepository();
+      }
     })();
+    return recoveryFlight;
   };
   const configurationStorageFailed = () => {
     configurationStorageHealthy = false; resources.storageResourceUnreleased = true;
@@ -601,6 +651,7 @@ export async function startMasterComposition(
     const runtimeClockId = await readKernelDeadlineClockId();
     const configLock = await dependencies.acquireInstanceLock(options.configDbLockPath);
     resources.locks.push(configLock);
+    configLockAcquired = true;
     const accessLock = await dependencies.acquireInstanceLock(`${dependencies.context.accessLogDbPath}.lock`);
     resources.locks.push(accessLock);
     const migrateAccess = async () => {
@@ -629,6 +680,7 @@ export async function startMasterComposition(
     });
     const catalog = await dependencies.buildPluginCatalog(resolver);
     const compileOptions = catalog.toCompileOptions();
+    recoveryCompileOptions = compileOptions;
     const hasControlPlugins = (catalog.records?.() ?? []).some(({ manifest }) => manifest.control !== undefined);
     const pluginDependencies = compileOptions.pluginDependencies ?? new PluginDependencyGraph((catalog.records?.() ?? []).map(record => record.manifest));
     const runtimePluginMetadata = {
@@ -1284,8 +1336,16 @@ export async function startMasterComposition(
       port: options.managementPort,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
       controlApi: {
-        handle: (request) => controlApi?.handle(request)
-          ?? Promise.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 })),
+        handle: (request) => {
+          if (dependencies.runtimeRecovery?.state === 'stopped') {
+            return Promise.resolve(Response.json(
+              { error: 'runtime_stopped', ...(dependencies.runtimeRecovery.reason ? { reason: dependencies.runtimeRecovery.reason } : {}) },
+              { status: 503, headers: { 'cache-control': 'no-store' } },
+            ));
+          }
+          return controlApi?.handle(request)
+            ?? Promise.resolve(Response.json({ error: 'service_unavailable' }, { status: 503 }));
+        },
       },
       masterUIHandler: (request) => masterUIHandler?.(request) ?? Promise.resolve(null),
     });
@@ -2480,6 +2540,8 @@ export async function startMasterComposition(
     };
     const communicationTimer = setInterval(() => { void maintainCommunication(); }, 5_000);
     communicationTimer.unref?.();
+    let lastRecoveryObserveAt = 0;
+    let lastObservedHealthy: boolean | null = null;
     const healthTimer = setInterval(() => {
       if (communicationStopped || !configurationStorageHealthy) return;
       startLogCleanupIfReady();
@@ -2487,8 +2549,18 @@ export async function startMasterComposition(
       const healthy = runtimeReady && !runtimeStopping && pluginStorageHealthy && resources.stats?.healthy?.() !== false
         && managementAuth.available() && !!ingressFresh
         && trackedAdmission.snapshot().length === options.workerCount;
-      void dependencies.runtimeRecovery?.observe(resources.repository!,healthy)
-        .catch(() => { configurationStorageFailed(); });
+      const now = performance.now();
+      if (lastObservedHealthy !== healthy || now - lastRecoveryObserveAt >= 15_000) {
+        lastObservedHealthy = healthy;
+        lastRecoveryObserveAt = now;
+        void dependencies.runtimeRecovery?.observe(resources.repository!, healthy)
+          .catch((error) => {
+            logger.warn({ error: serializeErrorChain(error) }, 'Runtime recovery health observation failed');
+            if (error instanceof ConfigRepositoryError && error.code === 'schema_corrupt') {
+              configurationStorageFailed();
+            }
+          });
+      }
     },5_000);
     healthTimer.unref?.();
     let backgroundStopPromise: Promise<void> | null = null;

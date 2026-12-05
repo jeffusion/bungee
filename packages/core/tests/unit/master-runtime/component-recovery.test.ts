@@ -70,3 +70,35 @@ test('failed cleanup still performs the accepted whole-instance exit without cla
   const f=fixture();await expect(f.recovery.fail('plugin_state',f.repository,async()=>{f.calls.push('cleanup');throw new Error('unknown');},1000n)).rejects.toThrow('unknown');
   expect(f.calls).toEqual(['durable','armed','cleanup','exit']);f.recovery.dispose();
 });
+test('steady healthy observations skip redundant writes when no restart tickets remain, while active tickets or stale healthy windows still persist',async()=>{
+  const f=fixture();
+  const observed: boolean[] = [];
+  let currentBudget = {tickets:0,last_ticket_id:null,retry_boot_id:null,retry_at_ns:null,
+    healthy_owner:null as string | null,healthy_boot_id:null as string | null,healthy_since_ns:null as string | null,healthy_last_ns:null as string | null};
+  f.repository.getRuntimeRecoveryStartupGate=async()=>({kind:'ready',budget:currentBudget});
+  f.repository.observeRuntimeRecoveryHealth=async(_sample,healthy)=>{
+    observed.push(healthy);
+    currentBudget={...currentBudget,healthy_owner:healthy?f.recovery.owner:null,healthy_boot_id:healthy?'boot':null,
+      healthy_since_ns:healthy?'100':null,healthy_last_ns:healthy?'100':null};
+    return currentBudget;
+  };
+  await f.recovery.startup(f.repository);
+  await f.recovery.observe(f.repository,true);
+  await f.recovery.observe(f.repository,false);
+  expect(observed).toEqual([]);
+
+  currentBudget={...currentBudget,tickets:1};
+  f.recovery.budget=currentBudget;
+  await f.recovery.observe(f.repository,true);
+  expect(observed).toEqual([true]);
+
+  // After tickets return to zero, a healthy sample skips writes, while an unhealthy sample clears a lingering healthy_owner once.
+  currentBudget={...currentBudget,tickets:0};
+  f.recovery.budget=currentBudget;
+  await f.recovery.observe(f.repository,true);
+  expect(observed).toEqual([true]);
+  await f.recovery.observe(f.repository,false);
+  await f.recovery.observe(f.repository,false);
+  expect(observed).toEqual([true,false]);
+  f.recovery.dispose();
+});

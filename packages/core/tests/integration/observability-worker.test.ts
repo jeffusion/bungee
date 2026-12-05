@@ -583,3 +583,85 @@ for(const badFileSink of [false,true])test(`fact queues and cross-leaf owner fen
     for(const result of closed)if(result.status==='rejected')throw result.reason;
   }
 },20_000);
+
+test('createAsyncAccessLog recovers after a transport timeout once the old worker exits and persists later facts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-observe-access-recover-'));
+  const dbPath = join(root, 'access.db');
+  const markerPath = join(root, 'first-timeout.marker');
+  const realWorkerPath = fileURLToPath(new URL('../../src/master-runtime/observability-worker.ts', import.meta.url));
+  const workerPath = join(root, 'recovering-access-worker.ts');
+  await writeFile(workerPath, `
+    import { existsSync, writeFileSync } from 'node:fs';
+    import ${JSON.stringify(realWorkerPath)};
+    const scope = globalThis as any;
+    const originalOnMessage = scope.onmessage;
+    scope.onmessage = (event: any) => {
+      if (event.data?.method === 'writeAccessLogFacts' && !existsSync(${JSON.stringify(markerPath)})) {
+        writeFileSync(${JSON.stringify(markerPath)}, 'timed-out');
+        return;
+      }
+      return originalOnMessage?.(event);
+    };
+  `);
+  const logErrorSpy = spyOn(logger, 'error').mockImplementation(() => {});
+  const consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {});
+  let writer: RequestLogFactWriter | undefined;
+  try {
+    await migrateAccessDatabaseAsync(dbPath);
+    writer = await createAsyncAccessLog(dbPath, root, {
+      workerUrl: new URL(`file://${workerPath}`),
+      requestTimeoutMs: 120,
+      reconnectDelayMs: 25,
+    });
+    // First batch hits timeout in worker #1 (which gets terminated and replaced by worker #2).
+    beginHttp(writer, 'timed-out-req', 'ingress:boot', 'worker:boot');
+    const deadline = Date.now() + 5_000;
+    while (
+      !consoleErrorSpy.mock.calls.some(call => call[0] === 'Ingress access log delivery failed:')
+      && Date.now() < deadline
+    ) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(logErrorSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+
+    // Enqueue a complete request while recovery is in flight; once worker #2 opens, it drains to SQLite.
+    beginHttp(writer, 'recovered-req', 'ingress:boot', 'worker:boot');
+    writer.writeSemantic({
+      revision: 1,
+      requestId: 'recovered-req',
+      ownerId: 'ingress:boot',
+      observationOwnerId: 'worker:boot',
+      kind: 'closed',
+      observation: 'complete',
+      observationEndedAt: Date.now(),
+    });
+    writer.patchTransport({
+      revision: 1,
+      requestId: 'recovered-req',
+      ownerId: 'ingress:boot',
+      transport: { transportType: 'http', httpStatus: 200, outcome: 'completed', observedAt: Date.now() },
+    });
+
+    // Historical delivery failure is still reported on flush/close, while the recovered worker persists new facts.
+    const flushResult = await writer.flush().catch(error => error);
+    expect(flushResult).toBeInstanceOf(Error);
+    const closeResult = await writer.close().catch(error => error);
+    writer = undefined;
+    expect(closeResult).toBeInstanceOf(Error);
+
+    const database = new Database(dbPath, { readonly: true });
+    try {
+      const row = database.query<{ request_id: string; status: number }, [string]>(
+        'SELECT request_id, status FROM access_logs WHERE request_id = ? AND main_request = 1',
+      ).get('recovered-req');
+      expect(row).toEqual({ request_id: 'recovered-req', status: 200 });
+    } finally {
+      database.close();
+    }
+  } finally {
+    logErrorSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+    await writer?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
