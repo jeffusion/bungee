@@ -92,6 +92,14 @@ beforeAll(async () => {
   }
   recoveryTemplateDir = await mkdtemp(join(tmpdir(), 'bungee-recover-template-'));
   templateKey = await initializeRecoveryFixture(recoveryPaths(recoveryTemplateDir));
+  // Copies must be readable without a Worker opening them or creating WAL sidecars.
+  const statePath = join(recoveryTemplateDir, 'plugin-state.db');
+  const stateDb = new Database(statePath);
+  try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+  finally { stateDb.close(); }
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    expect(await Bun.file(statePath + suffix).exists()).toBe(false);
+  }
 });
 afterAll(async () => {
   if (recoveryTemplateDir) await rm(recoveryTemplateDir, { recursive: true, force: true });

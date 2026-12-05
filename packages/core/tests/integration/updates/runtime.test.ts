@@ -71,7 +71,13 @@ beforeAll(async () => {
   const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
   expect(exit,stderr+stdout).toBe(0);
   expect(stdout+stderr).not.toContain('bng_management_');
-  expect(await Bun.file(join(dir,'plugin-state.db')).exists()).toBe(true);
+  const statePath = join(dir, 'plugin-state.db');
+  expect(await Bun.file(statePath).exists()).toBe(true);
+  // The negative case reads the copied database before a Worker opens it.
+  const stateDb = new Database(statePath);
+  try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+  finally { stateDb.close(); }
+  expect(['-wal', '-shm', '-journal'].every(suffix => !existsSync(statePath + suffix))).toBe(true);
   initializedDirectory=dir;
 },120_000);
 afterAll(async()=>{await server?.stop(true);if(root)rmSync(root,{recursive:true,force:true});});
