@@ -1,14 +1,25 @@
-import {expect,test,spyOn} from 'bun:test';
-import {mkdtemp,rm,writeFile,readdir,readFile,mkdir} from 'node:fs/promises';
+import {afterAll,beforeAll,expect,test,spyOn} from 'bun:test';
+import {mkdtemp,rm,writeFile,readdir,readFile,mkdir,copyFile} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Database} from 'bun:sqlite';
 import {createAsyncAccessLog,createAsyncMasterStats,migrateAccessDatabaseAsync,resolveObservabilityWorkerUrl} from '../../src/master-runtime/observability-client';
 import type {ContentView,RequestLogFactWriter} from '../../src/gateway/request-log-contracts';
 import {handleManagementRequest} from '../../src/management-listener';
-import {PluginManifestCatalog} from '../../src/plugin-manifest-catalog';
+import {finalizePluginManifestRecord,loadPluginManifestRecord} from '../../src/plugin-manifest-catalog/manifest-filesystem';
 import {fileURLToPath} from 'node:url';
 import {logger} from '../../src/logger';
+
+let templateRoot:string|undefined;
+let templateDb:string;
+beforeAll(async()=>{
+  templateRoot=await mkdtemp(join(tmpdir(),'bungee-observe-template-'));
+  templateDb=join(templateRoot,'access.db');
+  await migrateAccessDatabaseAsync(templateDb);
+  expect(['-journal','-wal','-shm'].every(suffix=>!existsSync(templateDb+suffix))).toBeTrue();
+});
+afterAll(async()=>{if(templateRoot!==undefined)await rm(templateRoot,{recursive:true,force:true});});
 
 const emptyContent:ContentView={capture:{state:'empty'},projection:'complete',contentRef:{state:'empty'},nativeRef:{state:'empty'}};
 function beginHttp(writer:RequestLogFactWriter,requestId:string,ownerId:string,observationOwnerId:string):void {
@@ -17,24 +28,31 @@ function beginHttp(writer:RequestLogFactWriter,requestId:string,ownerId:string,o
   writer.bindObservation({requestId,ownerId,observationOwnerId});
 }
 
-test('the real token-stats catalog adapter persists attempts in access storage',async()=>{
+test('the token-stats adapter prices attempts through the real observation Worker without writing back',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-token-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
   try {
-    const catalog=await PluginManifestCatalog.build({scanDirectories:[fileURLToPath(new URL('../../../../plugins',import.meta.url))]});
-    await migrateAccessDatabaseAsync(path);stats=await createAsyncMasterStats(path);
-    await stats.registerObservationAdapter!('token-stats',catalog.get('token-stats')!.controlPath!);
+    const plugins=fileURLToPath(new URL('../../../../plugins',import.meta.url));
+    const record=await finalizePluginManifestRecord(await loadPluginManifestRecord(join(plugins,'token-stats'),plugins));
+    await copyFile(templateDb,path);stats=await createAsyncMasterStats(path);
+    await stats.registerObservationAdapter!('token-stats',record.controlPath!);
     const adapter=stats.observationAdapter!('token-stats')!;
     const now=Date.now();
     await adapter.recordAttempt({attempt_id:'observer-real-attempt',request_id:'observer-real-request',finished_at_ms:now,
       route_id:'route',upstream_id:'upstream',provider:'openai',outcome:'completed',model:'ObserverModel',
       input_tokens:12,output_tokens:3,input_source:'usage',output_source:'usage',cache_read_tokens:null,cache_write_tokens:null,
       cost_usd:null,observation_incomplete:false});
-    expect((await adapter.queryWindowSnapshot({asOfMs:now+1,range:'1h',groupBy:'model'})).all.upstreamAttempts).toBe(1);
+    const window={asOfMs:now+1,range:'1h',groupBy:'model'};
+    const {models,throughRow}=await adapter.queryPricingModels(window);
+    expect(models).toEqual(['ObserverModel']);
+    const priced=await adapter.queryWindowSnapshot({...window,pricing:{throughRow,prices:[['ObserverModel',{
+      provider:'openai',model:'ObserverModel',input:1,output:2,cacheRead:null,cacheWrite:null,tiered:false,
+    }]]}});
+    expect(priced.all).toMatchObject({upstreamAttempts:1,estimatedCostUsd:0.000018});
     expect((await adapter.listClientModels({})).models).toEqual(['ObserverModel']);
     expect(stats.observationStorage).toBeUndefined();
     await stats.close();stats=undefined;
-    const database=new Database(path);try {expect(database.query('SELECT input_tokens FROM token_stats_attempts WHERE attempt_id=?').get('observer-real-attempt')).toEqual({input_tokens:12});}finally{database.close();}
+    const database=new Database(path);try {expect(database.query('SELECT input_tokens,cost_usd FROM token_stats_attempts WHERE attempt_id=?').get('observer-real-attempt')).toEqual({input_tokens:12,cost_usd:null});}finally{database.close();}
   } finally {await stats?.close().catch(()=>undefined);await rm(root,{recursive:true,force:true});}
 },20_000);
 
@@ -42,7 +60,7 @@ test('access Worker serves persisted stats and arbitrary catalog adapters withou
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-worker-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
   try {
-     await migrateAccessDatabaseAsync(path);
+     await copyFile(templateDb,path);
     const writer=await createAsyncAccessLog(path,root);
     try {
       beginHttp(writer,'control','ingress:boot','worker:boot');
@@ -61,6 +79,10 @@ test('access Worker serves persisted stats and arbitrary catalog adapters withou
     expect(await stats.observationAdapter!('arbitrary-name')!.count()).toBe(1);
     expect(stats.observationAdapter!('undeclared')).toBeUndefined();
     const denied = await stats.observe!('undeclared','count',[]).catch(error=>error);expect(String(denied)).toContain('observation_capability_unavailable');
+    for (const method of ['recordSample','toString','__proto__']) {
+      const denied = await stats.observe!('arbitrary-name',method,[]).catch(error=>error);
+      expect(String(denied)).toContain('observation_capability_unavailable');
+    }
     await stats.close();
     const closed = await stats.observe!('arbitrary-name','count',[]).catch(error=>error);expect(closed).toBeInstanceOf(Error);
   } finally {await stats?.close().catch(()=>undefined);await rm(root,{recursive:true,force:true});}
@@ -70,7 +92,7 @@ test('a locked access database leaves heartbeat and management health responsive
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-lock-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined, lock:Database|undefined;
   try {
-    await migrateAccessDatabaseAsync(path);stats=await createAsyncMasterStats(path);
+    await copyFile(templateDb,path);stats=await createAsyncMasterStats(path);
     const adapter=join(root,'locked-write.ts');
     await writeFile(adapter,'export function createObservationAdapter(observation){return { write:()=>observation.withDatabase(db=>db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,record_kind,main_request) VALUES (\'lock-control\',1000,\'GET\',\'/locked\',200,1,1,\'attempt\',0)").run().changes) };}');
     await stats.registerObservationAdapter!('fixture-lock',adapter);
@@ -111,7 +133,7 @@ test('cleanup waits on its own SQLite connection while observation registration 
     },
   }));
   try {
-    await migrateAccessDatabaseAsync(path);
+    await copyFile(templateDb,path);
     stats = await createAsyncMasterStats(path);
     const cleanupRequest = (method = 'POST') => new Request('http://localhost/api/logs/cleanup', { method });
     const statusRequest = () => new Request('http://localhost/api/logs/cleanup/config');
@@ -186,7 +208,7 @@ test('SQL maintenance scans in an arbitrary observation adapter do not block sup
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-scan-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
   try {
-    await migrateAccessDatabaseAsync(path);stats=await createAsyncMasterStats(path);
+    await copyFile(templateDb,path);stats=await createAsyncMasterStats(path);
     const adapter=join(root,'maintenance.ts');
     await writeFile(adapter,'export function createObservationAdapter(observation){return { scan:()=>observation.withDatabase(db=>db.query("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2000000) SELECT SUM(x) AS total FROM n").get().total) };}');
     await stats.registerObservationAdapter!('fixture-maintenance',adapter);
@@ -327,7 +349,7 @@ test('cancelled cleanup waiters release shared capacity while a late ACK still o
     },
   }));
   try {
-    await migrateAccessDatabaseAsync(path);
+    await copyFile(templateDb,path);
     stats = await createAsyncMasterStats(path);
     const status = () => new Request('http://localhost/api/logs/cleanup/config');
     const cleanup = () => new Request('http://localhost/api/logs/cleanup', { method: 'POST' });
@@ -399,7 +421,7 @@ test('a failed cleanup open can retry after the original Worker acknowledges clo
   }));
   const diagnostics = spyOn(logger, 'error').mockImplementation(() => {});
   try {
-    await migrateAccessDatabaseAsync(path);
+    await copyFile(templateDb,path);
     stats = await createAsyncMasterStats(path);
     const firstStart = Promise.resolve(stats.startCleanup!()).catch(error => error);
     const response = await stats.handle(new Request('http://localhost/api/logs/cleanup', { method: 'POST' }));
@@ -522,25 +544,12 @@ test.each(['rejected close', 'missing close ACK'] as const)(
   }, 20_000,
 );
 
-test('registered observation namespace refuses unknown and inherited methods',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'bungee-observe-methods-'));const path=join(root,'access.db');
-  let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
-  try {
-    await migrateAccessDatabaseAsync(path);stats=await createAsyncMasterStats(path);
-    const adapter=join(root,'adapter.ts');
-    await writeFile(adapter,'export function createObservationAdapter(){return {queryStats:()=>({count:1})};}');
-    await stats.registerObservationAdapter!('observer',adapter);
-    expect(await stats.observe!('observer','queryStats',[])).toEqual({count:1});
-    for(const method of ['recordSample','toString','__proto__']) {const denied=await stats.observe!('observer',method,[]).catch(error=>error);expect(String(denied)).toContain('observation_capability_unavailable');}
-  }finally{await stats?.close();await rm(root,{recursive:true,force:true});}
-});
-
 for(const badFileSink of [false,true])test(`fact queues and cross-leaf owner fences persist before close with ${badFileSink?'unavailable':'writable'} JSONL`,async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-facts-')),path=join(root,'access.db');
   let writer:RequestLogFactWriter|undefined,stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
   try {
     if(badFileSink)await mkdir(join(root,`access-${new Date().toISOString().split('T')[0]}.log`));
-    await migrateAccessDatabaseAsync(path);
+    await copyFile(templateDb,path);
     writer=await createAsyncAccessLog(path,root);
     beginHttp(writer,'orphan','ingress:boot','worker:boot');
     await writer.close();writer=undefined;
@@ -607,7 +616,7 @@ test('createAsyncAccessLog recovers after a transport timeout once the old worke
   const consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {});
   let writer: RequestLogFactWriter | undefined;
   try {
-    await migrateAccessDatabaseAsync(dbPath);
+    await copyFile(templateDb, dbPath);
     writer = await createAsyncAccessLog(dbPath, root, {
       workerUrl: new URL(`file://${workerPath}`),
       requestTimeoutMs: 120,
@@ -664,4 +673,4 @@ test('createAsyncAccessLog recovers after a transport timeout once the old worke
     await writer?.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
-}, 20_000);
+});

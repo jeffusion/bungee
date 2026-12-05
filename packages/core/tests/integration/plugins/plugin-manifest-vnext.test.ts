@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import { ScopedPluginRegistry } from '../../../src/scoped-plugin-registry';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -128,9 +129,17 @@ describe('plugin manifest vNext contract', () => {
       static async createHandler() { throw new Error('fixture init failure'); }
     }`);
     const orchestrator = new PluginRuntimeOrchestrator(root, [name]);
+    const initialize = ScopedPluginRegistry.prototype.initializeFromConfig;
+    const registry = spyOn(ScopedPluginRegistry.prototype, 'initializeFromConfig').mockImplementation(function (this: ScopedPluginRegistry, ...args) {
+      this.setRetryOptions({ retryDelayMs: 0 });
+      return initialize.apply(this, args);
+    });
     try {
       await expect(orchestrator.applyConfig({ routes: [] })).rejects.toThrow('Activated global plugins failed to start');
-    } finally { await orchestrator.destroy(); }
+    } finally {
+      registry.mockRestore();
+      await orchestrator.destroy();
+    }
   });
 
   test('artifact validation rejects invalid runtime scopes and global API-only plugins', async () => {

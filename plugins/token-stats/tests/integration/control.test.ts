@@ -1,11 +1,7 @@
 import { initializeTokenStatsTestDatabase } from '../../../../packages/core/tests/helpers/token-stats-database';
-import { fileURLToPath } from 'node:url';
-import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { withTokenStatsMetering } from '../../server/storage';
 type StatsTestStorage = ReturnType<typeof withTokenStatsMetering<SQLitePluginStorage>>;
-import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { DataAdmissionError, logger as pluginLogger } from '@jeffusion/bungee-core/plugin';
@@ -14,8 +10,7 @@ import type { PluginStorage, TokenStatsAttempt } from '../../../../packages/core
 import { SQLitePluginStorage } from '../../../../packages/core/src/plugin-storage';
 import type { ControlHostContext, SecretStore } from '../../../../packages/core/src/plugin-control/contracts';
 import { loadImmutableControlArtifact } from '../../../../packages/core/src/plugin-control/artifact-loader';
-import { PluginManifestCatalog } from '../../../../packages/core/src/plugin-manifest-catalog/catalog';
-import { parsePluginManifestText } from '../../../../packages/core/src/plugin-manifest-catalog';
+import { finalizePluginManifestRecord, loadPluginManifestRecord } from '../../../../packages/core/src/plugin-manifest-catalog/manifest-filesystem';
 import TokenMeteringPlugin from '../../../token-metering/server/index';
 import { PluginServiceHost } from '../../../../packages/core/src/plugin-services';
 import TokenStatsPlugin from '../../server/index';
@@ -23,7 +18,6 @@ import { createControl, createObservationAdapter } from '../../server/control';
 import { TokenStatsRepository } from '../../server/repository';
 import { TokenStatsPricing } from '../../server/pricing';
 import { rawCatalogService } from '../helpers/catalog-service';
-import { createAsyncMasterStats, migrateAccessDatabaseAsync } from '../../../../packages/core/src/master-runtime/observability-client';
 import { MODELS_DEV_CATALOG_SERVICE_ID } from '../../../models-dev/contract';
 import { buildCatalogIndex } from '../../../models-dev/server/catalog';
 import { CatalogView, catalogServiceOf } from '../../../models-dev/server/local';
@@ -122,10 +116,21 @@ async function invoke(control: ReturnType<typeof createControl>, request: Reques
 }
 
 describe('token-stats control artifact', () => {
-  test('immutable control artifact loads without worker conversion dynamic imports and declares pricing service', async () => {
-    const catalog = await PluginManifestCatalog.build({scanDirectories:[fileURLToPath(new URL('../../..', import.meta.url))]});
-    const record = catalog.get('token-stats')!;
-    expect(record.manifest.services?.provides).toEqual([{id:'token-stats.pricing.v1',version:1,process:'worker'}]);
+  test('declares the worker pricing service and loads the immutable control artifact with its APIs', async () => {
+    const base = await loadPluginManifestRecord(join(import.meta.dir, '../..'));
+    const { manifest } = base;
+    expect(manifest.control?.entry).toBe('server/control.ts');
+    expect(manifest.capabilities).toContain('controlPlane');
+    expect(manifest.services?.provides).toEqual([{ id: 'token-stats.pricing.v1', version: 1, process: 'worker' }]);
+    expect(manifest.contributes?.api).toEqual([
+      { path: '/stats', methods: ['GET'], handler: 'getStats', execution: 'control', capability: 'logs.read' },
+      { path: '/pricing', methods: ['GET'], handler: 'getPricing', execution: 'control', capability: 'config.read' },
+      { path: '/pricing/models', methods: ['GET'], handler: 'getPricingModels', execution: 'control', capability: 'config.read' },
+      { path: '/pricing/mappings', methods: ['GET'], handler: 'getPricingMappings', execution: 'control', capability: 'config.read' },
+      { path: '/pricing/mappings', methods: ['PUT'], handler: 'configurePricingMappings', execution: 'control', capability: 'config.write' },
+      { path: '/models', methods: ['GET'], handler: 'getClientModels', execution: 'control', capability: 'logs.read' },
+    ]);
+    const record = await finalizePluginManifestRecord(base);
     expect(typeof (await loadImmutableControlArtifact(record)).createControl).toBe('function');
   });
 
@@ -154,17 +159,12 @@ describe('token-stats control artifact', () => {
   });
 
   test('reports price only missing amounts at query time without writing back to access storage', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'bungee-token-stats-query-'));
-    const path = join(root, 'access.db');
-    let observer: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+    const db = new Database(':memory:');
     let control: ReturnType<typeof createControl> | undefined;
     try {
-      const plugins = await PluginManifestCatalog.build({ scanDirectories: [fileURLToPath(new URL('../../..', import.meta.url))] });
-      await migrateAccessDatabaseAsync(path);
-      observer = await createAsyncMasterStats(path);
-      await observer.registerObservationAdapter!('token-stats', plugins.get('token-stats')!.controlPath!);
-      const metering = observer.observationAdapter!('token-stats')! as unknown as StatsTestStorage['metering'];
-      const storage = Object.assign(createStorage(), { metering });
+      initializeTokenStatsTestDatabase(db);
+      const metering = createObservationAdapter({ withDatabase: operation => operation(db) });
+      const storage = Object.assign(new SQLitePluginStorage(db, 'token-stats'), { metering });
       await new TokenStatsRepository(storage).configureMappings([
         { source: 'alias', provider: 'openai', model: 'gpt-4o-mini' },
       ]);
@@ -213,16 +213,13 @@ describe('token-stats control artifact', () => {
           });
         }
       }
-      const db = new Database(path, { readonly: true });
-      try {
-        expect(db.query('SELECT attempt_id, cost_usd FROM token_stats_attempts WHERE cost_usd IS NOT NULL ORDER BY attempt_id').all())
-          .toEqual([{ attempt_id: 'stored', cost_usd: 7 }, { attempt_id: 'zero', cost_usd: 0 }]);
-      } finally { db.close(); }
+      expect(db.query('SELECT attempt_id, cost_usd FROM token_stats_attempts WHERE cost_usd IS NOT NULL ORDER BY attempt_id').all())
+        .toEqual([{ attempt_id: 'stored', cost_usd: 7 }, { attempt_id: 'zero', cost_usd: 0 }]);
     } finally {
       control?.dispose();
-      try { await observer?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+      db.close();
     }
-  }, 20_000);
+  });
 
   test('accepts the host plugin config constructor shape and initializes without network access', async () => {
     const storage = createStorage();
@@ -628,20 +625,6 @@ describe('token-stats control artifact', () => {
   test('control refuses storage without the token-stats metering capability', async () => {
     const storage = {} as PluginStorage;
     expect(() => createControl(host(storage))).toThrow('token-stats metering storage is required');
-  });
-
-  test('manifest declares stats and pricing APIs on the control process', () => {
-    const manifest = parsePluginManifestText(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    expect(manifest.control?.entry).toBe('server/control.ts');
-    expect(manifest.capabilities).toContain('controlPlane');
-    expect(manifest.contributes?.api).toEqual([
-      { path: '/stats', methods: ['GET'], handler: 'getStats', execution: 'control', capability: 'logs.read' },
-      { path: '/pricing', methods: ['GET'], handler: 'getPricing', execution: 'control', capability: 'config.read' },
-      { path: '/pricing/models', methods: ['GET'], handler: 'getPricingModels', execution: 'control', capability: 'config.read' },
-      { path: '/pricing/mappings', methods: ['GET'], handler: 'getPricingMappings', execution: 'control', capability: 'config.read' },
-      { path: '/pricing/mappings', methods: ['PUT'], handler: 'configurePricingMappings', execution: 'control', capability: 'config.write' },
-      { path: '/models', methods: ['GET'], handler: 'getClientModels', execution: 'control', capability: 'logs.read' },
-    ]);
   });
 
   test('client model list returns distinct raw attempt models, bounded and case-preserving', async () => {

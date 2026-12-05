@@ -777,6 +777,8 @@ export class MasterIngressController implements WorkerAdmissionController {
     const captured = this.capturedIngressIdentity;
     if (captured === null) return 'unverified';
     const deadline = this.now() + this.startupTimeoutMs;
+    const delays = [25, 50, 100, 250] as const;
+    let attempt = 0;
     while (this.now() < deadline) {
       let probe: ProcessIdentityProbe;
       evidence.probeAttempts += 1;
@@ -788,7 +790,7 @@ export class MasterIngressController implements WorkerAdmissionController {
       // before stat). Keep the saved identity and retry unknown within this window.
       const remaining = deadline - this.now();
       if (remaining <= 0) break;
-      await this.probeSleep(Math.min(this.probeIntervalMs, remaining));
+      await this.probeSleep(Math.min(delays[attempt++] ?? this.probeIntervalMs, this.probeIntervalMs, remaining));
     }
     evidence.deadlineExceeded = true;
     return 'unverified';

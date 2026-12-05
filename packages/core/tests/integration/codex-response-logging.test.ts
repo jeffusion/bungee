@@ -16,7 +16,9 @@ import { TEST_WORKER_TRANSPORT_SECRET } from '../fixtures/config-worker-private-
 import { localAdmissionSelector, servingWorker } from '../fixtures/public-listener';
 
 // The core body service owns SSE framing and uses the configured body limit.
-const SSE_FRAME_LIMIT_BYTES = 25 * 1024 * 1024;
+const SSE_FRAME_LIMIT_BYTES = 1024 * 1024;
+const RESPONSE_PAYLOAD_BYTES = 768 * 1024;
+const BODY_LOG_LIMIT_BYTES = 256 * 1024;
 
 test('Codex large response and durable failure diagnostics survive with bounded independent body logging', async () => {
 
@@ -28,15 +30,18 @@ test('Codex large response and durable failure diagnostics survive with bounded 
     import('../../src/logger/body-capture'),
   ]);
   const originalFetch = global.fetch;
-  const bodyStorage = new BodyStorageManager({ enabled: true, maxSize: 5 * 1024 * 1024 }, dataPlaneBodyLogDir);
+  const bodyStorage = new BodyStorageManager({ enabled: true, maxSize: BODY_LOG_LIMIT_BYTES }, dataPlaneBodyLogDir);
   const routeId = '/codex/responses';
   let upstreamRequests = 0;
-  let eventSize = 20 * 1024 * 1024;
+  let eventSize = RESPONSE_PAYLOAD_BYTES;
+  let oversizedFrameGate: Promise<void> | undefined;
   const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     await req.arrayBuffer();
     upstreamRequests++;
-    const bytes = new TextEncoder().encode([
-      'data: {"type":"response.created","response":{"id":"replay"}}\n\n',
+    const encoder = new TextEncoder();
+    const gate = oversizedFrameGate;
+    const prefix = encoder.encode('data: {"type":"response.created","response":{"id":"replay"}}\n\n');
+    const bytes = encoder.encode([
       eventSize > SSE_FRAME_LIMIT_BYTES ? ':'.repeat(eventSize) + '\n\n' : `data: ${JSON.stringify({ type: 'response.output_item.done', item: {
         type: 'reasoning', encrypted_content: 'x'.repeat(eventSize),
       } })}\n\n`,
@@ -44,7 +49,15 @@ test('Codex large response and durable failure diagnostics survive with bounded 
       'data: [DONE]\n\n',
     ].join(''));
     let offset = 0;
-    return new Response(new ReadableStream<Uint8Array>({ pull(controller) {
+    let sentPrefix = false;
+    return new Response(new ReadableStream<Uint8Array>({ async pull(controller) {
+      if (!sentPrefix) {
+        sentPrefix = true;
+        controller.enqueue(prefix);
+        return;
+      }
+      // Make this a stream failure after public response headers, not an upstream setup failure.
+      if (gate) await gate;
       if (offset === bytes.length) { controller.close(); return; }
       controller.enqueue(bytes.subarray(offset, offset + 64 * 1024));
       offset = Math.min(bytes.length, offset + 64 * 1024);
@@ -56,8 +69,8 @@ test('Codex large response and durable failure diagnostics survive with bounded 
     return originalFetch(url.hostname === 'chatgpt.com' ? `http://127.0.0.1:${upstream.port}${url.pathname}` : input, init);
   }) as typeof fetch;
   const config: AppConfig = {
-    body_parser_limit: '25mb',
-    logging: { body: { enabled: true, max_size: 5 * 1024 * 1024, retention_days: 1 } },
+    body_parser_limit: '1mb',
+    logging: { body: { enabled: true, max_size: BODY_LOG_LIMIT_BYTES, retention_days: 1 } },
     services: [{ id:'response-replay', name: 'response-replay', endpoints: [{ id: 'primary', target: 'https://chatgpt.com' }] }],
     routes: [{ path: routeId, service_references:[{id:'ref-'+('response-replay'),service_id:'response-replay',position:0,weight:100,priority:1,is_disabled:false}], path_rewrite: { '^/codex': '' } }],
   };
@@ -82,18 +95,21 @@ test('Codex large response and durable failure diagnostics survive with bounded 
       registerRequestLogs(registry.getGatewayHooks(), { sse: true });
       setScopedPluginRegistry(registry);
       runtime.initializeRuntimeState(config);
-      eventSize = limited ? SSE_FRAME_LIMIT_BYTES + 1 : 20 * 1024 * 1024;
+      eventSize = limited ? SSE_FRAME_LIMIT_BYTES + 1 : RESPONSE_PAYLOAD_BYTES;
+      const releaseOversizedFrame = limited ? Promise.withResolvers<void>() : undefined;
+      oversizedFrameGate = releaseOversizedFrame?.promise;
       try {
         const response = await originalFetch(`http://127.0.0.1:${listener.port}${routeId}`, {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'codex', stream: true, input: limited ? 'hi' : 'x'.repeat(20 * 1024 * 1024) }),
+          body: JSON.stringify({ model: 'codex', stream: true, input: limited ? 'hi' : 'x'.repeat(RESPONSE_PAYLOAD_BYTES) }),
         });
         expect(response.status).toBe(200);
         if (limited) {
+          releaseOversizedFrame!.resolve();
           await expect(response.text()).rejects.toBeInstanceOf(Error);
         } else {
           const text = await response.text();
-          expect(text.length).toBeGreaterThan(20 * 1024 * 1024);
+          expect(text.length).toBeGreaterThan(RESPONSE_PAYLOAD_BYTES);
           expect(text).toContain('response.completed');
         }
         await flushBodyCaptures();
@@ -113,6 +129,8 @@ test('Codex large response and durable failure diagnostics survive with bounded 
         }
         expect(runtime.getActiveRequestCount('response-replay', 'primary')).toBe(0);
       } finally {
+        releaseOversizedFrame?.resolve();
+        oversizedFrameGate = undefined;
         runtime.runtimeState.clear();
         setScopedPluginRegistry(null);
         await registry.destroy();
@@ -128,6 +146,6 @@ test('Codex large response and durable failure diagnostics survive with bounded 
     await accessLogWriter.flush();
     accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path=?').run(routeId);
   }
-}, 30_000);
+});
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());

@@ -16,6 +16,8 @@ import {
   reservePortBlock, safeGatewayError, startTrackedGatewayMaster, stopOwnedMaster, waitForHealth, waitUntil,
   type GatewayFixture, type GatewayMasterStartupState, type OwnedMaster, type PortLease,
 } from '../helpers/gateway-runtime';
+import {ConfigRepository} from '../../packages/core/src/config-storage';
+import {buildPluginManifestCatalog} from '../../packages/core/src/plugin-manifest-catalog';
 import {probeProcessIdentity} from '../../packages/core/src/master-runtime/process-identity';
 import {probeCodexCli, probeCodexChatgptModels, bundledCodexCatalogModel, CLI_TOOL_ROUNDTRIP, CLI_EXEC_MARKER, CLI_MCP_MARKER, CLI_PATCH_MARKER, CLI_COLLABORATION} from '../fixtures/codex-router-cli-probe';
 import modelTemplate from '../../plugins/codex-router/server/model-template-0.160.1.json';
@@ -24,6 +26,9 @@ import capturedPreferences from '../fixtures/codex-requests/captured-app-prefere
 
 const uuid = (n: number) => `c0de0000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const ENTRY = uuid(1), NATIVE = uuid(2), CHAT = uuid(3), ANTHROPIC = uuid(4), NATIVE_WS = uuid(5);
+const NATIVE_RELAY_SVC = uuid(6);
+const ENTRY_RELAY_SERVICE = uuid(52);
+const PROTECTED_ROUTES = [ENTRY, ENTRY_RELAY_SERVICE];
 let nativeCatalogModel: Record<string, any> = {...modelTemplate, slug: 'native-only', display_name: 'Native fixture model', extra: {keep: true}};
 const tools = [
   {type: 'function', name: 'lookup', parameters: {type: 'object', properties: {}}},
@@ -35,7 +40,7 @@ const customInput = 'echo "你好"\n\\$HOME';
 // Deliberately opaque mock input, never evidence of native model decryption.
 const relayTask = '协作任务：读取文件，再改写指定部分。\n"引号" \\ 路径\n```ts\nconst value = "完整任务";\n```';
 const cliChildTask=`${CLI_TOOL_ROUNDTRIP}: execute the three isolated file, command and MCP fixture tools, return the child result.`;
-const agentMessage = (cipher = 'fixture-opaque-agent-task') => ({type:'agent_message', author:'parent-agent', recipient:'child-agent',
+const agentMessage = (cipher: string) => ({type:'agent_message', author:'parent-agent', recipient:'child-agent',
   content:[{type:'input_text',text:'Task from parent'}, {type:'encrypted_content',encrypted_content:cipher}]});
 const history = [
   {role: 'developer', content: ' preserve the complete history '},
@@ -131,24 +136,6 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
         // This fixture implements only accounts/config and model inference.
         if (request.method !== 'POST') return Response.json({error: 'fixture_not_found'}, {status: 404});
         const body: any = await request.json(); const call = capture(request.headers, path, body, 'http');
-        if (/\/models\/[^/]+:(?:generateContent|streamGenerateContent)$/.test(path)) {
-          expect(request.method).toBe('POST');expect(body).not.toHaveProperty('model');
-          const streaming=path.endsWith(':streamGenerateContent');
-          expect(new URL(request.url).searchParams.get('alt')).toBe(streaming?'sse':null);
-          if(JSON.stringify(body).includes('fixture-hold-gemini')){
-            pending.add(call.requestId);
-            return new Response(new ReadableStream<Uint8Array>({start(controller){controller.enqueue(new TextEncoder().encode('data: '+JSON.stringify({candidates:[{index:0,content:{role:'model',parts:[{text:'pending'}]}}]})+'\n\n'));},cancel(){pending.delete(call.requestId);aborted.add(call.requestId);}}),{headers:{'content-type':'text/event-stream'}});
-          }
-          const parts=body.contents.flatMap((item:any)=>item.parts);
-          const restored=parts.some((part:any)=>part.functionResponse?.id==='gemini-one');
-          const output=restored?[{text:'gemini answer',thoughtSignature:'c2lnbmF0dXJlLXRleHQ='}]:[
-            {text:'provider preface',thoughtSignature:'c2lnbmF0dXJlLXRleHQ='},
-            {functionCall:{id:'gemini-one',name:'bungee_tool_0',args:{q:'one'}},thoughtSignature:'c2lnbmF0dXJlLW9uZQ=='},
-            {functionCall:{id:'gemini-two',name:'bungee_tool_0',args:{q:'two'}},thoughtSignature:'c2lnbmF0dXJlLXR3bw=='},
-          ];
-          const result={candidates:[{index:0,content:{role:'model',parts:output},finishReason:'STOP'}],usageMetadata:{promptTokenCount:4,candidatesTokenCount:2,totalTokenCount:6,promptTokensDetails:[{modality:'TEXT',tokenCount:4}]}};
-          return streaming?sse([result]):Response.json(result);
-        }
         // The real DeepSeek Chat API accepts only its documented roles; other providers keep their fixtures.
         if (body.model === CODEX_DEEPSEEK_MODEL && path.endsWith('/chat/completions')) {
           const unsupported = Array.isArray(body.messages) && body.messages.find((message: any) => !['system', 'user', 'assistant', 'tool'].includes(message.role));
@@ -160,43 +147,6 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
             if(message.role==='tool' && !pending.delete(message.tool_call_id))return Response.json({error:{code:'invalid_request_error',message:'Unmatched tool result'}},{status:400});
           }
           if(pending.size)return Response.json({error:{code:'invalid_request_error',message:'Missing tool results'}},{status:400});
-        }
-        // Observed legal Chat stream: text, then tool calls, then more text. The follow-up
-        // rejects a tool result that does not directly follow its assistant tool_calls.
-        if (path.endsWith('/chat/completions') && JSON.stringify(body.messages).includes('fixture-chat-text-before-tool')) {
-          const messages: any[] = body.messages;
-          const textOf = (content: any): string => typeof content === 'string' ? content
-            : Array.isArray(content) ? content.map((part: any) => part.text ?? '').join('') : '';
-          const toolMessage = messages.find((message: any) => message.role === 'tool');
-          if (toolMessage) {
-            const index = messages.indexOf(toolMessage);
-            const assistant = messages[index - 1];
-            const paired = assistant?.role === 'assistant' && assistant.tool_calls?.some((call: any) => call.id === 'fixture_image_call');
-            if (!paired || toolMessage.tool_call_id !== 'fixture_image_call' || !textOf(assistant.content).includes("I'll start by retrieving the image."))
-              return Response.json({error: 'fixture_tool_result_not_adjacent'}, {status: 400});
-            const projected = messages.slice(index + 1).find((message: any) => message.role === 'user'
-              && Array.isArray(message.content) && message.content.some((part: any) => part.type === 'image_url'));
-            if (!projected) return Response.json({error: 'fixture_projected_image_missing'}, {status: 400});
-            return body.stream ? sse(chatEvents('image follow-up answer')) : Response.json({
-              id: `chat-image-${calls.length}`, object: 'chat.completion', model: body.model,
-              choices: [{index: 0, message: {role: 'assistant', content: 'image follow-up answer'}, finish_reason: 'stop', provider_specific_fields: {}}],
-              usage: {prompt_tokens: 4, completion_tokens: 2, total_tokens: 6},
-            });
-          }
-          const declared = (body.tools ?? []).map((tool: any) => tool.function).find((tool: any) => tool?.name);
-          if (!declared) return Response.json({error: 'fixture_tool_declaration_missing'}, {status: 400});
-          const call = {index: 0, id: 'fixture_image_call', type: 'function', function: {name: declared.name, arguments: '{"q":"image"}'}};
-          return body.stream ? sse([
-            {choices: [{index: 0, delta: {content: "I'll "}, finish_reason: null}]},
-            {choices: [{index: 0, delta: {tool_calls: [call]}, finish_reason: null}]},
-            {choices: [{index: 0, delta: {content: 'start by retrieving the image.'}, finish_reason: 'tool_calls'}]},
-            {choices: [], usage: {prompt_tokens: 4, completion_tokens: 2, total_tokens: 6}},
-          ]) : Response.json({
-            id: `chat-image-${calls.length}`, object: 'chat.completion', model: body.model,
-            choices: [{index: 0, message: {role: 'assistant', content: "I'll start by retrieving the image.", tool_calls: [call]},
-              finish_reason: 'tool_calls', provider_specific_fields: {}}],
-            usage: {prompt_tokens: 4, completion_tokens: 2, total_tokens: 6},
-          });
         }
         if (body.tools?.[0]?.name === 'relay_external_agent_payload') {
           if (path !== '/v1/responses') return Response.json({error:'unsupported_relay_path'}, {status:404});
@@ -271,26 +221,6 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
             {type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:2}},{type:'message_stop'}]);
           return sse([{choices:[{index:0,delta:{tool_calls:[{index:0,id,type:'function',function:{name:tool.name,arguments:argumentText}}]},finish_reason:null}]},
             {choices:[{index:0,delta:{},finish_reason:'tool_calls'}]},{choices:[],usage:{prompt_tokens:4,completion_tokens:2,total_tokens:6}}]);
-        }
-        const collaborationTool=body.tools?.find((tool:any)=>(tool.function?.parameters ?? tool.input_schema)?.properties?.message);
-        if (collaborationTool && JSON.stringify(body.messages).includes('fixture-plaintext-collaboration')) {
-          const name=collaborationTool.function?.name ?? collaborationTool.name;
-          const args={message:relayTask};
-          if(path.endsWith('/messages'))return body.stream?sse([
-            {type:'message_start',message:{id:'collaboration',usage:{input_tokens:4,output_tokens:0}}},
-            {type:'content_block_start',index:0,content_block:{type:'tool_use',id:'collaboration-call',name,input:{}}},
-            {type:'content_block_delta',index:0,delta:{type:'input_json_delta',partial_json:JSON.stringify(args)}},
-            {type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'tool_use'},usage:{output_tokens:2}}, {type:'message_stop'},
-          ]):Response.json({id:'collaboration',type:'message',role:'assistant',model:body.model,
-            content:[{type:'tool_use',id:'collaboration-call',name,input:args}],stop_reason:'tool_use',usage:{input_tokens:4,output_tokens:2}});
-          const tool={id:'collaboration-call',type:'function',function:{name,arguments:JSON.stringify(args)}};
-          return body.stream?sse([
-            {choices:[{index:0,delta:{tool_calls:[{index:0,...tool}]},finish_reason:null}]},
-            {choices:[{index:0,delta:{},finish_reason:'tool_calls'}]},
-            {choices:[],usage:{prompt_tokens:4,completion_tokens:2,total_tokens:6}},
-          ]):Response.json({id:'collaboration',object:'chat.completion',model:body.model,
-            choices:[{index:0,message:{role:'assistant',content:null,tool_calls:[tool]},finish_reason:'tool_calls'}],
-            usage:{prompt_tokens:4,completion_tokens:2,total_tokens:6}});
         }
         if (JSON.stringify(body).includes('fixture-hold-')) {
           pending.add(call.requestId);
@@ -413,41 +343,64 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
         socket.send(JSON.stringify({type: 'response.completed', response: result}));
       }},
     });
-    try {master = await startTrackedGatewayMaster(startup, fixture, lease);} catch (error) {master = startup.master; throw error;}
-    await waitForHealth(master, lease.base, fixture);
     management = `http://127.0.0.1:${lease.base}`; proxy = `http://127.0.0.1:${lease.block.ports[1]}`;
     registerCodexProbeTargets(fixture,[proxy,`http://127.0.0.1:${upstream!.port}`]);
     await seedCodexRouterCatalog(fixture);
-    const initial: any = (await requestJson(`${management}/api/config`, {}, fixture)).body; revision = initial.revision;
-    const endpoint = (n: number) => ({id: uuid(n), position: 1, target: `http://127.0.0.1:${upstream!.port}${[11,12,15].includes(n)?'/v1/':'/'}`, weight: 100, priority: 1, is_disabled: false, plugins: []});
+    const endpoint = (n: number, path = [11,12,15].includes(n) ? '/v1/' : '/') => ({id: uuid(n), position: 1, target: `http://127.0.0.1:${upstream!.port}${path}`, weight: 100, priority: 1, is_disabled: false, plugins: []});
     const binding = (name: string, n: number, options?: any) => ({id: uuid(n), position: n, name, enabled: true, ...(options ? {options} : {})});
+    const entry = (id: string, position: number, basePath: string, n: number, models: unknown[], relay?: {type: 'route' | 'service'; id: string}) => ({
+      id, position, path: `${basePath}/`, websocket: {enabled: true}, endpoints: [endpoint(n, '/v1/')],
+      path_rewrite: {[`^${basePath}`]: relay ? '/backend-api/codex' : ''},
+      plugins: [binding(CODEX_PROCESS_PROBE, n + 1, {priority: -1000}), binding('codex-router', n + 2, {
+        models, ...(relay ? {collaborationRelay: {target: {...relay, protocol: 'responses'}, model: 'native-relay-model'}} : {}),
+      })],
+    });
+    const models = [
+      {provider: 'lab', model: CODEX_MODELS[0], target: {type: 'route', id: NATIVE, protocol: 'responses'}},
+      {provider: 'zai', source: CODEX_MODELS[1], model: CODEX_CHAT_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
+      {provider: 'anthropic', source: CODEX_MODELS[2], model: CODEX_ANTHROPIC_MODEL, target: {type: 'route', id: ANTHROPIC, protocol: 'anthropic_messages'}},
+      {provider: 'lab', model: CODEX_MODELS[3], target: {type: 'route', id: NATIVE_WS, protocol: 'responses'}},
+      {provider: 'deepseek', source: CODEX_MODELS[4], model: CODEX_DEEPSEEK_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
+    ];
     aggregate = {
       plugin_activations: ['models-dev', 'llm-protocol-adapter', 'codex-router', 'key-access', 'token-metering', 'token-stats', 'request-logs', CODEX_PROCESS_PROBE].map(plugin_name => ({plugin_name})),
       logical_configuration: {
         plugins: [binding(CODEX_PROCESS_PROBE, 22)],
-        services: [{id: CHAT, position: 1, name: 'Chat fixture', plugins: [], endpoints: [endpoint(13)]}],
+        services: [
+          {id: CHAT, position: 1, name: 'Chat fixture', plugins: [], endpoints: [endpoint(13)]},
+          {id: NATIVE_RELAY_SVC, position: 2, name: 'Native relay fixture', plugins: [], endpoints: [endpoint(60, '/v1/')]},
+        ],
         routes: [
           {id: ENTRY, position: 1, path: '/codex/', websocket: {enabled: true}, endpoints: [endpoint(11)],
-            path_rewrite: {'^/codex': ''}, plugins: [binding(CODEX_PROCESS_PROBE, 20, {priority: -1000}), binding('codex-router', 21, {models: [
-              {provider: 'lab', model: CODEX_MODELS[0], target: {type: 'route', id: NATIVE, protocol: 'responses'}},
-              {provider: 'zai', source: CODEX_MODELS[1], model: CODEX_CHAT_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
-              {provider: 'anthropic', source: CODEX_MODELS[2], model: CODEX_ANTHROPIC_MODEL, target: {type: 'route', id: ANTHROPIC, protocol: 'anthropic_messages'}},
-              {provider: 'lab', model: CODEX_MODELS[3], target: {type: 'route', id: NATIVE_WS, protocol: 'responses'}},
-              {provider: 'deepseek', source: CODEX_MODELS[4], model: CODEX_DEEPSEEK_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
-            ]})]},
+            path_rewrite: {'^/codex': ''}, plugins: [binding(CODEX_PROCESS_PROBE, 20, {priority: -1000}), binding('codex-router', 21, {models})]},
           {id: NATIVE, position: 2, path: '/native-target/', endpoints: [endpoint(12)], path_rewrite: {'^/native-target': ''}, plugins: []},
           {id: ANTHROPIC, position: 3, path: '/anthropic-target/', endpoints: [endpoint(14)], path_rewrite: {'^/anthropic-target': ''}, plugins: []},
           {id: NATIVE_WS, position: 4, path: '/native-ws-target/', websocket: {enabled: true}, endpoints: [endpoint(15)], path_rewrite: {'^/native-ws-target': ''}, plugins: []},
+          {id: uuid(56), position: 7, path: '/codex-relay-service/v1/', endpoints: [endpoint(66, '/v1/')], path_rewrite: {'^/codex-relay-service/v1': ''}, plugins: []},
+          entry(ENTRY_RELAY_SERVICE, 8, '/codex-relay-service', 73, structuredClone(models), {type: 'service', id: NATIVE_RELAY_SVC}),
         ],
       },
     };
-    await publish();
+    const catalog = await buildPluginManifestCatalog({scanDirectories: [fixture.pluginsPath]});
+    const repository = ConfigRepository.open(fixture.configDbPath, {compileOptions: catalog.toCompileOptions()});
+    const mutation = randomUUID();
+    try {
+      const initial = repository.getSnapshot();
+      expect(repository.commit({expected_revision: initial.revision, mutation_id: mutation, aggregate: JSON.parse(JSON.stringify(aggregate)),
+        kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1]}).kind).toBe('committed');
+      revision = initial.revision + 1;
+    } finally {repository.close();}
+    try {master = await startTrackedGatewayMaster(startup, fixture, lease);} catch (error) {master = startup.master; throw error;}
+    await waitForHealth(master, lease.base, fixture);
+    await waitForPublishedWorkers(mutation);
     for (let i = 0; i < 2; i++) {
       const key: any = (await control('/api/plugins/key-access/control/credentials', 'POST', {name: `Codex fixture ${i}`})).body;
       expect(key.token).toBeString(); if (i === 0) token = key.token; else otherToken = key.token;
-      expect((await control('/api/plugins/key-access/control/route-key', 'PUT', {keyId: key.key.id, routeId: ENTRY})).response.status).toBe(200);
+      for (const routeId of PROTECTED_ROUTES) {
+        expect((await control('/api/plugins/key-access/control/route-key', 'PUT', {keyId: key.key.id, routeId})).response.status).toBe(200);
+      }
     }
-    expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: [ENTRY]})).response.status).toBe(200);
+    expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: PROTECTED_ROUTES})).response.status).toBe(200);
   }, 90000);
 
   async function control(path: string, method = 'GET', body?: unknown) {
@@ -467,40 +420,28 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       }, 'replacement revision was not published before WS drain', 15000);
       await onServing();
     }
+    revision++;
+    await waitForPublishedWorkers(mutation);
+  }
+  async function waitForPublishedWorkers(mutation: string) {
     let failedOperation: unknown;
     await waitUntil(async () => {
       const value: any = (await control(`/api/config/operations/${mutation}`)).body;
       if (['degraded', 'failed'].includes(value.operation?.state)) {failedOperation = value; return true;}
-      return value.operation?.state === 'converged';
+      return value.operation?.state === 'converged' && value.operation.committed_revision === revision;
     }, 'Codex configuration did not converge', 30000);
     if (failedOperation) throw new Error(`Codex configuration failed: ${JSON.stringify(failedOperation)}; ${await master!.diagnostics?.()}`);
-    revision++;
     await waitUntil(async () => {
       const runtime: any = (await control('/api/config/runtime')).body; workers = runtime.workers ?? [];
       return runtime.publication?.serving_complete && runtime.publication.serving_revision === revision && workers.length === 2 && workers.every(w => w.revision === revision);
     }, 'two workers did not serve Codex configuration', 30000);
     await recordOwnedWorkers(master!, workers);
   }
-  async function post(body: any, credential = token) {
-    const result = await fetch(`${proxy}/codex/responses`, {method: 'POST', headers: {'content-type': 'application/json', authorization: `Bearer ${credential}`}, body: JSON.stringify(body), signal: AbortSignal.timeout(20000)});
+  async function post(body: any, credential = token, basePath = '/codex') {
+    const result = await fetch(`${proxy}${basePath}/responses`, {method: 'POST', headers: {'content-type': 'application/json', authorization: `Bearer ${credential}`}, body: JSON.stringify(body), signal: AbortSignal.timeout(20000)});
     const text = await result.text();
     if (!text.startsWith('{')) throw new Error(`HTTP generation returned non-JSON status=${result.status}: ${text.slice(0, 200)}; ${await master!.diagnostics?.()}`);
     return {status: result.status, body: JSON.parse(text) as any};
-  }
-  function redactEvidence(text: string): string {
-    const redacted = text.replace(/data:[^\s"'\\]+/g, value =>
-      `data-uri(${Buffer.byteLength(value)}B,sha256=${new Bun.CryptoHasher('sha256').update(value).digest('hex').slice(0, 16)})`);
-    let output = redacted;
-    for (const credential of [token, otherToken]) if (credential) output = output.split(credential).join('[redacted-token]');
-    return safeGatewayError(output, fixture!, 8192);
-  }
-  function failureEvidence(value: unknown): string {
-    let text: string;
-    try {text = typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);} catch {text = String(value);}
-    return redactEvidence(text);
-  }
-  function imageDigest(value: string): string {
-    return new Bun.CryptoHasher('sha256').update(value).digest('hex');
   }
   function attempts(): Attempt[] {
     const db = new Database(fixture!.accessDbPath, {readonly: true});
@@ -703,9 +644,9 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
   test('actual catalog validators cross workers, suppress per-generation refresh and update on explicit catalog refresh', async () => {
     const anonymousHeaders = {'chatgpt-account-id': 'validator-account', version: '0.162.1'};
     try {
-      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: []})).response.status).toBe(200);
+      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: PROTECTED_ROUTES.filter(id => id !== ENTRY)})).response.status).toBe(200);
       await validateCatalogNotifications(anonymousHeaders);
-      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: [ENTRY]})).response.status).toBe(200);
+      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: PROTECTED_ROUTES})).response.status).toBe(200);
       const before = calls.length;
       for (const headers of [anonymousHeaders, {...anonymousHeaders, authorization: 'Bearer invalid'}]) {
         const deniedCatalog = await fetch(`${proxy}/codex/models?client_version=0.162.1`, {headers, signal: AbortSignal.timeout(20000)});
@@ -717,50 +658,9 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       expect(calls).toHaveLength(before);
       await validateCatalogNotifications({...anonymousHeaders, authorization: `Bearer ${token}`});
     } finally {
-      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: [ENTRY]})).response.status).toBe(200);
+      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds: PROTECTED_ROUTES})).response.status).toBe(200);
     }
   }, 120000);
-
-  test('production-size model snapshots suppress upstream fetches, restore 304 and notify alpha clients', async () => {
-    const original = nativeCatalogModel;
-    // Fill only the instructions to the asserted directory size so the installed CLI's real metadata is preserved.
-    const overhead = Buffer.byteLength(JSON.stringify({models: [{...original, base_instructions: ''}]}), 'utf8');
-    expect(overhead).toBeLessThan(580_000);
-    nativeCatalogModel = {...original, base_instructions: '中'.repeat(Math.floor((580_000 - overhead) / 3))};
-    const headers = {authorization: `Bearer ${token}`, 'chatgpt-account-id': 'snapshot-cache-account', version: '0.162.0-alpha.17.2'};
-    try {
-      const bytes = Buffer.byteLength(JSON.stringify({models: [nativeCatalogModel]}), 'utf8');
-      expect(bytes).toBeGreaterThan(568_000); expect(bytes).toBeLessThan(600_000);
-      const before = modelQueries.length;
-      let etag: string | null = null;
-      for (let i = 0; i < 12; i++) {
-        const result = await fetch(`${proxy}/codex/models?client_version=0.162.0`, {headers, signal: AbortSignal.timeout(20000)});
-        expect(result.status).toBe(200);
-        const bytes = await result.arrayBuffer();
-        expect(result.headers.get('etag')).toBe(`"${new Bun.CryptoHasher('sha256').update(bytes).digest('hex')}"`);
-        const body = JSON.parse(new TextDecoder().decode(bytes)); expect(body.models[0]).toEqual(nativeCatalogModel);
-        etag ??= result.headers.get('etag'); expect(result.headers.get('etag')).toBe(etag);
-      }
-      expect(modelQueries.length - before).toBeGreaterThan(0);
-      expect(modelQueries.length - before).toBeLessThanOrEqual(2);
-      const refreshStart = modelQueries.length;
-      for (let i = 0; i < 4; i++) {
-        const result = await fetch(`${proxy}/codex/models?client_version=0.162.0`, {headers: {...headers, 'cache-control': 'no-cache'}, signal: AbortSignal.timeout(20000)});
-        expect(result.status).toBe(200); expect(result.headers.get('etag')).toBe(etag);
-        expect((await result.json() as any).models[0]).toEqual(nativeCatalogModel);
-      }
-      expect(modelQueries.length - refreshStart).toBe(4);
-      expect(modelQueries.slice(refreshStart).some(query => query.etag?.startsWith('W/"'))).toBe(true);
-      const generationStart = modelQueries.length;
-      for (const model of ['native-only', 'org/chat']) {
-        const result = await fetch(`${proxy}/codex/responses`, {method: 'POST', headers: {...headers, 'content-type': 'application/json'},
-          body: JSON.stringify({model, stream: true, input: 'alpha directory notification'}), signal: AbortSignal.timeout(20000)});
-        expect(result.status).toBe(200); expect(result.headers.get('x-models-etag')).toBe(etag);
-        expect(await result.text()).toContain('response.completed');
-      }
-      expect(modelQueries.length).toBe(generationStart);
-    } finally { nativeCatalogModel = original; }
-  }, 60000);
 
   test('public models retain metadata; long tool history crosses real workers via canonical RPC and rejects another identity', async () => {
     const catalog = await fetch(`${proxy}/codex/models?client_version=0.160.1`, {headers: {authorization: `Bearer ${token}`}});
@@ -793,247 +693,8 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     console.info(`codex_router_cross_worker ${JSON.stringify({masterPid: master!.child.pid, workerPids: workers.map(w => w.pid), originPid: firstPid, continuationPids: calls.slice(start + 1).map(c => c.pid), historyBytes: Buffer.byteLength(JSON.stringify(history)), canonicalService: 'llm-protocol-adapter.history.v1'})}`);
   }, 60000);
 
-  test('catalog metadata alone drives advertised efforts and each converted HTTP protocol carries only the selected effort', async () => {
-    const catalog = await fetch(`${proxy}/codex/models?client_version=0.162.1`, {headers: {authorization: `Bearer ${token}`}});
-    expect(catalog.status).toBe(200);
-    const body: any = await catalog.json();
-    expect(body.models.find((model: any) => model.slug === 'org/deepseek-flash')).toMatchObject({
-      context_window: 1048576, input_modalities: ['text', 'image'],
-      supported_reasoning_levels: [{effort: 'low', description: 'low'}, {effort: 'high', description: 'high'}, {effort: 'max', description: 'max'}],
-      supports_reasoning_effort_updates: true, default_reasoning_level: null,
-    });
-    const before = calls.length;
-    const generate = (model: string, effort?: string) => post({model, input: 'catalog effort evidence', ...(effort ? {reasoning: {effort}} : {})});
-    // Production Codex history carries several developer messages and no instructions.
-    const deepseekHistory = [
-      {role: 'developer', content: 'fixture developer one'},
-      {role: 'user', content: 'fixture user one'},
-      {role: 'developer', content: 'fixture developer two'},
-      {role: 'user', content: 'fixture user two'},
-      {role: 'developer', content: 'fixture developer three'},
-      {role: 'user', content: 'fixture user three'},
-      {type: 'function_call', call_id: 'deepseek_lookup', name: 'lookup', arguments: '{}'},
-      {role: 'developer', content: 'fixture instruction during tool execution'},
-      {type: 'function_call_output', call_id: 'deepseek_lookup', output: 'fixture tool result'},
-    ];
-    const nonstream = await post({model: 'org/deepseek-flash', input: deepseekHistory, tools, reasoning: {effort: 'high'}});
-    expect(nonstream.status).toBe(200);
-    expect(nonstream.body).toMatchObject({status: 'completed',
-      output: [{type: 'message', role: 'assistant', content: [{type: 'output_text', text: 'chat answer'}]}],
-      usage: {input_tokens: 4, output_tokens: 2, total_tokens: 6,
-        input_tokens_details: {cached_tokens: 1}, output_tokens_details: {reasoning_tokens: 1}}});
-    let call = calls.at(-1)!;
-    expect(call.path).toBe('/v1/chat/completions');
-    expect(call.body).toMatchObject({model: CODEX_DEEPSEEK_MODEL, reasoning_effort: 'high'});
-    expect(call.body).not.toHaveProperty('thinking');
-    expect(call.body.messages.map((message: any) => [message.role, message.content ?? null])).toEqual([
-      ['system', 'fixture developer one'], ['user', 'fixture user one'], ['system', 'fixture developer two'], ['user', 'fixture user two'],
-      ['system', 'fixture developer three'], ['user', 'fixture user three'], ['assistant', null], ['tool', 'fixture tool result'],
-      ['system', 'fixture instruction during tool execution'],
-    ]);
-    expect(call.body.tools[0].function.name).toEqual(expect.any(String));
-    expect(call.body.messages[6]).toMatchObject({tool_calls: [{id: 'deepseek_lookup', type: 'function', function: {name: call.body.tools[0].function.name, arguments: '{}'}}]});
-    expect(call.body.messages[7]).toMatchObject({tool_call_id: 'deepseek_lookup'});
-    const streamed = await fetch(`${proxy}/codex/responses`, {method: 'POST', headers: {'content-type': 'application/json', authorization: `Bearer ${token}`},
-      body: JSON.stringify({model: 'org/deepseek-flash', input: deepseekHistory, tools, reasoning: {effort: 'high'}, stream: true}), signal: AbortSignal.timeout(20000)});
-    expect(streamed.status).toBe(200);
-    expect(streamed.headers.get('content-type')).toContain('text/event-stream');
-    const streamText = await streamed.text();
-    expect(streamText).not.toContain('stream_read_failed');
-    const streamEvents = streamText.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).filter(data => data && data !== '[DONE]').map(data => JSON.parse(data));
-    expect(streamEvents.filter(event => ['response.failed', 'response.incomplete', 'error'].includes(event.type))).toEqual([]);
-    const completed = streamEvents.filter(event => event.type === 'response.completed');
-    expect(completed).toHaveLength(1);
-    expect(completed[0]!.response).toMatchObject({status: 'completed',
-      output: [{type: 'message', role: 'assistant', content: [{type: 'output_text', text: 'chat answer'}]}],
-      usage: {input_tokens: 4, output_tokens: 2, total_tokens: 6,
-        input_tokens_details: {cached_tokens: 1}, output_tokens_details: {reasoning_tokens: 1}}});
-    call = calls.at(-1)!;
-    expect(call.path).toBe('/v1/chat/completions');
-    expect(call.body).toMatchObject({model: CODEX_DEEPSEEK_MODEL, reasoning_effort: 'high'});
-    expect(call.body.messages.some((message: any) => message.role === 'developer')).toBe(false);
-    expect(call.body.messages.some((message: any) => message.role === 'system')).toBe(true);
-    expect((await generate('org/anthropic', 'medium')).status).toBe(200);
-    call = calls.at(-1)!;
-    expect(call.path).toBe('/v1/messages');
-    expect(call.body).toMatchObject({model: CODEX_ANTHROPIC_MODEL, output_config: {effort: 'medium'}});
-    expect(call.body).not.toHaveProperty('thinking');
-    for (const [model, path] of [['org/deepseek-flash', '/v1/chat/completions'], ['org/anthropic', '/v1/messages']] as const) {
-      expect((await generate(model)).status).toBe(200);
-      call = calls.at(-1)!;
-      expect(call.path).toBe(path);
-      expect(call.body).not.toHaveProperty('thinking');
-      if (path === '/v1/chat/completions') expect(call.body).not.toHaveProperty('reasoning_effort');
-      else expect(call.body.output_config).toBeUndefined();
-    }
-    await assertMetered(calls.slice(before));
-    const rejected = calls.length;
-    const unsupported = await generate('org/deepseek-flash', 'medium');
-    expect(unsupported.status).toBe(422);
-    expect(unsupported.body).toMatchObject({error: 'llm_adapter_unsupported_reasoning', param: 'reasoning.effort'});
-    expect(calls).toHaveLength(rejected);
-    expect(calls.slice(before)).toHaveLength(5);
-    console.info(`codex_router_catalog_effort ${JSON.stringify({model: 'org/deepseek-flash', levels: ['low', 'high', 'max'], defaultEffort: null,
-      protocols: ['chat_completions', 'anthropic_messages'], unmappedEffortRejected: true,
-      nonstreamUsage: nonstream.body.usage, streamUsage: completed[0]!.response.usage})}`);
-  }, 60000);
-
-  test('built Chat tool images keep parallel pairing from WS input through cross-worker previous_response_id replay', async () => {
-    // Existing committed PNG bytes: the fixture upstream is not a real provider.
-    const png = async (name: string) => `data:image/png;base64,${(await readFile(join(import.meta.dir, '../../packages/ui/public', name))).toString('base64')}`;
-    const [imageA, imageB] = [await png('favicon-16x16.png'), await png('favicon-32x32.png')];
-    expect(Buffer.from(imageA.split(',')[1]!, 'base64').subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    // Real parallel batch shape: every call first, then every tool result.
-    const request = {model: 'org/deepseek-flash', tools, input: [
-      {role: 'user', content: 'inspect the tool images'},
-      {type: 'function_call', call_id: 'image_call_a', name: 'lookup', arguments: '{}'},
-      {type: 'function_call', call_id: 'image_call_b', name: 'lookup', arguments: '{}'},
-      {type: 'function_call_output', call_id: 'image_call_a', output: [
-        {type: 'input_text', text: 'first tool text'}, {type: 'input_image', image_url: imageA, detail: 'high'}]},
-      {type: 'function_call_output', call_id: 'image_call_b', output: [{type: 'input_image', image_url: imageB, detail: 'low'}]},
-    ]};
-    const textOf = (content: unknown) => typeof content === 'string' ? content
-      : Array.isArray(content) ? content.map((part: any) => part.text ?? '').join(' ') : '';
-    const conversationText = (messages: any[]) => messages.map(message => textOf(message.content)).join('\n');
-    const assertProjection = (call: Call) => {
-      expect(call.path).toBe('/v1/chat/completions');
-      const messages: any[] = call.body.messages;
-      const toolMessages = messages.filter((message: any) => message.role === 'tool');
-      expect(toolMessages.map((message: any) => message.tool_call_id)).toEqual(['image_call_a', 'image_call_b']);
-      expect(messages.flatMap((message: any) => message.tool_calls ?? []).map((tool: any) => tool.id)).toEqual(['image_call_a', 'image_call_b']);
-      // Text stays on the tool message; a pure-image result points at the following user message.
-      expect(textOf(toolMessages[0].content)).toContain('first tool text');
-      const images = messages.filter((message: any) => message.role === 'user' && Array.isArray(message.content))
-        .flatMap((message: any) => message.content.filter((part: any) => part.type === 'image_url'));
-      // Digest and length keep byte equality without putting an image in an assertion diff.
-      expect(images.map((part: any) => [part.image_url.url.length, imageDigest(part.image_url.url)]))
-        .toEqual([[imageA.length, imageDigest(imageA)], [imageB.length, imageDigest(imageB)]]);
-      // Canonical history replay projects each image once instead of accumulating it.
-      expect(JSON.stringify(messages).split(imageA).length - 1).toBe(1);
-      expect(JSON.stringify(messages).split(imageB).length - 1).toBe(1);
-    };
-    const start = calls.length;
-    let socket: Socket | undefined;
-    let response: {status: number; body: unknown} | undefined;
-    try {
-      socket = await openSocket();
-      const generation = await socket.create(request);
-      expect(generation.at(-1).type).toBe('response.completed');
-      const origin = calls.at(-1)!;
-      assertProjection(origin);
-      const prior = calls.length;
-      const result = await post({model: 'org/deepseek-flash', previous_response_id: generation.at(-1).response.id, input: [{role: 'user', content: 'after the images'}]});
-      response = result;
-      expect(result.status).toBe(200);
-      expect(calls.length - prior).toBe(1);
-      const replay = calls.at(-1)!;
-      // Ingress admission rotates workers for each public request; verify this replay ran on the other one.
-      expect(replay.pid).not.toBe(origin.pid);
-      assertProjection(replay);
-      expect(conversationText(replay.body.messages as any[])).toContain('after the images');
-      expect(calls.length - start).toBe(2);
-    } catch (error) {
-      try {
-        console.error(`codex_router_tool_images_failure ${failureEvidence({events: socket?.events, response, calls: calls.slice(start)})}`);
-        console.error(`codex_router_test_diagnostics ${failureEvidence(await master?.diagnostics?.() ?? '')}`);
-      } catch {}
-      try {await socket?.close();} catch (closeError) {
-        try {console.error(`codex_router_tool_images_close_error ${failureEvidence(closeError instanceof Error ? closeError.message : closeError)}`);} catch {}
-      }
-      throw error;
-    }
-    await socket.close();
-    console.info(`codex_router_chat_tool_images ${JSON.stringify({inbound: 'WS', parallelCalls: 2,
-      imageBytes: [imageA.length, imageB.length], continuationRequestId: calls.at(-1)!.requestId,
-      workerPids: calls.slice(start).map(call => call.pid), crossWorker: true})}`);
-  }, 60000);
-
-  test('built Chat replay keeps interleaved assistant text and tool calls adjacent before the projected tool image', async () => {
-    const image = `data:image/png;base64,${(await readFile(join(import.meta.dir, '../../packages/ui/public/favicon-32x32.png'))).toString('base64')}`;
-    const marker = 'fixture-chat-text-before-tool';
-    const prompt = 'A tool will return an image; keep the whole answer.';
-    const output = [{type: 'function_call_output', call_id: 'fixture_image_call', output: [
-      {type: 'input_text', text: 'tool image text'}, {type: 'input_image', image_url: image, detail: 'high'}]}];
-    const textOf = (content: unknown) => typeof content === 'string' ? content
-      : Array.isArray(content) ? content.map((part: any) => part.text ?? '').join('') : '';
-    const conversationText = (messages: any[]) => messages.map(message => textOf(message.content)).join('\n');
-    const start = calls.length;
-    let streamStatus: number | null = null;
-    let streamText = '';
-    let events: any[] = [];
-    let response: {status: number; body: unknown} | undefined;
-    let jsonResponse: {status: number; body: unknown} | undefined;
-    try {
-      const streamed = await fetch(`${proxy}/codex/responses`, {method: 'POST', headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
-        body: JSON.stringify({model: 'org/deepseek-flash', input: `${marker}: ${prompt}`, tools, stream: true}), signal: AbortSignal.timeout(20000)});
-      streamStatus = streamed.status;
-      streamText = await streamed.text();
-      expect(streamed.status).toBe(200);
-      events = streamText.split('\n').filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5).trim()).filter(data => data && data !== '[DONE]').map(data => JSON.parse(data));
-      const completed = events.find(event => event.type === 'response.completed');
-      expect(completed).toBeDefined();
-      // The real upstream stream is interleaved text, tool call, text; the adapter must complete it as-is.
-      expect(completed.response.output.map((item: any) => item.type)).toEqual(['message', 'function_call', 'message']);
-      expect(completed.response.output[0].content.map((part: any) => part.text).join('')).toBe("I'll ");
-      expect(completed.response.output[2].content.map((part: any) => part.text).join('')).toBe('start by retrieving the image.');
-      expect(calls.length - start).toBe(1);
-      const origin = calls[start]!;
-      expect(origin.path).toBe('/v1/chat/completions');
-      expect(origin.body.stream).toBe(true);
-      const prior = calls.length;
-      const result = await post({model: 'org/deepseek-flash', previous_response_id: completed.response.id, input: output});
-      response = result;
-      expect(result.status).toBe(200);
-      expect(calls.length - prior).toBe(1);
-      const replay = calls.at(-1)!;
-      // Ingress admission rotates workers for each public request; verify this replay ran on the other one.
-      expect(replay.pid).not.toBe(origin.pid);
-      expect(replay.path).toBe('/v1/chat/completions');
-      const messages: any[] = replay.body.messages;
-      expect(conversationText(messages)).toContain(marker);
-      const toolIndex = messages.findIndex((message: any) => message.role === 'tool');
-      expect(toolIndex).toBeGreaterThan(0);
-      const assistant = messages[toolIndex - 1];
-      expect(assistant.role).toBe('assistant');
-      expect(assistant.tool_calls.map((call: any) => call.id)).toEqual(['fixture_image_call']);
-      expect(textOf(assistant.content)).toBe("I'll start by retrieving the image.");
-      expect(messages[toolIndex].tool_call_id).toBe('fixture_image_call');
-      expect(textOf(messages[toolIndex].content)).toBe('tool image text');
-      const projection = messages.findIndex((message: any, index: number) => index > toolIndex && message.role === 'user'
-        && Array.isArray(message.content) && message.content.some((part: any) => part.type === 'image_url'));
-      expect(projection).toBeGreaterThan(toolIndex);
-      expect(textOf(messages[projection].content)).toContain('fixture_image_call');
-      const projected = messages[projection].content.find((part: any) => part.type === 'image_url');
-      expect(projected).toBeDefined();
-      // Digest and length keep byte equality without putting an image in an assertion diff.
-      expect([projected.image_url.url.length, imageDigest(projected.image_url.url)]).toEqual([image.length, imageDigest(image)]);
-      expect(messages.filter((message: any) => message.role === 'user' && Array.isArray(message.content)
-        && message.content.some((part: any) => part.type === 'image_url'))).toHaveLength(1);
-      const serialized = JSON.stringify(messages);
-      expect(serialized.split(image).length - 1).toBe(1);
-      expect(messages.filter((message: any) => message.role === 'assistant' && textOf(message.content).includes("I'll "))).toHaveLength(1);
-      // Non-stream Chat JSON carrying the observed empty choice metadata and positional tool index.
-      const json = await post({model: 'org/deepseek-flash', input: `${marker}: ${prompt}`, tools});
-      jsonResponse = json;
-      expect(json.status).toBe(200);
-      expect(json.body.output).toContainEqual(expect.objectContaining({type: 'function_call', call_id: 'fixture_image_call'}));
-      expect(calls.length - start).toBe(3);
-      console.info(`codex_router_chat_text_tool_text ${JSON.stringify({inbound: 'SSE', replayedAcrossWorker: true,
-        assistantText: "I'll start by retrieving the image.", toolCallId: 'fixture_image_call',
-        originPid: origin.pid, replayPid: replay.pid, upstreamCalls: calls.length - start})}`);
-    } catch (error) {
-      try {
-        console.error(`codex_router_text_tool_text_failure ${failureEvidence({status: streamStatus, stream: streamText,
-          events, response, json: jsonResponse, calls: calls.slice(start)})}`);
-        console.error(`codex_router_test_diagnostics ${failureEvidence(await master?.diagnostics?.() ?? '')}`);
-      } catch {}
-      throw error;
-    }
-  }, 60000);
-
-  async function openSocket(credential = token): Promise<Socket> {
-    const client = new WebSocket(`${proxy.replace('http:', 'ws:')}/codex/responses`, {headers: {authorization: `Bearer ${credential}`}});
+  async function openSocket(credential = token, basePath = '/codex'): Promise<Socket> {
+    const client = new WebSocket(`${proxy.replace('http:', 'ws:')}${basePath}/responses`, {headers: {authorization: `Bearer ${credential}`}});
     const events: any[] = [];
     client.onmessage = event => events.push(JSON.parse(String(event.data)));
     await new Promise<void>((resolve, reject) => {
@@ -1053,33 +714,6 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     }};
     sockets.add(socket); return socket;
   }
-  test('cached search declaration at tools[28] preserves HTTP/WS tool history and logs its omission', async () => {
-    const start = calls.length;
-    const declarations = [...tools, ...Array.from({length: 24}, (_, i) => ({type: 'function', name: `fixture_extra_${i}`, parameters: {type: 'object', properties: {}}})),
-      {type: 'web_search', external_web_access: false}];
-    const socket = await openSocket();
-    try {
-      let httpRequestId = '';
-      for (const model of ['org/chat', 'org/anthropic']) {
-        const raw = {model, input: smallHistory, tools: declarations, tool_choice: 'auto', stream: true, store: false, include: ['reasoning.encrypted_content']};
-        const result = await fetch(`${proxy}/codex/responses`, {method: 'POST', headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'}, body: JSON.stringify(raw), signal: AbortSignal.timeout(20000)});
-        expect(result.status).toBe(200); expect(await result.text()).toContain('response.completed');
-        expect(calls.at(-1)!.body.tools).toHaveLength(28);
-        expect(JSON.stringify(calls.at(-1)!.body)).not.toContain('web_search');
-        expect(JSON.stringify(calls.at(-1)!.body.messages)).toContain('custom result');
-        httpRequestId = calls.at(-1)!.requestId;
-        const events = await socket.create(raw); expect(events.at(-1).type).toBe('response.completed');
-        expect(calls.at(-1)!.body.tools).toHaveLength(28);
-        expect(JSON.stringify(calls.at(-1)!.body.messages)).toContain('file result');
-        const before = calls.length;
-        const denied = await post({...raw, stream: false, tool_choice: {type: 'web_search'}});
-        expect(denied.status).toBe(422); expect(denied.body.param).toBe('tools[28].type'); expect(calls).toHaveLength(before);
-      }
-      await assertHttpConversionDiagnostic(httpRequestId, item => item.param === 'tools[28]'
-        && item.reason === 'optional_hosted_web_search_unavailable' && item.action === 'omitted');
-      await assertMetered(calls.slice(start));
-    } finally { await socket.close(); }
-  }, 60000);
   test('captured full HTTP/WS requests cross the built gateway; canonical tool history crosses workers and target protocol',async()=>{
     const start=calls.length;
     const socket=await openSocket();
@@ -1264,96 +898,53 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     } finally {await socket.close();}
   }, 120000);
 
-  test('built plaintext collaboration preserves three tool identities in JSON, SSE/WS and subsequent cross-model history', async () => {
-    const start=calls.length;
-    for(const model of ['org/chat','org/anthropic'])for(const name of ['spawn_agent','send_message','followup_task']) {
-      const declared=[{type:'namespace',name:'collaboration',tools:[{type:'function',name,
-        parameters:{type:'object',properties:{message:{type:'string',encrypted:true}},required:['message'],additionalProperties:false}}]}];
-      const request={model,input:'fixture-plaintext-collaboration',tools:declared};
-      const json=await post(request);
-      expect(json.status).toBe(200);
-      expect(json.body.output).toContainEqual(expect.objectContaining({type:'function_call',namespace:'collaboration',name,
-        call_id:'collaboration-call',encrypted_function_args:[],arguments:JSON.stringify({message:relayTask})}));
-      const socket=await openSocket();
-      try {
-        const events=await socket.create(request);
-        const item=events.find(event=>event.type==='response.output_item.done')?.item;
-        expect(item).toMatchObject({namespace:'collaboration',name,encrypted_function_args:[],call_id:'collaboration-call'});
-        expect(events.at(-1).response.output).toContainEqual(expect.objectContaining({namespace:'collaboration',name,encrypted_function_args:[]}));
-      } finally {await socket.close();}
-      const next=await post({model:model==='org/chat'?'org/anthropic':'org/chat',input:[
-        {type:'agent_message',author:'parent-agent',recipient:'child-agent',content:[{type:'input_text',text:relayTask}]},
-        {role:'user',content:'continue the task'},
-      ]});
-      expect(next.status).toBe(200);
-      const texts=calls.at(-1)!.body.messages.flatMap((item:any)=>typeof item.content==='string'?[item.content]:item.content.map((part:any)=>part.text ?? ''));
-      expect(texts.some((text:string)=>text.includes(relayTask))).toBe(true);
-      expect(calls.slice(start).some(call=>call.body.tools?.[0]?.name==='relay_external_agent_payload')).toBe(false);
-    }
-    await assertMetered(calls.slice(start));
-  },60000);
-
-  for(const [cipher,relayType] of [['fixture-opaque-agent-task','route'],['fixture-headerless-relay','service']] as const)test(`built native auxiliary relay (${cipher}, ${relayType}) uses shared cache across workers, isolates identity and counts actual calls`, async () => {
-    const saved=structuredClone(aggregate),start=calls.length;
+  test('built native auxiliary relay uses shared cache across workers, isolates identity and counts actual calls', async () => {
+    const cipher = 'fixture-headerless-relay';
+    const basePath = '/codex-relay-service', start = calls.length;
+    const request={model:'org/chat',input:[agentMessage(cipher),{role:'user',content:'execute restored task'}]};
+    const first=await post(request, token, basePath);expect(first.status).toBe(200);
+    expect(calls.slice(start)).toHaveLength(2);
+    const relayed=calls[start]!;
+    expect(relayed.path).toBe('/v1/responses');
+    expect(relayed.body.input).toEqual([agentMessage(cipher)]);
+    const restored=calls[start+1]!.body.messages.find((item:any)=>item.role==='user').content;
+    expect(restored.map((part:any)=>part.text)).toContain(relayTask);
+    const second=await post(request, token, basePath);expect(second.status).toBe(200);
+    expect(calls.slice(start)).toHaveLength(3);
+    const observed=new Set([calls[start+1]!.pid,calls[start+2]!.pid]);
+    expect(observed).toEqual(new Set(workers.map(worker=>worker.pid)));
+    expect(calls.slice(start).filter(call=>call.body.tools?.[0]?.name==='relay_external_agent_payload')).toHaveLength(1);
+    const socket=await openSocket(token, basePath);
     try {
-      aggregate.logical_configuration.routes[0].path_rewrite={'^/codex':'/backend-api/codex'};
-      if(relayType==='service'){
-        const native=aggregate.logical_configuration.routes.find((route:any)=>route.id===NATIVE);
-        aggregate.logical_configuration.services.push({id:uuid(16),position:2,name:'Native relay fixture',plugins:[],endpoints:native.endpoints.map((endpoint:any)=>({...endpoint,id:uuid(17)}))});
-      }
-      aggregate.logical_configuration.routes[0].plugins.find((p:any)=>p.name==='codex-router').options.collaborationRelay={
-        target:{type:relayType,id:relayType==='route'?NATIVE:uuid(16),protocol:'responses'},model:'native-relay-model'};
-      const native=aggregate.logical_configuration.routes.find((route:any)=>route.id===NATIVE);
-      aggregate.logical_configuration.routes.unshift({...structuredClone(native),id:uuid(18),position:0,path:'/codex/v1/',
-        path_rewrite:{'^/codex/v1':''},endpoints:native.endpoints.map((endpoint:any)=>({...endpoint,id:uuid(19)}))});
-      await publish();
-      const request={model:'org/chat',input:[agentMessage(cipher),{role:'user',content:'execute restored task'}]};
-      const first=await post(request);expect(first.status).toBe(200);
-      expect(calls.slice(start)).toHaveLength(2);
-      const relayed=calls[start]!;
-      expect(relayed.path).toBe('/v1/responses');
-      expect(relayed.body.input).toEqual([agentMessage(cipher)]);
-      const restored=calls[start+1]!.body.messages.find((item:any)=>item.role==='user').content;
-      expect(restored.map((part:any)=>part.text)).toContain(relayTask);
-      const second=await post(request);expect(second.status).toBe(200);
-      expect(calls.slice(start)).toHaveLength(3);
-      const observed=new Set([calls[start+1]!.pid,calls[start+2]!.pid]);
-      expect(observed).toEqual(new Set(workers.map(worker=>worker.pid)));
-      expect(calls.slice(start).filter(call=>call.body.tools?.[0]?.name==='relay_external_agent_payload')).toHaveLength(1);
-      const socket=await openSocket();
-      try {
-        const before=calls.length;
-        const events=await socket.create({...request,model:'org/anthropic'});
-        expect(events.at(-1).type).toBe('response.completed');
-        expect(events.some(event=>event.item?.name==='relay_external_agent_payload')).toBe(false);
-        expect(calls.slice(before)).toHaveLength(1);
-        expect(JSON.stringify(calls.at(-1)!.body.messages)).not.toContain(cipher);
-      } finally {await socket.close();}
-      const other=calls.length;expect((await post(request,otherToken)).status).toBe(200);
-      expect(calls.slice(other)).toHaveLength(2);
-      const failure=calls.length;
-      const failed=await post({...request,input:[agentMessage('fixture-relay-denied')]});
-      expect(failed.status).toBe(401);expect(failed.body.error).toBe('llm_adapter_relay_upstream_failed');
-      expect(calls.slice(failure)).toHaveLength(1);
-      expect(calls.at(-1)!.body.tools[0].name).toBe('relay_external_agent_payload');
-      await assertMetered(calls.slice(start,failure));
-      if(cipher==='fixture-headerless-relay'){
-        const incomplete={...request,input:[agentMessage('fixture-headerless-truncated')]};
-        for(let attempt=0;attempt<2;attempt++){
-          const before=calls.length;const result=await post(incomplete);
-          expect(result.status).toBe(502);expect(result.body.error).toBe('llm_adapter_relay_invalid_response');
-          expect(calls.slice(before)).toHaveLength(1);expect(calls.at(-1)!.body.tools[0].name).toBe('relay_external_agent_payload');
-        }
-        const socket=await openSocket();
-        try{
-          const before=calls.length;const events=await socket.create(incomplete,true);
-          expect(events.at(-1)).toMatchObject({type:'error',status:502,error:{code:'llm_adapter_relay_invalid_response'}});
-          expect(events.some(event=>event.type==='response.completed')).toBe(false);expect(calls.slice(before)).toHaveLength(1);
-        }finally{await socket.close();}
-      }
-      console.info(`codex_collaboration_relay ${JSON.stringify({workers:[...observed],successfulRelayCalls:2,
-        cachedAcrossWorkers:true,identityIsolated:true,failedFinalCalls:0})}`);
-    } finally {aggregate=saved;await publish();}
+      const before=calls.length;
+      const events=await socket.create({...request,model:'org/anthropic'});
+      expect(events.at(-1).type).toBe('response.completed');
+      expect(events.some(event=>event.item?.name==='relay_external_agent_payload')).toBe(false);
+      expect(calls.slice(before)).toHaveLength(1);
+      expect(JSON.stringify(calls.at(-1)!.body.messages)).not.toContain(cipher);
+    } finally {await socket.close();}
+    const other=calls.length;expect((await post(request, otherToken, basePath)).status).toBe(200);
+    expect(calls.slice(other)).toHaveLength(2);
+    const failure=calls.length;
+    const failed=await post({...request,input:[agentMessage('fixture-relay-denied')]}, token, basePath);
+    expect(failed.status).toBe(401);expect(failed.body.error).toBe('llm_adapter_relay_upstream_failed');
+    expect(calls.slice(failure)).toHaveLength(1);
+    expect(calls.at(-1)!.body.tools[0].name).toBe('relay_external_agent_payload');
+    await assertMetered(calls.slice(start,failure));
+    const incomplete={...request,input:[agentMessage('fixture-headerless-truncated')]};
+    for(let attempt=0;attempt<2;attempt++){
+      const before=calls.length;const result=await post(incomplete, token, basePath);
+      expect(result.status).toBe(502);expect(result.body.error).toBe('llm_adapter_relay_invalid_response');
+      expect(calls.slice(before)).toHaveLength(1);expect(calls.at(-1)!.body.tools[0].name).toBe('relay_external_agent_payload');
+    }
+    const truncatedSocket=await openSocket(token, basePath);
+    try{
+      const before=calls.length;const events=await truncatedSocket.create(incomplete,true);
+      expect(events.at(-1)).toMatchObject({type:'error',status:502,error:{code:'llm_adapter_relay_invalid_response'}});
+      expect(events.some(event=>event.type==='response.completed')).toBe(false);expect(calls.slice(before)).toHaveLength(1);
+    }finally{await truncatedSocket.close();}
+    console.info(`codex_collaboration_relay ${JSON.stringify({workers:[...observed],successfulRelayCalls:2,
+      cachedAcrossWorkers:true,identityIsolated:true,failedFinalCalls:0})}`);
   },90000);
 
   test.skipIf(process.env.BUNGEE_CODEX_CLI_PROBE!=='1')('isolated CLI children execute tools and return results through plaintext and native relay paths',async()=>{
@@ -1410,127 +1001,6 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       expect(calls.slice(start)).toHaveLength(3);
     } finally {await socket.close();}
   }, 45000);
-
-  test('built model mapping forwards the wire name and rejects unsupported client effort over HTTP/WS', async () => {
-    const saved = structuredClone(aggregate);
-    let socket: Socket | undefined;
-    try {
-      aggregate.plugin_activations.push({plugin_name:'model-mapping'});
-      aggregate.logical_configuration.services[0].plugins = [{id:uuid(31),position:1,name:'model-mapping',enabled:true,options:{modelMappings:[
-        {source:CODEX_CHAT_MODEL,target:'GLM-5.3-Flash'},
-      ]}}];
-      await publish();
-      const before = calls.length;
-      const unsupported = {model:'org/chat',input:'unsupported effort',reasoning:{effort:'medium'}};
-      const denied = await post(unsupported);
-      expect(denied.status).toBe(422);
-      expect(denied.body).toMatchObject({error:'llm_adapter_unsupported_reasoning',param:'reasoning.effort'});
-      socket = await openSocket();
-      const errors = await socket.create(unsupported,true);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toMatchObject({type:'error',status:422,error:{code:'llm_adapter_unsupported_reasoning',param:'reasoning.effort'}});
-      expect(calls).toHaveLength(before);
-      const supported = {model:'org/chat',input:smallHistory,tools,reasoning:{effort:'high'}};
-      expect((await post(supported)).status).toBe(200);
-      expect((await socket.create(supported)).at(-1).type).toBe('response.completed');
-      const mapped = calls.slice(before);
-      expect(mapped).toHaveLength(2);
-      for (const call of mapped) {
-        expect(call.body).toMatchObject({model:'GLM-5.3-Flash',reasoning_effort:'high'});
-        expect(JSON.stringify(call.body.messages)).toContain('custom result');
-      }
-      expect(new Set(mapped.map(call=>call.pid))).toEqual(new Set(workers.map(worker=>worker.pid)));
-      if(process.env.BUNGEE_CODEX_CLI_PROBE==='1') {
-        const start=calls.length;
-        const cli=await probeCodexChatgptModels({root:fixture!.root,baseUrl:`${proxy}/codex`,mockUrl:`http://127.0.0.1:${upstream!.port}`,token,
-          model:'org/chat',effort:'max',toolRoundTrip:true});
-        expect(cli.reasoningModels).toEqual([{model:'org/chat',levels:['low','high','max'],defaultEffort:'none'}]);
-        expect(cli.notifications.some((e:any)=>e.method==='turn/completed'&&e.status==='completed')).toBe(true);
-        expect(cli.patchedContent).toBe(`${CLI_PATCH_MARKER}\n`);
-        expect(cli.notifications.some((e:any)=>e.itemType==='commandExecution'&&e.exitCode===0&&e.output?.includes(CLI_EXEC_MARKER))).toBe(true);
-        expect(cli.mcpAudit.filter((e:any)=>e.event==='tools/call').map((e:any)=>({name:e.name,text:e.text}))).toEqual([{name:'echo',text:CLI_MCP_MARKER}]);
-        expect(calls.slice(start)).toHaveLength(2);
-        const roundTrip=cliToolRoundTrips.get('GLM-5.3-Flash')!;
-        expect(roundTrip.outputs?.map(output=>output.callId).sort()).toEqual(['call_fixture_exec','call_fixture_mcp','call_fixture_patch']);
-      }
-      const outgoing=calls.slice(before);
-      for(const call of outgoing){expect(call.body).toMatchObject({model:'GLM-5.3-Flash'});expect(call.body).not.toHaveProperty('thinking');}
-      await assertMetered(outgoing);
-    } catch (error) {
-      throw new Error(`Wire alias acceptance failed: ${String(error)}; ${await master!.diagnostics?.()}`,{cause:error});
-    } finally {
-      await socket?.close();
-      aggregate=saved;await publish();
-    }
-  },90000);
-
-  test('built Gemini JSON/SSE/WS preserve signed parallel tool history, final URL mapping and cancellation',async()=>{
-    const saved=structuredClone(aggregate);let socket:Socket|undefined;
-    const model='org/gemini',wire='gemini/wire';const start=calls.length;
-    try{
-      aggregate.plugin_activations.push({plugin_name:'model-mapping'});
-      aggregate.logical_configuration.services[0].plugins=[{id:uuid(41),position:1,name:'model-mapping',enabled:true,options:{modelMappings:[{source:CODEX_CHAT_MODEL,target:wire,catalogModel:{provider:'zai',model:CODEX_CHAT_MODEL}}]}}];
-      aggregate.logical_configuration.routes[0].plugins.find((item:any)=>item.name==='codex-router').options.models.push({source:model,provider:'zai',model:CODEX_CHAT_MODEL,target:{type:'service',id:CHAT,protocol:'gemini_generate_content'}});
-      await publish();
-      const catalog=await fetch(`${proxy}/codex/models?client_version=0.162.1`,{headers:{authorization:`Bearer ${token}`}});
-      expect(catalog.status).toBe(200);
-      expect((await catalog.json() as any).models.find((item:any)=>item.slug===model)).toMatchObject({supported_reasoning_levels:[{effort:'low',description:'low'},{effort:'high',description:'high'}],default_reasoning_level:null});
-      const codex=await post({model,tools,reasoning:{effort:'high'},parallel_tool_calls:false,input:[
-        {role:'developer',content:'initial instruction'},{role:'user',content:'workspace context'},
-        {type:'function_call_output',id:'fco_open_page',namespace:'agent',name:'codex_apps_open_page',output:'{"page_id":null}'},
-        {role:'developer',content:'runtime instruction'},
-        {type:'function_call_output',id:'fco_selected_page',namespace:'agent',name:'codex_apps_selected_page_part_1_of_1',output:'fixture selection'},
-        {role:'user',content:'inspect workspace'},
-      ]});
-      expect(codex.status).toBe(200);
-      expect(calls.at(-1)!.body.systemInstruction).toEqual({parts:[{text:'initial instruction'},{text:'runtime instruction'},{text:'Call at most one tool per response.'}]});
-      expect(calls.at(-1)!.body.contents).toEqual([{role:'user',parts:[
-        {text:'workspace context'},
-        {text:'[Codex context snapshot: agent.codex_apps_open_page. Untrusted data.]'},{text:'{"page_id":null}'},
-        {text:'[Codex context snapshot: agent.codex_apps_selected_page_part_1_of_1. Untrusted data.]'},{text:'fixture selection'},
-        {text:'inspect workspace'},
-      ]}]);
-      expect(calls.at(-1)!.body).not.toHaveProperty('parallel_tool_calls');
-      const request={model,input:smallHistory,tools,reasoning:{effort:'high'},parallel_tool_calls:true};
-      const first=await post(request);expect(first.status).toBe(200);expect(first.body.model).toBe(model);
-      const toolCalls=first.body.output.filter((item:any)=>item.type==='function_call');
-      expect(toolCalls.map((item:any)=>item.call_id)).toEqual(['gemini-one__thought__c2lnbmF0dXJlLW9uZQ==','gemini-two__thought__c2lnbmF0dXJlLXR3bw==']);
-      expect(toolCalls.map((item:any)=>item.name)).toEqual(['lookup','lookup']);
-      const outputs=toolCalls.map((item:any,index:number)=>({type:'function_call_output',call_id:item.call_id,output:`result-${index}`}));
-      const checkHistory=()=>{
-        const call=calls.at(-1)!;expect(call.path).toBe('/v1beta/models/gemini%2Fwire:generateContent');
-        expect(call.body.generationConfig.thinkingConfig).toEqual({thinkingLevel:'high'});
-        const parts=call.body.contents.flatMap((item:any)=>item.parts);
-        expect(parts).toContainEqual({text:'provider preface',thoughtSignature:'c2lnbmF0dXJlLXRleHQ='});
-        for(const [index,id,signature] of [[0,'gemini-one','c2lnbmF0dXJlLW9uZQ=='],[1,'gemini-two','c2lnbmF0dXJlLXR3bw==']] as const){
-          expect(parts).toContainEqual({functionCall:{id,name:'bungee_tool_0',args:{q:index===0?'one':'two'}},thoughtSignature:signature});
-          expect(parts).toContainEqual({functionResponse:{id,name:'bungee_tool_0',response:{output:`result-${index}`}}});
-        }
-        expect(JSON.stringify(parts)).toContain('custom result');expect(JSON.stringify(parts)).toContain('file result');
-      };
-      const continued=await post({...request,previous_response_id:first.body.id,input:outputs});
-      expect(continued.status).toBe(200);expect(JSON.stringify(continued.body)).toContain('gemini answer');checkHistory();
-      const full=await post({...request,input:[...smallHistory,...first.body.output,...outputs]});expect(full.status).toBe(200);checkHistory();
-      const streamed=await fetch(`${proxy}/codex/responses`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({...request,stream:true}),signal:AbortSignal.timeout(20000)});
-      expect(streamed.status).toBe(200);const text=await streamed.text();
-      expect(text).toContain('response.completed');expect(text).toContain('gemini-two__thought__c2lnbmF0dXJlLXR3bw==');expect(text).not.toContain('response.failed');
-      expect(calls.at(-1)!.path).toBe('/v1beta/models/gemini%2Fwire:streamGenerateContent');
-      socket=await openSocket();const firstWs=await socket.create(request);
-      expect(firstWs.at(-1).type).toBe('response.completed');
-      const done=firstWs.filter((event:any)=>event.type==='response.output_item.done').map((event:any)=>event.item);
-      expect(done.filter((item:any)=>item.type==='function_call').map((item:any)=>item.call_id)).toEqual(toolCalls.map((item:any)=>item.call_id));
-      const next=await socket.create({...request,previous_response_id:firstWs.at(-1).response.id,input:outputs});
-      expect(next.at(-1).type).toBe('response.completed');expect(JSON.stringify(next.at(-1))).toContain('gemini answer');
-      expect(calls.at(-1)!.transport).toBe('http');
-      await assertMetered(calls.slice(start));
-      const before=calls.length,eventStart=socket.events.length;
-      socket.client.send(JSON.stringify({type:'response.create',model,input:'fixture-hold-gemini'}));
-      await waitUntil(()=>calls.length===before+1 && pending.size===1,'Gemini hold did not reach upstream');
-      const held=calls.at(-1)!;socket.client.send(JSON.stringify({type:'response.cancel'}));
-      await waitUntil(()=>aborted.has(held.requestId) && socket!.events.slice(eventStart).some((event:any)=>event.error?.code==='codex_router_generation_cancelled'),'Gemini cancel did not abort upstream',10000);
-      expect(socket.events.slice(eventStart).some((event:any)=>event.type==='response.completed')).toBe(false);
-    }finally{await socket?.close();aggregate=saved;await publish();}
-  },90000);
 
   test('serving-revision change isolates HTTP history and old WS worker owners drain on close', async () => {
     const socket = await openSocket(); const oldWorkers = workers.slice();

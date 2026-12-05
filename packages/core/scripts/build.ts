@@ -19,6 +19,9 @@ const build = Bun.spawn({
     outputDirectory,
     '--target',
     'bun',
+    // Keep chunks beside the explicit Worker entrypoints and bundled plugins.
+    '--splitting',
+    '--chunk-naming=chunk-[name]-[hash].js',
   ],
   cwd: packageRoot,
   stdout: 'inherit',

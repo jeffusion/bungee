@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, rename, rm, writeFile, readFile, symlink } from 'node:fs/promises';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { cp, mkdtemp, mkdir, rename, rm, writeFile, readFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createPlan, git, main, testCommand, workingSnapshot } from '../../../checks/select-tests';
@@ -12,12 +12,25 @@ async function save(root: string, message: string): Promise<string> {
   await git(root,['add','.']); await git(root,['-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m',message]);
   return (await git(root,['rev-parse','HEAD'])).toString().trim();
 }
-async function repo(): Promise<{ root: string; base: string }> {
-  const root = await mkdtemp(join(tmpdir(),'bungee-select-tests-')); roots.push(root); await git(root,['init','-q']);
+let templateRepoRoot: string | undefined;
+let templateBase: string;
+beforeAll(async () => {
+  const root = templateRepoRoot = await mkdtemp(join(tmpdir(),'bungee-select-tests-template-'));
+  await git(root,['init','-q']);
   for (const module of ['','packages/core/','packages/ui/','packages/cli/','packages/llms/','plugins/a/','plugins/b/']) for (const phase of ['unit','integration']) await put(root,`${module}tests/${phase}/one.test.ts`,"import {test,expect} from 'bun:test'; test('ok',()=>expect(1).toBe(1));");
   await put(root,'plugins/a/manifest.json','{"name":"a"}'); await put(root,'plugins/b/manifest.json','{"name":"b","dependencies":{"a":"*"}}');
   await put(root,'plugins/a/server/old name.ts'); await put(root,'plugins/b/server/index.ts'); await put(root,'.gitignore','ignored/\n');
-  return { root, base: await save(root,'base') };
+  templateBase = await save(root,'base');
+});
+afterAll(async () => {
+  if (templateRepoRoot !== undefined) await rm(templateRepoRoot, { recursive: true, force: true });
+});
+async function repo(): Promise<{ root: string; base: string }> {
+  if (templateRepoRoot === undefined) throw new Error('Git test template is unavailable');
+  const root = await mkdtemp(join(tmpdir(), 'bungee-select-tests-'));
+  roots.push(root);
+  await cp(templateRepoRoot, root, { recursive: true });
+  return { root, base: templateBase };
 }
 describe('Git test planning and execution contract', () => {
   test('full CLI planning uses the checkout even when its source commit is absent', async () => {
@@ -37,15 +50,15 @@ describe('Git test planning and execution contract', () => {
     expect(alternate).toEqual({...value,head:'e'.repeat(40)});
     await expect(git(root,['cat-file','-e',`${source}^{commit}`])).rejects.toThrow();
   });
-  test('invalid source metadata fails at the CLI boundary without producing a plan', async () => {
+  test('invalid source metadata is rejected before planning', async () => {
     const {root,base}=await repo();
-    for (const head of ['', 'main', base.slice(0,7), 'A'.repeat(40), 'g'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(64)]) {
-      const child=Bun.spawn([process.execPath,join(import.meta.dir,'../../../checks/select-tests.ts'),'--base',base,'--committed','--head',head],{cwd:root,stdout:'pipe',stderr:'pipe'});
-      const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-      expect(status).toBe(1); expect(stdout).toBe('');
-      expect(stderr).toContain(head ? 'Invalid source head SHA' : 'Missing value: --head');
+    for (const head of ['', 'main']) {
+      await expect(main(['--base', base, '--committed', '--head', head], root))
+        .rejects.toThrow(head ? 'Invalid source head SHA' : 'Missing value: --head');
     }
-    for (const head of ['', null, 123]) await expect(createPlan(root,{base,head:head as string})).rejects.toThrow('Invalid source head SHA');
+    for (const head of ['', null, 123, base.slice(0,7), 'A'.repeat(40), 'g'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(64)]) {
+      await expect(createPlan(root,{base,head:head as string})).rejects.toThrow('Invalid source head SHA');
+    }
     expect((await createPlan(root,{base,committed:true})).head).toBeUndefined();
   });
   test.each(['pull_request','release'])('%s workflow scripts preserve source and execution identities', async event => {
@@ -151,8 +164,14 @@ describe('Git test planning and execution contract', () => {
     const {root,base}=await repo();
     await put(root,'package.json',JSON.stringify({scripts:{build:"bun -e 'import {appendFileSync,mkdirSync} from \"node:fs\";mkdirSync(\"ignored\",{recursive:true});appendFileSync(\"ignored/order\",\"build\\n\")'"}}));
     const snapshot=await workingSnapshot(root);
+    const phases=new Set<string>();
     for (const file of snapshot.paths.filter(path => path.endsWith('.test.ts'))) {
-      const phase=file.match(/tests\/(unit|integration)\//)![1];
+      const phase=file.match(/tests\/(unit|integration)\//)![1]!;
+      if (phases.has(phase)) {
+        await rm(join(root,file));
+        continue;
+      }
+      phases.add(phase);
       await put(root,file,`import {test} from 'bun:test'; import {appendFileSync} from 'node:fs'; test('order',()=>appendFileSync('ignored/order','${phase}\\n'));`);
     }
     const script=join(import.meta.dir,'../../../checks/select-tests.ts');
@@ -161,10 +180,10 @@ describe('Git test planning and execution contract', () => {
       const [code,stdout]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]); return {code,stdout};
     }
     const first=await run(); expect(first.code).toBe(0); expect(JSON.parse(first.stdout).mode).toBe('full');
-    expect((await readFile(join(root,'ignored/order'),'utf8')).trim().split('\n')).toEqual(['build',...Array(7).fill('unit'),...Array(7).fill('integration')]);
+    expect((await readFile(join(root,'ignored/order'),'utf8')).trim().split('\n')).toEqual(['build','unit','integration']);
     await put(root,'package.json','{"scripts":{"build":"bun -e \'process.exit(7)\'"}}');
     expect((await run()).code).toBe(7);
-    expect((await readFile(join(root,'ignored/order'),'utf8')).trim().split('\n')).toHaveLength(15);
+    expect((await readFile(join(root,'ignored/order'),'utf8')).trim().split('\n')).toHaveLength(3);
   });
   test('native execution records cover the complete selected suite', async () => {
     const {root,base}=await repo();

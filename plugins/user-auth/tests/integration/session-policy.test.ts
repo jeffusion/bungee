@@ -9,16 +9,21 @@ import { PLUGIN_DURABLE_STATE_SCHEMA_SQL, PluginDurableStateStore } from '../../
 import type { ControlHostContext } from '../../../../packages/core/src/plugin-control/contracts';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../../../packages/core/tests/helpers/test-budgets';
 import { createControl, recoverIdentity } from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 const password = 'session-policy-password';
-const resources: {db: Database; dir: string}[] = [];
-afterEach(() => { for (const {db, dir} of resources.splice(0)) { db.close(); rmSync(dir, {recursive: true, force: true}); } });
+const resources: {db: Database; dir?: string}[] = [];
+afterEach(() => { for (const {db, dir} of resources.splice(0)) { db.close(); if (dir !== undefined) rmSync(dir, {recursive: true, force: true}); } });
 const req = (path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) => new Request('https://example.com' + path, {
   method, headers: {'content-type': 'application/json', ...headers}, ...(body === undefined ? {} : {body: JSON.stringify(body)}),
 });
-async function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'session-policy-')), path = join(dir, 'state.db'), db = new Database(path);
-  resources.push({db, dir}); db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL);
+async function fixture(persistent = false) {
+  const dir = persistent ? mkdtempSync(join(tmpdir(), 'session-policy-')) : undefined;
+  const path = dir === undefined ? undefined : join(dir, 'state.db');
+  const db = new Database(path ?? ':memory:');
+  resources.push(dir === undefined ? {db} : {db, dir}); db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL);
   const state = new PluginDurableStateStore(db).forNamespace('user-auth');
   const host: ControlHostContext = {signal: new AbortController().signal, durableState: state, secretStore: {} as never, storage: {} as never};
   let now = 1_000_000;
@@ -98,9 +103,9 @@ describe('configurable local management session policy', () => {
   }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
   test('persistent policy and per-session snapshots survive reopening the database', async () => {
-    const f = await fixture(); await f.save(0, 43200); const session = await f.login();
+    const f = await fixture(true); await f.save(0, 43200); const session = await f.login();
     f.control.dispose(); f.db.close(); resources.splice(resources.findIndex(r => r.db === f.db), 1);
-    const reopened = new Database(f.path); resources.push({db: reopened, dir: f.dir});
+    const reopened = new Database(f.path!); resources.push({db: reopened, dir: f.dir!});
     const state = new PluginDurableStateStore(reopened).forNamespace('user-auth');
     const control = createControl({...f.host, durableState: state}, {now: () => f.now() + 24 * 60 * 60_000}); await control.start();
     expect((await state.get('session-policy'))!.value).toEqual({schema: 3,policy:{idleTimeoutMinutes: 0, absoluteTimeoutMinutes: 43200}});
@@ -112,10 +117,10 @@ describe('configurable local management session policy', () => {
   }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
   test('observed idle expiration survives database reopening and wall-clock rollback',async()=>{
-    const f=await fixture(),session=await f.login();f.advance(30*60_000);
+    const f=await fixture(true),session=await f.login();f.advance(30*60_000);
     expect(await f.control.authenticate(req('/self','GET',undefined,session.headers))).toBeNull();
     f.control.dispose();f.db.close();resources.splice(resources.findIndex(r=>r.db===f.db),1);
-    const db=new Database(f.path);resources.push({db,dir:f.dir});
+    const db=new Database(f.path!);resources.push({db,dir:f.dir!});
     const state=new PluginDurableStateStore(db).forNamespace('user-auth');
     const control=createControl({...f.host,durableState:state},{now:()=>1_000_000});await control.start();
     expect(await control.authenticate(req('/self','GET',undefined,session.headers))).toBeNull();

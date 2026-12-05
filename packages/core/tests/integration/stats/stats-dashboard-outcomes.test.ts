@@ -1,5 +1,6 @@
-import { afterEach,describe,expect,spyOn,test } from 'bun:test';
+import { afterAll,afterEach,beforeAll,describe,expect,spyOn,test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { copyFileSync,readdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LogQueryService } from '../../../src/api/logs';
@@ -12,10 +13,20 @@ import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets
 
 const writers:AccessLogWriter[]=[],roots:string[]=[];
 const base=60000,target='https://chatgpt.com';
+let templateRoot:string|undefined,templatePath:string;
+beforeAll(()=>{
+  templateRoot=makeCanonicalTempDir('bungee-dashboard-template');
+  templatePath=join(templateRoot,'access.db');
+  const db=new Database(templatePath);
+  try{migrateAccessDatabase(db);}finally{db.close();}
+  expect(readdirSync(templateRoot)).toEqual(['access.db']);
+});
+afterAll(async()=>{if(templateRoot)await rm(templateRoot,{recursive:true,force:true});});
 afterEach(async()=>{for(const writer of writers.splice(0))await writer.close();for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 function service(){
   const root=makeCanonicalTempDir('bungee-dashboard');roots.push(root);const path=join(root,'access.db');
-  const db=new Database(path);migrateAccessDatabase(db);const writer=new AccessLogWriter(db);writers.push(writer);
+  copyFileSync(templatePath,path);
+  const db=new Database(path);const writer=new AccessLogWriter(db);writers.push(writer);
   return {db,path,writer,query:new LogQueryService(db)};
 }
 function attempt(writer:AccessLogWriter,id:string,requestId:string,status:number,transport:'completed'|'failed'|'cancelled'='completed',upstream=target,timestamp=base){

@@ -1,6 +1,9 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { authFixture, PASSWORD, PUBLIC_ORIGIN, request } from '../helpers/auth-fixture';
 import { createControl } from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 async function fixture() {
   const network: { calls: number; result: { success: boolean; hostname: string; action: string }; error?: Error; before?: () => Promise<void> } = { calls: 0, result: { success: true, hostname: 'manager.example', action: 'local-login' } };
@@ -83,17 +86,25 @@ test('another control revoking the actor during secret write prevents publicatio
 });
 
 test('an unanswered Siteverify request times out and cannot create a session', async () => {
+  let startedBeforeDeadline = false, aborted = false;
   const f = await authFixture({ fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
     const signal = init?.signal;
-    if (!signal) { reject(new Error('Missing timeout signal')); return; }
-    if (signal.aborted) reject(signal.reason);
-    else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    if (!signal || signal.aborted) { reject(new Error('Expected a pending deadline')); return; }
+    startedBeforeDeadline = true;
+    signal.addEventListener('abort', () => { aborted = true; reject(signal.reason); }, { once: true });
   }) }), owner = await f.login();
   expect((await f.call(owner, '/turnstile', 'PUT', { version: 1, enabled: true, siteKey: 'site', secret: 'secret', hostnames: ['manager.example'] })).status).toBe(200);
-  const response = await f.control.login(request('/login', 'POST', { username: 'owner', password: PASSWORD, transport: 'bearer', turnstileToken: 'unanswered-token' }));
-  expect(response.status).toBe(401);
-  expect((await f.state.list()).filter(r => r.key.startsWith('session:'))).toHaveLength(1);
-}, 15000);
+  const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeout = spyOn(AbortSignal, 'timeout').mockImplementation(ms => nativeTimeout(ms === 5000 ? 50 : ms));
+  try {
+    const response = await f.control.login(request('/login', 'POST', { username: 'owner', password: PASSWORD, transport: 'bearer', turnstileToken: 'unanswered-token' }));
+    expect(response.status).toBe(401);
+    expect(timeout.mock.calls).toEqual([[5000]]);
+    expect(startedBeforeDeadline).toBe(true);
+    expect(aborted).toBe(true);
+    expect((await f.state.list()).filter(r => r.key.startsWith('session:'))).toHaveLength(1);
+  } finally { timeout.mockRestore(); }
+});
 
 test('unknown durable publication ACK keeps the confirmed secret reference and exposes committed configuration on reload', async () => {
   const f = await authFixture(), owner = await f.login(); let lose = true;

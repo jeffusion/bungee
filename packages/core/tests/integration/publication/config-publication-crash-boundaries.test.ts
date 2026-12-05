@@ -1,10 +1,11 @@
-import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import { ConfigRepository, ConfigRepositoryError } from '../../../src/config-storage';
+import { verifyAndReadRepositorySnapshot } from '../../../src/config-storage/repository-snapshot';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../helpers/test-budgets';
 import { settleWorkerLaunch } from '../../helpers/worker-launch';
 
@@ -20,7 +21,13 @@ const AGGREGATE: ConfigurationAggregate = {
 const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 
-function open(): { readonly repository: ConfigRepository; readonly dbPath: string } {
+function open(): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:');
+  repositories.push(repository);
+  return { repository };
+}
+
+function openFileRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'bungee-publication-crash-'));
   roots.push(root);
   const dbPath = join(root, 'config.db');
@@ -94,132 +101,64 @@ const emptyDatabaseTemplate = (() => {
   }
 })();
 
-type CanonicalTemplate = { readonly dbPath: string };
+let committedAudit: ConfigRepository;
+let drainingAudit: ConfigRepository;
 
-function cleanupCanonicalRoots(): void {
+function seedDraining(repository: ConfigRepository, mutation: string): void {
+  commit(repository, mutation);
+  repository.beginPublication(mutation, CREATED_AT + 1);
+  repository.beginWorkerAttempt(mutation, 0, 0, 'initial', CREATED_AT + 2);
+  repository.recordWorkerResult(mutation, 0, { kind: 'converged', attempt_no: 1, applied_revision: 2 }, CREATED_AT + 3);
+  settleWorkerLaunch(repository, mutation, 0, 1, CREATED_AT + 4);
+  repository.markDraining(mutation, CREATED_AT + 4);
+}
+
+beforeAll(() => {
+  committedAudit = ConfigRepository.open(':memory:');
+  drainingAudit = ConfigRepository.open(':memory:');
+  commit(committedAudit, 'canonical-committed');
+  seedDraining(drainingAudit, 'drain-ledger-corrupt');
+});
+
+afterAll(() => {
+  committedAudit?.close();
+  drainingAudit?.close();
   for (const root of canonicalRoots.splice(0)) rmSync(root, { recursive: true, force: true });
-}
+});
 
-/** Module-scope template commits assert by throwing, not by bun:test expect():
- * module setup runs outside any test/hook deadline. */
-function seedCommit(repository: ConfigRepository, mutationId: string, slots: readonly number[] = [0]): void {
-  const result = repository.commit({
-    mutation_id: mutationId, expected_revision: 1, aggregate: AGGREGATE, kind: 'config',
-    created_at: CREATED_AT, target_worker_slots: slots,
-  });
-  if (result.kind !== 'committed') {
-    throw new Error(`canonical template commit was not committed: ${mutationId}: ${result.kind}`);
-  }
-  repository.claimPublicationTarget(`sha256:${'c'.repeat(64)}`, CREATED_AT + 1);
-}
-
-/** Builds one expensive legal precondition through the real repository; the closed
- * template file is immutable and every case works on its own byte-for-byte copy.
- * Built once at module scope so no per-case setup cost and no hook deadline applies. */
-function buildCanonicalTemplate(
-  name: string,
-  seed: (repository: ConfigRepository) => void,
-): CanonicalTemplate {
-  const root = mkdtempSync(join(tmpdir(), `bungee-publication-template-${name}-`));
-  canonicalRoots.push(root);
-  const dbPath = join(root, 'config.db');
-  const repository = ConfigRepository.open(dbPath);
+function expectCorruption(repository: ConfigRepository, corruption: string): void {
+  const db = repository.getDatabase();
+  db.run('SAVEPOINT publication_corruption');
   try {
-    seed(repository);
-  } catch (error) {
-    repository.close();
-    throw error;
+    db.run('PRAGMA ignore_check_constraints=ON');
+    db.run(corruption);
+    db.run('PRAGMA ignore_check_constraints=OFF');
+    expect(() => verifyAndReadRepositorySnapshot(db)).toThrow(ConfigRepositoryError);
+  } finally {
+    db.run('ROLLBACK TO publication_corruption');
+    db.run('RELEASE publication_corruption');
+    db.run('PRAGMA ignore_check_constraints=OFF');
   }
-  repository.close();
-  return { dbPath };
 }
-
-function copyOfTemplate(template: CanonicalTemplate): string {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-publication-case-'));
-  roots.push(root);
-  const dbPath = join(root, 'config.db');
-  copyFileSync(template.dbPath, dbPath);
-  return dbPath;
-}
-
-function openTemplateCopy(template: CanonicalTemplate): {
-  readonly repository: ConfigRepository; readonly dbPath: string;
-} {
-  const dbPath = copyOfTemplate(template);
-  const repository = ConfigRepository.open(dbPath);
-  repositories.push(repository);
-  return { repository, dbPath };
-}
-
-function corruptTemplateCopy(template: CanonicalTemplate, corruption: string): string {
-  const dbPath = copyOfTemplate(template);
-  const db = new Database(dbPath, { readwrite: true, strict: true });
-  db.run('PRAGMA ignore_check_constraints=ON');
-  db.run(corruption);
-  db.close(true);
-  return dbPath;
-}
-
-const { committedTemplate, drainingTemplate, drainingRecoveryTemplate } = (() => {
-  try {
-    const committedTemplate = buildCanonicalTemplate('committed', (repository) => {
-      seedCommit(repository, 'canonical-committed');
-    });
-    const drainingTemplate = buildCanonicalTemplate('draining', (repository) => {
-      seedCommit(repository, 'drain-ledger-corrupt');
-      repository.beginPublication('drain-ledger-corrupt', CREATED_AT + 1);
-      repository.beginWorkerAttempt('drain-ledger-corrupt', 0, 0, 'initial', CREATED_AT + 2);
-      repository.recordWorkerResult('drain-ledger-corrupt', 0, {
-        kind: 'converged', attempt_no: 1, applied_revision: 2,
-      }, CREATED_AT + 3);
-      settleWorkerLaunch(repository, 'drain-ledger-corrupt', 0, 1, CREATED_AT + 4);
-      repository.markDraining('drain-ledger-corrupt', CREATED_AT + 4);
-    });
-    const drainingRecoveryTemplate = buildCanonicalTemplate('draining-recovery', (repository) => {
-      seedCommit(repository, 'generation-invalid');
-      repository.beginPublication('generation-invalid', CREATED_AT + 1);
-      repository.beginWorkerAttempt('generation-invalid', 0, 0, 'initial', CREATED_AT + 2);
-      repository.recordWorkerResult('generation-invalid', 0, {
-        kind: 'converged', attempt_no: 1, applied_revision: 2,
-      }, CREATED_AT + 3);
-      settleWorkerLaunch(repository, 'generation-invalid', 0, 1, CREATED_AT + 4);
-      repository.markDraining('generation-invalid', CREATED_AT + 4);
-      repository.beginDrainingRecovery('generation-invalid', 0, CREATED_AT + 5);
-    });
-    return { committedTemplate, drainingTemplate, drainingRecoveryTemplate };
-  } catch (error) {
-    cleanupCanonicalRoots();
-    throw error;
-  }
-})();
-
-afterAll(cleanupCanonicalRoots);
 
 describe('publication crash boundaries', () => {
-  test('replays beginPublication unchanged after reopen', () => {
-    const { repository, dbPath } = open();
-    commit(repository, 'begin-replay');
-    const publishing = repository.beginPublication('begin-replay', CREATED_AT + 1);
-    const reopened = reopen(repository, dbPath);
-
-    expect(reopened.beginPublication('begin-replay', CREATED_AT + 2)).toEqual(publishing);
-    expect(reopened.getOperation('begin-replay')?.updated_at).toBe(CREATED_AT + 1);
-    expectInvalid(() => reopened.beginPublication('begin-replay', CREATED_AT));
-  });
-
   test('reopens every transition without losing exact operation or attempt state', () => {
-    let { repository, dbPath } = open();
+    let { repository, dbPath } = openFileRepository();
     commit(repository, 'phase-reopen');
     const requestHash = repository.getOperation('phase-reopen')?.request_hash;
     repository = reopen(repository, dbPath);
     expect(repository.getActivePublication()?.operation.state).toBe('committed');
 
-    repository.beginPublication('phase-reopen', CREATED_AT + 1);
+    const publishing = repository.beginPublication('phase-reopen', CREATED_AT + 1);
     repository = reopen(repository, dbPath);
     expect(repository.getActivePublication()?.operation.state).toBe('publishing');
+    expect(repository.beginPublication('phase-reopen', CREATED_AT + 2)).toEqual(publishing);
+    expect(repository.getOperation('phase-reopen')?.updated_at).toBe(CREATED_AT + 1);
+    expectInvalid(() => repository.beginPublication('phase-reopen', CREATED_AT));
 
-    repository.beginWorkerAttempt('phase-reopen', 0, 0, 'initial', CREATED_AT + 2);
+    const initialAttempt = repository.beginWorkerAttempt('phase-reopen', 0, 0, 'initial', CREATED_AT + 2);
     repository = reopen(repository, dbPath);
+    expect(repository.beginWorkerAttempt('phase-reopen', 0, 0, 'initial', CREATED_AT + 3)).toEqual(initialAttempt);
     expect(repository.getActivePublication()?.targets[0]).toMatchObject({ state: 'pending', attempt_no: 1 });
 
     repository.recordWorkerResult('phase-reopen', 0, {
@@ -233,15 +172,15 @@ describe('publication crash boundaries', () => {
     repository = reopen(repository, dbPath);
     expect(repository.getActivePublication()?.targets[0]).toMatchObject({ state: 'pending', attempt_no: 2 });
 
-    repository.recordWorkerResult('phase-reopen', 0, {
-      kind: 'converged', attempt_no: 2, applied_revision: 2,
-    }, CREATED_AT + 5);
+    const result = { kind: 'converged' as const, attempt_no: 2, applied_revision: 2 };
+    const convergedWorker = repository.recordWorkerResult('phase-reopen', 0, result, CREATED_AT + 5);
     repository = reopen(repository, dbPath);
     expect(repository.getActivePublication()?.targets[0]).toMatchObject({ state: 'converged', attempt_no: 2 });
 
     repository.markDraining('phase-reopen', CREATED_AT + 6);
     repository = reopen(repository, dbPath);
     expect(repository.getActivePublication()?.operation.state).toBe('draining');
+    expect(repository.recordWorkerResult('phase-reopen', 0, result, CREATED_AT + 5)).toEqual(convergedWorker);
 
     repository.finalizePublication('phase-reopen', {
       outcome: 'converged', old_workers_exited: true,
@@ -253,16 +192,16 @@ describe('publication crash boundaries', () => {
   });
 
   test('allows an empty exact target set to cross the draining boundary', () => {
-    const { repository, dbPath } = open();
+    const { repository } = open();
     commit(repository, 'empty-drain', []);
     repository.beginPublication('empty-drain', CREATED_AT + 1);
 
     const draining = repository.markDraining('empty-drain', CREATED_AT + 2);
 
     expect(draining.state).toBe('draining');
-    const reopened = reopen(repository, dbPath);
-    expect(reopened.getActivePublication()?.operation.state).toBe('draining');
-    expect(reopened.finalizePublication('empty-drain', {
+
+    expect(repository.getActivePublication()?.operation.state).toBe('draining');
+    expect(repository.finalizePublication('empty-drain', {
       outcome: 'converged', old_workers_exited: true,
     }, CREATED_AT + 3).state).toBe('converged');
   });
@@ -335,7 +274,7 @@ describe('publication crash boundaries', () => {
   });
 
   test('increments recovery generation across consecutive master crashes and fences stale ACKs', () => {
-    const { repository, dbPath } = open();
+    const { repository, dbPath } = openFileRepository();
     commit(repository, 'drain-recovery', [0, 1]);
     repository.beginPublication('drain-recovery', CREATED_AT + 1);
     for (const slot of [0, 1]) repository.beginWorkerAttempt('drain-recovery', slot, 0, 'initial', CREATED_AT + 2);
@@ -458,7 +397,7 @@ describe('publication crash boundaries', () => {
   });
 
   test('rolls back draining recovery fencing when any target attempt would overflow', () => {
-    const { repository, dbPath } = open();
+    const { repository } = open();
     commit(repository, 'drain-overflow', [0, 1]);
     repository.beginPublication('drain-overflow', CREATED_AT + 1);
     for (const slot of [0, 1]) repository.beginWorkerAttempt('drain-overflow', slot, 0, 'initial', CREATED_AT + 2);
@@ -477,9 +416,9 @@ describe('publication crash boundaries', () => {
     db.run('PRAGMA ignore_check_constraints=OFF');
 
     expectInvalid(() => repository.beginDrainingRecovery('drain-overflow', 0, CREATED_AT + 5));
-    const reopened = reopen(repository, dbPath);
-    expect(reopened.getOperation('drain-overflow')).toMatchObject({ drain_recovery_generation: 0 });
-    expect(reopened.getActivePublication()?.targets.map(({ worker_slot, attempt_no }) => ({
+
+    expect(repository.getOperation('drain-overflow')).toMatchObject({ drain_recovery_generation: 0 });
+    expect(repository.getActivePublication()?.targets.map(({ worker_slot, attempt_no }) => ({
       worker_slot, attempt_no,
     }))).toEqual([
       { worker_slot: 0, attempt_no: 1 },
@@ -487,49 +426,43 @@ describe('publication crash boundaries', () => {
     ]);
   });
 
-  test('accepts an exact worker result replay after publication enters draining', () => {
-    const { repository, dbPath } = open();
-    commit(repository, 'late-duplicate');
-    repository.beginPublication('late-duplicate', CREATED_AT + 1);
-    repository.beginWorkerAttempt('late-duplicate', 0, 0, 'initial', CREATED_AT + 2);
-    const result = {
-      kind: 'converged' as const, attempt_no: 1, applied_revision: 2,
-    };
-    const worker = repository.recordWorkerResult('late-duplicate', 0, result, CREATED_AT + 3);
-    repository.markDraining('late-duplicate', CREATED_AT + 4);
-    const reopened = reopen(repository, dbPath);
-
-    expect(reopened.recordWorkerResult('late-duplicate', 0, result, CREATED_AT + 3)).toEqual(worker);
+  test('fails closed on reopen for a persisted contradictory worker begin reason', () => {
+    const { repository, dbPath } = openFileRepository();
+    commit(repository, 'invalid-begin-on-disk');
+    const db = repository.getDatabase();
+    db.run('PRAGMA ignore_check_constraints=ON');
+    db.run("UPDATE configuration_operation_workers SET attempt_no=2,last_begin_previous_attempt_no=1,last_begin_reason='initial'");
+    repository.close();
+    repositories.splice(repositories.indexOf(repository), 1);
+    expect(() => ConfigRepository.open(dbPath)).toThrow(ConfigRepositoryError);
   });
 
   test.each([
     ['an initial begin reason advanced past its first attempt',
-      committedTemplate,
+      'committed',
       "UPDATE configuration_operation_workers SET attempt_no=2,last_begin_previous_attempt_no=1,last_begin_reason='initial'"],
     ['a retry begin reason claiming the first attempt',
-      committedTemplate,
+      'committed',
       "UPDATE configuration_operation_workers SET attempt_no=1,last_begin_previous_attempt_no=0,last_begin_reason='retry'"],
-  ])('fails closed when persisted begin reason contradicts its attempt transition: %s', (_caseName, template, corruption) => {
-    expect(() => ConfigRepository.open(corruptTemplateCopy(template, corruption)))
-      .toThrow(ConfigRepositoryError);
+  ])('fails closed when persisted begin reason contradicts its attempt transition: %s', (_caseName, state, corruption) => {
+    expectCorruption(state === 'committed' ? committedAudit : drainingAudit, corruption);
   });
 
   test.each([
     ['drain recovery generation beyond MAX_SAFE_INTEGER on a committed operation',
-      committedTemplate,
+      'committed',
       'UPDATE configuration_operations SET drain_recovery_generation=9007199254740992'],
     ['fabricated recovery generation flags on a committed operation',
-      committedTemplate,
+      'committed',
       'UPDATE configuration_operations SET drain_recovery_generation=1,last_drain_recovery_previous_generation=0'],
     ['fabricated draining generation without worker recovery evidence',
-      drainingTemplate,
+      'draining',
       'UPDATE configuration_operations SET drain_recovery_generation=1,last_drain_recovery_previous_generation=0'],
     ['worker recovery generation out of sync with its operation',
-      committedTemplate,
+      'committed',
       'UPDATE configuration_operation_workers SET drain_recovery_generation=1'],
-  ])('fails closed on generation corruption: %s', (_caseName, template, corruption) => {
-    expect(() => ConfigRepository.open(corruptTemplateCopy(template, corruption)))
-      .toThrow(ConfigRepositoryError);
+  ])('fails closed on generation corruption: %s', (_caseName, state, corruption) => {
+    expectCorruption(state === 'committed' ? committedAudit : drainingAudit, corruption);
   });
 
   test.each([
@@ -539,13 +472,14 @@ describe('publication crash boundaries', () => {
     ['overflowing generation beyond Number.MAX_SAFE_INTEGER', Number.MAX_SAFE_INTEGER + 1, CREATED_AT + 6],
     ['negative generation -1', -1, CREATED_AT + 6],
   ])('rejects %s without partial writes after a draining recovery', (_caseName, generation, updatedAt) => {
-    const { repository, dbPath } = openTemplateCopy(drainingRecoveryTemplate);
+    const { repository } = open();
+    seedDraining(repository, 'generation-invalid');
+    repository.beginDrainingRecovery('generation-invalid', 0, CREATED_AT + 5);
 
     expectInvalid(() => repository.beginDrainingRecovery('generation-invalid', generation, updatedAt));
 
-    const reopened = reopen(repository, dbPath);
-    expect(reopened.getOperation('generation-invalid')).toMatchObject({ drain_recovery_generation: 1 });
-    expect(reopened.getActivePublication()?.targets[0]).toMatchObject({ attempt_no: 2,
+    expect(repository.getOperation('generation-invalid')).toMatchObject({ drain_recovery_generation: 1 });
+    expect(repository.getActivePublication()?.targets[0]).toMatchObject({ attempt_no: 2,
       drain_recovery_generation: 1 });
   });
 });

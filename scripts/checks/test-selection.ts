@@ -100,7 +100,7 @@ export function buildRelations(...snapshots: Snapshot[]): Relations {
         if (!target) continue;
         const targetModule = moduleOf(target);
         if (targetModule === 'packages/llms' && owner.startsWith('plugins/') && !file.includes('/tests/')) result.llmsConsumers.add(owner);
-        if (owner.startsWith('plugins/') && targetModule.startsWith('plugins/') && owner !== targetModule) add(result.reversePlugins, targetModule, owner);
+        if (targetModule.startsWith('plugins/') && owner !== targetModule && (owner.startsWith('plugins/') || (owner.startsWith('packages/') && (phaseOf(file) === 'integration' || isHelper(file))))) add(result.reversePlugins, targetModule, owner);
         if (isHelper(target) && owner !== targetModule) add(result.helperConsumers, target, owner);
       }
     }

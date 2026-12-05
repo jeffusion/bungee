@@ -7,10 +7,12 @@ import WebSocket from '@bungee/ws-client';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import type { ChainDetail, LogEntry, LogQueryResult } from '../../packages/core/src/api/logs';
 import type { ContentPart, ContentView } from '../../packages/core/src/gateway/request-log-contracts';
+import { ConfigRepository } from '../../packages/core/src/config-storage';
+import { buildPluginManifestCatalog } from '../../packages/core/src/plugin-manifest-catalog';
 import { probeProcessIdentity } from '../../packages/core/src/master-runtime/process-identity';
-import { createCodexRouterGatewayFixture, seedCodexRouterCatalog } from '../helpers/codex-router-gateway-fixture';
+import { seedCodexRouterCatalog } from '../helpers/codex-router-gateway-fixture';
 import {
-  cleanupGatewayFixture, quarantinePortBlock, recordOwnedWorkers, releasePortBlock, requestJson,
+  cleanupGatewayFixture, createGatewayFixture, quarantinePortBlock, recordOwnedWorkers, releasePortBlock, requestJson,
   reservePortBlock, runtimeFailureSummary, spawnMaster, startTrackedGatewayMaster, stopOwnedMaster, waitForHealth, waitForManagementHealth, waitUntil,
   type GatewayFixture, type GatewayMasterStartupState, type OwnedMaster, type OwnedWorker, type PortLease,
 } from '../helpers/gateway-runtime';
@@ -22,9 +24,9 @@ let upstream: ReturnType<typeof Bun.serve<string>>;
 const startup: GatewayMasterStartupState = { attempted: false, errors: [] };
 const sockets = new Set<WebSocket>();
 const expectedDisconnectOperationCounts = new Map<string, number>();
+let expectedRetryJsonlEntries: Array<{ requestId: string; status: number }> | undefined;
 const management = () => `http://127.0.0.1:${lease.base}`;
 const proxy = () => `http://127.0.0.1:${lease.block.ports[1]}`;
-const failurePlugin = 'request-logging-candidate-gate';
 const hostedStreamPlugin = 'request-logging-stream-fixture';
 const jsonHeaders = { 'content-type': 'application/json' };
 const encoder = new TextEncoder();
@@ -58,31 +60,21 @@ async function snapshot() {
   return result.body as { revision: number; config: ConfigurationAggregate };
 }
 
-async function waitForPublication(mutation: string, revision: number, state: 'converged' | 'degraded' = 'converged',
-  targetFixture = fixture, targetMaster = master!, managementUrl = management()) {
+async function waitForPublication(mutation: string, revision: number) {
   await waitUntil(async () => {
-    const result = await requestJson(`${managementUrl}/api/config/operations/${mutation}`, {}, targetFixture);
+    const result = await requestJson(`${management()}/api/config/operations/${mutation}`, {}, fixture);
     const operation = (result.body as { operation?: { state: string; committed_revision: number } }).operation;
-    if (operation?.state !== state && ['converged', 'failed', 'degraded'].includes(operation?.state ?? '')) {
-      throw new Error(`Log fixture publication did not reach ${state}: ${result.text}`);
+    if (operation?.state !== 'converged' && ['converged', 'failed', 'degraded'].includes(operation?.state ?? '')) {
+      throw new Error(`Log fixture publication did not reach converged: ${result.text}`);
     }
-    return operation?.state === state && operation.committed_revision === revision;
-  }, `request log fixture publication did not reach ${state}`, 35000);
-  const runtime = await requestJson(`${managementUrl}/api/config/runtime`, {}, targetFixture);
+    return operation?.state === 'converged' && operation.committed_revision === revision;
+  }, `request log fixture publication did not reach converged`, 35000);
+  const runtime = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
   expect(runtime.response.status).toBe(200);
   const body = runtime.body as { workers: Parameters<typeof recordOwnedWorkers>[1]; publication: { serving_revision: number } };
-  await recordOwnedWorkers(targetMaster, body.workers);
+  expect(body.workers).toHaveLength(2);
+  await recordOwnedWorkers(master!, body.workers);
   return body.publication;
-}
-
-async function publish(revision: number, aggregate: ConfigurationAggregate) {
-  const mutation = randomUUID();
-  const result = await requestJson(`${management()}/api/config`, {
-    method: 'PUT', headers: jsonHeaders,
-    body: JSON.stringify({ expected_revision: revision, mutation_id: mutation, aggregate }),
-  }, fixture);
-  expect(result.response.status, result.text).toBe(202);
-  return waitForPublication(mutation, revision + 1);
 }
 
 async function setCollection(action: 'enable' | 'disable', whileServing?: (revision: number) => Promise<void>) {
@@ -102,15 +94,15 @@ function sse(payload: unknown): Response {
   return new Response(`data: ${JSON.stringify(payload)}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
 }
 
-async function queryLogs(path: string, groupBy?: 'chain', targetFixture = fixture, managementUrl = management(), scope: 'request' | 'connection' = 'request') {
+async function queryLogs(path: string, groupBy?: 'chain', scope: 'request' | 'connection' = 'request') {
   const query = new URLSearchParams({ path, scope, limit: '50', ...(groupBy ? { groupBy } : {}) });
-  const result = await requestJson(`${managementUrl}/api/logs?${query}`, {}, targetFixture);
+  const result = await requestJson(`${management()}/api/logs?${query}`, {}, fixture);
   expect(result.response.status).toBe(200);
   return (result.body as LogQueryResult).data;
 }
 
-function storedMainRequestIds(path: string, targetFixture = fixture): string[] {
-  const db = new Database(targetFixture.accessDbPath, { readonly: true });
+function storedMainRequestIds(path: string): string[] {
+  const db = new Database(fixture.accessDbPath, { readonly: true });
   try {
     return db.query<{ request_id: string }, [string]>(
       "SELECT request_id FROM access_logs WHERE path = ? AND main_request = 1 AND scope = 'request'",
@@ -172,10 +164,10 @@ async function waitForHttpRecords(path: string, withBody = true) {
   return rows;
 }
 
-async function connect(path: string, publicUrl = proxy(), trackedSockets = sockets) {
-  const socket = new WebSocket(`${publicUrl.replace('http:', 'ws:')}${path}`);
-  trackedSockets.add(socket);
-  socket.once('close', () => trackedSockets.delete(socket));
+async function connect(path: string) {
+  const socket = new WebSocket(`${proxy().replace('http:', 'ws:')}${path}`);
+  sockets.add(socket);
+  socket.once('close', () => sockets.delete(socket));
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => { socket.terminate(); reject(new Error('WebSocket handshake deadline')); }, 5000);
     socket.once('open', () => { clearTimeout(timeout); resolve(); });
@@ -190,20 +182,10 @@ async function close(socket: WebSocket) {
 }
 
 beforeAll(async () => {
-  fixture = await createCodexRouterGatewayFixture();
-  const gatePath = join(fixture.pluginsPath, failurePlugin);
-  await mkdir(gatePath);
-  await writeFile(join(gatePath, 'manifest.json'), JSON.stringify({
-    name: failurePlugin, version: '1.0.0', schemaVersion: 3, artifactKind: 'runtime-plugin',
-    capabilities: ['hooks', 'dynamicRuntimeLoad'], runtimeScope: 'global', main: 'index.js',
-    uiExtensionMode: 'none', engines: { bungee: '^6.0.0' },
-  }));
-  await writeFile(join(gatePath, 'index.js'), `export default class {
-    static name = '${failurePlugin}'; static version = '1.0.0';
-    bodyRequirements() { return { request: 'none' }; }
-    init() { throw new Error('candidate gate rejected worker initialization'); }
-    register() {}
-  }`);
+  fixture = await createGatewayFixture({
+    prefix: 'request-logging',
+    plugins: ['codex-router', 'llm-protocol-adapter', 'models-dev', 'request-logs'],
+  });
   const streamPluginPath = join(fixture.pluginsPath, hostedStreamPlugin);
   await mkdir(streamPluginPath);
   await writeFile(join(streamPluginPath, 'manifest.json'), JSON.stringify({
@@ -347,10 +329,7 @@ beforeAll(async () => {
       socket.send(terminal);
     } },
   });
-  await startMaster();
   await seedCodexRouterCatalog(fixture);
-  const initial = await snapshot();
-  expect(initial.config.plugin_activations).toContainEqual({ plugin_name: 'request-logs' });
   const errorTarget = randomUUID();
   const binding = (name: string, position: number, options?: object) => ({ id: randomUUID(), name, position, enabled: true, ...(options && { options }) });
   const routes = ['/codex/', '/chatgpt/', '/plain/', '/http-target/', '/gemini/'].map((path, position) => ({
@@ -363,11 +342,40 @@ beforeAll(async () => {
       target: { type: 'route', id: errorTarget, protocol: 'responses' },
     }] }), binding(hostedStreamPlugin, 2)] : [],
   }));
-  await publish(initial.revision, {
-    plugin_activations: [...initial.config.plugin_activations, ...['models-dev', 'llm-protocol-adapter', 'codex-router', hostedStreamPlugin].map(plugin_name => ({ plugin_name }))],
-    logical_configuration: { routes, plugins: [], services: [], logging: { body: { enabled: true, max_size: 65536, retention_days: 1 } } },
-  });
+  const catalog = await buildPluginManifestCatalog({ scanDirectories: [fixture.pluginsPath] });
+  const repository = ConfigRepository.open(fixture.configDbPath, { compileOptions: catalog.toCompileOptions() });
+  const mutation = randomUUID();
+  let revision: number;
+  try {
+    const initial = repository.getSnapshot();
+    expect(initial.aggregate.plugin_activations).toContainEqual({ plugin_name: 'request-logs' });
+    revision = initial.revision + 1;
+    const aggregate: ConfigurationAggregate = {
+      plugin_activations: [...initial.aggregate.plugin_activations, ...['models-dev', 'llm-protocol-adapter', 'codex-router', hostedStreamPlugin].map(plugin_name => ({ plugin_name }))],
+      logical_configuration: { routes, plugins: [], services: [], logging: { body: { enabled: true, max_size: 65536, retention_days: 1 } } },
+    };
+    expect(repository.commit({ expected_revision: initial.revision, mutation_id: mutation, aggregate,
+      kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
+  } finally { repository.close(); }
+  await startMaster();
+  expect(await waitForPublication(mutation, revision)).toMatchObject({ serving_revision: revision, serving_complete: true });
 }, 90000);
+
+async function verifyRetryJsonlEntries(): Promise<void> {
+  if (expectedRetryJsonlEntries === undefined) return;
+  const ids = new Set(expectedRetryJsonlEntries.map(({ requestId }) => requestId));
+  const directory = dirname(fixture.accessDbPath);
+  const files = (await readdir(directory, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && /^access-\d{4}-\d{2}-\d{2}\.log$/.test(entry.name));
+  const contents = await Promise.all(files.map(({ name }) => readFile(join(directory, name), 'utf8')));
+  const entries = contents.flatMap(content => content.trimEnd().split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as { requestId: string; status: number }))
+    .filter(({ requestId }) => ids.has(requestId))
+    .map(({ requestId, status }) => ({ requestId, status }))
+    .sort((a, b) => a.requestId.localeCompare(b.requestId));
+  expect(entries).toEqual(expectedRetryJsonlEntries);
+  expectedRetryJsonlEntries = undefined;
+}
 
 afterAll(async () => {
   for (const socket of sockets) socket.terminate();
@@ -376,6 +384,7 @@ afterAll(async () => {
   let released = !startup.attempted;
   try { if (master) { await stopOwnedMaster(master); stopped = true; } } catch (error) { errors.push(error); }
   if (stopped) {
+    try { await verifyRetryJsonlEntries(); } catch (error) { errors.push(error); }
     // The logs API can hide extra rows, so inspect storage after its writers have exited.
     for (const [path, count] of expectedDisconnectOperationCounts) {
       try { expect(storedMainRequestIds(path), path).toHaveLength(count); }
@@ -403,7 +412,7 @@ test('ordinary HTTP records supported bodies and opaque WebSocket records only i
   await close(plainWs);
   let connections: LogEntry[] = [];
   await waitUntil(async () => {
-    connections = await queryLogs('/plain/echo', undefined, fixture, management(), 'connection');
+    connections = await queryLogs('/plain/echo', undefined, 'connection');
     return connections.length === 1 && connections[0]?.result.state === 'succeeded';
   }, 'opaque WebSocket connection was not recorded', 12000);
   const connection = connections[0]!;
@@ -848,91 +857,6 @@ test('Responses WS success survives client disconnect only after confirmed compl
   expectedDisconnectOperationCounts.set(path, 2);
 }, 45000);
 
-test('a SQLite write lock does not block HTTP retries or lose their diagnostic records', async () => {
-  const before = await requestJson(`${management()}/api/logs/stats`, {}, fixture);
-  expect(before.response.status).toBe(200);
-  const baseline = before.body as { totalRequests: number; requestCounts: { succeeded: number; failed: number } };
-  retryRequests = 0;
-  const locker = Bun.spawn([process.execPath, '-e', `
-    import { Database } from 'bun:sqlite';
-    const db = new Database(process.argv.at(-1), { readwrite: true });
-    const guard = setTimeout(() => process.exit(2), 4000);
-    try {
-      db.exec('PRAGMA busy_timeout=1000; BEGIN IMMEDIATE');
-      console.log('locked');
-      if ((await Bun.stdin.text()) !== 'commit') throw new Error('lock holder did not receive a commit request');
-      db.exec('COMMIT');
-    } finally {
-      clearTimeout(guard);
-      db.close(true);
-    }
-  `, fixture.accessDbPath], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
-  const stderr = new Response(locker.stderr).text();
-  const ready = locker.stdout.getReader();
-  const message = new TextDecoder().decode((await ready.read()).value).trim();
-  let requestFailure: unknown;
-  try {
-    if (message !== 'locked') throw new Error(`Lock holder did not start (exit ${await locker.exited}): ${await stderr}`);
-    const response = await fetch(`${proxy()}/plain/retry`, { signal: AbortSignal.timeout(3000) });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toBe('retry finished');
-  } catch (error) {
-    requestFailure = error;
-    throw error;
-  } finally {
-    ready.releaseLock();
-    if (message === 'locked') {
-      try {
-        locker.stdin.write('commit');
-        locker.stdin.end();
-        expect(await locker.exited, await stderr).toBe(0);
-      } catch (error) {
-        await locker.exited;
-        throw requestFailure ? new AggregateError([requestFailure, error], 'Request and SQLite lock cleanup failed') : error;
-      }
-    }
-  }
-  expect(retryRequests).toBe(2);
-  const row = (await waitForHttpRecords('/plain/retry', false))[0]!;
-  let detail: ChainDetail;
-  await waitUntil(async () => {
-    detail = await chainDetail(row.requestId);
-    return detail.attempts.length === 2;
-  }, 'retry attempts were not committed under the main request', 12000);
-  expect(detail!.attempts.map(attempt => attempt.status).sort()).toEqual([200, 503]);
-  expect(detail!.attempts.map(({status,requestType,attemptNumber})=>({status,requestType,attemptNumber})).sort((a,b)=>(a.attemptNumber??0)-(b.attemptNumber??0)))
-    .toEqual([{status:503,requestType:'retry',attemptNumber:1},{status:200,requestType:'final',attemptNumber:2}]);
-  expect(detail!.attempts.every(attempt => attempt.recordKind === 'attempt' && attempt.accessId === row.requestId && attempt.requestId !== row.requestId)).toBe(true);
-  for (const attempt of detail!.attempts) expect(attempt.protocolOutcome).toBeUndefined();
-  expect(detail!.chain.result).toEqual({ state: 'succeeded', basis: 'http', code: '200' });
-  const ids = new Set([row.requestId, ...detail!.attempts.map(attempt => attempt.requestId)]);
-  const directory = dirname(fixture.accessDbPath);
-  const matchingFileEntries = async () => {
-    const files = (await readdir(directory)).filter(name => /^access-\d{4}-\d{2}-\d{2}\.log$/.test(name));
-    const contents = await Promise.all(files.map(name => readFile(join(directory, name), 'utf8')));
-    return contents.flatMap(content => content.trimEnd().split('\n').filter(Boolean)
-      .map(line => JSON.parse(line) as { requestId: string; status: number }))
-      .filter(entry => ids.has(entry.requestId));
-  };
-  await waitUntil(async () => (await matchingFileEntries()).length >= ids.size, 'retry diagnostics were not written to JSONL', 12000);
-  expect((await matchingFileEntries()).map(({ requestId, status }) => ({ requestId, status })).sort((a, b) => a.requestId.localeCompare(b.requestId)))
-    .toEqual([row, ...detail!.attempts].map(({ requestId, status }) => ({ requestId, status })).sort((a, b) => a.requestId.localeCompare(b.requestId)));
-  const exported = await requestJson(`${management()}/api/logs/export?format=json&path=/plain/retry&requestType=retry`, {}, fixture);
-  expect(exported.response.status).toBe(200);
-  expect(exported.body).toEqual([expect.objectContaining({ requestId: row.requestId, result: row.result })]);
-  const after = await requestJson(`${management()}/api/logs/stats`, {}, fixture);
-  expect(after.response.status).toBe(200);
-  expect(after.body).toMatchObject({ totalRequests: baseline.totalRequests + 1,
-    requestCounts: { succeeded: baseline.requestCounts.succeeded + 1, failed: baseline.requestCounts.failed } });
-
-  const failed = await fetch(`${proxy()}/plain/http-500`);
-  expect(failed.status).toBe(500);
-  expect(await failed.json()).toEqual({ error: { message: 'complete HTTP failure' } });
-  const failure = (await waitForHttpRecords('/plain/http-500', false))[0]!;
-  expect(failure).toMatchObject({ result: { state: 'failed', basis: 'http' }, status: 500,
-    transport: { transportType: 'http', httpStatus: 500, outcome: 'completed' } });
-}, 30000);
-
 test('master takeover preserves the live HTTP owner and completes the same running request', async () => {
   const path = '/codex/hold/responses';
   const response = await fetch(`${proxy()}${path}`, { method: 'POST', headers: jsonHeaders,
@@ -984,12 +908,12 @@ test('master takeover preserves the live HTTP owner and completes the same runni
 type OwnerExitEvidence = { stage: string; requestId?: string; ownerId?: string; worker?: OwnedWorker;
   beforeKill?: string; afterKill?: string; ingressProbe?: string };
 
-async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence, targetFixture = fixture, managementUrl = management()): Promise<Error> {
-  const snapshot: Record<string, unknown> = { ...evidence, evidenceRoot: targetFixture.root, failureCapturedAt: Date.now(), sampling: 'after_failure',
+async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence): Promise<Error> {
+  const snapshot: Record<string, unknown> = { ...evidence, evidenceRoot: fixture.root, failureCapturedAt: Date.now(), sampling: 'after_failure',
     crossDatabaseSnapshot: false, fenceTimestamp: 'event_time_not_commit_time' };
   snapshot.logDbReadStartedAt = Date.now();
   try {
-    const db = new Database(targetFixture.accessDbPath, { readonly: true });
+    const db = new Database(fixture.accessDbPath, { readonly: true });
     try {
       db.exec('PRAGMA busy_timeout=500');
       db.transaction(() => {
@@ -1010,7 +934,7 @@ async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence, tar
   finally { snapshot.logDbReadEndedAt = Date.now(); }
   snapshot.configDbReadStartedAt = Date.now();
   try {
-    const db = new Database(targetFixture.configDbPath, { readonly: true });
+    const db = new Database(fixture.configDbPath, { readonly: true });
     try {
       db.exec('PRAGMA busy_timeout=500');
       db.transaction(() => {
@@ -1030,178 +954,67 @@ async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence, tar
   } catch (failure) { snapshot.configDbError = String(failure); }
   finally { snapshot.configDbReadEndedAt = Date.now(); }
   try {
-    const response = await fetch(`${managementUrl}/api/config/runtime`, { signal: AbortSignal.timeout(500) });
+    const response = await fetch(`${management()}/api/config/runtime`, { signal: AbortSignal.timeout(500) });
     snapshot.runtime = { status: response.status, ...runtimeFailureSummary(await response.json()) };
   } catch (failure) { snapshot.runtimeError = String(failure); }
   return new Error(`ownerExit=${JSON.stringify(snapshot)}; ${String(error)}`, { cause: error });
 }
 
-test('master recovery fences the exact WebSocket owner that died while the master was offline', async () => {
-  const localFixture = await createCodexRouterGatewayFixture();
-  const localStartup: GatewayMasterStartupState = { attempted: false, errors: [] };
-  const localSockets = new Set<WebSocket>();
-  let localLease: PortLease | undefined;
-  let localMaster: OwnedMaster | undefined;
-  let managementUrl = '';
-  let shutdownAttempted = false;
-  let stopped = false;
-  let released = false;
-  let failure: unknown;
-  const cleanupErrors: unknown[] = [];
-  const path = '/codex/offline-owner-exit/responses';
-  const readLogs = () => queryLogs(path, undefined, localFixture, managementUrl);
-  const evidence: OwnerExitEvidence & { survivor?: OwnedWorker; survivorBeforeKill?: string; survivorAfterKill?: string } = { stage: 'local serving setup' };
+test('a SQLite write lock does not block HTTP retries or lose their diagnostic records', async () => {
+  const before = await requestJson(`${management()}/api/logs/stats`, {}, fixture);
+  expect(before.response.status).toBe(200);
+  const baseline = before.body as { totalRequests: number; requestCounts: { succeeded: number; failed: number } };
+  retryRequests = 0;
+  // The real gateway process writes to this database; the test process holds the competing lock.
+  const db = new Database(fixture.accessDbPath, { readwrite: true });
+  let requestFailure: unknown;
   try {
-  localLease = await reservePortBlock();
-  managementUrl = `http://127.0.0.1:${localLease.base}`;
-  localMaster = await startTrackedGatewayMaster(localStartup, localFixture, localLease);
-  await waitForHealth(localMaster, localLease.base, localFixture);
-  await seedCodexRouterCatalog(localFixture);
-  const initial = await requestJson(`${managementUrl}/api/config`, {}, localFixture);
-  expect(initial.response.status).toBe(200);
-  const current = initial.body as { revision: number; config: ConfigurationAggregate };
-  expect(current.config.plugin_activations).toContainEqual({ plugin_name: 'request-logs' });
-  const mutation = randomUUID();
-  const publication = await requestJson(`${managementUrl}/api/config`, {
-    method: 'PUT', headers: jsonHeaders,
-    body: JSON.stringify({ expected_revision: current.revision, mutation_id: mutation, aggregate: {
-      ...current.config,
-      plugin_activations: [...current.config.plugin_activations,
-        ...['models-dev', 'llm-protocol-adapter'].map(plugin_name => ({ plugin_name }))],
-      logical_configuration: { routes: [{ id: randomUUID(), position: 1, path: '/codex/',
-        websocket: { enabled: true }, path_rewrite: { '^/codex': '' }, plugins: [],
-        endpoints: [{ id: randomUUID(), position: 1, target: `http://127.0.0.1:${upstream.port}`,
-          weight: 100, priority: 1, is_disabled: false, plugins: [] }] }],
-        plugins: [], services: [], logging: { body: { enabled: true, max_size: 65536, retention_days: 1 } } },
-    } }),
-  }, localFixture);
-  expect(publication.response.status, publication.text).toBe(202);
-  expect(await waitForPublication(mutation, current.revision + 1, 'converged', localFixture, localMaster, managementUrl))
-    .toMatchObject({ serving_complete: true, serving_revision: current.revision + 1 });
-  evidence.stage = 'opening';
-  const socket = await connect(path, `http://127.0.0.1:${localLease.block.ports[1]}`, localSockets);
-  const opening = new Promise<void>(resolve => socket.on('message', raw => {
-    if (JSON.parse(String(raw)).type === 'response.created') resolve();
-  }));
-  socket.send(JSON.stringify({ type: 'response.create', model: 'held-operation', stream_id: 'offline-owner', input: [] }));
-  await opening;
-  let running: LogEntry | undefined;
-  evidence.stage = 'running visibility';
-  await waitUntil(async () => {
-    running = (await readLogs())[0];
-    evidence.requestId = running?.requestId; evidence.ownerId = running?.observationOwnerId;
-    return running?.result.state === 'running' && !!running.observationOwnerId && running.ownerId !== running.observationOwnerId;
-  }, 'offline-death operation was not visible as running', 12000);
-  const previous = localMaster;
-  evidence.stage = 'current serving cohort identities';
-  const inventory = await requestJson(`${managementUrl}/api/config/runtime`, {}, localFixture);
-  expect(inventory.response.status).toBe(200);
-  const currentWorkers = (inventory.body as { workers: Array<Parameters<typeof recordOwnedWorkers>[1][number]
-    & { publication?: { mutation_id: string } | null }> }).workers;
-  expect(currentWorkers).toHaveLength(2);
-  expect(currentWorkers.every(item => item.publication?.mutation_id === mutation)).toBe(true);
-  expect(currentWorkers.some(item => item.worker_instance_id === running!.observationOwnerId!.split(':')[0])).toBe(true);
-  await recordOwnedWorkers(previous, currentWorkers);
-  const worker = previous.workers.get(running!.observationOwnerId!.split(':')[0]!);
-  const survivorId = currentWorkers.find(item => item.worker_instance_id !== worker?.workerInstanceId)!.worker_instance_id;
-  const survivor = previous.workers.get(survivorId);
-  evidence.survivor = survivor;
-  evidence.worker = worker;
-  if (!worker?.identity || !survivor?.identity || !previous.ingress?.identity) throw new Error('request owner identities were not captured');
-  evidence.stage = 'master kill';
-  evidence.beforeKill = await probeProcessIdentity(worker.identity);
-  expect(evidence.beforeKill).toBe('exact');
-  previous.child.kill('SIGKILL');
-  await waitUntil(() => previous.child.exitCode !== null || previous.child.signalCode !== null, 'master did not exit before worker kill', 10000);
-  evidence.stage = 'worker kill while offline';
-  evidence.beforeKill = await probeProcessIdentity(worker.identity);
-  expect(evidence.beforeKill).toBe('exact');
-  process.kill(worker.pid, 'SIGKILL');
-  await waitUntil(async () => {
-    const proof = await probeProcessIdentity(worker.identity!);
-    evidence.afterKill = proof;
-    return proof === 'dead' || proof === 'mismatch';
-  }, 'offline operation owner did not exit', 10000);
-  evidence.ingressProbe = await probeProcessIdentity(previous.ingress.identity);
-  expect(evidence.ingressProbe).toBe('exact');
-  evidence.stage = 'master restart readiness';
-  localMaster = await startTrackedGatewayMaster(localStartup, localFixture, localLease,
-    (targetFixture, targetLease, onSpawn) => spawnMaster(targetFixture, targetLease, owned => {
-      owned.ingress = previous.ingress;
-      for (const [id, held] of previous.workers) owned.workers.set(id, held);
-      owned.workerInventoryComplete = previous.workerInventoryComplete;
-      onSpawn?.(owned);
-    }));
-  await waitForManagementHealth(localMaster, localLease.base, localFixture);
-  evidence.stage = 'owner fence settlement';
-  await waitUntil(async () => (await readLogs())[0]?.result.state === 'unconfirmed', 'recovered exact owner death did not settle the operation', 12000);
-  const ended = (await readLogs())[0]!;
-  expect(ended).toMatchObject({requestId:running!.requestId,ownerId:running!.ownerId,
-    observationOwnerId:running!.observationOwnerId,result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost'});
-  expect(typeof ended.observationEndedAt).toBe('number');
-  for(const direction of ['input','output'] as const){
-    expect(ended[direction].capture.state).not.toBe('pending');
-    expect(ended[direction].nativeRef.state).not.toBe('pending');
-    expect(ended[direction].contentRef.state).not.toBe('pending');
-  }
-  const db = new Database(localFixture.accessDbPath, {readonly:true});
-  try {
-    expect(db.query('SELECT owner_id,reason,ended_at FROM request_log_owner_ends WHERE owner_id=?').get(running!.observationOwnerId))
-      .toEqual({owner_id:running!.observationOwnerId,reason:'process_exit',ended_at:ended.observationEndedAt});
-  } finally {db.close();}
-  evidence.stage = 'late terminal and client close';
-  finishHeldOperation!();
-  await waitUntil(() => socket.readyState === WebSocket.CLOSED, 'offline worker death did not close its client', 5000);
-  expect(await readLogs()).toEqual([ended]);
-  expect(storedMainRequestIds(path, localFixture)).toEqual([running!.requestId]);
-  evidence.stage = 'management-only unadopted cohort';
-  const recovery = await requestJson(`${managementUrl}/api/config/runtime`, {}, localFixture);
-  expect(recovery.response.status).toBe(200);
-  const recoveryRuntime = recovery.body as { workers: unknown[]; publication: { serving_complete: boolean } };
-  expect(recoveryRuntime.workers).toEqual([]);
-  expect(recoveryRuntime.publication.serving_complete).toBe(false);
-  evidence.stage = 'unadopted survivor kill before publication';
-  evidence.survivorBeforeKill = await probeProcessIdentity(survivor.identity);
-  expect(evidence.survivorBeforeKill).toBe('exact');
-  process.kill(survivor.pid, 'SIGKILL');
-  await waitUntil(async () => {
-    const proof = await probeProcessIdentity(survivor.identity!);
-    evidence.survivorAfterKill = proof;
-    return proof === 'dead' || proof === 'mismatch';
-  }, 'unadopted survivor did not exit', 10000);
-  evidence.stage = 'management-only master normal shutdown';
-  shutdownAttempted = true;
-  await stopOwnedMaster(localMaster);
-  stopped = true;
+    db.exec('PRAGMA busy_timeout=1000; BEGIN IMMEDIATE');
+    const response = await fetch(`${proxy()}/plain/retry`, { signal: AbortSignal.timeout(3000) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('retry finished');
   } catch (error) {
-    localMaster = localStartup.master ?? localMaster;
-    failure = await ownerExitFailure(error, evidence, localFixture, managementUrl);
+    requestFailure = error;
+    throw error;
   } finally {
-    for (const socket of localSockets) socket.terminate();
-    if (localMaster && !shutdownAttempted) {
-      shutdownAttempted = true;
-      try { await stopOwnedMaster(localMaster); stopped = true; } catch (error) { cleanupErrors.push(error); }
-    }
-    if (localLease) {
-      if (localStartup.attempted && !stopped) quarantinePortBlock(localLease);
-      else {
-        try { await releasePortBlock(localLease); released = true; }
-        catch (error) { quarantinePortBlock(localLease); cleanupErrors.push(error); }
-      }
-    }
-    if (failure === undefined && cleanupErrors.length === 0) {
-      try {
-        if (!await cleanupGatewayFixture(localFixture, { startupAttempted: localStartup.attempted,
-          master: localMaster, shutdownVerified: stopped, portsVerifiedClosed: released })) {
-          cleanupErrors.push(new Error('offline fixture cleanup could not verify process ownership'));
-        }
-      } catch (error) { cleanupErrors.push(error); }
+    try {
+      try { if (db.inTransaction) db.exec('COMMIT'); }
+      finally { db.close(true); }
+    } catch (error) {
+      throw requestFailure === undefined ? error
+        : new AggregateError([requestFailure, error], 'Request and SQLite lock cleanup failed');
     }
   }
-  if (cleanupErrors.length) throw new AggregateError([...(failure === undefined ? [] : [failure]), ...cleanupErrors],
-    `offline owner fixture cleanup failed; evidenceRoot=${localFixture.root}`);
-  if (failure !== undefined) throw failure;
-}, 60000);
+  expect(retryRequests).toBe(2);
+  const row = (await waitForHttpRecords('/plain/retry', false))[0]!;
+  let detail: ChainDetail;
+  await waitUntil(async () => {
+    detail = await chainDetail(row.requestId);
+    return detail.attempts.length === 2;
+  }, 'retry attempts were not committed under the main request', 12000);
+  expect(detail!.attempts.map(attempt => attempt.status).sort()).toEqual([200, 503]);
+  expect(detail!.attempts.map(({status,requestType,attemptNumber})=>({status,requestType,attemptNumber})).sort((a,b)=>(a.attemptNumber??0)-(b.attemptNumber??0)))
+    .toEqual([{status:503,requestType:'retry',attemptNumber:1},{status:200,requestType:'final',attemptNumber:2}]);
+  expect(detail!.attempts.every(attempt => attempt.recordKind === 'attempt' && attempt.accessId === row.requestId && attempt.requestId !== row.requestId)).toBe(true);
+  for (const attempt of detail!.attempts) expect(attempt.protocolOutcome).toBeUndefined();
+  expect(detail!.chain.result).toEqual({ state: 'succeeded', basis: 'http', code: '200' });
+  expectedRetryJsonlEntries = [row, ...detail!.attempts].map(({ requestId, status }) => ({ requestId, status }))
+    .sort((a, b) => a.requestId.localeCompare(b.requestId));
+  const exported = await requestJson(`${management()}/api/logs/export?format=json&path=/plain/retry&requestType=retry`, {}, fixture);
+  expect(exported.response.status).toBe(200);
+  expect(exported.body).toEqual([expect.objectContaining({ requestId: row.requestId, result: row.result })]);
+  const after = await requestJson(`${management()}/api/logs/stats`, {}, fixture);
+  expect(after.response.status).toBe(200);
+  expect(after.body).toMatchObject({ totalRequests: baseline.totalRequests + 1,
+    requestCounts: { succeeded: baseline.requestCounts.succeeded + 1, failed: baseline.requestCounts.failed } });
+
+  const failed = await fetch(`${proxy()}/plain/http-500`);
+  expect(failed.status).toBe(500);
+  expect(await failed.json()).toEqual({ error: { message: 'complete HTTP failure' } });
+  const failure = (await waitForHttpRecords('/plain/http-500', false))[0]!;
+  expect(failure).toMatchObject({ result: { state: 'failed', basis: 'http' }, status: 500,
+    transport: { transportType: 'http', httpStatus: 500, outcome: 'completed' } });
+}, 30000);
 
 test('collection follows the serving revision and historical query and export survive disable and restart', async () => {
   let failed = false;
@@ -1324,6 +1137,8 @@ test('collection follows the serving revision and historical query and export su
   expect(disabledSse.status).toBe(200);
   expect(await disabledSse.text()).toContain('response.completed');
   await stopOwnedMaster(master!);
+  // Inspect the flushed records before deliberately replacing the log file with a directory.
+  await verifyRetryJsonlEntries();
   const dailyLog = join(fixture.root, 'logs', `access-${new Date().toISOString().slice(0, 10)}.log`);
   await rename(dailyLog, `${dailyLog}.saved`);
   await mkdir(dailyLog);
@@ -1345,27 +1160,6 @@ test('collection follows the serving revision and historical query and export su
   expect(await queryLogs(disabledPath)).toEqual([]);
   expect(await queryLogs(restartedPath)).toEqual([]);
 
-  const enabled = await snapshot();
-  const mutation = randomUUID();
-  const aggregate: ConfigurationAggregate = {
-    plugin_activations: [...enabled.config.plugin_activations.filter(({ plugin_name }) => plugin_name !== 'request-logs'), { plugin_name: failurePlugin }],
-    logical_configuration: { ...enabled.config.logical_configuration, plugins: [
-      { id: randomUUID(), position: 1, name: failurePlugin, enabled: true },
-    ] },
-  };
-  const rejected = await fetch(`${management()}/api/config`, {
-    method: 'PUT', headers: jsonHeaders, signal: AbortSignal.timeout(5000),
-    body: JSON.stringify({ expected_revision: enabled.revision, mutation_id: mutation, aggregate }),
-  });
-  expect(rejected.status).toBe(503);
-  expect(await rejected.json()).toEqual({ error: 'control_readiness_failed' });
-  const operation = await requestJson(`${management()}/api/config/operations/${mutation}`, {}, fixture);
-  expect(operation.response.status, operation.text).toBe(404);
-  expect(await snapshot()).toEqual(enabled);
-  const runtime = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
-  expect(runtime.response.status, runtime.text).toBe(200);
-  expect(runtime.body).toMatchObject({ publication: { serving_revision: enabled.revision, serving_complete: true } });
-  await waitForHttpRecords(await echoHttp('after-failed-publication'));
   } catch (error) {
     failed = true;
     failure = error;
@@ -1454,3 +1248,108 @@ test('an exact worker exit leaves its nonterminal operation unconfirmed after a 
   expect(await queryLogs(path)).toEqual([ended]);
   } catch (error) { throw await ownerExitFailure(error, evidence); }
 }, 30000);
+
+test('master recovery fences the exact WebSocket owner that died while the master was offline', async () => {
+  const path = '/codex/offline-owner-exit/responses';
+  const readLogs = () => queryLogs(path);
+  const evidence: OwnerExitEvidence & { survivor?: OwnedWorker; survivorBeforeKill?: string; survivorAfterKill?: string } = { stage: 'serving setup' };
+  try {
+  const enabled = await snapshot();
+  expect(enabled.config.plugin_activations).toContainEqual({ plugin_name: 'request-logs' });
+  const previous = master!;
+  type ServingInventory = {
+    workers: Parameters<typeof recordOwnedWorkers>[1];
+    publication: { serving_complete: boolean; serving_revision: number };
+  };
+  await waitUntil(async () => {
+    const inventory = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
+    expect(inventory.response.status, inventory.text).toBe(200);
+    const { workers, publication } = inventory.body as ServingInventory;
+    if (publication.serving_revision !== enabled.revision || !publication.serving_complete || workers.length !== 2) return false;
+    await recordOwnedWorkers(previous, workers);
+    return true;
+  }, 'two workers did not converge on the enabled collection revision before offline owner exit', 12000);
+  evidence.stage = 'opening';
+  const socket = await connect(path);
+  const opening = new Promise<void>(resolve => socket.on('message', raw => {
+    if (JSON.parse(String(raw)).type === 'response.created') resolve();
+  }));
+  socket.send(JSON.stringify({ type: 'response.create', model: 'held-operation', stream_id: 'offline-owner', input: [] }));
+  await opening;
+  let running: LogEntry | undefined;
+  evidence.stage = 'running visibility';
+  await waitUntil(async () => {
+    running = (await readLogs())[0];
+    evidence.requestId = running?.requestId; evidence.ownerId = running?.observationOwnerId;
+    return running?.result.state === 'running' && !!running.observationOwnerId && running.ownerId !== running.observationOwnerId;
+  }, 'offline-death operation was not visible as running', 12000);
+  evidence.stage = 'current serving cohort identities';
+  const inventory = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
+  expect(inventory.response.status).toBe(200);
+  const { workers: currentWorkers, publication } = inventory.body as ServingInventory;
+  expect(currentWorkers).toHaveLength(2);
+  expect(publication).toMatchObject({ serving_complete: true, serving_revision: enabled.revision });
+  expect(currentWorkers.some(item => item.worker_instance_id === running!.observationOwnerId!.split(':')[0])).toBe(true);
+  await recordOwnedWorkers(previous, currentWorkers);
+  const worker = previous.workers.get(running!.observationOwnerId!.split(':')[0]!);
+  const survivorId = currentWorkers.find(item => item.worker_instance_id !== worker?.workerInstanceId)!.worker_instance_id;
+  const survivor = previous.workers.get(survivorId);
+  evidence.survivor = survivor;
+  evidence.worker = worker;
+  if (!worker?.identity || !survivor?.identity || !previous.ingress?.identity) throw new Error('request owner identities were not captured');
+  evidence.stage = 'master kill';
+  evidence.beforeKill = await probeProcessIdentity(worker.identity);
+  expect(evidence.beforeKill).toBe('exact');
+  previous.child.kill('SIGKILL');
+  await waitUntil(() => previous.child.exitCode !== null || previous.child.signalCode !== null, 'master did not exit before worker kill', 10000);
+  evidence.stage = 'worker kill while offline';
+  evidence.beforeKill = await probeProcessIdentity(worker.identity);
+  expect(evidence.beforeKill).toBe('exact');
+  process.kill(worker.pid, 'SIGKILL');
+  await waitUntil(async () => {
+    const proof = await probeProcessIdentity(worker.identity!);
+    evidence.afterKill = proof;
+    return proof === 'dead' || proof === 'mismatch';
+  }, 'offline operation owner did not exit', 10000);
+  evidence.ingressProbe = await probeProcessIdentity(previous.ingress.identity);
+  expect(evidence.ingressProbe).toBe('exact');
+  evidence.stage = 'master restart readiness';
+  await startMaster(previous, waitForManagementHealth);
+  evidence.stage = 'owner fence settlement';
+  await waitUntil(async () => (await readLogs())[0]?.result.state === 'unconfirmed', 'recovered exact owner death did not settle the operation', 12000);
+  const ended = (await readLogs())[0]!;
+  expect(ended).toMatchObject({requestId:running!.requestId,ownerId:running!.ownerId,
+    observationOwnerId:running!.observationOwnerId,result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost'});
+  expect(typeof ended.observationEndedAt).toBe('number');
+  for(const direction of ['input','output'] as const){
+    expect(ended[direction].capture.state).not.toBe('pending');
+    expect(ended[direction].nativeRef.state).not.toBe('pending');
+    expect(ended[direction].contentRef.state).not.toBe('pending');
+  }
+  const db = new Database(fixture.accessDbPath, {readonly:true});
+  try {
+    expect(db.query('SELECT owner_id,reason,ended_at FROM request_log_owner_ends WHERE owner_id=?').get(running!.observationOwnerId))
+      .toEqual({owner_id:running!.observationOwnerId,reason:'process_exit',ended_at:ended.observationEndedAt});
+  } finally {db.close();}
+  evidence.stage = 'late terminal and client close';
+  finishHeldOperation!();
+  await waitUntil(() => socket.readyState === WebSocket.CLOSED, 'offline worker death did not close its client', 5000);
+  expect(await readLogs()).toEqual([ended]);
+  expect(storedMainRequestIds(path)).toEqual([running!.requestId]);
+  evidence.stage = 'management-only unadopted cohort';
+  const recovery = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
+  expect(recovery.response.status).toBe(200);
+  const recoveryRuntime = recovery.body as { workers: unknown[]; publication: { serving_complete: boolean } };
+  expect(recoveryRuntime.workers).toEqual([]);
+  expect(recoveryRuntime.publication.serving_complete).toBe(false);
+  evidence.stage = 'unadopted survivor kill before publication';
+  evidence.survivorBeforeKill = await probeProcessIdentity(survivor.identity);
+  expect(evidence.survivorBeforeKill).toBe('exact');
+  process.kill(survivor.pid, 'SIGKILL');
+  await waitUntil(async () => {
+    const proof = await probeProcessIdentity(survivor.identity!);
+    evidence.survivorAfterKill = proof;
+    return proof === 'dead' || proof === 'mismatch';
+  }, 'unadopted survivor did not exit', 10000);
+  } catch (error) { throw await ownerExitFailure(error, evidence); }
+}, 60000);

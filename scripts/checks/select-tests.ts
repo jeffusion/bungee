@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat, writeFile, rm, realpath, lstat } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { buildRelations, phases, selectTests, validatePlan, type Phase, type Snapshot, type TestPlan } from './test-selection';
+import { evaluateTestTimings, formatTimingSummary } from './check-test-hygiene';
 
 export async function git(root: string, args: string[], input?: string): Promise<Buffer> {
   const child = Bun.spawn(['git', ...args], { cwd: root, stdin: input === undefined ? 'ignore' : new TextEncoder().encode(input), stdout: 'pipe', stderr: 'pipe' });
@@ -103,6 +104,11 @@ async function runPhase(root: string, plan: TestPlan, phase: Phase, record?: str
         const measured = JSON.parse(await readFile(timings, 'utf8'));
         if (measured.version !== 1 || !measured.files) throw new Error('Invalid native test timings');
         executed = Object.keys(measured.files).map(file => file.replace(/^\.\//, '')).sort();
+        try {
+          process.stderr.write(`${phase}: ${formatTimingSummary(evaluateTestTimings(measured))}\n`);
+        } catch (error) {
+          console.warn(`Could not summarize ${phase} test timings: ${String(error)}`);
+        }
       } catch (error) { if (!status) throw error; }
     }
     if (record) await writeFile(resolve(root, record), JSON.stringify({ phase, files: plan.files[phase], executed, commit: plan.testCommit, tree: plan.tree,

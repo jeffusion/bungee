@@ -116,6 +116,6 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
     await accessLogWriter.flush();
     accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path=?').run(routeId);
   }
-}, 15_000);
+});
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());

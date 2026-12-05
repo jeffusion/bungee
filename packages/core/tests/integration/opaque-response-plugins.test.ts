@@ -1,9 +1,9 @@
 import { test, expect } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { handleRequest } from '../../packages/core/src/worker/request/handler';
-import { createPluginHooks } from '../../packages/core/src/hooks';
-import { getScopedPluginRegistry, setScopedPluginRegistry } from '../../packages/core/src/scoped-plugin-registry';
+import { handleRequest } from '../../src/worker/request/handler';
+import { createPluginHooks } from '../../src/hooks';
+import { getScopedPluginRegistry, setScopedPluginRegistry } from '../../src/scoped-plugin-registry';
 
 async function withResponsePlugin(rewrite: boolean) {
   const wire = gzipSync(Buffer.from('{ "x": 1 }'));

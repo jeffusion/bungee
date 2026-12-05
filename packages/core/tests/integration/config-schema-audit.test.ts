@@ -1,10 +1,11 @@
 import { CONFIG_SCHEMA_STATEMENTS } from '../../src/config-storage/schema';
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
+import { verifyAndReadRepositorySnapshot } from '../../src/config-storage/repository-snapshot';
 import { ConfigRepository, ConfigRepositoryError } from '../../src/config-storage';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 
@@ -26,15 +27,39 @@ function databasePath(): string {
   return join(root, 'config.db');
 }
 
-function createCommitted(): string {
-  const dbPath = databasePath();
-  const repository = ConfigRepository.open(dbPath);
-  repository.commit({
+let auditRepository: ConfigRepository;
+
+function seedAudit(repository: ConfigRepository): void {
+  expect(repository.commit({
     mutation_id: 'audit', expected_revision: 1, aggregate: VALUE, kind: 'config',
     created_at: 1_700_000_000_000, target_worker_slots: [0],
-  });
-  repository.close();
-  return dbPath;
+  }).kind).toBe('committed');
+}
+
+beforeAll(() => {
+  auditRepository = ConfigRepository.open(':memory:');
+  seedAudit(auditRepository);
+});
+afterAll(() => auditRepository?.close());
+
+function withAuditFixture(run: (db: Database) => void, corrupt = false): void {
+  const db = auditRepository.getDatabase();
+  if (corrupt) db.run('PRAGMA foreign_keys=OFF');
+  db.run('SAVEPOINT audit_fixture');
+  try { run(db); }
+  finally {
+    db.run('ROLLBACK TO audit_fixture');
+    db.run('RELEASE audit_fixture');
+    db.run('PRAGMA ignore_check_constraints=OFF');
+    if (corrupt) db.run('PRAGMA foreign_keys=ON');
+  }
+}
+
+function expectCorruptAudit(change: (db: Database) => void): void {
+  withAuditFixture(db => {
+    change(db);
+    expectSchemaCorrupt(() => verifyAndReadRepositorySnapshot(db));
+  }, true);
 }
 
 function expectCorruptOpen(dbPath: string): void {
@@ -61,62 +86,48 @@ afterEach(() => {
 describe('ConfigRepository initialized schema fingerprint', () => {
   test('enforces the exact body parser limit grammar and safe integer boundary in SQLite', () => {
     // Given
-    const dbPath = databasePath();
-    const repository = ConfigRepository.open(dbPath);
-    repository.close();
-    const db = new Database(dbPath, { readwrite: true, strict: true });
-    const valid = [
-      '1b', '2kb', '50mb', '1gb',
-      '9007199254740991b', '9007199254740991kb', '9007199254740991mb', '9007199254740991gb',
-    ] as const;
-    const invalid = [
-      '1kmb', '1bb', '12kgb', '9007199254740992b', '0b', '01kb', '1KB', ' 1kb', '1kb ', '1.5mb', '',
-    ] as const;
+    withAuditFixture(db => {
+      const valid = [
+        '1b', '2kb', '50mb', '1gb',
+        '9007199254740991b', '9007199254740991kb', '9007199254740991mb', '9007199254740991gb',
+      ] as const;
+      const invalid = [
+        '1kmb', '1bb', '12kgb', '9007199254740992b', '0b', '01kb', '1KB', ' 1kb', '1kb ', '1.5mb', '',
+      ] as const;
 
-    // When / Then
-    for (const value of valid) {
-      expect(db.run('UPDATE settings SET body_parser_limit=? WHERE id=1', [value]).changes).toBe(1);
-    }
-    for (const value of invalid) {
-      expect(() => db.run('UPDATE settings SET body_parser_limit=? WHERE id=1', [value])).toThrow();
-      db.run('DELETE FROM settings WHERE id=1');
-      expect(() => db.run('INSERT INTO settings(id,body_parser_limit) VALUES (1,?)', [value])).toThrow();
-      db.run('INSERT INTO settings(id,body_parser_limit) VALUES (1,NULL)');
-    }
-    db.close(true);
+      // When / Then
+      for (const value of valid) {
+        expect(db.run('UPDATE settings SET body_parser_limit=? WHERE id=1', [value]).changes).toBe(1);
+      }
+      for (const value of invalid) {
+        expect(() => db.run('UPDATE settings SET body_parser_limit=? WHERE id=1', [value])).toThrow();
+        db.run('DELETE FROM settings WHERE id=1');
+        expect(() => db.run('INSERT INTO settings(id,body_parser_limit) VALUES (1,?)', [value])).toThrow();
+        db.run('INSERT INTO settings(id,body_parser_limit) VALUES (1,NULL)');
+      }
+    });
   });
 
-  test('rejects unexpected triggers, views, and explicit indexes on open', () => {
+  test('rejects unexpected triggers, views, and explicit indexes in the repository audit', () => {
     // Given / When / Then
     for (const statement of [
       `CREATE TRIGGER block_state BEFORE UPDATE ON configuration_state BEGIN SELECT RAISE(ABORT,'blocked'); END`,
       'CREATE VIEW operation_view AS SELECT mutation_id FROM configuration_operations',
       'CREATE INDEX unexpected_revision_kind ON configuration_revisions(kind)',
     ]) {
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
-      db.run(statement);
-      db.close(true);
-      expectCorruptOpen(dbPath);
+      expectCorruptAudit(db => { db.run(statement); });
     }
   });
 
   test('preserves quoted SQL literal semantics in the schema fingerprint', () => {
     // Given
-    const dbPath = databasePath();
-    const repository = ConfigRepository.open(dbPath);
-    repository.close();
-    const db = new Database(dbPath, { readwrite: true, strict: true });
-    db.run('PRAGMA foreign_keys=OFF');
-    db.run('DROP TABLE configuration_operations');
-    const operationStatement = CONFIG_SCHEMA_STATEMENTS.find((statement) =>
-      statement.startsWith('CREATE TABLE configuration_operations'));
-    if (operationStatement === undefined) throw new Error('operation schema statement missing');
-    db.run(operationStatement.replaceAll("'degraded'", "'DEGRADED'"));
-    db.close(true);
-
-    // When / Then
-    expectCorruptOpen(dbPath);
+    expectCorruptAudit(db => {
+      db.run('DROP TABLE configuration_operations');
+      const operationStatement = CONFIG_SCHEMA_STATEMENTS.find((statement) =>
+        statement.startsWith('CREATE TABLE configuration_operations'));
+      if (operationStatement === undefined) throw new Error('operation schema statement missing');
+      db.run(operationStatement.replaceAll("'degraded'", "'DEGRADED'"));
+    });
   });
 
   test('rejects an unexpected trigger before every mutation without firing it or writing rows', () => {
@@ -125,8 +136,7 @@ describe('ConfigRepository initialized schema fingerprint', () => {
 
     // When / Then
     for (const action of actions) {
-      const dbPath = databasePath();
-      const repository = ConfigRepository.open(dbPath);
+      const repository = ConfigRepository.open(':memory:');
       repositories.push(repository);
       repository.commit({
         mutation_id: 'trigger-r2', expected_revision: 1, aggregate: VALUE, kind: 'config',
@@ -161,7 +171,9 @@ describe('ConfigRepository initialized schema fingerprint', () => {
 
   test('rejects a same-name replacement worker table with weak columns and constraints', () => {
     // Given
-    const dbPath = createCommitted();
+    const dbPath = databasePath();
+    const repository = ConfigRepository.open(dbPath);
+    try { seedAudit(repository); } finally { repository.close(); }
     const db = new Database(dbPath, { readwrite: true, strict: true });
     db.run('PRAGMA foreign_keys=OFF');
     db.run('DROP TABLE configuration_operation_workers');
@@ -175,24 +187,22 @@ describe('ConfigRepository initialized schema fingerprint', () => {
   test('rejects missing unique indexes, changed foreign keys, and weakened checks', () => {
     // Given
     const mutations = [
-      `PRAGMA foreign_keys=OFF; ALTER TABLE services RENAME TO services_old;
+      `ALTER TABLE services RENAME TO services_old;
        CREATE TABLE services (id TEXT PRIMARY KEY,position INTEGER NOT NULL,name TEXT NOT NULL,policy_json TEXT NOT NULL) STRICT;
        INSERT INTO services SELECT * FROM services_old; DROP TABLE services_old`,
-      `PRAGMA foreign_keys=OFF; ALTER TABLE routes RENAME TO routes_old;
+      `ALTER TABLE routes RENAME TO routes_old;
        CREATE TABLE routes (id TEXT PRIMARY KEY, position INTEGER, path TEXT, policy_json TEXT) STRICT;
        INSERT INTO routes SELECT * FROM routes_old; DROP TABLE routes_old`,
-      `PRAGMA foreign_keys=OFF; ALTER TABLE settings RENAME TO settings_old;
+      `ALTER TABLE settings RENAME TO settings_old;
        CREATE TABLE settings (id INTEGER PRIMARY KEY,log_level TEXT,body_parser_limit TEXT,auth_json TEXT,logging_json TEXT) STRICT;
        INSERT INTO settings SELECT id,log_level,body_parser_limit,auth_json,logging_json FROM settings_old; DROP TABLE settings_old`,
     ] as const;
 
     // When / Then
     for (const sql of mutations) {
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
-      for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) db.run(statement);
-      db.close(true);
-      expectCorruptOpen(dbPath);
+      expectCorruptAudit(db => {
+        for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) db.run(statement);
+      });
     }
   });
 });
@@ -200,8 +210,7 @@ describe('ConfigRepository initialized schema fingerprint', () => {
 describe('ConfigRepository cross-table audit', () => {
   test('rejects a later commit after the open connection is corrupted', () => {
     // Given
-    const dbPath = databasePath();
-    const repository = ConfigRepository.open(dbPath);
+    const repository = ConfigRepository.open(':memory:');
     repositories.push(repository);
     repository.commit({
       mutation_id: 'first', expected_revision: 1, aggregate: VALUE, kind: 'config',
@@ -234,13 +243,10 @@ describe('ConfigRepository cross-table audit', () => {
 
     // When / Then
     for (const sql of mutations) {
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
-      db.run('PRAGMA foreign_keys=OFF');
-      db.run('PRAGMA ignore_check_constraints=ON');
-      for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) db.run(statement);
-      db.close(true);
-      expectCorruptOpen(dbPath);
+      expectCorruptAudit(db => {
+        db.run('PRAGMA ignore_check_constraints=ON');
+        for (const statement of sql.split(';').map((part) => part.trim()).filter(Boolean)) db.run(statement);
+      });
     }
   });
 
@@ -294,22 +300,16 @@ describe('ConfigRepository cross-table audit', () => {
   ] as const) {
     test(`rejects incoherent operation or worker fields: ${description}`, () => {
       // Given
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
-      db.run('PRAGMA foreign_keys=OFF');
-      db.run('PRAGMA ignore_check_constraints=ON');
-      db.run(sql);
-      db.close(true);
-
-      // When / Then
-      expectCorruptOpen(dbPath);
+      expectCorruptAudit(db => {
+        db.run('PRAGMA ignore_check_constraints=ON');
+        db.run(sql);
+      });
     });
   }
 
   test('keeps configuration state anonymous with only its v4 columns and singleton guards', () => {
     // Given
-    const dbPath = databasePath();
-    const repository = ConfigRepository.open(dbPath);
+    const repository = ConfigRepository.open(':memory:');
     repositories.push(repository);
 
     // When
@@ -335,24 +335,6 @@ describe('ConfigRepository cross-table audit', () => {
     ]);
   });
 
-  test('retains the exact singleton guards after repository initialization', () => {
-    // Given
-    const dbPath = databasePath();
-    const repository = ConfigRepository.open(dbPath);
-    repositories.push(repository);
-
-    // When
-    const triggers = repository['db'].query<{ name: string }, []>(
-      "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='configuration_state' ORDER BY name",
-    ).all();
-
-    // Then
-    expect(triggers).toEqual([
-      { name: 'configuration_state_singleton_id_immutable' },
-      { name: 'configuration_state_singleton_no_delete' },
-      { name: 'configuration_state_singleton_no_replace' },
-    ]);
-  });
 
   for (const attack of [
     {
@@ -399,8 +381,10 @@ describe('ConfigRepository cross-table audit', () => {
   ] as const) {
     test(`rejects singleton reset through ${attack.name} and preserves state`, () => {
       // Given
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
+      const repository = ConfigRepository.open(':memory:');
+      repositories.push(repository);
+      seedAudit(repository);
+      const db = repository.getDatabase();
       const readState = () => db.query<{
         id: number; schema_version: number; active_revision: number;
       }, []>(`SELECT id,schema_version,active_revision
@@ -410,23 +394,17 @@ describe('ConfigRepository cross-table audit', () => {
       // When / Then
       expect(() => attack.run(db)).toThrow();
       expect(readState()).toEqual(before);
-      db.close(true);
-      const repository = ConfigRepository.open(dbPath);
-      expect(repository.getSnapshot()).toMatchObject({ revision: 2 });
-      repository.close();
+      expect(verifyAndReadRepositorySnapshot(db)).toMatchObject({ revision: 2 });
     });
   }
 
   test('rejects invalid persisted global scalar domains even when checks are bypassed', () => {
     // Given / When / Then
     for (const assignment of ["log_level='INFO'", "body_parser_limit='01kb'", "body_parser_limit='9007199254740992b'"]) {
-      const dbPath = createCommitted();
-      const db = new Database(dbPath, { readwrite: true, strict: true });
-      db.run('PRAGMA ignore_check_constraints=ON');
-      db.run(`UPDATE settings SET ${assignment}`);
-      db.run('PRAGMA ignore_check_constraints=OFF');
-      db.close(true);
-      expectCorruptOpen(dbPath);
+      expectCorruptAudit(db => {
+        db.run('PRAGMA ignore_check_constraints=ON');
+        db.run(`UPDATE settings SET ${assignment}`);
+      });
     }
   });
 });

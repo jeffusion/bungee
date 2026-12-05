@@ -1,6 +1,9 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { authFixture, PUBLIC_ORIGIN, request } from '../helpers/auth-fixture';
 import { startIdentityProvider } from '../fixtures/oidc-provider';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 function metadata(issuer='https://idp.example') { return {issuer,authorization_endpoint:issuer+'/authorize',token_endpoint:issuer+'/token',jwks_uri:issuer+'/keys',token_endpoint_auth_methods_supported:['client_secret_basic'],id_token_signing_alg_values_supported:['RS256'],code_challenge_methods_supported:['S256']}; }
 
@@ -72,7 +75,24 @@ test.each(['discovery','manual'] as const)('custom OIDC %s completes signed code
 });
 
 
-test('discovery metadata request aborts after its five-second network deadline',async()=>{
-    let aborted=false;const f=await authFixture({fetch:async(_input,init)=>new Promise((_resolve,reject)=>{init!.signal!.addEventListener('abort',()=>{aborted=true;reject(init!.signal!.reason);},{once:true});})}),owner=await f.login();
-    const response=await f.call(owner,'/login-connections/discover','POST',{mode:'issuer',url:'https://idp.example'});expect(await response.json()).toEqual({error:'oidc_network_failed'});expect(aborted).toBe(true);
-},10000);
+test('discovery rejects metadata when the five-second network deadline aborts the request', async () => {
+    let startedBeforeDeadline = false, aborted = false;
+    const f = await authFixture({fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal || signal.aborted) { reject(new Error('Expected a pending deadline')); return; }
+        startedBeforeDeadline = true;
+        signal.addEventListener('abort', () => { aborted = true; reject(signal.reason); }, {once: true});
+    })});
+    const owner = await f.login();
+    const sessions = (await f.state.list()).filter(r => r.key.startsWith('session:')).map(r => r.key);
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = spyOn(AbortSignal, 'timeout').mockImplementation(ms => nativeTimeout(ms === 5000 ? 50 : ms));
+    try {
+        const response = await f.call(owner, '/login-connections/discover', 'POST', {mode: 'issuer', url: 'https://idp.example'});
+        expect(await response.json()).toEqual({error: 'oidc_network_failed'});
+        expect(timeout.mock.calls).toEqual([[5000]]);
+        expect(startedBeforeDeadline).toBe(true);
+        expect(aborted).toBe(true);
+        expect((await f.state.list()).filter(r => r.key.startsWith('session:')).map(r => r.key)).toEqual(sessions);
+    } finally { timeout.mockRestore(); }
+});

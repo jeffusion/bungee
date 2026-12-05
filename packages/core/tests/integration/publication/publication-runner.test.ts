@@ -51,7 +51,8 @@ function servingWorker(slot: number, origin: string | undefined, exitProven = fa
     publication: null, private_port: 10_000 + slot } as any;
 }
 
-function candidateWorker(identity: any, exitOnTerminate: boolean, cleanupState: 'success' | 'failed' = 'success', emitReady = true, readyDelayMs = 0) {
+function candidateWorker(identity: any, exitOnTerminate: boolean, cleanupState: 'success' | 'failed' = 'success',
+  emitReady = true, deliverReady: (deliver: () => void) => void = deliver => deliver()) {
   const exitListeners: Array<(evidence: any) => void> = [];
   const messageListeners: Array<(message: unknown) => void> = [];
   const bootNonce = '60000000-0000-4000-8000-000000000001';
@@ -64,8 +65,7 @@ function candidateWorker(identity: any, exitOnTerminate: boolean, cleanupState: 
         plugin_catalog_hash: command.plugin_catalog_hash, private_port: 20_000 + identity.worker_slot,
         plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [],
         publication: command.publication, ...identity };
-      if (readyDelayMs > 0) setTimeout(() => { for (const listener of messageListeners) listener(ready); }, readyDelayMs);
-      else for (const listener of messageListeners) listener(ready);
+      deliverReady(() => { for (const listener of messageListeners) listener(ready); });
     },
     subscribeMessage(listener: (message: unknown) => void) { messageListeners.push(listener); return () => undefined; },
     subscribeExit(listener: (evidence: any) => void) { exitListeners.push(listener); return () => undefined; },
@@ -363,6 +363,9 @@ describe('publication phase diagnostics', () => {
     const bootNonce = '70000000-0000-4000-8000-000000000001';
     const policy = { drain_start_timeout_ms: 1_000, drain_timeout_ms: 1_000, worker_exit_timeout_ms: 1_000 };
     const oldWorker = servingWorker(0, 'adopted');
+    let retirementStarted = false;
+    oldWorker.process.terminate = async () => { retirementStarted = true; };
+    const exitDeadline = Promise.withResolvers<() => void>();
     const workerServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('new-generation') });
     const messageListeners = new Set<(message: unknown) => void>();
     const newProcess: any = {
@@ -411,9 +414,17 @@ describe('publication phase diagnostics', () => {
       releaseRetiredAfterExitProof: async () => { retiredReleaseCount += 1; },
     };
     try {
-      const outcome = await runPublication({
+      const publication = runPublication({
         repository, workerFactory, clock: { now: () => 1 },
-        scheduler: { schedule(delay, callback) { const timer = setTimeout(callback, delay); return { cancel: () => clearTimeout(timer) }; } },
+        scheduler: { schedule(delay, callback) {
+          if (retirementStarted && delay === policy.worker_exit_timeout_ms) {
+            let cancelled = false;
+            exitDeadline.resolve(() => { if (!cancelled) callback(); });
+            return { cancel: () => { cancelled = true; } };
+          }
+          const timer = setTimeout(callback, delay);
+          return { cancel: () => clearTimeout(timer) };
+        } },
         applyTimeoutMs: 100, drainTimeoutMs: 20, identities: new ProcessIdentityAllocator(masterGeneration, 1,
           () => newIdentity.worker_instance_id), owned, pluginCatalogHash: HASH,
         admission: { prepare: async () => prepared } as any,
@@ -422,6 +433,19 @@ describe('publication phase diagnostics', () => {
         recoveringMaster: false,
         ensureCreationPermitted: async () => ({ allowed: true as const }),
       }, active, [oldWorker]);
+      const expire = await Promise.race([
+        exitDeadline.promise,
+        publication.then(() => { throw new Error('publication ended before the exit deadline'); }),
+      ]);
+      try {
+        expect(committed).toBe(true);
+        expect(active.finalOutcome).toBeUndefined();
+        expect(retiredReleaseCount).toBe(0);
+        expect((await (await fetch(`http://127.0.0.1:${admissionServer.port}`)).text())).toBe('new-generation');
+      } finally {
+        expire();
+      }
+      const outcome = await publication;
       expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering' });
       expect(outcome.serving).toHaveLength(1);
       expect((await (await fetch(`http://127.0.0.1:${admissionServer.port}`)).text())).toBe('new-generation');
@@ -458,10 +482,10 @@ describe('publication phase diagnostics', () => {
 
 describe('publication candidate supersession', () => {
   function candidateHarness(latestRevision: number, exitOnTerminate = true,
-    cleanupState: 'success' | 'failed' = 'success', emitReady = true, readyDelayMs = 0) {
+    cleanupState: 'success' | 'failed' = 'success', emitReady = true, deliverReady?: (deliver: () => void) => void) {
     const harness = publicationHarness([], {
       targets: [{ worker_slot: 0, attempt_no: 0 }], workerCount: 1,
-      spawn: (identity) => candidateWorker(identity, exitOnTerminate, cleanupState, emitReady, readyDelayMs),
+      spawn: (identity) => candidateWorker(identity, exitOnTerminate, cleanupState, emitReady, deliverReady),
     });
     harness.options.latestRevision = () => latestRevision;
     harness.options.scheduler = {
@@ -633,7 +657,8 @@ describe('publication candidate supersession', () => {
   });
 
   test('ignores a late ready after startup cancellation', async () => {
-    const harness = candidateHarness(8, true, 'success', true, 5);
+    const ready = Promise.withResolvers<() => void>();
+    const harness = candidateHarness(8, true, 'success', true, ready.resolve);
     const update = new AbortController();
     harness.options.updateSignal = update.signal;
     harness.options.applyTimeoutMs = 1_000;
@@ -649,10 +674,13 @@ describe('publication candidate supersession', () => {
     };
 
     const publication = runPublication(harness.options, harness.active, []);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const deliver = await Promise.race([
+      ready.promise,
+      publication.then(() => { throw new Error('publication ended before the candidate received the start command'); }),
+    ]);
     update.abort('newer target');
     expect(await publication).toMatchObject({ kind: 'superseded' });
-    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+    deliver();
     expect(preparations).toBe(0);
     expect(supersessions).toBe(1);
   });

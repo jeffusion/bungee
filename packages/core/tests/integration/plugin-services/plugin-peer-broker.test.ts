@@ -143,7 +143,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
-    await Bun.sleep(10);
+    await Bun.sleep(2);
   }
   if (!predicate()) throw new Error('condition was not reached in time');
 }
@@ -226,6 +226,7 @@ async function createControlSide(peers: readonly PeerFacts[] = DEFAULT_PEERS, ma
   });
   broker = new ControlPeerBroker({
     services: host,
+    directoryRefreshIntervalMs: 10,
     executorProof,
     instance: () => MASTER_GENERATION,
     authority: () => AUTHORITY,
@@ -310,7 +311,9 @@ interface WorkerRig {
 interface ConnectWorkerOptions {
   /** Really publish the worker-provided RPC service, as a worker plugin would. */
   readonly publishWorkerService?: boolean;
+  readonly initConsumer?: boolean;
   readonly authority?: () => typeof AUTHORITY | null;
+  readonly onExecutorVerified?: () => void;
 }
 
 /** Connects one real worker process (its canonical host + plugin init path). */
@@ -337,6 +340,8 @@ async function connectWorker(
   workerHost.setDeclarations(graph.serviceDeclarations());
   workerBroker = new WorkerPeerBroker({
     services: workerHost,
+    executorVerifyIntervalMs: 10,
+    onExecutorVerified: options.onExecutorVerified,
     credential: kernelFacts(instance, nonce).credential,
     masterGeneration: MASTER_GENERATION,
     workerInstanceId: instance,
@@ -366,6 +371,7 @@ async function connectWorker(
   let capturedClient: AsyncRpcClient<typeof CONTRACT.methods> | null = null;
   let bootstrapValue: string | undefined;
   const registry = new ScopedPluginRegistry('/tmp', workerHost);
+  registry.setRetryOptions({ retryDelayMs: 0 });
   registry.ensurePluginClassLoaded = async config => {
     const name = typeof config === 'string' ? config : config.name;
     const pluginClass: PluginClass = {
@@ -380,7 +386,9 @@ async function connectWorker(
     };
     return pluginClass;
   };
-  const outcome = await registry.initializeFromConfig({ plugins: ['consumer'] }, graph);
+  const outcome = options.initConsumer === false
+    ? { success: 0, failed: 0 }
+    : await registry.initializeFromConfig({ plugins: ['consumer'] }, graph);
   cleanups.push(() => registry.destroy());
   return {
     broker: workerBroker, host: workerHost, registry,
@@ -509,7 +517,7 @@ describe('P4 canonical Host control ↔ worker peer integration', () => {
 
     // A third eligible peer (also really publishing the service) makes the same
     // route explicitly ambiguous instead of picking one.
-    await connectWorker(control, THIRD_INSTANCE, THIRD_NONCE, { publishWorkerService: true });
+    await connectWorker(control, THIRD_INSTANCE, THIRD_NONCE, { publishWorkerService: true, initConsumer: false });
     await waitFor(() => control.broker.peers().length === 2);
     await waitFor(() => workerPlacement(control.broker)?.kind === 'ambiguous');
     expect(workerPlacement(control.broker)).toEqual({ kind: 'ambiguous' });
@@ -524,7 +532,7 @@ describe('P4 canonical Host control ↔ worker peer integration', () => {
       plugin: 'workerecho.consumer', scope: 'global', provider: 'workerecho',
       contract: WORKER_CONTRACT,
     });
-    const worker = await connectWorker(control, SECOND_INSTANCE, SECOND_NONCE, { publishWorkerService: true });
+    const worker = await connectWorker(control, SECOND_INSTANCE, SECOND_NONCE, { publishWorkerService: true, initConsumer: false });
 
     // The worker's own host exposes the REAL binding of its publication.
     const published = worker.host.rpc!.publicationView().find(publication => publication.provider === 'workerecho');
@@ -601,7 +609,8 @@ describe('P4 canonical Host control ↔ worker peer integration', () => {
       source: {process: 'control', instance: MASTER_GENERATION, generation: 1, catalog: CATALOG},
       physical: {pid: process.pid}, boot: 'same-epoch',
     }) as unknown as PluginExecutorProof);
-    const worker = await connectWorker(control, WORKER_INSTANCE, BOOT_NONCE);
+    let verifications = 0;
+    const worker = await connectWorker(control, WORKER_INSTANCE, BOOT_NONCE, {onExecutorVerified: () => { verifications++; }});
     let entered = false;
     control.onSlowEntered(() => { entered = true; });
     const pending = worker.client().slow(null);
@@ -610,8 +619,9 @@ describe('P4 canonical Host control ↔ worker peer integration', () => {
     worker.broker.disconnectTransport();
     worker.broker.refresh();
     await waitFor(() => worker.broker.status.attached);
-    // Cross a complete OS-verification interval: invalid proof must not become PID evidence.
-    await Bun.sleep(1200);
+    // Invalid proof must not become PID evidence after the verifier runs.
+    const before = verifications;
+    await waitFor(() => verifications >= before + 2);
     expect(worker.host.rpc!.runtime.status().active).toBe(1);
     expect(worker.host.references('consumer').find(owner => owner.plugin === 'consumer')?.leases).toBe(1);
     control.releaseSlow();
@@ -644,22 +654,26 @@ describe('P4 canonical Host control ↔ worker peer integration', () => {
       guard: null, retired: false,
     };
     const control = await createControlSide(DEFAULT_PEERS, true, () => proof);
-    const worker = await connectWorker(control, WORKER_INSTANCE, BOOT_NONCE);
+    let verifications = 0;
+    const worker = await connectWorker(control, WORKER_INSTANCE, BOOT_NONCE, {onExecutorVerified: () => { verifications++; }});
+    let entered = 0;
+    control.onSlowEntered(() => { entered += 1; });
     const pending = Array.from({length: 64}, () => worker.client().slow(null));
     void Promise.all(pending).catch(() => undefined);
-    await waitFor(() => worker.host.rpc!.runtime.status().active === 64);
+    await waitFor(() => entered === 64 && worker.host.rpc!.runtime.status().active === 64);
     await expect(worker.client().read('capacity-full')).rejects.toMatchObject({code: 'overloaded'});
     worker.broker.disconnectTransport();
     worker.broker.refresh();
     await waitFor(() => worker.broker.status.attached);
-    await Bun.sleep(1200);
+    const before = verifications;
+    await waitFor(() => verifications >= before + 2);
     expect(worker.host.rpc!.runtime.status().active).toBe(64);
     expect(worker.host.references('consumer').find(owner => owner.plugin === 'consumer')?.leases).toBe(64);
     control.releaseSlow();
     expect(await Promise.all(pending)).toEqual(Array(64).fill('slow-done'));
     await waitFor(() => worker.host.rpc!.runtime.status().active === 0);
     expect(worker.host.references('consumer').find(owner => owner.plugin === 'consumer')?.leases).toBe(0);
-  }, 20000);
+  });
 
   test('a draining worker reattaches its exact link and preserves the real terminal barrier', async () => {
     const rig = await createRig();

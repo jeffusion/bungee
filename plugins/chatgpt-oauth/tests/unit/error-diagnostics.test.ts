@@ -1,5 +1,5 @@
 import { ChatgptOauthAdapter } from '../helpers/shared-body-fixture';
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import type { MutableRequestContext, RawResponseContext } from '../../../../packages/core/src/hooks';
 import { CHAT_COMPLETIONS_PATH, RESPONSES_PATH } from '../../server/adapter';
 import { errorDiagnostic } from '../../server/error-diagnostics';
@@ -102,9 +102,23 @@ test('diagnostics are bounded and strip token patterns, controls and non-scalar 
 test('an unfinished HTTP error body has a bounded diagnostic read and is cancelled', async () => {
   const { adapt, context } = setup();
   let cancelled = 0;
-  const result = await adapt(new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 503 }));
-  expect(result.response.status).toBe(503);
-  expect(context.responseOrigin).toBe('gateway');
-  expect(cancelled).toBe(1);
-  await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'upstream_http_error' });
+  const reading = Promise.withResolvers<void>();
+  const body = new ReadableStream<Uint8Array>({ pull() { reading.resolve(); }, cancel() { cancelled++; } }, { highWaterMark: 0 });
+  const deadline = new AbortController();
+  const timeout = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+  try {
+    let settled = false;
+    const pending = adapt(new Response(body, { status: 503 })).finally(() => { settled = true; });
+    await reading.promise;
+    expect(timeout).toHaveBeenCalledWith(1000);
+    expect(settled).toBe(false);
+    deadline.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+    const result = await pending;
+    expect(result.response.status).toBe(503);
+    expect(context.responseOrigin).toBe('gateway');
+    expect(cancelled).toBe(1);
+    await expect(result.completion).resolves.toEqual({ status: 'failed', code: 'upstream_http_error' });
+  } finally {
+    timeout.mockRestore();
+  }
 }, 3000);

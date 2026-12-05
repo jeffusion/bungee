@@ -31,9 +31,17 @@ export function readRepositorySnapshot(
   db: Database,
   allowActiveRecoveryDrift = false,
 ): RepositorySnapshot {
+  return readSnapshot(db, allowActiveRecoveryDrift, false);
+}
+
+export function verifyAndReadRepositorySnapshot(db: Database): RepositorySnapshot {
+  return readSnapshot(db, false, true);
+}
+
+function readSnapshot(db: Database, allowActiveRecoveryDrift: boolean, checkDatabasePages: boolean): RepositorySnapshot {
   try {
     return withConsistentRead(db, () => {
-      verifyIntegrity(db, allowActiveRecoveryDrift, false);
+      verifyIntegrity(db, allowActiveRecoveryDrift, checkDatabasePages);
       const audited = auditConfigurationTables(db);
       const revision = audited.activeRevisionRow;
       const aggregate = readActiveAggregate(db);

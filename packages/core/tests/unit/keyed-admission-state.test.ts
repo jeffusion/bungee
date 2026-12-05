@@ -1,4 +1,4 @@
-import {expect,test} from 'bun:test';
+import {expect,spyOn,test} from 'bun:test';
 import {KeyedAdmissionState} from '../../src/data-admission/keyed-state';
 import {DataAdmissionHost} from '../../src/data-admission/host';
 import {createIngress,validatePolicy} from '../../../../plugins/key-rate-limit/server/policy';
@@ -26,16 +26,32 @@ test('indexed expiry heap stays bounded through updates and matches expiry order
  expect(store.size).toBe(0);
 });
 test('bucket cleanup waits for full refill, capacity rejects debt eviction, and timed cleanup needs no traffic',async()=>{
- const f=fixture(2);const p={rps:1,burst:2};await f.publish({k:p,b:p,c:p});
+ const f=fixture(2);const p={rps:1,burst:2};
+ let tick: (() => void) | undefined;
+ let unreferenced = false;
+ const handle = { unref: () => { unreferenced = true; } };
+ const interval = spyOn(globalThis, 'setInterval').mockImplementation((callback, delay) => {
+  expect(delay).toBe(1000);
+  tick = callback as () => void;
+  return handle as ReturnType<typeof setInterval>;
+ });
+ const clear = spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
  try {
+  await f.publish({k:p,b:p,c:p});
+  expect(interval).toHaveBeenCalledTimes(1);
+  expect(unreferenced).toBe(true);
   f.host.admit(target(),worker);f.host.admit(target(),worker);f.host.admit(target('b'),worker);
   expect(()=>f.host.admit(target('c'),worker)).toThrow('admission_key_capacity');
   f.clock(999);f.host.sweepKeyedState();expect(f.store().size).toBe(2);
   f.clock(1000);f.host.sweepKeyedState();expect(f.store().size).toBe(1); // only b is full
   expect(f.store().get('k')).not.toBeNull();f.host.admit(target('c'),worker);
-  f.clock(2000);await Bun.sleep(1100);expect(f.store().size).toBe(0);
+  if (!tick) throw new Error('keyed admission cleanup did not register an interval');
+  f.clock(1999);tick();expect(f.store().size).toBe(2);
+  f.clock(2000);tick();expect(f.store().size).toBe(0);
   f.host.admit(target(),worker);f.host.admit(target(),worker);expect(()=>f.host.admit(target(),worker)).toThrow('exhausted');
- }finally{f.host.dispose();}
+  f.host.dispose();
+  expect(clear).toHaveBeenCalledWith(handle);
+ }finally{f.host.dispose();clear.mockRestore();interval.mockRestore();}
 });
 test('preview and later denial never debit; delayed commit refills against current time; grants do not retain bucket tables',async()=>{
  const f=fixture();await f.publish({k:{rps:1,burst:1}});

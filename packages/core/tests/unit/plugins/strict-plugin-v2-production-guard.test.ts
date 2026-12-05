@@ -24,6 +24,8 @@ const forbiddenPatterns = [
 ];
 
 function declaresMetadataMenus(source: string): boolean {
+  // Escaped identifiers still require parsing even if the literal names are absent.
+  if (!source.includes('\\u') && (!source.includes('menus') || !source.includes('metadata'))) return false;
   const tree = ts.createSourceFile('source.ts', source, ts.ScriptTarget.Latest, true);
   let found = false;
   const name = (node: ts.Node) => ('name' in node && node.name && ts.isIdentifier(node.name as ts.Node)) ? (node.name as ts.Identifier).text : '';
@@ -61,6 +63,7 @@ describe('strict plugin v2 production guard', () => {
   });
   test('distinguishes removed metadata menus from translation data and string payloads', () => {
     expect(declaresMetadataMenus('const manifest = { metadata: { menus: [] } };')).toBe(true);
+    expect(declaresMetadataMenus('const manifest = { metadata: { \\u006denus: [] } };')).toBe(true);
     expect(declaresMetadataMenus('interface Manifest { metadata?: { menus?: string[] } }')).toBe(true);
     expect(declaresMetadataMenus('const messages = { menus: { more: "More menus" } };')).toBe(false);
     expect(declaresMetadataMenus('const bundle = "menus:{more:1}";')).toBe(false);

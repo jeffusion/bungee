@@ -1,5 +1,5 @@
 import {fileURLToPath} from 'node:url';
-import {afterEach,describe,expect,spyOn,test} from 'bun:test';
+import {afterEach,beforeEach,describe,expect,spyOn,test} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {PLUGIN_DURABLE_STATE_SCHEMA_SQL,PluginDurableStateStore} from '../../src/plugin-durable-state';
 import {createPluginControlHost} from '../../src/plugin-control/host';
@@ -12,7 +12,17 @@ import {hashConfigurationContent,type ManagementProtection} from '../../src/conf
 import type {ConfigurationAggregate} from '@jeffusion/bungee-types';
 const PASSWORD='Administrator password 123!';
 const disposals:(()=>Promise<void>)[]=[];
-afterEach(async()=>{for(const dispose of disposals.splice(0).reverse())await dispose();});
+const nativeHash = Bun.password.hash.bind(Bun.password);
+let restoreHash: (() => void) | undefined;
+beforeEach(() => {
+ const hash = spyOn(Bun.password, 'hash').mockImplementation(plain =>
+  nativeHash(plain, {algorithm: 'argon2id', memoryCost: 1024, timeCost: 1}));
+ restoreHash = () => hash.mockRestore();
+});
+afterEach(async()=>{
+ try { for(const dispose of disposals.splice(0).reverse())await dispose(); }
+ finally { restoreHash?.(); restoreHash = undefined; }
+});
 const request=(path:string,body?:unknown,extra:Record<string,string>={},method=body===undefined?'GET':'POST')=>new Request('http://localhost'+path,{method,headers:extra,...(body===undefined?{}:{body:JSON.stringify(body)})});
 async function fixture() {
  const db=new Database(':memory:');db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL);

@@ -2,6 +2,10 @@ import {afterEach, expect, test} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {PLUGIN_DURABLE_STATE_SCHEMA_SQL, PluginDurableStateStore, type DurableJson} from '../../../../packages/core/src/plugin-durable-state';
 import {createControl, readManagementSetup, recoverIdentity, addUserOffline, resetUserPasswordOffline} from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
+
 const password='Unicode 空格 密码 123456789';
 const databases:Database[]=[];
 afterEach(()=>{for(const db of databases.splice(0))db.close();});

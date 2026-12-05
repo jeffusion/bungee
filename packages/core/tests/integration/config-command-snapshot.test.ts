@@ -1,20 +1,14 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import { ConfigRepository, ConfigRepositoryError } from '../../src/config-storage';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 
 setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
-const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 
 function open(): ConfigRepository {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-command-snapshot-'));
-  roots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   repositories.push(repository);
   return repository;
 }
@@ -30,7 +24,6 @@ function aggregate(): ConfigurationAggregate {
 
 afterEach(() => {
   for (const repository of repositories.splice(0)) repository.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('ConfigRepository immutable command boundary', () => {

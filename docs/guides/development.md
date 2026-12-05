@@ -263,12 +263,12 @@ The release tool resolves the repository root from its own location. `--dry-run`
 The integration category checks the built JS runtime and storage over loopback HTTP.
 
 ```bash
-bun test --isolate tests/integration/storage-acceptance.test.ts
+bun test --isolate tests/integration/real-process-canonical.test.ts
 ```
 
-It creates private temporary storage and a local upstream, verifies Cookie and Bearer login, proxy responses before and after restart, credential revocation and offline account recovery, then checks owned process exit and port release. A failed run retains its private fixture for diagnosis. Passing JS tests does not establish native or other-platform acceptance.
+It uses private temporary storage and local upstreams to verify that Cookie and Bearer sessions and the saved proxy route survive a clean restart, and that authenticated management stays available without serving workers. It checks owned process exit and port closure. Credential revocation and offline account recovery are covered by the authentication and recovery integration tests. Passing JS tests does not establish native or other-platform acceptance.
 
-Native binary acceptance uses the same checks and takes the path to a built binary:
+Manual native storage acceptance also exercises credential revocation and offline account recovery. Pass the path to a built binary:
 
 ```bash
 bun tests/manual/storage-native-acceptance.ts /absolute/path/to/bungee-linux

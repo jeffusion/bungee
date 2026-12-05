@@ -1,8 +1,18 @@
-import {expect, test} from 'bun:test';
+import {afterEach, beforeEach, expect, spyOn, test} from 'bun:test';
 import type {ControlHostContext} from '../../../../packages/core/src/plugin-control/contracts';
 import type {DurableMutation, PluginDurableState} from '../../../../packages/core/src/plugin-durable-state';
 import {createControl, recoverIdentity} from '../../server/control';
 import {AsyncFakeState} from '../helpers/fake-durable-state';
+
+const nativeHash = Bun.password.hash.bind(Bun.password);
+let restoreHash: (() => void) | undefined;
+beforeEach(() => {
+  // Session tests exercise real verification without tuning the production KDF.
+  const hash = spyOn(Bun.password, 'hash').mockImplementation(plain =>
+    nativeHash(plain, {algorithm: 'argon2id', memoryCost: 1024, timeCost: 1}));
+  restoreHash = () => hash.mockRestore();
+});
+afterEach(() => { restoreHash?.(); restoreHash = undefined; });
 
 const password = 'session-touch-test-password';
 const initialTime = 1_000_000;

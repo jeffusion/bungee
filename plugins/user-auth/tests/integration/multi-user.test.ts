@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test';
 import { authFixture, PASSWORD, request } from '../helpers/auth-fixture';
 import { createControl, recoverIdentity, readManagementSetup, addUserOffline, resetUserPasswordOffline } from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 type User = { id: string; username: string; displayName: string; disabled: boolean; hasLocalPassword: boolean };
 const create = (username: string, password?: string) => ({ username, displayName: username, ...(password ? { password, passwordConfirmation: password } : {}) });

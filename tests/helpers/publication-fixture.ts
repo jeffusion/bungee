@@ -62,7 +62,7 @@ export async function waitForFixturePublication(options: {
         && (recoveryTargetRevision === options.revision || recoveryReason === 'safety_outcome_unknown'))) {
         throw new Error(`fixture publication stopped (publication=${publicationState} recovery=${recoveryState} targetRevision=${recoveryTargetRevision} reason=${recoveryReason})`);
       }
-      await sleep(100, undefined, { signal: deadline.signal }).catch(() => undefined);
+      await sleep(20, undefined, { signal: deadline.signal }).catch(() => undefined);
     }
     throw new Error(`fixture publication deadline exceeded (revision=${options.revision} timeoutMs=${timeoutMs} httpStatus=${lastStatus} publication=${publicationState} recovery=${recoveryState})`);
   } finally { clearTimeout(timer); }

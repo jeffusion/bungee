@@ -275,6 +275,7 @@ describe('plugin runtime rollback semantics', () => {
     });
 
     const runtimeRegistry = new ScopedPluginRegistry(initFailureRoot);
+    runtimeRegistry.setRetryOptions({ retryDelayMs: 0 });
     const pluginRegistry = new PluginRegistry(initFailureRoot, new Set(['runtime-init-failure-plugin']));
 
     try {

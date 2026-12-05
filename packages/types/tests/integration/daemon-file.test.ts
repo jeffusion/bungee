@@ -121,6 +121,33 @@ async function withFakePowerShell(dir: string, source: string, run: () => Promis
   }
 }
 
+
+function aclEnsureScript(mode: 'secure' | 'repair' | 'invalid' | 'postrepair-invalid' | 'mismatched-sid' | 'nonboolean-repaired', countFile?: string): string {
+  const result = (inheritance: number) => {
+    const currentSid = 'S-1-5-21-1';
+    const valid = { currentSid, entries: [currentSid, 'S-1-5-18', 'S-1-5-32-544'].map(sid =>
+      ({ sid, access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false })) };
+    const empty = { currentSid, entries: [] };
+    const before = mode === 'secure' ? valid : mode === 'invalid' ? { ...empty, currentSid: 'not-a-sid' } : empty;
+    const after = mode === 'postrepair-invalid' ? empty : mode === 'mismatched-sid' ? { ...valid, currentSid: 'S-1-5-21-2' } : valid;
+    const repaired = mode === 'nonboolean-repaired' ? 'true' : mode !== 'secure';
+    return JSON.stringify({ before, after, repaired });
+  };
+  const counter = countFile === undefined ? '' : `
+count_file='${countFile.replaceAll("'", "'\"'\"'")}'-"$BUNGEE_DAEMON_ACL_KIND"
+count=0
+if [ -f "$count_file" ]; then read -r count < "$count_file"; fi
+printf '%s\\n' "$((count + 1))" > "$count_file"
+`;
+  return `#!/bin/sh
+${counter}if [ "$BUNGEE_DAEMON_ACL_KIND" = directory ]; then
+  printf '%s' '${result(3)}'
+else
+  printf '%s' '${result(0)}'
+fi
+`;
+}
+
 function diagnosticFrom(error: unknown): Record<string, unknown> {
   const cause = (error as { readonly cause?: { readonly message?: string } }).cause;
   return JSON.parse(cause?.message ?? '{}') as Record<string, unknown>;
@@ -372,10 +399,12 @@ describe('daemon metadata file primitive', () => {
     const beforeIdentity = await lstat(path);
     let temporary = '';
     let attempts = 0;
+    const delays: number[] = [];
     const renameError = Object.assign(new Error('persistent rename failure'), { code: 'EPERM' });
     const daemonOptions = {
       ...options(dir), platform: 'win32' as const,
       testHooks: {
+        sleep: async (milliseconds: number) => { delays.push(milliseconds); },
         rename: async (from: string) => {
           temporary = from;
           attempts += 1;
@@ -392,6 +421,7 @@ describe('daemon metadata file primitive', () => {
         expectedBootNonce: BOOT, expectedState: 'launching', expectedShutdownSecret: SECRET, next: starting,
       }, daemonOptions)).rejects.toBe(renameError);
       expect(attempts).toBe(4);
+      expect(delays).toEqual([25, 25, 25]);
       expect(await readFile(path)).toEqual(beforeBytes);
       const afterIdentity = await lstat(path);
       expect(afterIdentity.dev).toBe(beforeIdentity.dev);
@@ -420,10 +450,12 @@ describe('daemon metadata file primitive', () => {
       const { dir, path, launching } = await fixture();
       await createLaunchingDaemonMetadataFile(path, launching, options(dir));
       let attempts = 0;
+      const delays: number[] = [];
       const renameError = Object.assign(new Error('rename failure'), { code: platformAndCode.code });
       const daemonOptions = {
         ...options(dir), platform: platformAndCode.platform,
         testHooks: {
+          sleep: async (milliseconds: number) => { delays.push(milliseconds); },
           rename: async () => {
             attempts += 1;
             throw renameError;
@@ -439,6 +471,7 @@ describe('daemon metadata file primitive', () => {
           expectedBootNonce: BOOT, expectedState: 'launching', expectedShutdownSecret: SECRET, next: starting,
         }, daemonOptions)).rejects.toBe(renameError);
         expect(attempts).toBe(platformAndCode.attempts);
+        expect(delays).toEqual(platformAndCode.attempts === 4 ? [25, 25, 25] : []);
       } finally {
         if (previousProfile === undefined) delete process.env.USERPROFILE;
         else process.env.USERPROFILE = previousProfile;
@@ -538,7 +571,7 @@ describe('daemon metadata file primitive', () => {
     await createLaunchingDaemonMetadataFile(path, launching, options(dir));
     expect(await deleteDaemonMetadataAfterOwnerExit(path, { ...expected, bootNonce: '00000000-0000-0000-0000-000000000000' }, options(dir))).toBeFalse();
     expect(await deleteDaemonMetadataAfterOwnerExit(path, expected, options(dir))).toBeTrue();
-  }, 30_000);
+  });
 
   test('launcher delete requires the current launcher and exact secret', async () => {
     const { dir, path, launching } = await fixture();
@@ -818,15 +851,7 @@ describe('Windows ACL contract', () => {
 
   test.skipIf(process.platform === 'win32')('round-trips the default ACL adapter through a fake PowerShell', async () => {
     const { dir, path, launching } = await fixture();
-    const source = `#!${process.execPath}
-const inheritance = process.env.BUNGEE_DAEMON_ACL_KIND === 'directory' ? 3 : 0;
-const valid = { currentSid: 'S-1-5-21-1', entries: [
-  { sid: 'S-1-5-21-1', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-  { sid: 'S-1-5-18', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-  { sid: 'S-1-5-32-544', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-] };
-process.stdout.write(JSON.stringify({ before: { currentSid: 'S-1-5-21-1', entries: [] }, after: valid, repaired: true }));
-`;
+    const source = aclEnsureScript('repair');
     await withFakePowerShell(dir, source, async () => {
       await createLaunchingDaemonMetadataFile(path, launching, { runtimeDirectory: dir, platform: 'win32' });
       await expect(readDaemonMetadataFile(path, { runtimeDirectory: dir, platform: 'win32' })).resolves.toEqual(launching);
@@ -845,25 +870,7 @@ process.stdout.write(JSON.stringify({ before: { currentSid: 'S-1-5-21-1', entrie
     for (const scenario of cases) {
       const { dir, path, launching } = await fixture();
       const countFile = join(dir, 'ensure-count');
-      const source = `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-const countFile = ${JSON.stringify(countFile)} + '-' + process.env.BUNGEE_DAEMON_ACL_KIND;
-const count = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) : 0;
-writeFileSync(countFile, String(count + 1));
-const inheritance = process.env.BUNGEE_DAEMON_ACL_KIND === 'directory' ? 3 : 0;
-const valid = { currentSid: 'S-1-5-21-1', entries: [
-  { sid: 'S-1-5-21-1', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-  { sid: 'S-1-5-18', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-  { sid: 'S-1-5-32-544', access: 'allow', rights: 2032127, inheritance, propagation: 0, inherited: false },
-] };
-const mode = ${JSON.stringify(scenario.mode)};
-const before = mode === 'secure' ? valid
-  : mode === 'invalid' ? { currentSid: 'not-a-sid', entries: [] } : { currentSid: 'S-1-5-21-1', entries: [] };
-const after = mode === 'postrepair-invalid' ? { currentSid: 'S-1-5-21-1', entries: [] }
-  : mode === 'mismatched-sid' ? { ...valid, currentSid: 'S-1-5-21-2' } : valid;
-const repaired = mode === 'nonboolean-repaired' ? 'true' : before.entries.length === 0;
-process.stdout.write(JSON.stringify({ before, after, repaired }));
-`;
+      const source = aclEnsureScript(scenario.mode, countFile);
       await withFakePowerShell(dir, source, async () => {
         const operation = createLaunchingDaemonMetadataFile(path, launching, { runtimeDirectory: dir, platform: 'win32' });
         let rejected = false;
@@ -919,23 +926,22 @@ printf '%s' 'secret=/tmp/not-in-diagnostic S-1-5-21-9' >&2; exit 23
   test.skipIf(process.platform === 'win32')('kills a timed-out adapter, drains stdio, and leaves no child', async () => {
     const { dir, path } = await fixture();
     const pidFile = join(dir, 'child.pid');
-    const source = `#!${process.execPath}
-import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-process.stderr.write('__BUNGEE_ACL_PHASE__:started\\n__BUNGEE_ACL_PHASE__:before_get_acl\\n');
-setInterval(() => {}, 1000);
+    const source = `#!/bin/sh
+printf '%s\\n' "$$" > '${pidFile.replaceAll("'", "'\"'\"'")}'
+printf '%s\\n' '__BUNGEE_ACL_PHASE__:started' '__BUNGEE_ACL_PHASE__:before_get_acl' >&2
+exec /bin/sleep 60
 `;
     await withFakePowerShell(dir, source, async () => {
       let error: unknown;
       // The timeout diagnostic must use a monotonic clock, not wall-clock time.
       const realDateNow = Date.now;
       Date.now = () => 1_700_000_000_000;
-      try { await __testReadWindowsAcl(path, 4_000); }
+      try { await __testReadWindowsAcl(path, 100); }
       catch (caught) { error = caught; }
       finally { Date.now = realDateNow; }
       const diagnostic = diagnosticFrom(error);
       expect(diagnostic).toMatchObject({
-        operation: 'read', outcome: 'timeout', elapsed_ms: 4_000, exit_code: null, signal: 'SIGKILL',
+        operation: 'read', outcome: 'timeout', elapsed_ms: 100, exit_code: null, signal: 'SIGKILL',
         spawn_event: true, exit_event: true, close_event: true, kill_returned_true: true,
         stdout_bytes: 0, stderr_bytes: expect.any(Number), last_phase: 'before_get_acl',
         psmodulepath_present: false, systemroot_present: expect.any(Boolean),
@@ -945,7 +951,7 @@ setInterval(() => {}, 1000);
       try { process.kill(pid, 0); } catch { alive = false; }
       expect(alive).toBeFalse();
     });
-  }, 10_000);
+  });
 
   test('uses deterministic injected directory/file ACLs and rejects forbidden entries', async () => {
     const { dir, path, launching } = await fixture();

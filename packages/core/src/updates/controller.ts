@@ -32,6 +32,7 @@ export class UpdateController {
   private checkedAt: number | null = null;
   private checkError: string | null = null;
   private checking: Promise<void> | null = null;
+  private checkAbort: AbortController | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly store: UpdateStore | null;
   private readonly unavailable: string | null;
@@ -68,7 +69,12 @@ export class UpdateController {
     this.timer = setInterval(() => { void this.check(); }, 6 * 60 * 60 * 1000);
     this.timer.unref?.();
   }
-  stopChecking(): void { if (this.timer) clearInterval(this.timer); this.timer = null; }
+  stopChecking(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.checkAbort?.abort();
+    this.checkAbort = null;
+  }
   cancel(): void {
     this.stopped = true; this.stopChecking();
     this.cancellation?.abort(new UpdateError('update_cancelled'));
@@ -77,11 +83,18 @@ export class UpdateController {
   }
 
   async check(): Promise<void> {
+    if (this.stopped) return;
     if (this.checking) return this.checking;
+    const controller = new AbortController();
+    this.checkAbort = controller;
     this.checking = (async () => {
-      try { this.release = await fetchLatestRelease(this.http); this.checkError = null; }
+      try { this.release = await fetchLatestRelease(this.http, undefined, controller.signal); this.checkError = null; }
       catch (error) { this.checkError = error instanceof UpdateError ? error.code : 'release_check_failed'; }
-      finally { this.checkedAt = Date.now(); this.checking = null; }
+      finally {
+        this.checkedAt = Date.now();
+        this.checking = null;
+        if (this.checkAbort === controller) this.checkAbort = null;
+      }
     })();
     return this.checking;
   }

@@ -61,6 +61,49 @@ function descriptorFs(counter: { writes: number; temporaryPaths: string[] }) {
 }
 
 describe('worker supervision seed and HTTP state', () => {
+  test('a late signed lease response cannot reattach a disconnected client', async () => {
+    const credential = deriveWorkerSupervisionCredential(
+      deriveWorkerSupervisionSeed(ROOT, PROCESS_IDENTITY.master_generation, PROCESS_IDENTITY.worker_instance_id, PROCESS_IDENTITY.worker_slot), BOOT,
+    );
+    const server = new WorkerSupervisionHttpServer({ credential, identity: PROCESS_IDENTITY,
+      runtime: { async apply() { throw new Error('unused'); }, async failClosed() {} } as any,
+      masterControlPort: 3011, controlPort: 41001 });
+    const leaseReady = Promise.withResolvers<Response>();
+    const releaseLease = Promise.withResolvers<void>();
+    let requests = 0;
+    const client = new WorkerControllerClient({ baseUrl: 'http://127.0.0.1:41001', credential, authority: AUTHORITY,
+      fetch: (async (input, init) => {
+        requests += 1;
+        const url = String(input);
+        const response = await server.fetch(new Request(url, init));
+        if (url.endsWith('/__supervision/lease')) {
+          leaseReady.resolve(response);
+          await releaseLease.promise;
+        }
+        return response;
+      }) as typeof fetch });
+    const attaching = client.attach();
+    try {
+      const response = await Promise.race([leaseReady.promise, attaching.then(() => {
+        throw new Error('attachment completed without a lease request');
+      })]);
+      expect(response.status).toBe(200);
+      const sent = requests;
+      const states: Array<typeof client.state> = [];
+      client.subscribeControlState(state => states.push(state));
+      client.disconnect(false);
+      releaseLease.resolve();
+      await expect(attaching).rejects.toMatchObject({ code: 'timeout' });
+      expect(states).toEqual(['disconnected']);
+      expect(client.state).toBe('disconnected');
+      expect(requests).toBe(sent);
+    } finally {
+      releaseLease.resolve();
+      client.disconnect(false);
+      await server.stop();
+    }
+  });
+
   test('reads signed frozen status after the local lease expires without allowing drain', async () => {
     const credential = deriveWorkerSupervisionCredential(
       deriveWorkerSupervisionSeed(ROOT, PROCESS_IDENTITY.master_generation, PROCESS_IDENTITY.worker_instance_id, PROCESS_IDENTITY.worker_slot), BOOT,

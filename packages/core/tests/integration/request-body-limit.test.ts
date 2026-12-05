@@ -84,7 +84,7 @@ describe('request body limits and error records', () => {
       };
       const body = JSON.stringify({ data: 'x'.repeat(1024) });
       const req = new Request(`http://localhost${path}`, {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(declared ? { 'content-length': String(body.length) } : {}) },
+        method: 'POST', headers: { 'content-type': 'application/json', connection: 'close', ...(declared ? { 'content-length': String(body.length) } : {}) },
         body: declared ? body : new ReadableStream({ start(controller) {
           controller.enqueue(new TextEncoder().encode(body)); controller.close();
         } }),
@@ -118,7 +118,7 @@ describe('request body limits and error records', () => {
       expect(responseHeaders!['content-type']).toStartWith('application/json');
       } finally { await gateway.stop(); }
     }
-  }, 15_000);
+  });
 
   test('forwards a 20MB JSON body through ingress and a production worker with a 25MB global limit', async () => {
     const path = uniquePath();
@@ -159,7 +159,7 @@ describe('request body limits and error records', () => {
     servers.push(listener);
     try {
       const response = await fetch(`http://127.0.0.1:${listener.port}${path}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
+        method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
         body: JSON.stringify({ data: 'x'.repeat(20 * 1024 * 1024) }),
       });
       expect(response.status).toBe(200);
@@ -174,7 +174,7 @@ describe('request body limits and error records', () => {
       config.body_parser_limit = '1kb';
       for (const chunked of [false, true]) {
         const rejected = await fetch(`http://127.0.0.1:${listener.port}${path}`, {
-          method: 'POST', headers: { 'content-type': 'application/json' },
+          method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
           body: chunked ? new ReadableStream({ start(controller) {
             controller.enqueue(new TextEncoder().encode(JSON.stringify({ data: 'x'.repeat(1200) })));
             controller.close();
@@ -221,7 +221,7 @@ describe('request body limits and error records', () => {
       await stopAdmission();
       await resources.closeAccessLog();
     }
-  }, 30_000);
+  });
 
   test('uses the current global limit on subsequent requests', async () => {
     const path = uniquePath();

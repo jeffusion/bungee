@@ -1,8 +1,18 @@
-import {expect, test} from 'bun:test';
+import {afterEach, beforeEach, expect, spyOn, test} from 'bun:test';
 import {createControl, recoverIdentity, MAX_SESSIONS} from '../../server/control';
 import {AsyncFakeState} from '../helpers/fake-durable-state';
 import type {ControlHostContext} from '../../../../packages/core/src/plugin-control/contracts';
 import type {DurableJson} from '../../../../packages/core/src/plugin-durable-state';
+const nativeHash = Bun.password.hash.bind(Bun.password);
+let restoreHash: (() => void) | undefined;
+beforeEach(() => {
+  // Record and concurrency tests exercise real verification without tuning the production KDF.
+  const hash = spyOn(Bun.password, 'hash').mockImplementation(plain =>
+    nativeHash(plain, {algorithm: 'argon2id', memoryCost: 1024, timeCost: 1}));
+  restoreHash = () => hash.mockRestore();
+});
+afterEach(() => { restoreHash?.(); restoreHash = undefined; });
+
 const password = 'independent-account-records';
 const req = (token?: string) => new Request('https://example.com/self', {headers: token ? {authorization: 'Bearer ' + token} : {}});
 const loginRequest = (name = 'owner', p = password) => new Request('https://example.com/login', {method: 'POST', body: JSON.stringify({username: name, password: p, transport: 'bearer'})});

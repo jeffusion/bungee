@@ -49,13 +49,8 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
   });
 
   test('accepts every built-in and is deterministic across duplicate or reordered roots', async () => {
-    const first: PluginManifestCatalog = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] });
-    const second = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS, BUILTINS] });
-    const viaResolver = await buildPluginManifestCatalog({
-      pathResolver: { getScanDirectories: () => [BUILTINS] },
-    });
-
-    expect(first.names()).toEqual([
+    const builtins = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] });
+    expect(builtins.names()).toEqual([
       'anthropic-request-sanitizer',
       'anthropic-tool-name-transformer',
       'chatgpt-oauth',
@@ -75,18 +70,25 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
       'token-stats',
       'user-auth',
     ]);
-    expect(first.get('request-logs')?.manifest.contributes?.navigation).toEqual([
+    expect(builtins.get('request-logs')?.manifest.contributes?.navigation).toEqual([
       expect.objectContaining({ path: '/logs', component: 'RequestLogsPage', layout: 'standalone' }),
     ]);
-    expect(second.names()).toEqual(first.names());
-    expect(second.hash).toBe(first.hash);
-    expect(viaResolver.hash).toBe(first.hash);
-    expect(first.schemaEntries()).toEqual(second.schemaEntries());
 
     const leftRoot = tempRoot();
     const rightRoot = tempRoot();
-    writePlugin(leftRoot, 'left-plugin');
+    writePlugin(leftRoot, 'left-plugin', manifest('left-plugin', {
+      configSchema: [{ name: 'enabled', type: 'boolean', label: 'Enabled', default: true }],
+    }));
     writePlugin(rightRoot, 'right-plugin');
+    const single = await buildPluginManifestCatalog({ scanDirectories: [leftRoot] });
+    const duplicate = await buildPluginManifestCatalog({ scanDirectories: [leftRoot, leftRoot] });
+    const viaResolver = await buildPluginManifestCatalog({
+      pathResolver: { getScanDirectories: () => [leftRoot] },
+    });
+    expect(duplicate.names()).toEqual(single.names());
+    expect(duplicate.hash).toBe(single.hash);
+    expect(viaResolver.hash).toBe(single.hash);
+    expect(duplicate.schemaEntries()).toEqual(single.schemaEntries());
     const forward = await buildPluginManifestCatalog({ scanDirectories: [leftRoot, rightRoot] });
     const reversed = await buildPluginManifestCatalog({ scanDirectories: [rightRoot, leftRoot] });
     expect(reversed.names()).toEqual(forward.names());
@@ -97,7 +99,7 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
     symlinkSync(leftRoot, alias);
     const deduplicated = await buildPluginManifestCatalog({ scanDirectories: [leftRoot, alias] });
     expect(deduplicated.names()).toEqual(['left-plugin']);
-  }, 30_000);
+  });
 
   test('hash ignores object key order and changes for schema semantics', async () => {
     const firstRoot = tempRoot();
@@ -297,8 +299,10 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
     await expectCatalogError([], 'required scan root');
     await expectCatalogError([missing], 'required scan root');
 
+    const installed = tempRoot();
+    writePlugin(installed, 'installed-plugin');
     const optional: PluginScanRoot = { path: missing, required: false };
-    const required: PluginScanRoot = { path: BUILTINS, required: true };
+    const required: PluginScanRoot = { path: installed, required: true };
     const baseline = await buildPluginManifestCatalog({
       pathResolver: { getScanRoots: () => [required] },
     });

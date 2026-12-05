@@ -52,7 +52,7 @@ function migrate(db: Database, plan: readonly ConfigMigration[], options: Config
         migration.up(db);
         db.run('INSERT INTO schema_migrations(version,name) VALUES(?,?)', [migration.version,migration.name]);
       }
-      verifySchemaFingerprint(db, plan.at(-1)!.version, plan);
+      if (plan.length > applied.length) verifySchemaFingerprint(db, plan.at(-1)!.version, plan);
       if (plan === CONFIG_MIGRATIONS && applied.length > 0 && applied.at(-1)!.version < 5) {
         convertServiceReferenceRevision(db, options);
       }

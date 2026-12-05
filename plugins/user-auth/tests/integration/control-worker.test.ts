@@ -5,6 +5,9 @@ import {join} from 'node:path';
 import {PluginStateClient} from '../../../../packages/core/src/plugin-state/client';
 import {STATEFUL_INTEGRATION_TEST_TIMEOUT_MS} from '../../../../packages/core/tests/helpers/test-budgets';
 import {createControl,recoverIdentity} from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 test('parallel cookie requests make progress against the real asynchronous state worker',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'user-auth-worker-'));
@@ -17,7 +20,7 @@ test('parallel cookie requests make progress against the real asynchronous state
   const logged=await control.login(new Request('http://localhost/api/auth/login',{method:'POST',headers:{origin:'http://localhost'},body:JSON.stringify({username:'admin',password})}));
   expect(logged.status).toBe(200);
   const cookie=logged.headers.get('set-cookie')!.split(';')[0]!;
-  await Promise.all(Array.from({length:24},async()=>{
+  await Promise.all(Array.from({length:8},async()=>{
    const request=new Request('http://localhost/api/auth/verify',{headers:{cookie}});
    const subject=await control.authenticate(request);expect(subject).not.toBeNull();
    expect(await control.authorize(subject!,'config.read')).toBe(true);

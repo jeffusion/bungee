@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { ConfigRepository } from '../../src/config-storage/config-repository';
 import { AsyncConfigRepository } from '../../src/config-storage/async-config-repository';
 import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { canonicalJson, hashConfigurationContent, hashConfigurationRequest } from '../../src/config-storage/content-hash';
@@ -19,10 +20,8 @@ const roots:string[]=[];
 const handles=new Set<Database>();
 afterEach(()=>{for(const db of handles)db.close(true);handles.clear();for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
 function open(path:string):Database {const db=new Database(path,{create:true,strict:true});db.run('PRAGMA foreign_keys=ON');handles.add(db);return db;}
-function fixture(withReference=true, publicationState: 'converged' | 'committed' | 'degraded'='converged'){
-  const root=mkdtempSync(join(tmpdir(),'bungee-service-references-'));roots.push(root);
-  const path=join(root,'bungee.db'),db=open(path);
-  migrateConfigurationDatabase(db,CONFIG_MIGRATIONS.slice(0,4));
+type FixturePublicationState = 'converged' | 'committed' | 'degraded';
+function seed(db: Database, withReference: boolean, publicationState: FixturePublicationState) {
   const aggregate={logical_configuration:{services:[{id:id(1),position:0,name:'primary',endpoints:[{id:id(2),position:0,target:'https://example.com',weight:100,priority:1,is_disabled:false,plugins:[]}],plugins:[{id:id(9),position:0,name:'audit',enabled:true,options:{accountRef:'account-stable'}}]}],routes:withReference?[{id:id(3),position:0,path:'/',service_id:id(1),plugins:[]}]:[],plugins:[]},plugin_activations:[{plugin_name:'audit'}]};
   const hash=hashConfigurationContent(aggregate);
   db.transaction(()=>{
@@ -37,9 +36,35 @@ function fixture(withReference=true, publicationState: 'converged' | 'committed'
     db.run('UPDATE configuration_state SET active_revision=2,updated_at=1 WHERE id=1');
     db.run('INSERT INTO configuration_serving_snapshots(revision,content_hash,plugin_catalog_hash,aggregate_json) VALUES(2,?,?,?)',[hash,catalogHash,canonicalJson(aggregate)]);
   }).immediate();
-  return {db,path,hash,aggregate};
+  return {hash,aggregate};
 }
 function close(db:Database){db.close(true);handles.delete(db);}
+let schemaBytes: Buffer;
+beforeAll(() => {
+  const db = new Database(':memory:', { strict: true });
+  try {
+    db.run('PRAGMA foreign_keys=ON');
+    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 4));
+    schemaBytes = db.serialize();
+  } finally { db.close(true); }
+});
+function deserialize(bytes: Buffer): Database {
+  const db = Database.deserialize(bytes, { readonly: false, strict: true });
+  handles.add(db);
+  db.run('PRAGMA foreign_keys=ON');
+  return db;
+}
+function fixture(withReference = true, publicationState: FixturePublicationState = 'converged') {
+  const db = deserialize(schemaBytes);
+  return { db, ...seed(db, withReference, publicationState) };
+}
+function diskFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'bungee-service-references-'));
+  roots.push(root);
+  const path = join(root, 'bungee.db'), db = open(path);
+  migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 4));
+  return { db, path, ...seed(db, true, 'converged') };
+}
 
 function seedRecovery(db: Database, state: 'scheduled' | 'stopped' | 'succeeded'): void {
   // Seed the version 4 rows directly because the runtime store requires the current schema.
@@ -56,9 +81,8 @@ function seedRecovery(db: Database, state: 'scheduled' | 'stopped' | 'succeeded'
 }
 
 describe('service reference SQLite migration',()=>{
-  test('catalog-backed production commits reject mixed plugin and Service cycles before writing',async()=>{
-    const root=mkdtempSync(join(tmpdir(),'bungee-reference-catalog-'));roots.push(root);
-    const repository=await AsyncConfigRepository.open(join(root,'bungee.db'),{compileOptions:{pluginSchemas:new Map([
+  test('catalog-backed production commits reject mixed plugin and Service cycles before writing',()=>{
+    const repository=ConfigRepository.open(':memory:',{compileOptions:{pluginSchemas:new Map([
       ['dispatch',[{name:'target',type:'gateway_target',label:'Target'}]],
     ])}});
     try {
@@ -67,12 +91,12 @@ describe('service reference SQLite migration',()=>{
           {id:id(5),name:'branch',endpoints:[],service_references:[{id:id(6),service_id:id(1)}]}],
         routes:[{id:id(3),path:'/',service_references:[{id:id(7),service_id:id(5)}]}]}});
       expect(aggregate.ok).toBe(true);if(!aggregate.ok)return;
-      await expect(repository.commit({mutation_id:id(8),expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],aggregate:aggregate.value})).rejects.toMatchObject({
+      expect(() => repository.commit({mutation_id:id(8),expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],aggregate:aggregate.value})).toThrow(expect.objectContaining({
         code:'invalid_configuration',cause:expect.arrayContaining([expect.objectContaining({message:'Internal dispatch cycle'})]),
-      });
-      expect(repository.getSnapshot().revision).toBe(1);await repository.verify();
-    } finally {await repository.close();}
-  },{timeout:30_000});
+      }));
+      expect(repository.getSnapshot().revision).toBe(1);repository.verify();
+    } finally {repository.close();}
+  });
   test('converts a scalar reference atomically and preserves all historical identities and snapshot bytes',()=>{
     const {db,hash,aggregate}=fixture();
     const history=db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
@@ -89,10 +113,10 @@ describe('service reference SQLite migration',()=>{
     expect(db.query<{name:string},[]>('PRAGMA table_info(routes)').all().map(row=>row.name)).not.toContain('service_id');
     expect(()=>getServingSnapshot(db,{revision:2,content_hash:hash,plugin_catalog_hash:catalogHash})).toThrow('current configuration schema');
     verifyRepositoryIntegrity(db);
-  }, {timeout:30_000});
+  });
 
   test('the production configuration storage Worker upgrades the database before returning its startup snapshot',async()=>{
-    const {db,path,hash}=fixture();close(db);
+    const {db,path,hash}=diskFixture();close(db);
     const worker=await AsyncConfigRepository.open(path);
     const snapshot=worker.getSnapshot();
     try {
@@ -101,14 +125,15 @@ describe('service reference SQLite migration',()=>{
       expect(snapshot.aggregate.logical_configuration.routes[0]!.service_references![0]!.service_id).toBe(id(1));
       await worker.verify();
     } finally {await worker.close();}
-    const reopened=await AsyncConfigRepository.open(path);
-    try {expect(reopened.getSnapshot()).toEqual(snapshot);}finally{await reopened.close();}
-  }, {timeout:30_000});
+    const reopened=ConfigRepository.open(path);
+    try {expect(reopened.getSnapshot()).toEqual(snapshot);}finally{reopened.close();}
+  });
 
-  test('reopening is idempotent and an unreferenced Service keeps its hash and revision',()=>{
+  test('migration replay is idempotent and an unreferenced Service keeps its hash and revision',()=>{
     for(const withReference of [true,false]){
-      const {db,path,hash}=fixture(withReference);migrateConfigurationDatabase(db);
-      const first=readRepositorySnapshot(db);close(db);const reopened=open(path);migrateConfigurationDatabase(reopened);
+      const {db,hash}=fixture(withReference);migrateConfigurationDatabase(db);
+      const first=readRepositorySnapshot(db);const bytes=db.serialize();close(db);
+      const reopened=deserialize(bytes);migrateConfigurationDatabase(reopened);
       expect(readRepositorySnapshot(reopened)).toEqual(first);
       expect(first.revision).toBe(withReference?3:2);if(!withReference){
         expect(first.content_hash).toBe(hash);
@@ -116,7 +141,7 @@ describe('service reference SQLite migration',()=>{
       }
       expect(first.aggregate.logical_configuration.services[0]!.service_references).toBeUndefined();
     }
-  }, {timeout:30_000});
+  });
 
   test('rolls back DDL, converted rows, revision, operation and migration marker on failure',()=>{
     const {db,hash}=fixture();
@@ -127,7 +152,7 @@ describe('service reference SQLite migration',()=>{
     expect(db.query<{content_hash:string},[]>('SELECT content_hash FROM configuration_revisions WHERE revision=2').get()!.content_hash).toBe(hash);
     expect(db.query<{count:number},[]>('SELECT count(*) AS count FROM configuration_operations').get()!.count).toBe(1);
     migrateConfigurationDatabase(db);expect(readRepositorySnapshot(db).revision).toBe(3);
-  }, {timeout:30_000});
+  });
 
   test('reports unfinished publication and retirement identities without changing the old schema',()=>{
     for(const kind of ['publication','retirement']){
@@ -137,7 +162,7 @@ describe('service reference SQLite migration',()=>{
       expect(db.query<{version:number},[]>('SELECT max(version) AS version FROM schema_migrations').get()!.version).toBe(4);
       expect(db.query<{service_id:string},[]>('SELECT service_id FROM routes').get()!.service_id).toBe(id(1));
     }
-  }, {timeout:30_000});
+  });
 
   test('reports scheduled and stopped recovery identities and retains the previous schema',()=>{
     for(const state of ['scheduled','stopped'] as const){
@@ -147,13 +172,13 @@ describe('service reference SQLite migration',()=>{
       expect(db.query<{version:number},[]>('SELECT max(version) AS version FROM schema_migrations').get()!.version).toBe(4);
       expect(db.query<{state:string},[]>('SELECT state FROM configuration_recoveries').get()!.state).toBe(state);
     }
-  }, {timeout:30_000});
+  });
 
   test('rejects tampered pre-upgrade content before committing a conversion',()=>{
     const {db}=fixture();db.run("UPDATE services SET name='tampered'");
     expect(()=>migrateConfigurationDatabase(db)).toThrow('pre-upgrade configuration content hash');
     expect(db.query<{version:number},[]>('SELECT max(version) AS version FROM schema_migrations').get()!.version).toBe(4);
-  }, {timeout:30_000});
+  });
 
   test('a later successful recovery supersedes a historical stopped recovery for upgrade readiness',()=>{
     const {db}=fixture(true,'degraded');
@@ -162,7 +187,7 @@ describe('service reference SQLite migration',()=>{
     migrateConfigurationDatabase(db);
     expect(readRepositorySnapshot(db).revision).toBe(3);
     expect(db.query<{state:string},[]>('SELECT state FROM configuration_recoveries ORDER BY recovery_sequence').all()).toEqual([{state:'stopped'},{state:'succeeded'}]);
-  },{timeout:30_000});
+  });
 
   test('audits historical snapshot hashes without parsing them as runtime input',()=>{
     const {db,hash}=fixture();
@@ -171,9 +196,9 @@ describe('service reference SQLite migration',()=>{
     expect(()=>migrateConfigurationDatabase(db)).toThrow('historical serving snapshot content is invalid');
     expect(db.query<{version:number},[]>('SELECT max(version) AS version FROM schema_migrations').get()!.version).toBe(4);
     expect(db.query<{count:number},[]>('SELECT count(*) AS count FROM configuration_serving_snapshots').get()!.count).toBe(2);
-  }, {timeout:30_000});
+  });
 
-  test('round-trips a Route that owns both upstreams and service references across reopen',async()=>{
+  test('round-trips a Route that owns both upstreams and service references across reopen',()=>{
     const root=mkdtempSync(join(tmpdir(),'bungee-mixed-route-'));roots.push(root);
     const path=join(root,'bungee.db');
     const aggregate=parseNormalizeCompileAggregate({plugin_activations:[],logical_configuration:{
@@ -183,23 +208,23 @@ describe('service reference SQLite migration',()=>{
         endpoints:[{id:id(5),position:0,target:'https://direct.example'}],plugins:[]}],
       plugins:[]}});
     expect(aggregate.ok).toBe(true);if(!aggregate.ok)return;
-    const repository=await AsyncConfigRepository.open(path);
+    const repository=ConfigRepository.open(path);
     try{
-      const committed=await repository.commit({mutation_id:id(20),expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],aggregate:aggregate.value});
+      const committed=repository.commit({mutation_id:id(20),expected_revision:1,kind:'config',created_at:1,target_worker_slots:[],aggregate:aggregate.value});
       expect(committed.kind).toBe('committed');
       const route=repository.getSnapshot().aggregate.logical_configuration.routes[0]!;
       expect(route.service_references?.[0]?.service_id).toBe(id(1));
       expect(route.endpoints?.[0]?.target).toBe('https://direct.example');
-    }finally{await repository.close();}
-    const reopened=await AsyncConfigRepository.open(path);
+    }finally{repository.close();}
+    const reopened=ConfigRepository.open(path);
     try{
       const snapshot=reopened.getSnapshot();
       const route=snapshot.aggregate.logical_configuration.routes[0]!;
       expect(route.service_references?.[0]?.service_id).toBe(id(1));
       expect(route.endpoints?.[0]?.target).toBe('https://direct.example');
       expect(snapshot.content_hash).toBe(hashConfigurationContent(aggregate.value));
-    }finally{await reopened.close();}
-  },{timeout:30_000});
+    }finally{reopened.close();}
+  });
   test('preserves hash across JSON export/import and enforces CAS after nested references are materialized',()=>{
     const {db}=fixture();migrateConfigurationDatabase(db);const before=readRepositorySnapshot(db);
     const parsed=parseNormalizeCompileAggregate({...before.aggregate,logical_configuration:{...before.aggregate.logical_configuration,
@@ -212,5 +237,5 @@ describe('service reference SQLite migration',()=>{
     expect(()=>prepareCommitCommand({mutation_id:id(12),expected_revision:after.revision,kind:'config',created_at:Date.now(),target_worker_slots:[],aggregate:{...after.aggregate,logical_configuration:{...after.aggregate.logical_configuration,services:after.aggregate.logical_configuration.services.filter(service=>service.id!==id(1))}}})).toThrow('configuration aggregate is invalid');
     const stale=prepareCommitCommand({mutation_id:id(8),expected_revision:before.revision,kind:'config',created_at:Date.now(),target_worker_slots:[],aggregate:parsed.value});
     expect(db.transaction(()=>commitTransaction(db,stale,{},after)).immediate().kind).toBe('stale_revision');
-  }, {timeout:30_000});
+  });
 });

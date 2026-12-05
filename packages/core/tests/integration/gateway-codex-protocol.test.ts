@@ -71,6 +71,7 @@ for(const protocol of ['chat_completions','anthropic_messages','gemini_generate_
 
 test('registry refuses a Codex binding without target protocol',async()=>{
   const registry=new ScopedPluginRegistry(import.meta.dir);
+  registry.setRetryOptions({ retryDelayMs: 0 });
   try {
     const result=await registry.initializeFromConfig({routes:[{id:'entry',path:'/codex',plugins:[{name:'codex-router',path,options:{models:[{provider:'p',model:'m',target:{type:'route',id:'target'}}]}}],endpoints:[{target:'http://unused'}]}]});
     expect(result.failed).toBe(1);expect(registry.getRoutePluginOwners('/codex',true)).toHaveLength(0);

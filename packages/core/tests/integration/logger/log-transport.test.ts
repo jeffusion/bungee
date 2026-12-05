@@ -1,10 +1,11 @@
-import { afterEach, expect, test, spyOn } from 'bun:test';
-import { readFileSync, readdirSync, rmSync,mkdirSync, promises as files, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, expect, test, spyOn } from 'bun:test';
+import { copyFileSync, existsSync, readFileSync, readdirSync, rmSync,mkdirSync, promises as files, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { MigrationManager, migrations } from '../../../src/migrations';
 import { migrateAccessDatabase } from '../../../src/migrations/migration-manager';
 import { AccessLogWriter } from '../../../src/logger/access-log-writer';
+import { initializeAccessDatabaseForMaster } from '../../../src/access-database';
 import { BodyStorageManager } from '../../../src/logger/body-storage';
 import { FileLogWriter, isReleasedFileLogDataLoss } from '../../../src/logger/file-log-writer';
 import { HeaderStorageManager } from '../../../src/logger/header-storage';
@@ -16,10 +17,26 @@ import { logInit, logBinding, httpTransport, closedObservation,logOwner } from '
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
 import type { LogSemanticClosed } from '../../../src/gateway/request-log-contracts';
 
+let templateRoot: string | undefined;
+let templateDb: string;
+let deleteTemplateDb: string;
+beforeAll(async () => {
+  templateRoot = makeCanonicalTempDir('bungee-transport-template');
+  templateDb = join(templateRoot, 'access.db');
+  expect((await new MigrationManager(templateDb).migrate()).success).toBeTrue();
+  deleteTemplateDb = join(templateRoot, 'access-delete.db');
+  expect(['-journal', '-wal', '-shm'].every(suffix => !existsSync(templateDb + suffix))).toBeTrue();
+  copyFileSync(templateDb, deleteTemplateDb);
+  initializeAccessDatabaseForMaster(templateDb);
+  expect(['-journal', '-wal', '-shm'].every(suffix => !existsSync(templateDb + suffix))).toBeTrue();
+});
+afterAll(() => { if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true }); });
+
 const roots:string[]=[],writers:AccessLogWriter[]=[];
 afterEach(async()=>{for(const writer of writers.splice(0))await writer.close();for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
-async function fixture(){const root=makeCanonicalTempDir('bungee-transport');roots.push(root);const dbPath=join(root,'access.db');
-  expect((await new MigrationManager(dbPath).migrate()).success).toBeTrue();const writer=new AccessLogWriter(dbPath);writers.push(writer);
+async function fixture(journal: 'production' | 'delete' = 'production'){const root=makeCanonicalTempDir('bungee-transport');roots.push(root);const dbPath=join(root,'access.db');
+  copyFileSync(journal === 'production' ? templateDb : deleteTemplateDb, dbPath);
+  const writer=new AccessLogWriter(dbPath);writers.push(writer);
   const db=writer.getDatabase();return{root,dbPath,writer,db,query:new LogQueryService(db)};}
 const handler=(query:LogQueryService)=>new LogsHandler({logQueryService:query,bodyStorage:{} as any,headerStorage:{} as any});
 function finish(writer:AccessLogWriter,id:string,state:'succeeded'|'failed'|'cancelled'|'incomplete'='succeeded',type:'http'|'websocket'='http'){
@@ -213,7 +230,7 @@ test('historical conversion preserves IDs/references and separates connection sc
   }finally{db.close();}
 });
 test('historical input never substitutes outbound HTTP bodies and WS input follows the recorded client-message column',async()=>{
-  const root=makeCanonicalTempDir('bungee-history-input');roots.push(root);const db=new Database(join(root,'access.db'));
+  const db=new Database(':memory:');
   try{
     migrateAccessDatabase(db,migrations.filter(migration=>migration.version<'007'));
     const insert=db.query(`INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,transport_type,record_kind,original_req_body_id,req_body_id,resp_body_id)
@@ -601,7 +618,7 @@ test('retention yields its write lock and resumes after a committed batch is int
 });
 
 test('retention retries a reader-blocked DELETE-journal COMMIT up to the connection budget and stops during backoff', async () => {
-  const { db, dbPath } = await fixture();
+  const { db, dbPath } = await fixture('delete');
   expect(db.query('PRAGMA journal_mode=DELETE').get()).toEqual({ journal_mode: 'delete' });
   const cleanupDb = new Database(dbPath);
   const peer = new Database(dbPath);

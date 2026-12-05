@@ -11,7 +11,7 @@
     "dev": "bun --watch packages/core/src/main.ts",
     "benchmark": "bun tests/benchmarks/measure-body-resources.ts",
     "test": "bun run build && bun run test:fast && bun run test:integration",
-    "check:architecture": "bun scripts/checks/check-gateway-architecture.ts && bun test scripts/tests/unit/checks/check-gateway-architecture.test.ts",
+    "check:architecture": "bun scripts/checks/check-gateway-architecture.ts && bun test scripts/tests/unit/checks/check-gateway-architecture.test.ts && bun scripts/checks/check-test-hygiene.ts && bun test scripts/tests/unit/checks/check-test-hygiene.test.ts",
     "prepare": "husky",
     "build": "bun run build:types && bun run build:llms && bun run generate:widgets && bun run build:ui && bun run bundle:ui && bun run build:core && bun run build:cli",
     "build:full": "bun run build && bun run build:binaries",

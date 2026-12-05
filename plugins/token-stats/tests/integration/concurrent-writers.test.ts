@@ -4,10 +4,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { SQLitePluginStorage } from '../../packages/core/src/plugin-storage';
-import { withTokenStatsMetering } from '../../plugins/token-stats/server/storage';
-import { initializeTokenStatsTestDatabase } from '../../packages/core/tests/helpers/token-stats-database';
-import type { TokenStatsAttempt } from '../../packages/core/src/plugin.types.ts';
+import { SQLitePluginStorage } from '../../../../packages/core/src/plugin-storage';
+import { withTokenStatsMetering } from '../../server/storage';
+import { initializeTokenStatsTestDatabase } from '../../../../packages/core/tests/helpers/token-stats-database';
+import type { TokenStatsAttempt } from '../../../../packages/core/src/plugin.types.ts';
 
 const TIMEOUT_MS = 20_000;
 const LOCK_HOLD_MS = 500;
@@ -23,7 +23,7 @@ interface RunningProcess {
 
 function startProcess(source: string, args: string[]): RunningProcess {
   const child = spawn(process.execPath, ['-e', source, ...args], {
-    cwd: resolve(import.meta.dir, '..'), env: { ...process.env }, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: resolve(import.meta.dir, '../../../../tests'), env: { ...process.env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const result: RunningProcess = {
     child,
@@ -92,8 +92,8 @@ async function initializeDatabase(databasePath: string): Promise<void> {
 }
 
 async function writeInChild(databasePath: string, row: TokenStatsAttempt): Promise<{ pid: number | undefined; result: string }> {
-  const storagePath = resolve(import.meta.dir, '../../packages/core/src/plugin-storage.ts');
-  const reportingPath = resolve(import.meta.dir, '../../plugins/token-stats/server/storage.ts');
+  const storagePath = resolve(import.meta.dir, '../../../../packages/core/src/plugin-storage.ts');
+  const reportingPath = resolve(import.meta.dir, '../../server/storage.ts');
   const source = `
     import { Database } from 'bun:sqlite';
     import { SQLitePluginStorage } from ${JSON.stringify(storagePath)};
@@ -264,7 +264,7 @@ describe('token-stats independent-process storage integration', () => {
       }
       await rm(root, { recursive: true, force: true });
     }
-  }, TIMEOUT_MS * 2);
+  });
 
   test('a separate process write lock fails within the short timeout and leaves the loopback event loop responsive', async () => {
     const root = await mkdtemp(join(tmpdir(), 'bungee-token-stats-lock-'));
@@ -326,5 +326,5 @@ describe('token-stats independent-process storage integration', () => {
       db?.close();
       await rm(root, { recursive: true, force: true });
     }
-  }, TIMEOUT_MS * 2);
+  });
 });

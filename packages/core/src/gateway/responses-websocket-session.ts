@@ -17,7 +17,7 @@ import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeRe
 interface History {model:string;items:unknown[];bytes:number;expires:number}
 type HostedErrorOutcome = 'failed' | 'cancelled';
 type ObserveResponse = (message: string, failure: HostedErrorOutcome | undefined, messageSequence: number) => void;
-type SendResponse = (message: unknown, failure?: HostedErrorOutcome) => Promise<void>;
+type SendResponse = (message: unknown, failure?: HostedErrorOutcome, onQueued?: () => void) => Promise<void>;
 const TERMINALS = new Set(['response.completed','response.incomplete','response.failed','response.cancelled']);
 const RESPONSE_CANCELLED = new Error('response.cancel');
 
@@ -108,14 +108,18 @@ export class ResponsesWebSocketSession {
     while(this.history.size>=32 || this.historyBytes+bytes>8*1024*1024){const oldest=this.history.keys().next().value!;const item=this.history.get(oldest)!;this.history.delete(oldest);this.historyBytes-=item.bytes;this.historyLease.release(item.bytes);}
     this.historyLease.add(bytes);this.historyBytes+=bytes;this.history.set(id,{model,items:structuredClone(items),bytes,expires:Date.now()+600_000});
   }
-  private error(send:SendResponse,code:string,status=422,details?:DataAdmissionErrorDetails,type='invalid_request_error',outcome:HostedErrorOutcome='failed'):Promise<void> {
+  private error(send:SendResponse,code:string,status=422,details?:DataAdmissionErrorDetails,type='invalid_request_error',outcome:HostedErrorOutcome='failed',onQueued?:()=>void):Promise<void> {
     const safe=new DataAdmissionError(status,code,undefined,details).details;
-    return send({type:'error',status,error:{type,code,message:safe?.message ?? code,...(safe?.param ? {param:safe.param}:{})}},outcome);
+    return send({type:'error',status,error:{type,code,message:safe?.message ?? code,...(safe?.param ? {param:safe.param}:{})}},outcome,onQueued);
   }
   onMessage(session:ManagedWebSocketSession,message:WebSocketMessageView,requestId:string,observe?:ObserveResponse,operationId?:string,connectionId?:string,onExecutionMetadata?:(metadata:RequestLogExecutionMetadata)=>void):void|Promise<void> {
-    const send: SendResponse = (payload, failure) => {
+    const send: SendResponse = (payload, failure, onQueued) => {
       const wire = JSON.stringify(payload);
-      return session.send(wire, observe && (sequence => observe(wire, failure, sequence)));
+      const callback = observe || onQueued ? (sequence: number) => {
+        try { observe?.(wire, failure, sequence); }
+        finally { onQueued?.(); }
+      } : undefined;
+      return session.send(wire, callback);
     };
     const reject = (code: string, status = 422) => {
       try { onExecutionMetadata?.({ settled: true, responseOrigin: 'gateway', executionCause: { kind: 'rejected', code } }); } catch { /* logging only */ }
@@ -130,11 +134,12 @@ export class ResponsesWebSocketSession {
     if(value.type!=='response.create')return reject('codex_router_unsupported_websocket_event');
     if(this.active)return reject('codex_router_response_busy',409);
     const controller=new AbortController();this.active=controller;
+    const releaseActive = () => { if (this.active === controller) this.active = undefined; };
     // Reserve the generation synchronously before starting any asynchronous work.
-    return this.generate(session,send,value,requestId,AbortSignal.any([session.signal,controller.signal]),operationId,connectionId,
-       this.input.logging && this.input.config.logging?.body?.enabled && this.input.logging.captureBody !== false ? message : undefined,onExecutionMetadata).finally(()=>{if(this.active===controller)this.active=undefined;});
+    return this.generate(session,send,value,requestId,AbortSignal.any([session.signal,controller.signal]),releaseActive,operationId,connectionId,
+       this.input.logging && this.input.config.logging?.body?.enabled && this.input.logging.captureBody !== false ? message : undefined,onExecutionMetadata).finally(releaseActive);
   }
-  private async generate(session:ManagedWebSocketSession,send:SendResponse,value:Record<string,any>,requestId:string,signal:AbortSignal,operationId?:string,connectionId?:string,message?:WebSocketMessageView,onExecutionMetadata?:(metadata:RequestLogExecutionMetadata)=>void):Promise<void> {
+  private async generate(session:ManagedWebSocketSession,send:SendResponse,value:Record<string,any>,requestId:string,signal:AbortSignal,releaseActive:()=>void,operationId?:string,connectionId?:string,message?:WebSocketMessageView,onExecutionMetadata?:(metadata:RequestLogExecutionMetadata)=>void):Promise<void> {
     let source:ReturnType<typeof createBodySource>|undefined;
     let terminalLease:BodyBufferLease|undefined;
     let stage = 'request_setup';
@@ -145,9 +150,22 @@ export class ResponsesWebSocketSession {
     let syntheticTerminal: true | undefined;
     let nativeTurn: NativeResponsesTurn | undefined;
     let delivered: string | undefined;
-    let nativeTerminalSent=false;
+    let terminalSent = false;
     let completed = false;
-    let historyCandidate: {id:string;model:string;items:unknown[]}|undefined;
+    let nativeFinish: Promise<void> | undefined;
+    const commitNative = (): Promise<void> => {
+      if (nativeFinish) return nativeFinish;
+      nativeFinish = nativeTurn
+        ? nativeTurn.connection.finish(nativeTurn.turnId, completed && !signal.aborted, delivered)
+        : (!completed && value.generate !== false && this.native ? this.native.reset() : Promise.resolve());
+      return nativeFinish;
+    };
+    const finishTerminal = () => {
+      terminalSent = true;
+      // Native turn ownership changes synchronously; keep awaiting its close in finally.
+      void commitNative().catch(() => undefined);
+      releaseActive();
+    };
     const publish = () => {
       try { onExecutionMetadata?.({ ...inner, syntheticTerminal, settled: outerFinished && inner.settled, executionCause: executionCause ?? inner.executionCause ?? fallbackCause }); } catch { /* logging only */ }
     };
@@ -202,8 +220,12 @@ export class ResponsesWebSocketSession {
         const response={id,object:'response',model:body.model,status:'completed',output:[],usage:null};
         stage = 'client_send';
         await send({type:'response.created',sequence_number:0,response:{...response,status:'in_progress'}});
-        await send({type:'response.completed',sequence_number:1,response});
-        this.remember(id,body.model,logicalInput);return;
+        await send({type:'response.completed',sequence_number:1,response}, undefined, () => {
+          terminalSent = true;
+          try { this.remember(id, body.model, logicalInput); }
+          finally { releaseActive(); }
+        });
+        return;
       }
       body.stream=true;
       const headers=new Headers(this.input.request.headers);
@@ -230,36 +252,23 @@ export class ResponsesWebSocketSession {
         let error=generationError(undefined);
         try{error=generationError(await handle.json({id:'websocket.error',mandatory:true,signal}));}catch{}
         signal.throwIfAborted();
+        source.dispose(); source = undefined;
         stage = 'client_send';
-        await this.error(send,error.code,response.status,error.details,error.type);return;
+        await this.error(send,error.code,response.status,error.details,error.type,'failed',finishTerminal);return;
       }
-      let terminal=false;
-      let heldTerminal:unknown;
-      const sendEvent=async(event:any)=>{
-        stage = 'client_send';
-        await send(event);
-        if(nativeTurn?.connection.ownsTurn(nativeTurn.turnId) && (TERMINALS.has(event.type) || event.type==='error'))
-          nativeTerminalSent=true;
-        if(event.type==='response.completed'){
-          delivered=createHash('sha256').update(JSON.stringify(event)).digest('hex');
-          if(completeHistory && typeof event.response?.id==='string' && Array.isArray(event.response.output))
-            historyCandidate={id:event.response.id,model:body.model,items:[...logicalInput,...event.response.output]};
-        }
-      };
+      let heldTerminal: {type: string; response?: {id?: unknown; output?: unknown}} | undefined;
       const deliver=async(event:any)=>{
         stage = 'response_event';
         if(!event || typeof event.type!=='string')throw new Error('Invalid Responses event');
-        if(terminal)throw new Error('Responses event after terminal');
+        if(heldTerminal)throw new Error('Responses event after terminal');
         if(TERMINALS.has(event.type)){
-          terminal=true;
-          if(event.type==='response.completed' && nativeTurn?.connection.ownsTurn(nativeTurn.turnId)){
-            const bytes=Buffer.byteLength(JSON.stringify(event));
-            if(bytes>this.input.bridge.limits.maxMessageBytes)throw new Error('WebSocket message too large');
-            terminalLease=new BodyBufferLease();terminalLease.add(bytes*2);
-            heldTerminal=event;return;
-          }
+          const bytes=Buffer.byteLength(JSON.stringify(event));
+          if(bytes>this.input.bridge.limits.maxMessageBytes)throw new Error('WebSocket message too large');
+          terminalLease=new BodyBufferLease();terminalLease.add(bytes*2);
+          heldTerminal=event;return;
         }
-        await sendEvent(event);
+        stage = 'client_send';
+        await send(event);
       };
       if(response.headers.get('content-type')?.includes('text/event-stream')){
         stage = 'response_sse';
@@ -281,13 +290,26 @@ export class ResponsesWebSocketSession {
         await deliver({type:TERMINALS.has(eventType) ? eventType : 'response.completed',response:result});
       }
       stage = 'response_terminal';
-      if(!terminal)throw new Error('Responses stream ended without terminal');
-      if(heldTerminal!==undefined){
-        signal.throwIfAborted();
-        await sendEvent(heldTerminal);
-        completed=!signal.aborted && nativeTurn?.connection.hostCompleted(nativeTurn.turnId)===true;
-      }
-      if(historyCandidate)this.remember(historyCandidate.id,historyCandidate.model,historyCandidate.items);
+      const terminalEvent = heldTerminal;
+      if (!terminalEvent) throw new Error('Responses stream ended without terminal');
+      signal.throwIfAborted();
+      const terminalDigest = terminalEvent.type === 'response.completed'
+        ? createHash('sha256').update(JSON.stringify(terminalEvent)).digest('hex') : undefined;
+      const {id, output} = terminalEvent.response ?? {};
+      const terminalHistory = terminalDigest && completeHistory && typeof id === 'string' && Array.isArray(output)
+        ? {id, items: [...logicalInput, ...output]} : undefined;
+      source.dispose(); source = undefined;
+      stage = 'client_send';
+      await send(terminalEvent, undefined, () => {
+        terminalSent = true;
+        if (terminalDigest !== undefined) {
+          delivered = terminalDigest;
+          completed = !signal.aborted && nativeTurn?.connection.hostCompleted(nativeTurn.turnId) === true;
+        }
+        try {
+          if (terminalHistory) this.remember(terminalHistory.id, body.model, terminalHistory.items);
+        } finally { finishTerminal(); }
+      });
     }catch(error){
       const innerCause = inner.executionCause;
       const interruptedByPeer = signal.reason === MANAGED_WEBSOCKET_PEER_CLOSED
@@ -298,12 +320,13 @@ export class ResponsesWebSocketSession {
           : stage === 'client_send' ? { kind: 'transport_error', code: 'websocket_send_failed' } : undefined);
       if (!executionCause) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };
       if (!signal.aborted && !(error instanceof DataAdmissionError)) recordGenerationFailure(requestId, stage, error);
-      if(!session.signal.aborted && !nativeTerminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,signal.reason === RESPONSE_CANCELLED ? 'cancelled' : 'failed');
+      source?.dispose(); source = undefined;
+      if(!session.signal.aborted && !terminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,signal.reason === RESPONSE_CANCELLED ? 'cancelled' : 'failed',finishTerminal);
     }finally {
       terminalLease?.dispose();
       source?.dispose();
-      if(nativeTurn)await nativeTurn.connection.finish(nativeTurn.turnId,completed && !signal.aborted,delivered);
-      else if(!completed && value.generate!==false)await this.native?.reset();
+      await commitNative();
+      releaseActive();
       outerFinished = true; publish();
     }
   }

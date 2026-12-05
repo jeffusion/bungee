@@ -81,5 +81,5 @@ describe('stats cleanup terminal handling', () => {
     expect(database.prepare(
       'SELECT COUNT(*) AS count FROM access_logs WHERE path = ? AND main_request=1',
     ).get('/stats-cleanup-terminal')).toEqual({ count: 1 });
-  }, 15_000);
+  });
 });

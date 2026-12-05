@@ -26,7 +26,13 @@ function aggregate(tokens: readonly string[] = ['literal'], enabled = true): Con
   };
 }
 
-function open() {
+function open(): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:');
+  repositories.push(repository);
+  return { repository };
+}
+
+function openFileRepository() {
   const root = mkdtempSync(join(tmpdir(), 'bungee-config-lifecycle-'));
   roots.push(root);
   const dbPath = join(root, 'config.db');
@@ -117,7 +123,7 @@ afterAll(() => rmSync(emptyDatabaseTemplate.root, { recursive: true, force: true
 describe('ConfigRepository operation lifecycle', () => {
   test('persists newer revisions while an older target is claimed and publishing', () => {
     // Given
-    const { repository, dbPath } = open();
+    const { repository, dbPath } = openFileRepository();
     repository.commit(command('active-r2', [0]));
     claim(repository);
 
@@ -198,7 +204,7 @@ describe('ConfigRepository operation lifecycle', () => {
   test('canonicalizes target slots into request identity and atomically freezes pending targets', () => {
     // Given
     const value = aggregate();
-    const { repository, dbPath } = open();
+    const { repository, dbPath } = openFileRepository();
 
     // When
     const result = repository.commit(command('targets', [3, 1], value));
@@ -349,7 +355,7 @@ describe('ConfigRepository operation lifecycle', () => {
 
   test('rejects degraded finalization after every target already converged', () => {
     // Given
-    const { repository, dbPath } = open();
+    const { repository, dbPath } = openFileRepository();
     repository.commit(command('truthful-terminal', [0]));
     claim(repository);
     repository.beginPublication('truthful-terminal', CREATED_AT + 1);
@@ -431,7 +437,7 @@ describe('ConfigRepository configuration commits', () => {
 
     // When / Then
     for (const [index, value] of cases.entries()) {
-      const { repository, dbPath } = open();
+      const { repository, dbPath } = openFileRepository();
       const result = repository.commit(command(`configured-auth-${index}`, [0], value));
       expect(result.kind).toBe('committed');
       if (result.kind !== 'committed') continue;
