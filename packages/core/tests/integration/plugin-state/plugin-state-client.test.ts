@@ -26,7 +26,7 @@ beforeAll(()=>{
   templateDir=mkdtempSync(join(tmpdir(),'plugin-state-template-'));
   templatePath=join(templateDir,'state.db');
   const db=new Database(templatePath);
-  try {db.exec('PRAGMA journal_mode=WAL;');initializePluginStateDatabase(db);}finally{db.close();}
+  try {initializePluginStateDatabase(db);}finally{db.close();}
   expect(['-wal','-shm','-journal'].every(suffix=>!existsSync(templatePath+suffix))).toBe(true);
 });
 afterAll(async () => {

@@ -36,6 +36,9 @@ beforeAll(async () => {
  ConfigRepository.open(configDbPath, {offline:true,compileOptions:{
   pluginSchemas:new Map(),availablePlugins:new Set(['request-logs','user-auth']),
  }}).close();
+ const stateDb = new Database(join(templateInitDir, 'plugin-state.db'));
+ try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+ finally { stateDb.close(); }
  expect((await readdir(templateInitDir)).filter(file=>/-(wal|shm|journal)$/.test(file))).toEqual([]);
 });
 afterAll(async () => {

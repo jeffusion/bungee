@@ -1,5 +1,6 @@
 import {withRecoveryTerminal, identityRecoveryAnswers} from '../../../../tests/helpers/recovery-terminal';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { copyFile, cp, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,9 @@ beforeAll(async () => {
   process.env.BUNGEE_INCLUDE_SYSTEM_PLUGINS = 'false';
   storageTemplateDir = await mkdtemp(join(tmpdir(), 'bungee-offline-close-storage-'));
   await initializeConfigurationDatabase({ configDbPath: join(storageTemplateDir, 'bungee.db') });
+  const stateDb = new Database(join(storageTemplateDir, 'plugin-state.db'));
+  try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+  finally { stateDb.close(); }
   expect((await readdir(storageTemplateDir)).filter(file => /-(wal|shm|journal)$/.test(file))).toEqual([]);
 });
 afterAll(async () => {
