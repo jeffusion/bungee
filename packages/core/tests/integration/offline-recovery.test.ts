@@ -2,7 +2,7 @@ import {fileURLToPath} from 'node:url';
 import {Database} from 'bun:sqlite';
 import {withRecoveryTerminal, identityRecoveryAnswers} from '../../../../tests/helpers/recovery-terminal';
 import {afterAll,afterEach,beforeAll,beforeEach,expect,spyOn,test} from 'bun:test';
-import {cp,mkdtemp,readdir,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
+import {cp,mkdtemp,readdir,rename,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {recoverOffline,recoverOfflineAction,readRecoveryInput} from '../../src/master-runtime/offline-recovery';
 import {acquireMasterInstanceLock} from '../../src/master-runtime/instance-lock';
 import {ConfigRepository} from '../../src/config-storage';
@@ -36,9 +36,15 @@ beforeAll(async () => {
  ConfigRepository.open(configDbPath, {offline:true,compileOptions:{
   pluginSchemas:new Map(),availablePlugins:new Set(['request-logs','user-auth']),
  }}).close();
- const stateDb = new Database(join(templateInitDir, 'plugin-state.db'));
- try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+ const statePath = join(templateInitDir, 'plugin-state.db');
+ const sealedPath = join(templateInitDir, 'plugin-state.sealed.db');
+ const stateDb = new Database(statePath);
+ try { stateDb.query('VACUUM INTO ?').run(sealedPath); }
  finally { stateDb.close(); }
+ for (const suffix of ['', '-wal', '-shm', '-journal']) {
+  await rm(statePath + suffix, { force: true });
+ }
+ await rename(sealedPath, statePath);
  expect((await readdir(templateInitDir)).filter(file=>/-(wal|shm|journal)$/.test(file))).toEqual([]);
 });
 afterAll(async () => {

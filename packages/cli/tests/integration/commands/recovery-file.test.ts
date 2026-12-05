@@ -94,9 +94,14 @@ beforeAll(async () => {
   templateKey = await initializeRecoveryFixture(recoveryPaths(recoveryTemplateDir));
   // Copies must be readable without a Worker opening them or creating WAL sidecars.
   const statePath = join(recoveryTemplateDir, 'plugin-state.db');
+  const sealedPath = join(recoveryTemplateDir, 'plugin-state.sealed.db');
   const stateDb = new Database(statePath);
-  try { stateDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;'); }
+  try { stateDb.query('VACUUM INTO ?').run(sealedPath); }
   finally { stateDb.close(); }
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    await rm(statePath + suffix, { force: true });
+  }
+  await rename(sealedPath, statePath);
   for (const suffix of ['-wal', '-shm', '-journal']) {
     expect(await Bun.file(statePath + suffix).exists()).toBe(false);
   }
