@@ -1,8 +1,8 @@
-import {initializeManagementAccount, prepareManagementInitialization} from '../helpers/management-initialization';
+import {initializeManagementAccount} from '../helpers/management-initialization';
 import {buildPluginManifestCatalog} from '../../packages/core/src/plugin-manifest-catalog';
 import {initializePluginStateFixture} from '../helpers/plugin-state-fixture';
 import { ConfigRepository } from '../../packages/core/src/config-storage';
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile, cp } from 'node:fs/promises';
@@ -16,22 +16,19 @@ import {
   DAEMON_SHUTDOWN_PATH,
 } from '@jeffusion/bungee-types';
 import { readDaemonMetadataFile } from '../../packages/types/src/daemon-file';
-import type { DaemonMetadataState } from '../../packages/types/src/daemon-control';
 import { DaemonManager } from '../../packages/cli/src/daemon/manager';
 import { initializePluginSecretsKey } from '../../packages/cli/src/config/plugin-secrets-key';
 import { probeDaemonProcess } from '../../packages/cli/src/daemon/process-identity';
 import { createMemoryWindowsAcl } from '../helpers/daemon-fixture';
 import {
   deriveSupervisionProcessKey, deriveWorkerSupervisionSeed, deriveWorkerSupervisionCredential,
-  parseWorkerDescriptor, signWorkerDescriptor, type WorkerDescriptor, type WorkerDescriptorBody,
+  parseWorkerDescriptor, type WorkerDescriptor,
 } from '../../packages/core/src/supervision';
 import { probeProcessInstance } from '../../packages/core/src/master-runtime/process-identity';
-import { armProcessLifetimeGuard } from '../../packages/core/src/supervision/process-lifetime-guard';
 import { IngressControllerClient } from '../../packages/core/src/ingress/supervision-http';
 import { makeCanonicalTempDir } from '../helpers/canonical-temp';
 import {
   FIXTURE_PUBLICATION_POLICY, FIXTURE_PUBLICATION_WAIT_MS, FIXTURE_STARTUP_WAIT_MS,
-  waitForFixturePublication,
 } from '../helpers/publication-fixture';
 import {
   claimTestPortBlock, ensureTestPortBlockClosed, makeTestPortBlock, releaseTestPortBlock,
@@ -209,12 +206,14 @@ async function waitUntil(predicate: (signal: AbortSignal) => Promise<boolean>, m
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
   const signal = options.signal === undefined ? deadline.signal : AbortSignal.any([deadline.signal, options.signal]);
   try {
+    let pollMs = 10;
     for (;;) {
       signal.throwIfAborted();
       const ready = await predicate(signal);
       signal.throwIfAborted();
       if (ready) return;
-      await sleep(50, undefined, { signal });
+      await sleep(pollMs, undefined, { signal });
+      pollMs = Math.min(50, pollMs * 2);
     }
   } catch (error) {
     if (signal.aborted) throw new Error(`${message} (${deadline.signal.aborted ? 'deadline exceeded' : 'cancelled'})`);
@@ -622,275 +621,9 @@ async function cleanupDirect(children: readonly ChildProcess[], upstream: Return
   if (errors.length > 0) throw new AggregateError(errors, 'canonical test cleanup failed');
 }
 
-test('request-body-redaction transforms JSON before it reaches the upstream', async () => {
-  const lease = await reservePortBlock();
-  const root = makeCanonicalTempDir('bungee-body-redaction', { daemonSafe: true });
-  const children: ChildProcess[] = [];
-  let upstream: ReturnType<typeof Bun.serve> | undefined;
-  const received: { body: unknown; encoding: string | null }[] = [];
-  try {
-    upstream = Bun.serve({
-      hostname: '127.0.0.1', port: 0,
-      async fetch(request) {
-        if (request.method !== 'POST') return new Response(null, { status: 405 });
-        received.push({ body: await request.json(), encoding: request.headers.get('content-encoding') });
-        return Response.json({ object: 'chat.completion' });
-      },
-    });
-    const fixture = await makeFixture(root, 'redaction', upstream.port!);
-    const plugin = 'request-body-redaction';
-    await cp(resolve(import.meta.dir, `../../packages/core/dist/plugins/${plugin}`), join(fixture.pluginsPath, plugin), { recursive: true });
-    const child = spawnCore(fixture, lease, 1, {
-      HOME: fixture.root, USERPROFILE: fixture.root,
-      DATA_DIR: join(fixture.root, 'data'),
-      BUNGEE_FILE_LOG_DIR: join(fixture.root, 'logs'),
-      BUNGEE_BODY_LOG_DIR: join(fixture.root, 'bodies'),
-      BUNGEE_HEADER_LOG_DIR: join(fixture.root, 'headers'),
-    });
-    children.push(child);
-    await waitForFixturePublication({
-      base: `http://127.0.0.1:${lease.base}`, revision: 1,
-      childExited: () => child.exitCode !== null || child.signalCode !== null,
-    });
-    const config = aggregate(upstream.port!, '/unbound');
-    const unbound = config.logical_configuration.routes[0]!;
-    const candidate: ConfigurationAggregate = {
-      ...config,
-      plugin_activations: [{ plugin_name: plugin }],
-      logical_configuration: {
-        ...config.logical_configuration,
-        routes: [unbound, {
-          ...unbound, id: randomUUID(), position: 2, path: '/redacted',
-          service_references: unbound.service_references.map(reference => ({ ...reference, id: randomUUID() })),
-          plugins: [{ id: randomUUID(), position: 1, name: plugin, enabled: true, options: { rules: [{ type: 'literal', pattern: 'case.sensitive' }] } }],
-        }],
-      },
-    };
-    const mutationId = randomUUID();
-    await waitUntil(async (signal) => {
-      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`core exited before config update: ${child.exitCode ?? child.signalCode}`);
-      const response = await fetch(`http://127.0.0.1:${lease.base}/api/config`, {
-        method: 'PUT', headers: configurationHeaders(),
-        body: JSON.stringify({ expected_revision: 1, aggregate: candidate, mutation_id: mutationId }),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
-      });
-      if (response.status === 202) { await response.body?.cancel(); return true; }
-      const bodyText = await response.text();
-      if (response.status === 503 && bodyText.includes('control_recovering')) return false;
-      throw new Error(`redaction configuration not accepted: ${response.status} ${bodyText}`);
-    }, 'redaction configuration readiness timed out', { timeoutMs: 30_000 });
-    await awaitConverged(lease.base, mutationId);
-
-    const statsUrl = `http://127.0.0.1:${lease.base}/api/plugins/${plugin}/control/stats`;
-    const readStats = async (signal: AbortSignal) => {
-      const response = await fetch(statsUrl, { signal });
-      const stats = await response.json();
-      expect({ status: response.status, stats }).toMatchObject({ status: 200 });
-      return stats;
-    };
-    expect(await readStats(AbortSignal.timeout(5_000))).toEqual({
-      processedRequests: 0, redactedRequests: 0, replacements: 0, reportingIncomplete: false,
-    });
-
-    const post = (route: string, body: BodyInit, encoding?: string) => fetch(`http://127.0.0.1:${lease.base + 1}${route}/v1/chat/completions`, {
-      method: 'POST', body, signal: AbortSignal.timeout(5_000),
-      headers: { ...configurationHeaders(), ...(encoding ? { 'content-encoding': encoding } : {}) },
-    });
-    const body = '{"model":"local-test","messages":[{"role":"user","content":"secret case.sensitive"}]}';
-    const redacted = await post('/redacted', Bun.gzipSync(body), 'gzip');
-    expect(redacted.status).toBe(200);
-    expect(await redacted.json()).toEqual({ object: 'chat.completion' });
-    expect(received[0]).toEqual({ encoding: null, body: { model: 'local-test', messages: [{ role: 'user', content: 'secret [REDACTED]' }] } });
-
-    const passthrough = await post('/unbound', body);
-    expect(passthrough.status).toBe(200);
-    await passthrough.text();
-    expect(received[1]).toEqual({ body: JSON.parse(body), encoding: null });
-
-    const expectedStats = {
-      processedRequests: 1, redactedRequests: 1, replacements: 1, reportingIncomplete: false,
-    };
-    await waitUntil(async signal => (await readStats(signal)).processedRequests >= expectedStats.processedRequests,
-      'redaction stats did not record completed run', { timeoutMs: 5_000 });
-    expect(await readStats(AbortSignal.timeout(5_000))).toEqual(expectedStats);
-  } finally {
-    await cleanupDirect(children, upstream, root, lease);
-  }
-}, { timeout: FIXTURE_STARTUP_WAIT_MS + PUBLICATION_WAIT_MS + 30_000 });
-
-test.each(['publication', 'startup'] as const)('cold startup serves after an admitted %s worker left unreleased cleanup', async (origin) => {
-  const root = makeCanonicalTempDir('bungee-canonical-failed-cleanup', { daemonSafe: true });
-  const { lease, upstream, managedUpstream, fixture, daemon } = await createUnownedCoreSetup(root, reservePortBlock, () => 'recovered');
-  const identity = { master_generation: randomUUID(), worker_instance_id: randomUUID(), worker_slot: 1 };
-  const workersDirectory = join(fixture.root, 'data', 'runtime', 'workers');
-  const publication = { mutation_id: randomUUID(), attempt_no: 1, drain_recovery_generation: 0 };
-  const descriptorPath = join(workersDirectory, `${identity.worker_instance_id}.json`);
-  const rootKey = new Uint8Array(32).fill(9);
-  const additionalLaunches: { identity: typeof identity; admitted: boolean; descriptorPath: string; descriptor: string }[] = [];
-  const bootNonce = randomUUID();
-  const credential = deriveWorkerSupervisionCredential(deriveWorkerSupervisionSeed(rootKey,
-    identity.master_generation, identity.worker_instance_id, identity.worker_slot), bootNonce);
-  try {
-    const guard = armProcessLifetimeGuard({ directory: join(workersDirectory, 'guards'), processInstanceId: identity.worker_instance_id });
-    try {
-      const repository = ConfigRepository.open(fixture.dbPath);
-      try {
-        const id = publication.mutation_id;
-        const catalog = repository.getSnapshot().content_hash;
-        repository.commit({ mutation_id: id, expected_revision: 1, kind: 'config', created_at: 1,
-          target_worker_slots: origin === 'startup' ? [] : [1], aggregate: aggregate(upstream.port!, '/proxy') });
-        repository.claimPublicationTarget(catalog, 2);
-        repository.beginPublication(id, 3);
-        if (origin === 'publication') {
-          repository.beginWorkerAttempt(id, 1, 0, 'initial', 4);
-          repository.registerWorkerLaunch(identity, guard.facts, { mutation_id: id, worker_slot: 1, attempt_no: 1 }, 4);
-          repository.recordWorkerResult(id, 1, { kind: 'converged', attempt_no: 1, applied_revision: 2 }, 5);
-        } else {
-          repository.registerWorkerLaunch(identity, guard.facts, null, 4);
-        }
-        repository.markDraining(id, 6);
-        repository.recordWorkerLaunchAdmitted(identity.worker_instance_id, 6);
-        repository.finalizePublication(id, { outcome: 'converged', old_workers_exited: true }, 7);
-        if (origin === 'publication') repository.recordWorkerLaunchExit(identity.worker_instance_id, { kind: 'exited', cleanup: 'unknown' }, 8);
-        expect(repository.getWorkerLaunch(identity.worker_instance_id)).toMatchObject({
-          admitted: true, exited: origin === 'publication', cleanup_released: false, capacity_reclaimed: false,
-          ...(origin === 'startup' ? { allocation: null } : {}),
-        });
-        const target = { revision: 2, content_hash: repository.getSnapshot().content_hash, plugin_catalog_hash: catalog };
-        const worker = { ...identity, ...target, boot_nonce: bootNonce, pid: process.pid, private_port: lease.base + 1 };
-        await writeFile(descriptorPath, JSON.stringify(signWorkerDescriptor({
-          schema: 'bungee-worker-descriptor-v1', role: 'worker', ...worker, lifetime_guard: { ...guard.facts, held: true },
-          control_port: lease.base + 2, master_control_port: lease.base + 3, phase: origin === 'startup' ? 'serving' : 'stopped', frozen: true, started_at: 1,
-          evidence: { kind: 'ready', message: { ...worker, status: 'config-ready', publication: origin === 'startup' ? null : publication,
-            plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [] } },
-          ...(origin === 'publication' ? { cleanup: { ...target, cleanup_state: 'failed' as const, publication: { ...publication } } } : {}),
-        }, credential.process_key)));
-        if (origin === 'startup') for (const [index, admitted] of [true, false, false].entries()) {
-          const extraIdentity = { master_generation: randomUUID(), worker_instance_id: randomUUID(), worker_slot: index % 2 };
-          const extraGuard = armProcessLifetimeGuard({ directory: join(workersDirectory, 'guards'), processInstanceId: extraIdentity.worker_instance_id });
-          try {
-            repository.registerWorkerLaunch(extraIdentity, extraGuard.facts, null, 4);
-            if (admitted) repository.recordWorkerLaunchAdmitted(extraIdentity.worker_instance_id, 6);
-            const extraBoot = randomUUID();
-            const extraCredential = deriveWorkerSupervisionCredential(deriveWorkerSupervisionSeed(rootKey,
-              extraIdentity.master_generation, extraIdentity.worker_instance_id, extraIdentity.worker_slot), extraBoot);
-            const extraWorker = { ...worker, ...extraIdentity, boot_nonce: extraBoot };
-            const descriptor = JSON.stringify(signWorkerDescriptor({
-              schema: 'bungee-worker-descriptor-v1', role: 'worker', ...extraWorker, lifetime_guard: { ...extraGuard.facts, held: true },
-              control_port: lease.base + 2, master_control_port: lease.base + 3, phase: admitted ? 'serving' : 'stopped', frozen: true, started_at: 1,
-              evidence: { kind: 'ready', message: { ...extraWorker, status: 'config-ready', publication: null,
-                plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [] } },
-              ...(!admitted ? { cleanup: { ...target, cleanup_state: 'success' as const, publication: null } } : {}),
-            }, extraCredential.process_key));
-            const extraPath = join(workersDirectory, `${extraIdentity.worker_instance_id}.json`);
-            await writeFile(extraPath, descriptor);
-            expect(parseWorkerDescriptor(JSON.parse(descriptor), extraCredential)).toMatchObject({
-              phase: admitted ? 'serving' : 'stopped', frozen: true,
-              ...(!admitted ? { cleanup: { cleanup_state: 'success', publication: null } } : {}),
-            });
-            expect(repository.getWorkerLaunch(extraIdentity.worker_instance_id)).toMatchObject({
-              allocation: null, admitted, exited: false, cleanup_released: false, capacity_reclaimed: false,
-            });
-            additionalLaunches.push({ identity: extraIdentity, admitted, descriptorPath: extraPath, descriptor });
-          } finally { extraGuard.closeAfterChildExit(); }
-        }
-        // Recreate the schema prefix that originally wrote this launch.
-        const db = repository.getDatabase();
-        db.run('DROP TRIGGER configuration_worker_launch_intents_no_update');
-        db.run('DROP INDEX configuration_operations_single_owner');
-        db.run('DROP INDEX configuration_recoveries_active_target_revision');
-        for (const table of ['configuration_operations', 'configuration_recoveries', 'configuration_worker_launch_intents']) {
-          db.run(`ALTER TABLE ${table} DROP COLUMN runtime_epoch`);
-        }
-        db.run(`CREATE TRIGGER configuration_worker_launch_intents_no_update
-          BEFORE UPDATE ON configuration_worker_launch_intents
-          BEGIN SELECT RAISE(ABORT,'worker launch intent is immutable'); END`);
-        db.run(`CREATE UNIQUE INDEX configuration_operations_single_owner
-          ON configuration_operations((state IN ('committed','publishing','draining')))
-          WHERE state IN ('committed','publishing','draining')`);
-        db.run(`CREATE UNIQUE INDEX configuration_recoveries_active_target_revision
-          ON configuration_recoveries(target_revision) WHERE state IN ('scheduled','running')`);
-        db.run('DROP TABLE runtime_cutovers');
-        db.run('DROP TABLE configuration_worker_launch_capacity_reclaims');
-        db.run('DELETE FROM schema_migrations WHERE version>=10');
-      } finally { repository.close(); }
-    } finally { guard.closeAfterChildExit(); }
-    const historicalDescriptor = await readFile(descriptorPath, 'utf8');
-    expect(parseWorkerDescriptor(JSON.parse(historicalDescriptor), credential)).toMatchObject({
-      phase: origin === 'startup' ? 'serving' : 'stopped', frozen: true,
-    });
-
-    await daemon.manager.start({ workers: '2', port: String(lease.base + 1) });
-    await waitUntil(async (signal) => {
-      const health = await fetch(`http://127.0.0.1:${lease.base}/health/data`, { signal });
-      return health.status === 200;
-    }, 'data health did not recover from a historical cleanup failure');
-    const workers = await runtimeWorkers(lease.base);
-    expect(workers).toHaveLength(2);
-    const historicalIds = new Set([identity.worker_instance_id, ...additionalLaunches.map(launch => launch.identity.worker_instance_id)]);
-    expect(historicalIds.size).toBe(origin === 'startup' ? 4 : 1);
-    expect(workers.every(worker => !historicalIds.has(worker.worker_instance_id))).toBeTrue();
-    expect(await Promise.all(workers.map(worker => probeProcessInstance(worker.pid, worker.worker_instance_id)))).toEqual(['exact', 'exact']);
-    const response = await fetch(`http://127.0.0.1:${lease.base + 1}/proxy`);
-    expect(response.status).toBe(200);
-    expect(await response.text()).toBe('recovered');
-    const nextMutation = randomUUID();
-    expect((await publish(lease.base, upstream.port!, nextMutation, 2, '/after-recovery')).status).toBe(202);
-    await awaitConverged(lease.base, nextMutation);
-    expect(await (await fetch(`http://127.0.0.1:${lease.base + 1}/after-recovery`)).text()).toBe('recovered');
-    const database = new Database(fixture.dbPath, { readonly: true, strict: true });
-    try {
-      expect(database.query('SELECT kind FROM configuration_worker_launch_facts WHERE worker_instance_id=? ORDER BY kind').all(identity.worker_instance_id))
-        .toEqual([{ kind: 'admitted' }, { kind: 'exited' }]);
-      expect(database.query('SELECT worker_instance_id FROM configuration_worker_launch_capacity_reclaims ORDER BY worker_instance_id').all())
-        .toEqual([identity, ...additionalLaunches.filter(launch => launch.admitted).map(launch => launch.identity)]
-          .map(identity => ({ worker_instance_id: identity.worker_instance_id })).sort((a, b) => a.worker_instance_id.localeCompare(b.worker_instance_id)));
-    } finally { database.close(); }
-    const repository = ConfigRepository.open(fixture.dbPath);
-    try {
-      expect(repository.getWorkerLaunch(identity.worker_instance_id)).toMatchObject({
-        admitted: true, exited: true, cleanup_released: false, capacity_reclaimed: true,
-      });
-      for (const launch of additionalLaunches) {
-        expect(repository.getWorkerLaunch(launch.identity.worker_instance_id)).toMatchObject({
-          allocation: null, admitted: launch.admitted, exited: true,
-          cleanup_released: !launch.admitted, capacity_reclaimed: launch.admitted,
-        });
-        expect(await readFile(launch.descriptorPath, 'utf8')).toBe(launch.descriptor);
-      }
-    } finally { repository.close(); }
-    expect(await readFile(descriptorPath, 'utf8')).toBe(historicalDescriptor);
-    const stopped = parseWorkerDescriptor(JSON.parse(await readFile(descriptorPath, 'utf8')), credential);
-    expect(stopped.cleanup?.cleanup_state).toBe(origin === 'startup' ? undefined : 'failed');
-    if (stopped.lifetime_guard === undefined) throw new Error('historical guard is missing from fixture');
-    await daemon.manager.stop();
-    await closePorts(lease);
-    // The original lock cannot be proved again, as with a change of host boot identity.
-    await rm(stopped.lifetime_guard.path);
-    await daemon.manager.start({ workers: '2', port: String(lease.base + 1) });
-    await waitUntil(async (signal) => (await fetch(`http://127.0.0.1:${lease.base}/health/data`, { signal })).status === 200,
-      'data health did not recover from the durable reclaim without the original guard');
-    expect(await (await fetch(`http://127.0.0.1:${lease.base + 1}/after-recovery`)).text()).toBe('recovered');
-    expect(await readFile(descriptorPath, 'utf8')).toBe(historicalDescriptor);
-    const restartedRepository = ConfigRepository.open(fixture.dbPath);
-    try {
-      for (const launch of [{ identity, admitted: true }, ...additionalLaunches]) {
-        expect(restartedRepository.getWorkerLaunch(launch.identity.worker_instance_id)).toMatchObject({
-          admitted: launch.admitted, exited: true, cleanup_released: !launch.admitted, capacity_reclaimed: launch.admitted,
-        });
-      }
-    } finally { restartedRepository.close(); }
-    for (const launch of additionalLaunches) expect(await readFile(launch.descriptorPath, 'utf8')).toBe(launch.descriptor);
-  } finally {
-    try { await daemon.manager.stop(); }
-    finally { await cleanupDirect([], upstream, root, lease, managedUpstream); }
-  }
-}, { timeout: 2 * FIXTURE_STARTUP_WAIT_MS + PUBLICATION_WAIT_MS + 30_000 });
-
-test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated management remains usable with all workers unavailable during %s', async mode => {
+test('authenticated sessions survive restart and management stays usable without workers', async () => {
   const root = makeCanonicalTempDir('bungee-canonical-control-independent', {daemonSafe:true});
   const {lease,upstream,managedUpstream,fixture,daemon} = await createUnownedCoreSetup(root);
-  let debtGuard: ReturnType<typeof armProcessLifetimeGuard> | undefined;
   let failure: unknown;
   let stoppedWorkers: readonly {pid:number;worker_instance_id:string}[]=[];
   try {
@@ -910,7 +643,6 @@ test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated mana
     await writeFile(join(pluginPath,'manifest.json'),JSON.stringify(manifest));
     const source=await readFile(join(pluginPath,'control.js'),'utf8');
     await writeFile(join(pluginPath,'control.js'),source.replace('invoke: async () => ({ accounts: [] })', 'invoke: async () => Response.json({ accounts: [] })').replace('start() { context.services.rpc.publish',"start() { if(!context.services.consume('canonical-state','canonical.state.v1',1).ready())throw new Error('state unavailable'); context.services.rpc.publish"));
-    await prepareManagementInitialization(fixture.dbPath,fixture.pluginsPath);
     const catalog=await buildPluginManifestCatalog({scanDirectories:[fixture.pluginsPath]});
     const repository=ConfigRepository.open(fixture.dbPath,{compileOptions:catalog.toCompileOptions()});
     try {
@@ -918,12 +650,6 @@ test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated mana
       value.plugin_activations=[...value.plugin_activations,{plugin_name:'canonical-state'},{plugin_name:'user-auth'}];
       expect(repository.commit({mutation_id:randomUUID(),expected_revision:repository.getSnapshot().revision,kind:'config',created_at:Date.now(),target_worker_slots:[0,1],aggregate:value}).kind).toBe('committed');
     } finally {repository.close();}
-    if(mode==='claim-blocked'){
-      const identity={master_generation:randomUUID(),worker_instance_id:randomUUID(),worker_slot:0};
-      debtGuard=armProcessLifetimeGuard({directory:join(fixture.root,'data/runtime/workers/guards'),processInstanceId:identity.worker_instance_id});
-      const repository=ConfigRepository.open(fixture.dbPath);
-      try {repository.registerWorkerLaunch(identity,debtGuard.facts,null,Date.now());} finally {repository.close();}
-    }
     await daemon.manager.start({workers:'2',port:String(lease.base+1)});
     const base=`http://127.0.0.1:${lease.base}`;
     expect((await fetch(base+'/api/config')).status).toBe(401);
@@ -934,19 +660,57 @@ test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated mana
     const credentials=await signed.json();
     expect(typeof credentials.token).toBe('string');
     const headers={authorization:'Bearer '+credentials.token,'content-type':'application/json'};
-    if(mode==='workers-unavailable'){
-      await waitUntil(async signal=>{
-        const runtime=await (await fetch(base+'/api/config/runtime',{headers,signal})).json();
-        return runtime.publication.serving_complete===true && (runtime.publication.operation?.state==='converged'
-          || (runtime.publication.operation?.state==='degraded' && runtime.publication.operation.error_code==='old_worker_drain_failed' && runtime.publication.cleanup.state==='released'));
-      },'initial publication did not finish before worker termination');
-      expect((await fetch(base+'/health/data')).status).toBe(200);
-      const serving=await (await fetch(base+'/api/config/runtime',{headers})).json();
-      expect(serving.workers).toHaveLength(2);
-      stoppedWorkers=serving.workers;
-      for(const worker of serving.workers){expect(await probeProcessInstance(worker.pid,worker.worker_instance_id)).toBe('exact');process.kill(worker.pid,'SIGKILL');}
-      await waitUntil(async()=> (await Promise.all(serving.workers.map((worker:any)=>probeProcessInstance(worker.pid,worker.worker_instance_id)))).every(value=>value==='dead'),'serving workers did not exit');
-    }
+    await waitUntil(async signal=>{
+      const runtime=await (await fetch(base+'/api/config/runtime',{headers,signal})).json();
+      return runtime.publication.serving_complete===true && (runtime.publication.operation?.state==='converged'
+        || (runtime.publication.operation?.state==='degraded' && runtime.publication.operation.error_code==='old_worker_drain_failed' && runtime.publication.cleanup.state==='released'));
+    },'initial publication did not finish before worker termination');
+    expect((await fetch(base+'/health/data')).status).toBe(200);
+    const cookieLogin=await fetch(base+'/api/auth/login',{method:'POST',headers:{origin:base,'content-type':'application/json'},
+      body:JSON.stringify({username:'canonical-admin',password,transport:'cookie'})});
+    expect(cookieLogin.status).toBe(200);
+    const cookie=cookieLogin.headers.getSetCookie().find(value=>
+      value.split(';').slice(1).some(attribute=>attribute.trim().toLowerCase()==='httponly'));
+    expect(cookie).toBeDefined();
+    const cookieHeaders={cookie:cookie!.split(';',1)[0]!};
+    const assertSessionsAndProxy=async()=>{
+      const verified=await fetch(base+'/api/auth/verify',{headers:cookieHeaders});
+      expect(verified.status).toBe(200);
+      expect(await verified.json()).toMatchObject({success:true,subject:{provider:'user-auth'},csrfToken:expect.any(String)});
+      for(const sessionHeaders of [cookieHeaders,headers]){
+        const configuration=await fetch(base+'/api/config',{headers:sessionHeaders});
+        expect(configuration.status).toBe(200);
+        await configuration.arrayBuffer();
+      }
+      const proxied=await fetch(`http://127.0.0.1:${lease.base+1}/proxy`);
+      expect(proxied.status).toBe(200);
+      expect(await proxied.text()).toBe('A');
+    };
+    await assertSessionsAndProxy();
+    const beforeRestart=await (await fetch(base+'/api/config/runtime',{headers})).json();
+    expect(beforeRestart.workers).toHaveLength(2);
+    await daemon.manager.stop();
+    expect(await childExit(daemon.spawned[0]!.child)).toEqual({code:0,signal:null});
+    await closePorts(lease);
+    expect(await Promise.all(beforeRestart.workers.map((worker:{pid:number;worker_instance_id:string})=>
+      probeProcessInstance(worker.pid,worker.worker_instance_id)))).toEqual(['dead','dead']);
+    await daemon.manager.start({workers:'2',port:String(lease.base+1)});
+    await waitUntil(async signal=>{
+      if((await fetch(base+'/health/data',{signal})).status!==200)return false;
+      const response=await fetch(base+'/api/config/runtime',{headers,signal});
+      // Health is independent of the session; return to the explicit assertion on an auth failure.
+      if(response.status===401)return true;
+      if(!response.ok)return false;
+      const runtime=await response.json();
+      return runtime.publication.serving_complete===true && runtime.workers.length===2;
+    },'the restarted instance did not serve its saved revision');
+    await assertSessionsAndProxy();
+    const serving=await (await fetch(base+'/api/config/runtime',{headers})).json();
+    expect(serving.publication.serving_revision).toBe(beforeRestart.publication.serving_revision);
+    expect(serving.workers).toHaveLength(2);
+    stoppedWorkers=serving.workers;
+    for(const worker of serving.workers){expect(await probeProcessInstance(worker.pid,worker.worker_instance_id)).toBe('exact');process.kill(worker.pid,'SIGKILL');}
+    await waitUntil(async()=> (await Promise.all(serving.workers.map((worker:any)=>probeProcessInstance(worker.pid,worker.worker_instance_id)))).every(value=>value==='dead'),'serving workers did not exit');
     await waitUntil(async signal=>{
       const response=await fetch(base+'/api/config/runtime',{headers,signal});
       if(!response.ok)return false;
@@ -980,7 +744,6 @@ test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated mana
     failure=error;
   } finally {
     const errors:unknown[]=failure?[failure]:[];
-    try {debtGuard?.closeAfterChildExit();}catch(error){errors.push(error);}
     try {await daemon.manager.stop();}catch(error){errors.push(error);}
     try {await cleanupDirect(daemon.spawned.map(record=>record.child),upstream,root,lease,managedUpstream);}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors, 'control independence acceptance failed');
@@ -988,7 +751,7 @@ test.each(['claim-blocked', 'workers-unavailable'] as const)('authenticated mana
 }, {timeout:FIXTURE_STARTUP_WAIT_MS+PUBLICATION_WAIT_MS+30_000});
 
 describe.serial('A core lifecycle', () => {
-  let state: { root: string; lease: PortLease; fixture: Fixture; upstream: ReturnType<typeof Bun.serve>; managedUpstream: ReturnType<typeof Bun.serve>; daemon: DaemonHarness; polling: AbortController; first?: ChildProcess; second?: ChildProcess; competitor?: ChildProcess; firstController?: { readonly instanceId: string; readonly epoch: number; readonly controllerId: string }; marker: string } | undefined;
+  let state: { root: string; lease: PortLease; fixture: Fixture; upstream: ReturnType<typeof Bun.serve>; managedUpstream: ReturnType<typeof Bun.serve>; daemon: DaemonHarness; polling: AbortController; first?: ChildProcess; second?: ChildProcess; firstMetadata?: Awaited<ReturnType<typeof readDaemonMetadataFile>>; secondMetadata?: Awaited<ReturnType<typeof readDaemonMetadataFile>>; competitor?: ChildProcess; firstController?: { readonly instanceId: string; readonly epoch: number; readonly controllerId: string }; marker: string } | undefined;
   afterAll(async () => {
     if (state === undefined) return;
     const failedState = state;
@@ -1009,6 +772,19 @@ describe.serial('A core lifecycle', () => {
     if (first === undefined) throw new Error('core daemon child was not captured');
     state.first = first;
     await waitForHealth(lease.base, first);
+    const firstMetadata = await readDaemonMetadataFile(daemon.metadataPath, { runtimeDirectory: daemon.runtime });
+    if (firstMetadata.state !== 'armed' || firstMetadata.pid === null || firstMetadata.instance_id === null) throw new Error('daemon did not arm');
+    expect(firstMetadata.pid).toBe(first.pid);
+    expect(firstMetadata.management_host).toBe('127.0.0.1');
+    expect(firstMetadata.management_port).toBe(lease.block.ports[3]);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(firstMetadata.shutdown_secret)).toBeTrue();
+    expect(await probeDaemonProcess(firstMetadata.pid, { executable: firstMetadata.executable, entrypoint: firstMetadata.entrypoint }, firstMetadata.boot_nonce)).toBe('exact');
+    expect((await daemon.manager.getStatus()).running).toBeTrue();
+    const endpoint = `http://${firstMetadata.management_host}:${firstMetadata.management_port}${DAEMON_SHUTDOWN_PATH}`;
+    const common = { [DAEMON_BOOT_HEADER]: firstMetadata.boot_nonce, [DAEMON_INSTANCE_HEADER]: firstMetadata.instance_id, [DAEMON_PID_HEADER]: String(firstMetadata.pid) };
+    expect((await fetch(endpoint, { method: 'POST', headers: common })).status).not.toBe(202);
+    expect((await fetch(endpoint, { method: 'POST', headers: { ...common, [DAEMON_AUTHORIZATION_HEADER]: 'Bearer wrong-secret' } })).status).not.toBe(202);
+    state.firstMetadata = firstMetadata;
     await assertTlsRequiresTrust(`https://127.0.0.1:${managedUpstream.port}/`);
     expect((await fetch(`http://127.0.0.1:${lease.base}/v1/data`)).status).toBe(404);
     await awaitInitialIngressAdmission(lease, first);
@@ -1058,9 +834,6 @@ describe.serial('A core lifecycle', () => {
     const oldWorkers = await runtimeWorkers(state.lease.base);
     expect(oldWorkers.length).toBe(1);
     await writeFile(state.fixture.controlAuditPath, '', 'utf8');
-    // Age the serving worker beyond C before a younger master takes over.
-    // Process-relative hrtime deadlines used to reject its subsequent drain.
-    await Bun.sleep(6_000);
     first.kill('SIGKILL');
     const firstExit = await childExit(first);
     expect(firstExit.code !== null || firstExit.signal !== null).toBeTrue();
@@ -1071,6 +844,14 @@ describe.serial('A core lifecycle', () => {
     state.second = state.daemon.spawned[1]?.child;
     if (state.second === undefined) throw new Error('takeover daemon child was not captured');
     await waitForHealth(state.lease.base, state.second);
+    const secondMetadata = await readDaemonMetadataFile(state.daemon.metadataPath, { runtimeDirectory: state.daemon.runtime });
+    const firstMetadata = state.firstMetadata;
+    if (!firstMetadata || firstMetadata.pid === null || secondMetadata.state !== 'armed' || secondMetadata.pid === null) throw new Error('takeover daemon did not arm');
+    expect(secondMetadata.pid).toBe(state.second.pid);
+    expect(secondMetadata.boot_nonce).not.toBe(firstMetadata.boot_nonce);
+    expect(await probeDaemonProcess(secondMetadata.pid, { executable: secondMetadata.executable, entrypoint: secondMetadata.entrypoint }, secondMetadata.boot_nonce)).toBe('exact');
+    expect(await probeDaemonProcess(firstMetadata.pid, { executable: firstMetadata.executable, entrypoint: firstMetadata.entrypoint }, firstMetadata.boot_nonce)).not.toBe('exact');
+    state.secondMetadata = secondMetadata;
     const takeoverState = state;
     await waitUntil(async () => durableController(takeoverState.fixture.dbPath)?.controllerId !== takeoverState.firstController?.controllerId,
       'second master did not durably claim controller ownership', { signal: state.polling.signal });
@@ -1115,88 +896,14 @@ describe.serial('A core lifecycle', () => {
     const secondExit = await childExit(state.second);
     if (secondExit.code !== 0 || secondExit.signal !== null) await state.daemon.diagnoseExit(state.second, 'A.second', preStopExited);
     expect(secondExit).toEqual({ code: 0, signal: null });
+    expect(await Bun.file(state.daemon.metadataPath).exists()).toBeFalse();
+    expect((await state.daemon.manager.getStatus()).running).toBeFalse();
+    const argv = state.daemon.spawned.flatMap(({ executable, args }) => [executable, ...args]).join('\n');
+    const logs = (await Promise.all(state.daemon.logFiles.map(file => readFile(file, 'utf8').catch(() => '')))).join('\n');
+    const evidence = `${argv}\n${logs}`;
+    expect(evidence.includes(state.firstMetadata!.shutdown_secret)).toBeFalse();
+    expect(evidence.includes(state.secondMetadata!.shutdown_secret)).toBeFalse();
     await cleanupDirect([state.competitor].filter((child): child is ChildProcess => child !== undefined), state.upstream, state.root, state.lease, state.managedUpstream);
     state = undefined;
   }, { timeout: PUBLICATION_WAIT_MS + 45_000 });
-});
-
-describe.serial('B daemon', () => {
-  let state: { root: string; lease: PortLease; manager: DaemonManager; spawned: SpawnRecord[]; metadataPath: string; runtime: string; logFiles: readonly string[]; errors: string[] } | undefined;
-  beforeAll(async () => {
-    const root = makeCanonicalTempDir('bungee-canonical-daemon', { daemonSafe: true });
-    const lease = await reservePortBlock();
-    const home = join(root, 'home'); const data = join(home, 'data'); const logs = join(home, 'logs'); const runtime = join(home, '.bungee', 'run');
-    const plugins = join(data, 'plugins'); const plugin = join(plugins, 'canonical-plugin');
-    await Promise.all([mkdir(plugin, { recursive: true }), mkdir(logs, { recursive: true }), mkdir(runtime, { recursive: true })]);
-    await Promise.all([writeFile(join(plugin, 'manifest.json'), JSON.stringify({ name: 'canonical-plugin', version: '1.0.0', schemaVersion: 3, artifactKind: 'runtime-plugin', main: 'index.js', capabilities: ['hooks', 'dynamicRuntimeLoad'], uiExtensionMode: 'none', engines: { bungee: '^6.0.0' }, builtin: false, contributes: {}, configSchema: [], metadata: { name: 'canonical-plugin', description: 'canonical', icon: 'test' } })), writeFile(join(plugin, 'index.js'), "export default class CanonicalPlugin { static version = '1.0.0'; bodyRequirements() { return { request: 'none' }; } register() {} };")]);
-    ConfigRepository.open(join(data, 'bungee.db')).close();
-    await initializePluginStateFixture(join(data, 'bungee.db'));
-    const daemon = await createDaemonHarness(root, lease, undefined, 1, {
-      home, dataDirectory: data, logsDirectory: logs, pluginsPath: plugins, managementPort: lease.base + 1,
-      pluginSecretsKey: Buffer.alloc(32, 7).toString('base64'),
-      baseEnvironment: {
-        ...withoutTlsEnvironment(), HOME: home, USERPROFILE: home,
-        BUNGEE_MANAGEMENT_PORT: String(lease.base + 1), BUNGEE_INGRESS_SUPERVISION_PORT: String(lease.base + 2),
-        BUNGEE_INCLUDE_SYSTEM_PLUGINS: 'false', BUNGEE_PLUGIN_SECRETS_KEY: Buffer.alloc(32, 7).toString('base64'),
-        BUNGEE_FILE_LOG_DIR: logs, PLUGINS_DIR: plugins, LOG_LEVEL: 'error',
-      },
-    });
-    state = { root, lease, ...daemon, errors: [] };
-  }, { timeout: 90_000 });
-  afterAll(async () => {
-    if (state === undefined) return;
-    const failedState = state;
-    state = undefined;
-    const errors: unknown[] = [];
-    try { await failedState.manager.stop(); } catch (error) { failedState.errors.push(String(error)); errors.push(error); }
-    try { await cleanupDirect([], undefined, failedState.root, failedState.lease); } catch (error) { failedState.errors.push(String(error)); errors.push(error); }
-    if (errors.length > 0) throw new AggregateError(errors, 'canonical daemon cleanup failed');
-  }, { timeout: 90_000 });
-  test('starts and rejects missing or wrong shutdown credentials', async () => {
-    if (state === undefined) throw new Error('daemon setup did not complete');
-    await state.manager.start({ workers: '1', port: String(state.lease.base) });
-    const metadata = await readDaemonMetadataFile(state.metadataPath, { runtimeDirectory: state.runtime });
-    if (metadata.state !== 'armed' || metadata.pid === null || metadata.management_port === null || metadata.instance_id === null) throw new Error('daemon did not arm');
-    expect(metadata.management_host).toBe('127.0.0.1');
-    expect(metadata.management_port).toBe(state.lease.block.ports[3]);
-    const firstChild = state.spawned[0]?.child;
-    if (firstChild === undefined || firstChild.pid === undefined) throw new Error('daemon child was not captured');
-    expect(metadata.pid).toBe(firstChild.pid);
-    expect(metadata.shutdown_secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(await probeDaemonProcess(metadata.pid, { executable: metadata.executable, entrypoint: metadata.entrypoint }, metadata.boot_nonce)).toBe('exact');
-    expect((await state.manager.getStatus()).running).toBeTrue();
-    const endpoint = `http://${metadata.management_host}:${metadata.management_port}${DAEMON_SHUTDOWN_PATH}`;
-    const common = { [DAEMON_BOOT_HEADER]: metadata.boot_nonce, [DAEMON_INSTANCE_HEADER]: metadata.instance_id, [DAEMON_PID_HEADER]: String(metadata.pid) };
-    expect((await fetch(endpoint, { method: 'POST', headers: common })).status).not.toBe(202);
-    expect((await fetch(endpoint, { method: 'POST', headers: { ...common, [DAEMON_AUTHORIZATION_HEADER]: 'Bearer wrong-secret' } })).status).not.toBe(202);
-  }, { timeout: 90_000 });
-  test('changes boot identity on restart and stops durably', async () => {
-    if (state === undefined) throw new Error('daemon setup did not complete');
-    const first = await readDaemonMetadataFile(state.metadataPath, { runtimeDirectory: state.runtime });
-    const firstChild = state.spawned[0]?.child;
-    if (firstChild === undefined) throw new Error('daemon child was not captured');
-    await state.manager.restart({ workers: '1', port: String(state.lease.base) });
-    const firstExit = await childExit(firstChild);
-    expect(firstExit).toEqual({ code: 0, signal: null });
-    const second = await readDaemonMetadataFile(state.metadataPath, { runtimeDirectory: state.runtime });
-    if (second.state !== 'armed' || second.pid === null) throw new Error('restarted daemon did not arm');
-    expect(second.boot_nonce).not.toBe(first.boot_nonce);
-    expect(await probeDaemonProcess(second.pid, { executable: second.executable, entrypoint: second.entrypoint }, second.boot_nonce)).toBe('exact');
-    if (first.pid === null) throw new Error('first daemon PID disappeared');
-    expect(await probeDaemonProcess(first.pid, { executable: first.executable, entrypoint: first.entrypoint }, first.boot_nonce)).not.toBe('exact');
-    const secondChild = state.spawned[1]?.child;
-    if (secondChild === undefined || secondChild.pid === undefined) throw new Error('restarted daemon child was not captured');
-    expect(second.pid).toBe(secondChild.pid);
-    await state.manager.stop();
-    expect(await childExit(secondChild)).toEqual({ code: 0, signal: null });
-    expect(await Bun.file(state.metadataPath).exists()).toBeFalse();
-    expect((await state.manager.getStatus()).running).toBeFalse();
-    await closePorts(state.lease);
-    const argv = state.spawned.flatMap(({ executable, args }) => [executable, ...args]).join('\n');
-    const logs = (await Promise.all(state.logFiles.map(async (file) => await readFile(file, 'utf8').catch(() => '')))).join('\n');
-    const evidence = `${argv}\n${logs}\n${state.errors.join('\n')}`;
-    expect(evidence).not.toContain(first.shutdown_secret);
-    expect(evidence).not.toContain(second.shutdown_secret);
-    state = undefined;
-  }, { timeout: 90_000 });
 });

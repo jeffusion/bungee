@@ -2,7 +2,10 @@ import {expect,test} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {PLUGIN_DURABLE_STATE_SCHEMA_SQL,PluginDurableStateStore} from '../../src/plugin-durable-state';
 import {createControl} from '../../../../plugins/user-auth/server/control';
+import {installFastPasswordHash} from '../../../../plugins/user-auth/tests/helpers/password-hash';
 import {parseManagementOrigin} from '../../src/master-runtime/management-auth';
+
+installFastPasswordHash();
 test.each(['https://dashboard.example', 'http://dashboard.lan:18090'])('explicit management origin %s works through an HTTP backend with exact Origin and CSRF checks',async publicOrigin=>{
  const db=new Database(':memory:');db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL);
  const control=createControl({signal:new AbortController().signal,secretStore:{} as any,storage:{} as any,durableState:new PluginDurableStateStore(db).forNamespace('user-auth'),managementOrigin:parseManagementOrigin(publicOrigin)});

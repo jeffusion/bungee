@@ -1,9 +1,6 @@
 import { configurationRepositoryFixture } from '../helpers/config-repository';
 import { createManagementAuthFixture } from '../helpers/management-auth';
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import { ConfigRepository, ConfigRepositoryError, parseNormalizeCompileAggregate } from '../../src/config-storage';
 import { hashConfigurationContent, hashConfigurationRequest } from '../../src/config-storage/content-hash';
@@ -16,7 +13,6 @@ setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 let OLD = '';
 let NEXT = '';
 const credentials: ReturnType<typeof createManagementAuthFixture>[] = [];
-const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 
 function aggregate(token: string, log_level: 'info' | 'debug' = 'info'): ConfigurationAggregate {
@@ -57,9 +53,7 @@ function fixture(
   isRecoveryReady: () => boolean = () => true,
   useProvider = true,
 ) {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-control-async-'));
-  roots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   repositories.push(repository);
   const publishedOperationIds: string[] = [];
   const wake = () => {
@@ -88,7 +82,6 @@ function put(api: ReturnType<typeof createConfigControlApi>, expected_revision: 
 afterEach(() => {
   for (const credential of credentials.splice(0)) credential.dispose();
   for (const repository of repositories.splice(0)) repository.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('asynchronous configuration control with an explicit management provider', () => {

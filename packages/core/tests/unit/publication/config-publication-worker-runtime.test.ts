@@ -13,6 +13,56 @@ function createConfigWorkerRuntimeController<ServingHandle>(
   return createRuntimeController<ServingHandle>({ ...options, bootId: TEST_BOOT_ID });
 }
 
+async function withCapturedLongTimers(run: (timers: {
+  waitForTimers(count: number): Promise<void>;
+  fireAll(): void;
+  withGuard<T>(promise: Promise<T>, label: string): Promise<T>;
+}) => Promise<void>): Promise<void> {
+  const nativeSet = globalThis.setTimeout, nativeClear = globalThis.clearTimeout;
+  const pending = new Map<ReturnType<typeof setTimeout>, () => void>();
+  const captured = new Set<ReturnType<typeof setTimeout>>();
+  let onRegistration: (() => void) | undefined;
+  async function withGuard<T>(promise: Promise<T>, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => { timer = nativeSet(() => reject(new Error(label)), 500); });
+    try { return await Promise.race([promise, deadline]); }
+    finally { nativeClear(timer); }
+  }
+  globalThis.setTimeout = new Proxy(nativeSet, {
+    apply(target, receiver, [callback, delay, ...args]) {
+      if (typeof callback !== 'function' || !(delay >= 500)) return Reflect.apply(target, receiver, [callback, delay, ...args]);
+      const handle = {} as ReturnType<typeof setTimeout>;
+      captured.add(handle);
+      pending.set(handle, () => callback(...args));
+      onRegistration?.();
+      return handle;
+    },
+  });
+  globalThis.clearTimeout = new Proxy(nativeClear, {
+    apply(target, receiver, args) {
+      if (captured.has(args[0])) pending.delete(args[0]);
+      else return Reflect.apply(target, receiver, args);
+    },
+  });
+  try {
+    await run({
+      async waitForTimers(count) {
+        if (pending.size >= count) return;
+        const ready = new Promise<void>(resolve => { onRegistration = () => { if (pending.size >= count) resolve(); }; });
+        try { await withGuard(ready, `expected ${count} pending timers`); }
+        finally { onRegistration = undefined; }
+      },
+      fireAll() {
+        for (const [handle, callback] of [...pending]) if (pending.delete(handle)) callback();
+      },
+      withGuard,
+    });
+  } finally {
+    globalThis.setTimeout = nativeSet;
+    globalThis.clearTimeout = nativeClear;
+  }
+}
+
 describe('config publication worker runtime', () => {
   test('awaits asynchronous compilation with command context before lifecycle start', async () => {
     const fake = fakeLifecycle();
@@ -431,28 +481,32 @@ describe('config publication worker runtime', () => {
     fake.releaseDrain();
   });
 
-  test('forces HTTP stop only after D expires and never reports natural drained success', async () => {
+  test('forces HTTP stop only after D expires and never reports natural drained success', () => withCapturedLongTimers(async timers => {
     const fake = fakeLifecycle();
     fake.holdDrain();
+    const shutdown = Promise.withResolvers<void>();
     const lifecycle: ConfigWorkerLifecycle<Handle> = {
       ...fake.lifecycle,
       async forceStop() { fake.calls.push('force-stop'); },
     };
     const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY,
-      bootNonce: 'c0000000-0000-4000-8000-000000000001', lifecycle });
+      bootNonce: 'c0000000-0000-4000-8000-000000000001', lifecycle, requestShutdown: shutdown.resolve });
     expectMessage(await controller.apply(startMessage()));
     const command = { ...drainMessage(), policy: {
       drain_start_timeout_ms: 1_000, drain_timeout_ms: 1_000, worker_exit_timeout_ms: 1_000,
     } };
 
     expectMessage(await controller.apply(command));
-    await fake.waitForDrainStart();
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await timers.withGuard(fake.waitForDrainStart(), 'drain did not start');
+    await timers.waitForTimers(1);
+    expect(fake.calls).not.toContain('force-stop');
+    timers.fireAll();
+    await timers.withGuard(shutdown.promise, 'drain timeout did not finish cleanup');
 
     expect(fake.calls).toContain('force-stop');
     expect(controller.drainStatus()).toMatchObject({ ok: true, message: { status: 'worker-drain-failed', error_code: 'timeout' } });
     fake.releaseDrain();
-  });
+  }));
 
   test('rejects drain before start and mismatched drain without touching the runtime', async () => {
     const fake = fakeLifecycle();
@@ -469,17 +523,17 @@ describe('config publication worker runtime', () => {
     expect(fake.calls).toEqual(['start']);
   });
 
-  test.each([['reject', 1000], ['hang', 0], ['hang', 1]] as const)('attempts cleanup and shutdown when HTTP force-stop %s with %dms left at timeout', async (mode, remainingMs) => {
+  test.each([['reject', 1000], ['hang', 0], ['hang', 1]] as const)('attempts cleanup and shutdown when HTTP force-stop %s with %dms left at timeout', (mode, remainingMs) => withCapturedLongTimers(async timers => {
     const fake = fakeLifecycle();
     fake.holdDrain();
     let monotonicNs = 0n;
-    let shutdownRequested!: () => void;
-    const shutdown = new Promise<void>((resolve) => { shutdownRequested = resolve; });
+    const shutdown = Promise.withResolvers<void>();
+    const clockAdvanced = Promise.withResolvers<void>();
     const controller = createConfigWorkerRuntimeController({
       pid: 4321, identity: PROCESS_IDENTITY,
       bootNonce: 'c0000000-0000-4000-8000-000000000001',
       monotonicNow: () => monotonicNs,
-      requestShutdown: shutdownRequested,
+      requestShutdown: shutdown.resolve,
       lifecycle: { ...fake.lifecycle, async forceStop() {
         fake.calls.push('force-stop');
         if (mode === 'reject') throw new Error('HTTP stop failed');
@@ -487,6 +541,7 @@ describe('config publication worker runtime', () => {
         // A timer firing with 1ms left can still allow the immediate cleanup to succeed.
         await Promise.resolve();
         monotonicNs = BigInt(1000 - remainingMs) * 1_000_000n;
+        clockAdvanced.resolve();
         await new Promise(() => undefined);
       } },
     });
@@ -494,7 +549,14 @@ describe('config publication worker runtime', () => {
     expectMessage(await controller.apply({ ...drainMessage(), policy: {
       drain_start_timeout_ms: 1000, drain_timeout_ms: 1000, worker_exit_timeout_ms: 1000,
     } }));
-    await Promise.race([shutdown, Bun.sleep(3000).then(() => { throw new Error('shutdown was skipped'); })]);
+    await timers.waitForTimers(1);
+    timers.fireAll();
+    if (mode === 'hang') {
+      await timers.withGuard(clockAdvanced.promise, 'force-stop did not reach the exit deadline boundary');
+      await timers.waitForTimers(1);
+      timers.fireAll();
+    }
+    await timers.withGuard(shutdown.promise, 'shutdown was skipped');
     expect(fake.calls.filter((call) => call === 'stop:1')).toHaveLength(1);
     if (remainingMs > 0) {
       await controller.failClosed();
@@ -505,7 +567,7 @@ describe('config publication worker runtime', () => {
       expect(controller.drainStatus()).toMatchObject({ ok: true, message: { status: 'worker-draining' } });
     }
     fake.releaseDrain();
-  }, 4000);
+  }));
 
   test('rejects every wrong process identity before start and responds with authoritative identity', async () => {
     // Given / When / Then
@@ -551,9 +613,10 @@ describe('config publication worker runtime', () => {
     }
   });
 
-  test('returns a typed drain error and does not emit drained when graceful drain fails', async () => {
+  test('returns a typed drain error and does not emit drained when graceful drain fails', () => withCapturedLongTimers(async timers => {
     // Given
     const fake = fakeLifecycle();
+    const shutdown = Promise.withResolvers<void>();
     const lifecycle: ConfigWorkerLifecycle<Handle> = {
       ...fake.lifecycle,
       async drain(handle) {
@@ -563,7 +626,7 @@ describe('config publication worker runtime', () => {
       async forceStop() { fake.calls.push('force-stop'); },
     };
     const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY,
-      bootNonce: 'c0000000-0000-4000-8000-000000000001', lifecycle });
+      bootNonce: 'c0000000-0000-4000-8000-000000000001', lifecycle, requestShutdown: shutdown.resolve });
     expectMessage(await controller.apply(startMessage()));
 
     // When
@@ -574,10 +637,14 @@ describe('config publication worker runtime', () => {
     // Then
     expect(result).toMatchObject({ ok: true, message: { status: 'worker-draining' } });
     expect(duplicate.ok).toBe(true);
-    await Bun.sleep(1_050);
+    // The failed drain waits out the remainder of D while its original timer is still pending.
+    await timers.waitForTimers(2);
+    expect(fake.calls).not.toContain('force-stop');
+    timers.fireAll();
+    await timers.withGuard(shutdown.promise, 'failed drain did not finish cleanup');
     expect(controller.drainStatus()).toMatchObject({ ok: true, message: { status: 'worker-drain-failed', error_code: 'drain_failed' } });
     expect(fake.calls).toEqual(['start', 'stop-accepting:1', 'drain:1', 'force-stop', 'stop:1']);
-  });
+  }));
 
   test('rejects a drain command delivered after C without starting D', async () => {
     const fake = fakeLifecycle();

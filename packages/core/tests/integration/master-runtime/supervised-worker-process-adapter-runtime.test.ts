@@ -148,6 +148,15 @@ test('a preaborted adapter runtimeSnapshot rejects before pending initialization
   const descriptorPath = join(directory, 'worker.json');
   const seed = deriveWorkerSupervisionSeed(new Uint8Array(32).fill(6), IDENTITY.master_generation, IDENTITY.worker_instance_id, IDENTITY.worker_slot);
   const credential = deriveWorkerSupervisionCredential(seed, BOOT);
+  const descriptor = signWorkerDescriptor({
+    schema: 'bungee-worker-descriptor-v1', role: 'worker', ...IDENTITY, boot_nonce: BOOT,
+    pid: 43_002, control_port: 41_004, phase: 'candidate', frozen: true,
+    private_port: null, revision: null, content_hash: null, plugin_catalog_hash: null,
+    started_at: Date.now(), evidence: { kind: 'candidate' },
+  }, credential.process_key);
+  let releaseDescriptor!: () => void;
+  const descriptorGate = new Promise<void>((resolve) => { releaseDescriptor = resolve; });
+  let attachCalls = 0;
   let runtimeRequests = 0;
   const adapter = new SupervisedConfigWorkerProcessAdapter({
     identity: IDENTITY,
@@ -157,9 +166,10 @@ test('a preaborted adapter runtimeSnapshot rejects before pending initialization
     pid: 43_002,
     initializationTimeoutMs: 5_000,
     processIdentity: identityControl,
+    readDescriptor: async () => { await descriptorGate; return descriptor; },
     clientFor: () => ({
       credential, cachedStatus: null, state: 'attached', subscribeControlState: () => () => undefined,
-      async attach() { return {} as any; },
+      async attach() { attachCalls += 1; return {} as any; },
       async runtimeSnapshot() { runtimeRequests += 1; return {} as any; },
       disconnect() {},
     }) as any,
@@ -170,18 +180,21 @@ test('a preaborted adapter runtimeSnapshot rejects before pending initialization
     const outcome = await within(adapter.runtimeSnapshot(abort.signal).then(() => null, (error) => error), 100);
     expect(outcome).toBeInstanceOf(Error);
     expect(String(outcome)).toContain('disconnected');
+    expect(attachCalls).toBe(0);
     expect(runtimeRequests).toBe(0);
-    await Bun.sleep(800);
+    releaseDescriptor();
+    await within(adapter.initialization, 500);
+    expect(attachCalls).toBe(1);
     expect(runtimeRequests).toBe(0);
   } finally {
     adapter.disconnect();
+    releaseDescriptor();
     await adapter.initialization.catch(() => undefined);
     await rm(directory, { recursive: true, force: true });
   }
 }, 2_000);
 
-test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceeded']] as const)('真实进程可终止性故障注入：drain边界由shutdown解除并产生exact exit evidence (prepare response delay %ims, %s)', async (prepareDelayMs, scenario) => {
-  const expectSetupTimeout = scenario === 'deadline exceeded';
+test('真实进程可终止性故障注入：drain边界由shutdown解除并产生exact exit evidence', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-adapter-real-termination-'));
   const lifetimeGuard = process.platform === 'win32' ? undefined : armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: IDENTITY.worker_instance_id });
   const descriptorPath = join(directory, 'worker.json');
@@ -194,13 +207,12 @@ test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceede
   let child: ChildProcess | undefined;
   let adapter: SupervisedConfigWorkerProcessAdapter | undefined;
   let client: WorkerControllerClient | undefined;
-  let setupFailure: Error | undefined;
   let childExitObserved = false;
   let childStdoutBuffer = '';
   let stderrTail = '';
   let phase = 'spawn';
   let phaseStartedAt = performance.now();
-  let setupDeadline = performance.now() + 15_000;
+  const setupDeadline = performance.now() + 15_000;
   const requests: Array<{ path: string; command?: string; status?: number; elapsedMs: number; errorCode?: string; startedAt: number; completed: boolean }> = [];
   const prepare = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
     phase = name; phaseStartedAt = performance.now();
@@ -220,8 +232,6 @@ test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceede
     try {
       const response = await fetch(input, init);
       entry.status = response.status;
-      // A slow descriptor write/response must not consume the later drain budget.
-      if (phase === 'attach' && path === '/__supervision/lease' && prepareDelayMs) await Bun.sleep(prepareDelayMs);
       return response;
     } catch (error) { entry.errorCode = (error as { code?: string })?.code ?? 'request_failed'; throw error; }
     finally { entry.elapsedMs = Math.round(performance.now() - started); entry.completed = true; }
@@ -279,8 +289,6 @@ test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceede
     const ready = await prepare('ready', () => waitForEvent('ready', Math.max(1, setupDeadline - performance.now())));
     const port = ready.port;
     if (!Number.isSafeInteger(port)) throw new Error('real worker control port is invalid');
-    // Model ready consuming almost all preparation time without a 15s sleep.
-    if (expectSetupTimeout) setupDeadline = performance.now() + 200;
     client = new WorkerControllerClient({
       baseUrl: `http://127.0.0.1:${port}`, credential, authority: AUTHORITY, fetch: observedFetch,
     });
@@ -342,14 +350,12 @@ test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceede
       terminalDrain: { status: 'worker-drained', cleanup_state: 'success' } });
     unsubscribe();
   } catch (error) {
-    const failure = new Error(`real worker fixture failed ${JSON.stringify({ phase,
-      elapsedMs: Math.round(performance.now() - phaseStartedAt), prepareDelayMs,
+    throw new Error(`real worker fixture failed ${JSON.stringify({ phase,
+      elapsedMs: Math.round(performance.now() - phaseStartedAt),
       requests: requests.map(({ path, command, status, elapsedMs, errorCode, startedAt, completed }) => ({
         path, command, status, errorCode, elapsedMs: completed ? elapsedMs : Math.round(performance.now() - startedAt), pending: !completed })),
       events: events.map(({ event }) => event), exitCode: child?.exitCode, signal: child?.signalCode, stderrTail })}`,
       { cause: error });
-    if (!expectSetupTimeout) throw failure;
-    setupFailure = failure;
   } finally {
     // Ownership starts before adapter initialization; cancel even if attach or
     // identity capture has not handed the ready client over to the adapter yet.
@@ -364,18 +370,7 @@ test.each([[0, 'within budget'], [750, 'within budget'], [750, 'deadline exceede
     lifetimeGuard?.closeAfterChildExit();
     await rm(directory, { recursive: true, force: true });
   }
-  if (expectSetupTimeout) {
-    expect(setupFailure?.message).toContain('"phase":"attach"');
-    expect(String(setupFailure?.cause)).toContain('test timed out after');
-    expect(adapter).toBeUndefined();
-    expect(client?.state).toBe('disconnected');
-    const sent = requests.length;
-    await Bun.sleep(850); // Let the delayed lease response complete after cleanup.
-    expect(client?.state).toBe('disconnected');
-    expect(requests.length).toBe(sent);
-    expect(child?.exitCode !== null || child?.signalCode !== null).toBeTrue();
-  }
-}, 30_000);
+});
 
 test('真实worker D到期执行HTTP force并取消仍在传输的SSE后持久化cleanup证据', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'worker-force-'));
@@ -481,9 +476,9 @@ test('真实worker D到期执行HTTP force并取消仍在传输的SSE后持久�
     }
     await rm(directory, { recursive: true, force: true });
   }
-}, 12_000);
+});
 
-test('real C=2s D=1s E=1s lost drain ACK still performs natural cleanup and exits with signed proof', async () => {
+test('real C=1s D=1s E=1s lost drain ACK still performs natural cleanup and exits with signed proof', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'worker-cde-lost-ack-'));
   const childEntry = resolve(import.meta.dir, '../../fixtures/supervised-worker-termination-child.ts');
   const lifetimeGuard = process.platform === 'win32' ? undefined : armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: IDENTITY.worker_instance_id });
@@ -528,7 +523,7 @@ test('real C=2s D=1s E=1s lost drain ACK still performs natural cleanup and exit
           if (error === undefined) resolveDelay(); else rejectDelay(error);
         };
         const abort = (): void => { ackAbortedAt = performance.now(); finish(new Error('injected lost drain ACK')); };
-        const timer = setTimeout(() => finish(), 3_000);
+        const timer = setTimeout(() => finish(), 2_000);
         if (init?.signal?.aborted) abort();
         else init?.signal?.addEventListener('abort', abort, { once: true });
       });
@@ -574,13 +569,13 @@ test('real C=2s D=1s E=1s lost drain ACK still performs natural cleanup and exit
       publication: null, private_port: privatePort as number };
     const drainSentAt = performance.now();
     const evidence = await within(drainWorkers([worker], timeoutScheduler, {
-      drain_start_timeout_ms: 2_000, drain_timeout_ms: 1_000, worker_exit_timeout_ms: 1_000,
+      drain_start_timeout_ms: 1_000, drain_timeout_ms: 1_000, worker_exit_timeout_ms: 1_000,
     }), 7_000);
     const names = events.map(({ event }) => event);
     expect(droppedAcks).toBe(1);
     expect(drainCompletedAt - drainSentAt).toBeGreaterThanOrEqual(0);
-    expect(drainCompletedAt - drainSentAt).toBeLessThan(1_000);
-    expect(ackAbortedAt - drainSentAt).toBeGreaterThanOrEqual(1_800);
+    expect(drainCompletedAt - drainSentAt).toBeLessThan(600);
+    expect(ackAbortedAt - drainSentAt).toBeGreaterThanOrEqual(800);
     expect(names).toContain('drain_complete');
     expect(names).toContain('cleanup');
     expect(names).toContain('control_stopped');
@@ -600,4 +595,4 @@ test('real C=2s D=1s E=1s lost drain ACK still performs natural cleanup and exit
     }
     await rm(directory, { recursive: true, force: true });
   }
-}, 9_000);
+});

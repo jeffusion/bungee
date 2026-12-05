@@ -59,11 +59,12 @@ test('older worker accepts a younger controller deadline and preserves the share
     bootNonce: 'c0000000-0000-4000-8000-000000000001', bootId: clockId, lifecycle: fake.lifecycle });
   try {
     expect((await runtime.apply(startMessage())).ok).toBe(true);
-    // Exceeds C: the former process-relative implementation rejected this takeover.
-    await Bun.sleep(6_000);
+    // Make the parent older than the child's start window, without waiting past that precondition.
+    const waitMs = Math.ceil(1_200 - process.uptime() * 1000);
+    if (waitMs > 0) await Bun.sleep(waitMs);
     const entry = fileURLToPath(new URL('../fixtures/kernel-clock-child.ts', import.meta.url));
     const before = kernelMonotonicNowNs();
-    const child = Bun.spawn([process.execPath, entry], {
+    const child = Bun.spawn([process.execPath, entry, '1000'], {
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 10_000, killSignal: 'SIGKILL',
     });
     let text: string;
@@ -106,7 +107,7 @@ test('older worker accepts a younger controller deadline and preserves the share
     const finalized = runtime.drainStatus();
     expect(finalized?.ok && 'exit_deadline_ns' in finalized.message ? finalized.message.exit_deadline_ns : null).toBe(originalDeadline);
   } finally { await runtime.failClosed(); }
-}, 20_000);
+});
 
 
 test('compiled native executable reads the same shared kernel clock', async () => {

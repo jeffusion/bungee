@@ -3,6 +3,7 @@ import { parseProcessLifetimeHeldAck, probeExistingProcessLifetimeGuard, type He
 import { kernelMonotonicNowNs, readKernelDeadlineClockId } from './kernel-monotonic-clock';
 import type { ChildProcess } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import type { ConfigMasterMessage, ConfigProcessIdentity, ConfigPublicationIdentity, StartWorkerCommand, WorkerDrainedMessage, WorkerDrainFailedMessage, WorkerDrainStartedMessage, WorkerExitDeadlineEvidence } from '../config-publication/types';
 import { parseConfigMasterMessage } from '../config-publication/master-messages';
@@ -74,6 +75,8 @@ export type ProcessIdentityControl = Readonly<{
   readonly probeInstance?: (pid: number, processInstanceId: string) => Promise<ProcessIdentityProbe>;
 }>;
 
+const DRAIN_POLL_DELAYS_MS = [25, 50, 100, 250, 500, 1_000] as const;
+
 const DEFAULT_PROCESS_IDENTITY: ProcessIdentityControl = {
   capture: (pid, processInstanceId) => captureProcessIdentity(pid, processInstanceId),
   probe: (expected) => probeProcessIdentity(expected),
@@ -115,7 +118,7 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
   private capturedIdentity: CapturedProcessIdentity | null = null;
   private readonly identityControl: ProcessIdentityControl;
   private stopped = false;
-  private drainPoll: { readonly drainId: string; readonly task: Promise<void> } | null = null;
+  private drainPoll: { readonly drainId: string; readonly controller: AbortController } | null = null;
   private drainCommand: Extract<ConfigMasterMessage, { command: 'drain-worker' }> | null = null;
   private drainStatusFailureReported = false;
   private exitPublication: Promise<WorkerExitEvidence> | null = null;
@@ -264,6 +267,7 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
       ...(record?.cleanup_state === undefined ? {} : { cleanup_state: record.cleanup_state }),
     };
     this.exitEvidence = evidence;
+    this.drainPoll?.controller.abort();
     for (const listener of [...this.exitListeners]) listener(evidence);
     return evidence;
   }
@@ -578,14 +582,19 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
   }
 
   private followDrain(client: WorkerControllerClient, command: Extract<ConfigMasterMessage, { command: 'drain-worker' }>): void {
-    if (this.drainPoll?.drainId === command.drain_id) return;
+    if (this.stopped || this.exitEvidence !== null || this.drainPoll?.drainId === command.drain_id) return;
+    this.drainPoll?.controller.abort();
+    const controller = new AbortController();
+    this.drainPoll = { drainId: command.drain_id, controller };
     const task = (async () => {
-      while (!this.stopped && this.exitEvidence === null) {
+      let delayIndex = 0;
+      while (!controller.signal.aborted) {
         try {
           const previousMessage = this.lastStatus?.evidence.message;
           const remainingMs = previousMessage?.status === 'worker-draining'
             ? previousMessage.remaining_ms : command.policy.worker_exit_timeout_ms;
           const status = await client.status(Math.max(1, Math.min(remainingMs, command.policy.worker_exit_timeout_ms)));
+          if (controller.signal.aborted) return;
           this.lastStatus = status;
           const evidence = status.evidence;
           if (evidence.kind === 'drained' && evidence.message?.status === 'worker-drained'
@@ -604,14 +613,17 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
           }
           if (evidence.kind === 'ready' || evidence.kind === 'candidate' || evidence.kind === 'apply-failed') return;
         } catch {
+          if (controller.signal.aborted) return;
           // Lost status control is unknown; continue exact-process tracking without a false exit proof.
           try { await this.verifyExactExit(); } catch { /* retain ownership on an unknown probe */ }
         }
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        if (controller.signal.aborted) return;
+        const delay = DRAIN_POLL_DELAYS_MS[delayIndex]!;
+        delayIndex = Math.min(delayIndex + 1, DRAIN_POLL_DELAYS_MS.length - 1);
+        await sleep(delay, undefined, { signal: controller.signal, ref: false }).catch(() => undefined);
       }
     })();
-    this.drainPoll = { drainId: command.drain_id, task };
-    void task.finally(() => { if (this.drainPoll?.task === task) this.drainPoll = null; });
+    void task.finally(() => { if (this.drainPoll?.controller === controller) this.drainPoll = null; });
   }
 
   subscribeMessage(listener: (message: unknown) => void): () => void {
@@ -659,6 +671,7 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
   disconnect(): void {
     const alreadyStopped = this.stopped;
     this.stopped = true;
+    this.drainPoll?.controller.abort();
     this.clientStateUnsubscribe?.();
     this.clientStateUnsubscribe = null;
     this.client?.disconnect();

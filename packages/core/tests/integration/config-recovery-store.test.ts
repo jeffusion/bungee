@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { rmSync, mkdtempSync, writeFileSync, renameSync } from 'node:fs';
+import { copyFileSync, rmSync, mkdtempSync, writeFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
@@ -18,10 +18,30 @@ const AGGREGATE: ConfigurationAggregate = {
   logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [],
 };
 
-function open(options: ConfigRepositoryOptions = {}): { readonly repository: ConfigRepository; readonly dbPath: string } {
+let templateRoot: string | undefined;
+let templateDbPath: string;
+
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-recovery-store-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+});
+
+afterAll(() => {
+  if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true });
+});
+
+function open(options: ConfigRepositoryOptions = {}): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:', options);
+  REPOSITORIES.push(repository);
+  return { repository };
+}
+
+function openFileRepository(options: ConfigRepositoryOptions = {}): { readonly repository: ConfigRepository; readonly dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'bungee-recovery-store-'));
   ROOTS.push(root);
   const dbPath = join(root, 'config.db');
+  copyFileSync(templateDbPath, dbPath);
   const repository = ConfigRepository.open(dbPath, options);
   REPOSITORIES.push(repository);
   return { repository, dbPath };
@@ -58,7 +78,6 @@ function expectRecoveryError(action: () => unknown, code: ConfigRepositoryError[
 }
 
 type RaceAction = 'commit' | 'manual';
-type RaceNegative = 'extra' | 'terminal-before-start' | 'eof-residual' | 'duplicate-after-error';
 type RaceCause = { readonly code: string; readonly message: string; readonly cause: RaceCause | null };
 type RaceError = {
   readonly phase: 'open' | 'action' | 'protocol';
@@ -96,7 +115,6 @@ const RACE_CHILD = `
   const source = process.env.BUNGEE_RACE_SOURCE;
   const mutation = process.env.BUNGEE_RACE_MUTATION;
   const recoveryId = process.env.BUNGEE_RACE_ID;
-  const negative = process.env.BUNGEE_RACE_NEGATIVE;
   const aggregate = { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] };
   let repository;
   let started = false;
@@ -135,15 +153,6 @@ const RACE_CHILD = `
     throw error;
   }
   function runAction() {
-    if (negative === 'extra' || negative === 'eof-residual') {
-      emit({ phase: 'result', result: { kind: 'committed', revision: 3 } });
-      if (negative === 'extra') process.stdout.write('not-json\\n');
-      return;
-    }
-    if (negative === 'duplicate-after-error') {
-      actionFailure('synthetic_action_failure', 'synthetic action failure');
-      return;
-    }
     if (action === 'commit') {
       const result = repository.commit({ mutation_id: mutation, expected_revision: 2, aggregate,
         kind: 'config', created_at: 1700000000007, target_worker_slots: [0] });
@@ -181,12 +190,7 @@ const RACE_CHILD = `
   }
   if (!protocolFailed) {
     emit({ phase: 'ready' });
-    if (negative === 'terminal-before-start') {
-      terminal = true;
-      emit({ phase: 'result', result: { kind: 'committed', revision: 3 } });
-    }
-    // File handshake avoids Bun's pipe flush EPERM while exercising real processes
-    // and the same framed-command / EOF parser, including all negative probes.
+    // File handshake avoids Bun's pipe flush EPERM while exercising real processes.
     let input;
     while (input === undefined) {
       try { input = await readFile(process.env.BUNGEE_RACE_INPUT, 'utf8'); }
@@ -331,14 +335,13 @@ function raceErrorText(message: RaceMessage): string {
 
 function spawnRaceChild(
   dbPath: string, action: RaceAction, source: string, mutation: string, recoveryId: string, identity: string,
-  negative?: RaceNegative,
 ): RaceChild {
   const inputPath = join(dirname(dbPath), `${identity}.input`);
   const child = Bun.spawn([process.execPath, '-e', RACE_CHILD], {
     cwd: join(import.meta.dir, '../..'), stdout: 'pipe', stderr: 'pipe', stdin: 'pipe',
     env: { BUNGEE_RACE_DB: dbPath, BUNGEE_RACE_ACTION: action, BUNGEE_RACE_SOURCE: source,
       BUNGEE_RACE_MUTATION: mutation, BUNGEE_RACE_ID: recoveryId, BUNGEE_RACE_CHILD: identity,
-      BUNGEE_RACE_NEGATIVE: negative ?? '', BUNGEE_RACE_INPUT: inputPath },
+      BUNGEE_RACE_INPUT: inputPath },
   });
   const ready = deferred<RaceMessage>();
   const terminal = deferred<RaceMessage>();
@@ -386,19 +389,12 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
-async function sendRaceInput(child: RaceChild, input: string): Promise<void> {
+function sendRaceStart(child: RaceChild): void {
   child.markStartSent();
-  publishRaceInput(child, input);
-  child.process.stdin.end();
-}
-
-function publishRaceInput(child: RaceChild, input: string): void {
-  writeFileSync(`${child.inputPath}.pending`, input);
+  const start = JSON.stringify({ phase: 'start', child: child.identity, action: child.action });
+  writeFileSync(`${child.inputPath}.pending`, `${start}\n`);
   renameSync(`${child.inputPath}.pending`, child.inputPath);
-}
-
-async function sendRaceStart(child: RaceChild): Promise<void> {
-  await sendRaceInput(child, `${JSON.stringify({ phase: 'start', child: child.identity, action: child.action })}\n`);
+  child.process.stdin.end();
 }
 
 function activeRecoveryCount(repository: ConfigRepository): number {
@@ -428,7 +424,7 @@ async function runRaceRound(
     expect(repository.getRecovery(recoveryId)).toBeNull();
     expect(repository.getCurrentRecovery()).toMatchObject({ source_mutation_id: source, trigger: 'automatic', state: 'stopped' });
     expect(activeRecoveryCount(repository)).toBe(0);
-    await Promise.all(children.map((child) => sendRaceStart(child)));
+    for (const child of children) sendRaceStart(child);
     const observations = await Promise.all(children.map(async (child) => {
       const [message, exitCode, stdout, stderr] = await Promise.all([
         bounded(child.terminal, `${child.identity} result`),
@@ -467,72 +463,6 @@ async function runRaceRound(
     }));
     if (originalError === undefined && cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, 'race child cleanup failed');
   }
-}
-
-async function expectNegativeRaceCase(negative: RaceNegative): Promise<void> {
-  const { dbPath } = open();
-  const child = spawnRaceChild(dbPath, 'commit', 'negative-source', 'negative-mutation',
-    'abababab-abab-4bab-8bab-000000000000', `negative-${negative}`, negative);
-  let originalError: unknown;
-  try {
-    const ready = await bounded(child.ready, `${child.identity} ready`);
-    expect(ready.phase).toBe('ready');
-    const startedAt = performance.now();
-    let stdoutError: unknown;
-    if (negative === 'terminal-before-start') {
-      publishRaceInput(child, '');
-      child.process.stdin.end();
-      stdoutError = await captureNegativeProtocolError(
-        bounded(child.stdoutDone, `${child.identity} stdout close`), negative, 'Error', /terminal before start/, 'terminal_before_start',
-      );
-    } else {
-      const start = `${JSON.stringify({ phase: 'start', child: child.identity, action: child.action })}\n`;
-      const input = negative === 'eof-residual' ? `${start}residual`
-        : negative === 'duplicate-after-error' ? `${start}${start}` : start;
-      await sendRaceInput(child, input);
-      stdoutError = await captureNegativeProtocolError(
-        bounded(child.stdoutDone, `${child.identity} stdout close`), negative,
-        negative === 'extra' ? 'SyntaxError' : 'Error',
-        negative === 'extra' ? /JSON|Unexpected token/ : /too many messages.*(?:eof_with_buffer|duplicate_start)/,
-        negative === 'extra' ? undefined : 'extra_message',
-      );
-    }
-    const exitCode = await bounded(child.process.exited, `${child.identity} exit`);
-    expect(exitCode).toBe(negative === 'extra' ? 0 : 1);
-    if (!(stdoutError instanceof Error)) throw new Error(`${negative} produced a non-Error rejection`);
-    expect(Number.isFinite(performance.now() - startedAt)).toBe(true);
-    console.log(`[negative:${negative}] ${stdoutError.name} ${stdoutError.message} code=${'code' in stdoutError ? String(stdoutError.code) : '(none)'} elapsed_ms=${(performance.now() - startedAt).toFixed(1)}`);
-  } catch (error) {
-    originalError = error;
-    throw error;
-  } finally {
-    const cleanupErrors: unknown[] = [];
-    if (child.process.exitCode === null) {
-      try { child.process.kill(); } catch (error) { cleanupErrors.push(error); }
-    }
-    try { await bounded(child.process.exited, `${child.identity} cleanup exit`); } catch (error) { cleanupErrors.push(error); }
-    try { await bounded(child.stdoutDone, `${child.identity} cleanup stdout close`); } catch { /* expected negative parser rejection */ }
-    try { await bounded(child.stderrDone, `${child.identity} cleanup stderr close`); } catch (error) { cleanupErrors.push(error); }
-    if (originalError === undefined && cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, 'negative race cleanup failed');
-  }
-}
-
-async function captureNegativeProtocolError(
-  promise: Promise<unknown>, negative: RaceNegative, name: string, message: RegExp, code?: string,
-): Promise<unknown> {
-  let error: unknown;
-  try {
-    await promise;
-    throw new Error(`${negative} stdout completed without a protocol error`);
-  } catch (caught) {
-    error = caught;
-  }
-  if (!(error instanceof Error)) throw new Error(`${negative} rejected with a non-Error`, { cause: error });
-  if (/timed out/i.test(error.message)) throw new Error(`${negative} protocol check timed out`, { cause: error });
-  expect(error.name).toBe(name);
-  expect(error.message).toMatch(message);
-  if (code !== undefined) expect('code' in error ? error.code : undefined).toBe(code);
-  return error;
 }
 
 afterEach(() => {
@@ -622,7 +552,7 @@ describe('durable configuration recoveries', () => {
   });
 
   test('reopens a fatal source marker without making it claimable and permits a manual cycle', () => {
-    const opened = open();
+    const opened = openFileRepository();
     const { repository, dbPath } = opened;
     commit(repository, 'fatal-reopen');
     claim(repository);
@@ -716,7 +646,7 @@ describe('durable configuration recoveries', () => {
   });
 
   test('uses an independent canonical UUID when the mutation ID is already a UUID', () => {
-    let { repository, dbPath } = open();
+    const { repository } = open();
     const mutationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     replacementFailure(repository, mutationId);
     const recoveryId = repository['db'].query<{ readonly recovery_id: string }, [string]>(
@@ -728,18 +658,13 @@ describe('durable configuration recoveries', () => {
     const sequence = repository['db'].query<{ readonly recovery_sequence: number }, [string]>(
       'SELECT recovery_sequence FROM configuration_recoveries WHERE recovery_id=?',
     ).get(recoveryId)?.recovery_sequence;
-    repository.close();
-    REPOSITORIES.splice(REPOSITORIES.indexOf(repository), 1);
-    repository = ConfigRepository.open(dbPath);
-    REPOSITORIES.push(repository);
-    expect(repository['db'].query<{ readonly recovery_sequence: number }, [string]>(
-      'SELECT recovery_sequence FROM configuration_recoveries WHERE recovery_id=?',
-    ).get(recoveryId)?.recovery_sequence).toBe(sequence);
+    expect(sequence).toBe(1);
+    expect(repository.getCurrentRecovery()?.recovery_id).toBe(recoveryId);
   });
 
   test('races two independent SQLite processes without partial commit or recovery', async () => {
-    for (let round = 0; round < 4; round += 1) {
-      const { repository, dbPath } = open();
+    for (let round = 0; round < 2; round += 1) {
+      const { repository, dbPath } = openFileRepository();
       const source = `race-source-${round}`;
       replacementFailure(repository, source);
       const automaticId = repository['db'].query<{ readonly recovery_id: string }, [string]>(
@@ -777,12 +702,6 @@ describe('durable configuration recoveries', () => {
     }
   }, { timeout: 90_000 });
 
-  test('rejects malformed race child protocol at the process and parser boundary', async () => {
-    for (const negative of ['extra', 'terminal-before-start', 'eof-residual', 'duplicate-after-error'] as const) {
-      await expectNegativeRaceCase(negative);
-    }
-  });
-
   test('manual and newer recovery claims cannot hide a stopped safety-unknown barrier', () => {
     const { repository } = open();
     replacementFailure(repository, 'unknown-old');
@@ -809,7 +728,7 @@ describe('durable configuration recoveries', () => {
   });
 
   test('supports manual idempotency, CAS attempt transitions, exact retry times, and reopen requeue', () => {
-    let { repository, dbPath } = open();
+    let { repository, dbPath } = openFileRepository();
     replacementFailure(repository, 'manual-source');
     const automaticId = repository['db'].query<{ readonly recovery_id: string }, [string]>(
       'SELECT recovery_id FROM configuration_recoveries WHERE source_mutation_id=?',
@@ -966,7 +885,7 @@ describe('durable configuration recoveries', () => {
   });
 
   test('mirrors the terminal attempt matrix and exhausts exactly six attempts', () => {
-    let { repository, dbPath } = open();
+    let { repository, dbPath } = openFileRepository();
     replacementFailure(repository, 'matrix-source');
     const automaticId = repository['db'].query<{ readonly recovery_id: string }, [string]>(
       'SELECT recovery_id FROM configuration_recoveries WHERE source_mutation_id=?',

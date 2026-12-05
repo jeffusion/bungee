@@ -34,4 +34,4 @@ test('WSS verifies upstream certificates and accepts an explicitly trusted local
     expect(await run(false)).toBe('status:502');
     expect(await run(true)).toBe('verified WSS');
   }finally{await upstream?.stop(true);await rm(directory,{recursive:true,force:true});}
-},15_000);
+});

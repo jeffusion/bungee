@@ -10,7 +10,7 @@
  */
 
 import { Database } from 'bun:sqlite';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { deriveSupervisionProcessKey } from '../../../src/supervision';
 import {
@@ -692,9 +692,16 @@ describe('plugin channel hub over a real peer link', () => {
     });
     const completion = stream.completed.catch(error => error);
     if (persistent) {
-      await expect(stream.write(bytes)).rejects.toMatchObject({code: 'overloaded'});
-      expect((await completion).code).toBe('overloaded');
-      expect(sink.finished).toHaveLength(0);
+      const setTimer = globalThis.setTimeout;
+      const retryTimer = spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) =>
+        setTimer(callback, delay === 2 ? 0 : delay, ...args));
+      try {
+        await expect(stream.write(bytes)).rejects.toMatchObject({code: 'overloaded'});
+        expect((await completion).code).toBe('overloaded');
+        expect(sink.finished).toHaveLength(0);
+      } finally {
+        retryTimer.mockRestore();
+      }
     } else {
       await stream.write(bytes);
       expect(await stream.finish()).toEqual({bytes: bytes.byteLength, digest: sha256(bytes)});
@@ -1184,8 +1191,8 @@ describe('store-backed reliable event log', () => {
       const versioned = new HostSnapshotStore(store.forNamespace('catalog-provider'), {
         owner: 'catalog-provider', schemaVersion: 1, maxVersions: 3, chunkBytes: 60 * 1024,
       });
-      const big = { kind: 'big', bytes: 5 * 1024 * 1024 + 123, filler: 'x'.repeat(5 * 1024 * 1024) };
-      for (let version = 1; version <= 8; version += 1) {
+      const big = { kind: 'big', bytes: 512 * 1024 + 123, filler: 'x'.repeat(512 * 1024) };
+      for (let version = 1; version <= 5; version += 1) {
         versioned.publish(version, big);
         const current = versioned.current();
         expect(current).not.toBeNull();

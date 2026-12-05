@@ -59,7 +59,7 @@ describe('ingress admission set and registry', () => {
     expect(() => parseAdmissionSet({ ...admission(1), extra: true })).toThrow();
     expect(() => parseAdmissionSet({ ...admission(1), workers: [admission(1).workers[0], { ...admission(1).workers[1], worker_slot: 2 }] })).toThrow();
     expect(() => parseAdmissionSet({ ...admission(1), workers: [{ ...admission(1).workers[0], master_generation: '90000000-0000-4000-8000-000000000002' }, admission(1).workers[1]] })).toThrow();
-  }, 30_000);
+  });
 
   test('prepare does not cut traffic, commit is exact and retires the old active set', () => {
     const registry = new IngressAdmissionRegistry();
@@ -275,7 +275,8 @@ test('public WS admission defaults to 512 and applies committed count changes wi
   });
   const registry = new IngressAdmissionRegistry();
   expect(registry.websocketMaxConnections).toBe(512);
-  const first = { ...admission(1), workers: [{ ...admission(1).workers[0]!, private_port: worker.port! }] };
+  const first = { ...admission(1), websocket_max_connections: 2,
+    workers: [{ ...admission(1).workers[0]!, private_port: worker.port! }] };
   registry.prepare(first); registry.commit(first);
   const listener = createIngressPublicListener({ hostname: '127.0.0.1', port: 0,
     transportSecret: generateWorkerTransportSecret(), admission: registry });
@@ -297,11 +298,11 @@ test('public WS admission defaults to 512 and applies committed count changes wi
     socket.send('still-open');
   });
   try {
-    const open = await Promise.all(Array.from({ length: 512 }, connect));
+    const open = await Promise.all([connect(), connect()]);
     expect(await refused()).toBe(503);
     const lower = { ...first, admission_sequence: 2, revision: 2, websocket_max_connections: 1 };
     registry.prepare(lower);
-    expect(registry.websocketMaxConnections).toBe(512);
+    expect(registry.websocketMaxConnections).toBe(2);
     registry.commit(lower);
     expect(registry.websocketMaxConnections).toBe(1);
     await echo(open[0]!);
@@ -332,7 +333,7 @@ test('public WS admission defaults to 512 and applies committed count changes wi
     for (const socket of clients) socket.terminate();
     await listener.stop(); await worker.stop(true);
   }
-}, 30_000);
+});
 
 test('published message limits reach the native listener and retain each live connection policy', async () => {
   const { default: WebSocket } = await import('@bungee/ws-client');
@@ -378,18 +379,19 @@ test('published message limits reach the native listener and retain each live co
     const fresh = await connect(); release(); const delayed = await connecting;
     expect([1006, 1009]).toContain(await rejectLarge(old));
     expect([1006, 1009]).toContain(await rejectLarge(delayed));
-    await echo(fresh, 'large-'.repeat(6 * MiB));
+    const largerThanNativeDefault = 'x'.repeat(17 * MiB);
+    await echo(fresh, largerThanNativeDefault);
     const lower = { ...first, admission_sequence: 3, revision: 3 };
     registry.prepare(lower); registry.commit(lower);
     const small = await connect();
     expect(await rejectLarge(small)).toBe(1009);
-    await echo(fresh, 'still-'.repeat(MiB));
+    await echo(fresh, largerThanNativeDefault);
     await echo(fresh, 'continued');
   } finally {
     release(); for (const socket of clients) socket.terminate();
     await listener.stop(); await worker.stop(true);
   }
-}, 30_000);
+});
 
 
 test('native policy failure keeps the prepared admission retryable without publishing or enlarging budgets', async () => {

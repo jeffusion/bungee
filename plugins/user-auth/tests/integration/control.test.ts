@@ -9,21 +9,32 @@ import type { ControlHostContext } from '../../../../packages/core/src/plugin-co
 import { parsePluginManifestText } from '../../../../packages/core/src/plugin-manifest-catalog/manifest-parser';
 import { createControl, recoverIdentity, type UserAuthControl } from '../../server/control';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../../../packages/core/tests/helpers/test-budgets';
+import { installFastPasswordHash, withProductionPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
+
 const PASSWORD = 'a-secure-owner-password-2026';
 const NEXT = 'a-different-secure-password-2026';
 const dirs: string[] = [], dbs: Database[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 function host(db: Database): ControlHostContext { return { signal: new AbortController().signal, durableState: new PluginDurableStateStore(db).forNamespace('user-auth'), storage: {} as never, secretStore: {} as never }; }
-async function setup(trustedSource?: (request:Request)=>string) { const dir = mkdtempSync(join(tmpdir(), 'user-auth-')); dirs.push(dir); const path = join(dir, 'db.sqlite'); const db = new Database(path); dbs.push(db); db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL); let now = 1_000_000; const c = createControl({...host(db),trustedSource}, { now: () => now }); await recoverIdentity({operation:'reset', username:'owner', password:PASSWORD, passwordConfirmation:PASSWORD, reason:'test fixture'}, {durableState:host(db).durableState!, now:()=>now}); await c.start(); return { c, db, path, advance: (ms: number) => now += ms }; }
+async function setup(trustedSource?: (request:Request)=>string, options?: {file?: boolean}) {
+  let path = ':memory:';
+  if (options?.file) {
+    const dir = mkdtempSync(join(tmpdir(), 'user-auth-'));
+    dirs.push(dir);
+    path = join(dir, 'db.sqlite');
+  }
+  const db = new Database(path); dbs.push(db); db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL); let now = 1_000_000; const c = createControl({...host(db),trustedSource}, { now: () => now }); await recoverIdentity({operation:'reset', username:'owner', password:PASSWORD, passwordConfirmation:PASSWORD, reason:'test fixture'}, {durableState:host(db).durableState!, now:()=>now}); await c.start(); return { c, db, path, advance: (ms: number) => now += ms }; }
 function request(path: string, method = 'POST', b?: unknown, headers: Record<string,string> = {}) { return new Request('https://example.com' + path, { method, headers: { 'content-type': 'application/json', ...headers }, ...(b !== undefined ? { body: JSON.stringify(b) } : {}) }); }
 async function login(c: UserAuthControl, name = 'owner', pass = PASSWORD, transport = 'bearer') { const r = await c.login(request('/api/auth/login','POST',{ username: name, password: pass, transport }, transport === 'cookie' ? { origin: 'https://example.com' } : {})); expect(r.status).toBe(200); return { r, data: await r.json() as any }; }
 async function call(c: UserAuthControl, path: string, method: string, token: string, b?: unknown, extra: Record<string,string> = {}) { const req = request(path, method, b, { authorization: `Bearer ${token}`, ...extra }); const subject = await c.authenticate(req); const route = c.api.find(x => x.path === path && x.methods.includes(method))!; return route.invoke({ ...hostFor(c), request: req, requestSignal: req.signal, subject: subject ?? undefined }); }
 function hostFor(_c: UserAuthControl) { return { signal: new AbortController().signal, storage: {} as never, secretStore: {} as never }; }
 
 describe('user authentication durable management provider', () => {
-  test('manifest parses, secrets are excluded, namespace is isolated, reopen retains identities and sessions', async () => {
+  test('manifest parses, secrets are excluded, namespace is isolated, reopen retains identities and sessions', () => withProductionPasswordHash(async () => {
     parsePluginManifestText(await Bun.file(new URL('../../manifest.json', import.meta.url)).text());
-    const { c, db, path } = await setup(); const { data } = await login(c);
+    const { c, db, path } = await setup(undefined, {file: true}); const { data } = await login(c);
     const list = await call(c, '/self', 'GET', data.token); const text = await list.text(); expect(text).not.toContain('$argon2id'); expect(text).not.toContain('passwordHash'); expect(text).not.toContain(data.token);
     const self = await call(c, '/self', 'GET', data.token); expect(await self.text()).not.toContain('digest');
     expect(await new PluginDurableStateStore(db).forNamespace('other-plugin').get('administrator')).toBeNull();
@@ -32,7 +43,7 @@ describe('user authentication durable management provider', () => {
     await expect(next.bootstrap({operation:'verify', username: 'new-owner', password: PASSWORD })).rejects.toThrow('invalid_credentials');
     await next.bootstrap({operation:'verify', username: 'owner', password: PASSWORD });
     expect((await call(next,'/self','GET',data.token)).status).toBe(200);
-  }, STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
+  }), STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
   test('missing durable capability and corrupt state fail closed', async () => {
     expect(() => createControl({ ...hostFor({} as never) })).toThrow('durable_state_required');
     const { c, db } = await setup(); const state = host(db).durableState!; const old = ((await state.list()).find(r=>r.key.startsWith('user:')))!; await state.transact([{key: old.key, expectedVersion: old.version, value: {schema: 3, user: {id: 'bad'}}}]);

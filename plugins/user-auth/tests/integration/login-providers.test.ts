@@ -2,6 +2,9 @@ import { expect, test } from 'bun:test';
 import { authFixture, PUBLIC_ORIGIN, request } from '../helpers/auth-fixture';
 import { loginProvider, TENANT, OTHER_TENANT } from '../fixtures/login-provider';
 import type { LoginProvider, MicrosoftConfiguration } from '../../shared/login-connections';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
 
 async function fixture(provider: Exclude<LoginProvider, 'oidc'>, accountType: MicrosoftConfiguration['accountType'] = 'common', transform?: (url: string, response: Response) => Promise<Response>) {
     const idp = loginProvider(provider, accountType), f = await authFixture({fetch: async (input, init) => { const response = await idp.transport(input, init); return transform ? transform(String(input), response) : response; }}), owner = await f.login();

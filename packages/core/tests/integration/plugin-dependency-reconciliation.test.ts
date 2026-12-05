@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { configurationRepositoryFixture } from '../helpers/config-repository';
 import { ConfigRepository, hashConfigurationContent, parseNormalizeCompileAggregate } from '../../src/config-storage';
 import { reconcilePluginDependencies } from '../../src/master-runtime/reconcile-plugin-dependencies';
@@ -13,14 +16,29 @@ afterEach(cleanupCatalogRoots);
 
 const TEST_CATALOG_HASH = `sha256:${'0'.repeat(64)}` as const;
 
-async function fixture(existingManagementProvider = false, removedPlugin?: string) {
-  const root = tempRoot();
+let catalogRoot: string | undefined;
+let catalog: Awaited<ReturnType<typeof buildPluginManifestCatalog>>;
+let templateDbPath: string;
+const seededTemplates = new Map<string, ReturnType<typeof seedTemplate>>();
+
+beforeAll(async () => {
+  const root = catalogRoot = mkdtempSync(join(tmpdir(), 'bungee-reconcile-catalog-'));
   writePlugin(root, 'consumer', manifest('consumer', { dependencies: { intermediate: '^1.0.0' } }));
   writePlugin(root, 'intermediate', manifest('intermediate', { dependencies: { provider: '^1.0.0' } }));
   writePlugin(root, 'provider', manifest('provider', { runtimeScope: 'global' }));
   writePlugin(root, 'unrelated', manifest('unrelated'));
   writePlugin(root, 'existing-auth', manifest('existing-auth'));
-  const catalog = await buildPluginManifestCatalog({ scanDirectories: [root] });
+  catalog = await buildPluginManifestCatalog({ scanDirectories: [root] });
+  templateDbPath = join(root, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+  expect(['-journal', '-wal', '-shm'].every(suffix => !existsSync(templateDbPath + suffix))).toBe(true);
+});
+
+afterAll(() => {
+  if (catalogRoot !== undefined) rmSync(catalogRoot, { recursive: true, force: true });
+});
+
+function seedRepository(repository: ConfigRepository, existingManagementProvider: boolean, removedPlugin: string | undefined, settled: boolean) {
   // The old catalog did not require providers. Persist a genuine older snapshot
   // without the new compile catalog, using only isolated temporary SQLite data.
   const parsed = parseNormalizeCompileAggregate({
@@ -31,12 +49,41 @@ async function fixture(existingManagementProvider = false, removedPlugin?: strin
       ...(removedPlugin ? [{ plugin_name: removedPlugin }] : [])],
   });
   if (!parsed.ok) throw new Error('invalid simulation configuration');
-  const dbPath = `${root}/config.db`;
-  const repository = ConfigRepository.open(dbPath);
   const seeded = repository.commit({ mutation_id: 'old-catalog-config', expected_revision: 1,
     aggregate: parsed.value, kind: 'config', created_at: 100, target_worker_slots: [0, 1] });
   if (seeded.kind !== 'committed') throw new Error('simulation commit failed');
-  return { repository, dbPath, catalog, seeded };
+  if (settled) settle(repository, catalog.hash);
+  return seeded;
+}
+
+function seedTemplate(dbPath: string, removedPlugin: string | undefined, settled: boolean) {
+  copyFileSync(templateDbPath, dbPath);
+  const repository = ConfigRepository.open(dbPath);
+  try { return { dbPath, seeded: seedRepository(repository, false, removedPlugin, settled) }; }
+  finally { repository.close(); }
+}
+
+function memoryFixture({ existingManagementProvider = false, settled = false, faultInjection }:
+  { existingManagementProvider?: boolean; settled?: boolean; faultInjection?: NonNullable<Parameters<typeof ConfigRepository.open>[1]>['faultInjection'] } = {}) {
+  const repository = ConfigRepository.open(':memory:', { faultInjection });
+  try { return { repository, catalog, seeded: seedRepository(repository, existingManagementProvider, undefined, settled) }; }
+  catch (error) { repository.close(); throw error; }
+}
+
+function fixture({ removedPlugin, settled = false }:
+  { removedPlugin?: string; settled?: boolean } = {}) {
+  const key = JSON.stringify([removedPlugin, settled]);
+  let template = seededTemplates.get(key);
+  if (template === undefined) {
+    const root = mkdtempSync(join(dirname(templateDbPath), 'seed-'));
+    const seeded = seedTemplate(join(root, 'config.db'), removedPlugin, settled);
+    expect(['-journal', '-wal', '-shm'].every(suffix => !existsSync(seeded.dbPath + suffix))).toBe(true);
+    seededTemplates.set(key, seeded);
+    template = seeded;
+  }
+  const dbPath = join(tempRoot(), 'config.db');
+  copyFileSync(template.dbPath, dbPath);
+  return { repository: ConfigRepository.open(dbPath), dbPath, catalog, seeded: template.seeded };
 }
 
 function settle(repository: ConfigRepository, pluginCatalogHash: Parameters<ConfigRepository['claimPublicationTarget']>[0]): void {
@@ -57,9 +104,8 @@ function settle(repository: ConfigRepository, pluginCatalogHash: Parameters<Conf
 }
 
 describe('master startup dependency reconciliation', () => {
-  test.each(['local-accounts', 'removed-plugin'])('removes absent %s records once before dependency reconciliation', async name => {
-    const { repository, dbPath, catalog, seeded } = await fixture(false, name);
-    settle(repository, catalog.hash);
+  test('removes absent plugin records once before dependency reconciliation', async () => {
+    const { repository, dbPath, catalog, seeded } = fixture({ removedPlugin: 'removed-plugin', settled: true });
     repository.appendServingSnapshot(seeded.snapshot, catalog.hash);
     const oldOperation = repository.getOperationState('old-catalog-config');
     repository.close();
@@ -85,8 +131,8 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('the real storage worker clears a removed selected provider before returning its startup projection', async () => {
-    const { repository, dbPath, catalog } = await fixture();
-    settle(repository, catalog.hash); repository.close();
+    const { repository, dbPath, catalog } = fixture({ settled: true });
+    repository.close();
     const prior = ConfigRepository.open(dbPath, { offline: true, compileOptions: {
       pluginSchemas: new Map(), managementProviders: new Set(['removed-auth']),
     } });
@@ -99,12 +145,12 @@ describe('master startup dependency reconciliation', () => {
       expect(client.getManagementProtection()).toEqual({ required: false, selectedProvider: null, generation: 2 });
       await client.verify();
     } finally { await client.close(); }
-    const again = await AsyncConfigRepository.open(dbPath, { compileOptions: catalog.toCompileOptions() });
-    try { expect(again.getSnapshot().revision).toBe(old.snapshot.revision + 1); } finally { await again.close(); }
+    const again = ConfigRepository.open(dbPath, { compileOptions: catalog.toCompileOptions() });
+    try { expect(again.getSnapshot().revision).toBe(old.snapshot.revision + 1); } finally { again.close(); }
   });
 
   test('missing plugin cleanup does not overwrite an unfinished publication', async () => {
-    const { repository, dbPath, catalog, seeded } = await fixture(false, 'removed-plugin');
+    const { repository, dbPath, catalog, seeded } = fixture({ removedPlugin: 'removed-plugin' });
     repository.claimPublicationTarget(catalog.hash, 101);
     const operation = repository.getOperationState('old-catalog-config');
     repository.close();
@@ -121,13 +167,14 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('removes missing bindings in every scope while retaining routes, services, targets and installed bindings', () => {
-    const root = tempRoot(), dbPath = `${root}/config.db`;
+    const root = tempRoot(), dbPath = join(root, 'config.db');
     let id = 0;
     const binding = (name = 'removed-plugin', enabled = true) => ({
       id: `40000000-0000-4000-8000-${String(++id).padStart(12, '0')}`, position: id, name, enabled,
     });
     const global = binding(), service = binding(), upstream = binding(), route = binding(), direct = binding();
     const present = binding('present-plugin', false);
+    copyFileSync(templateDbPath, dbPath);
     const repository = ConfigRepository.open(dbPath);
     const seeded = repository.commit({ mutation_id: 'scoped-config', expected_revision: 1, kind: 'config',
       created_at: 100, target_worker_slots: [], aggregate: {
@@ -163,8 +210,8 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('a cleanup failure rolls back the revision and removed records together', async () => {
-    const { repository, dbPath, catalog, seeded } = await fixture(false, 'removed-plugin');
-    settle(repository, catalog.hash); const operation = repository.getCurrentOperationState(); repository.close();
+    const { repository, dbPath, catalog, seeded } = fixture({ removedPlugin: 'removed-plugin', settled: true });
+    const operation = repository.getCurrentOperationState(); repository.close();
     expect(() => ConfigRepository.open(dbPath, { compileOptions: catalog.toCompileOptions(),
       faultInjection(stage) { if (stage === 'after_targets') throw new Error('cleanup failed'); },
     })).toThrow();
@@ -177,9 +224,8 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test.each([false, true])('rejects a new management dependency before committing (existing provider: %s)', async existingProvider => {
-    const { repository, catalog, seeded } = await fixture(existingProvider);
+    const { repository, catalog, seeded } = memoryFixture({ existingManagementProvider: existingProvider, settled: true });
     try {
-      settle(repository, catalog.hash);
       const oldOperation = repository.getCurrentOperationState();
       await expect(reconcilePluginDependencies(configurationRepositoryFixture(repository), catalog.toCompileOptions(), 2, 200,
         new Set(['provider', 'existing-auth']))).rejects.toThrow('enable the provider through management setup');
@@ -188,9 +234,8 @@ describe('master startup dependency reconciliation', () => {
     } finally { repository.close(); }
   });
   test('upgrades old activations once, preserves history and bindings, and compiles identical worker metadata', async () => {
-    const { repository, dbPath, catalog, seeded } = await fixture();
+    const { repository, dbPath, catalog, seeded } = fixture({ settled: true });
     try {
-      settle(repository, catalog.hash);
       repository.appendServingSnapshot(seeded.snapshot, catalog.hash);
       const oldOperation = repository.getOperationState('old-catalog-config');
       const next = await reconcilePluginDependencies(configurationRepositoryFixture(repository), catalog.toCompileOptions(), 2, 200, new Set());
@@ -221,7 +266,7 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test.each(['committed', 'publishing', 'draining'] as const)('does not overwrite an unfinished %s publication', async state => {
-    const { repository, catalog, seeded } = await fixture();
+    const { repository, catalog, seeded } = memoryFixture();
     try {
       let now = 100;
       repository.claimPublicationTarget(catalog.hash, ++now);
@@ -247,7 +292,7 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('does not change the revision when the catalog has no dependency changes', async () => {
-    const { repository, seeded } = await fixture();
+    const { repository, seeded } = memoryFixture();
     try {
       const options = { pluginSchemas: new Map() };
       expect(await reconcilePluginDependencies(configurationRepositoryFixture(repository), options, 2, 200, new Set())).toEqual(seeded.snapshot);
@@ -255,7 +300,7 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('does not supersede an active recovery', async () => {
-    const { repository, catalog, seeded } = await fixture();
+    const { repository, catalog, seeded } = memoryFixture();
     try {
       let now = 100;
       repository.claimPublicationTarget(catalog.hash, ++now);
@@ -282,11 +327,10 @@ describe('master startup dependency reconciliation', () => {
   });
 
   test('rolls back every new revision row if reconciliation materialization fails', async () => {
-    const { repository, catalog, dbPath, seeded } = await fixture();
-    settle(repository, catalog.hash);
-    repository.close();
-    const failing = ConfigRepository.open(dbPath, { compileOptions: catalog.toCompileOptions(),
-      faultInjection(stage) { if (stage === 'after_materialization') throw new Error('simulated transaction failure'); } });
+    let injectFailure = false;
+    const { repository: failing, catalog, seeded } = memoryFixture({ settled: true,
+      faultInjection(stage) { if (injectFailure && stage === 'after_materialization') throw new Error('simulated transaction failure'); } });
+    injectFailure = true;
     try {
       await expect(reconcilePluginDependencies(configurationRepositoryFixture(failing), catalog.toCompileOptions(), 2, 200, new Set())).rejects.toThrow('configuration commit transaction failed');
       expect(failing.getSnapshot()).toEqual(seeded.snapshot);

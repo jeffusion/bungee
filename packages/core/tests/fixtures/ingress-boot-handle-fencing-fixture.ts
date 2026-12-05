@@ -1,7 +1,7 @@
 import type { AdmissionSet } from '../../src/ingress/admission-set';
 import { IngressAdmissionRegistry } from '../../src/ingress/admission-registry';
 import { IngressSupervisionHttpServer } from '../../src/ingress/supervision-http';
-import { deriveSupervisionProcessKey } from '../../src/supervision';
+import { deriveSupervisionProcessKey, SupervisionAuthorityGuard, SupervisionCommandGuard } from '../../src/supervision';
 
 export type RecordedIngressCommand = {
   readonly path: string;
@@ -22,6 +22,7 @@ export function startIngressBoot(options: {
   readonly bootNonce: string;
   readonly seed?: readonly AdmissionSet[];
   readonly clock?: () => number;
+  readonly commandReplayCapacity?: number;
 }): IngressBootFixture {
   const registry = new IngressAdmissionRegistry();
   for (const admission of options.seed ?? []) {
@@ -35,7 +36,11 @@ export function startIngressBoot(options: {
     options.processInstanceId,
     options.bootNonce,
   );
-  const supervision = new IngressSupervisionHttpServer({ credential, registry, clock: options.clock });
+  const authority = options.commandReplayCapacity === undefined ? undefined : new SupervisionAuthorityGuard();
+  const commandGuard = authority === undefined ? undefined : new SupervisionCommandGuard(authority, {
+    capacity: options.commandReplayCapacity,
+  });
+  const supervision = new IngressSupervisionHttpServer({ credential, registry, clock: options.clock, authority, commands: commandGuard });
   const commands: RecordedIngressCommand[] = [];
   const listener = Bun.serve({
     hostname: '127.0.0.1',

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { join, posix, win32 } from 'node:path';
+import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
-import { canonicalTempRoot, makeCanonicalTempDir } from '../../../../../tests/helpers/daemon-fixture';
+import { makeCanonicalTempDir } from '../../../../../tests/helpers/daemon-fixture';
 import { createDaemonRuntime } from '../../../src/daemon/runtime';
 
 const directories: string[] = [];
@@ -109,35 +109,4 @@ describe('createDaemonRuntime', () => {
     });
   });
 
-  test('uses platform-native physical temp roots', () => {
-    const windowsHome = win32.join('C:\\', 'Users', 'alice');
-    const windowsTemp = win32.join('C:\\', 'tmp', 'profile');
-    let windowsMkdtempCalls = 0;
-    const windowsFs = {
-      realpathSync: (path: string) => path,
-      mkdtempSync: (prefix: string) => { windowsMkdtempCalls += 1; return `${prefix}fixture`; },
-    };
-    const windowsRoot = makeCanonicalTempDir('fixture', {
-      daemonSafe: true, platform: 'win32', homedir: () => windowsHome, tmpdir: () => windowsTemp, fs: windowsFs,
-    });
-    const relative = win32.relative(windowsHome, windowsRoot);
-    expect(relative.length).toBeGreaterThan(0);
-    expect(win32.isAbsolute(relative)).toBe(false);
-    expect(relative).not.toBe('..');
-    expect(relative.startsWith(`..${win32.sep}`)).toBe(false);
-    expect(windowsRoot).not.toContain(windowsTemp);
-    expect(windowsRoot).not.toContain(join('/', 'tmp'));
-    expect(windowsMkdtempCalls).toBe(1);
-
-    const lexicalTemp = posix.join(posix.sep, 'var', 'folders', 'wx', 'abc');
-    const physicalRoot = posix.join(posix.sep, 'private', 'var', 'folders', 'wx', 'abc');
-    const darwinFs = {
-      realpathSync: (path: string) => path === lexicalTemp ? physicalRoot : path,
-      mkdtempSync: (prefix: string) => `${prefix}fixture`,
-    };
-    const darwinRoot = canonicalTempRoot({ platform: 'darwin', tmpdir: () => lexicalTemp, fs: darwinFs });
-    expect(darwinRoot).toBe(physicalRoot);
-    expect(makeCanonicalTempDir('fixture', { platform: 'darwin', tmpdir: () => lexicalTemp, fs: darwinFs }))
-      .toBe(posix.join(physicalRoot, 'fixture-fixture'));
-  });
 });

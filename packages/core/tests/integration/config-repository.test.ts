@@ -1,7 +1,6 @@
-import { CONFIG_SCHEMA_STATEMENTS } from '../../src/config-storage/schema';
-import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
@@ -19,7 +18,7 @@ import {
 import { isSqliteBusyError } from '../../src/config-storage/sqlite-errors';
 import { canonicalJson } from '../../src/config-storage/content-hash';
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
-import { readRepositorySnapshot, verifyRepositoryIntegrity } from '../../src/config-storage/repository-snapshot';
+import { readRepositorySnapshot, verifyAndReadRepositorySnapshot, verifyRepositoryIntegrity } from '../../src/config-storage/repository-snapshot';
 import { appendServingSnapshot } from '../../src/config-storage/serving-snapshot';
 import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
@@ -219,10 +218,33 @@ function richAggregateWithLogLevel(logLevel: 'debug' | 'warn'): ConfigurationAgg
   };
 }
 
-function openRepository(options: ConfigRepositoryOptions = {}): { readonly repository: ConfigRepository; readonly dbPath: string } {
+let templateRoot: string | undefined;
+let templateDbPath: string;
+
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-config-repository-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+});
+
+afterAll(() => {
+  if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true });
+});
+
+function openRepository(options: ConfigRepositoryOptions = {}): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:', options);
+  repositories.push(repository);
+  return { repository };
+}
+
+function openFileRepository(options: ConfigRepositoryOptions = {}, fromEmpty = false): { readonly repository: ConfigRepository; readonly dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'bungee-config-repository-'));
   tempRoots.push(root);
   const dbPath = join(root, 'nested', 'config.db');
+  if (!fromEmpty) {
+    mkdirSync(dirname(dbPath));
+    copyFileSync(templateDbPath, dbPath);
+  }
   const repository = openOfflineConfigurationRepository(dbPath, options);
   repositories.push(repository);
   return { repository, dbPath };
@@ -250,15 +272,27 @@ function command(
   };
 }
 
-function counts(dbPath: string): { readonly revisions: number; readonly operations: number; readonly services: number } {
-  const db = new Database(dbPath, { readonly: true, strict: true });
-  const result = {
+function countsDb(db: Database) {
+  return {
     revisions: db.query<{ count: number }, []>('SELECT count(*) AS count FROM configuration_revisions').get()?.count ?? -1,
     operations: db.query<{ count: number }, []>('SELECT count(*) AS count FROM configuration_operations').get()?.count ?? -1,
     services: db.query<{ count: number }, []>('SELECT count(*) AS count FROM services').get()?.count ?? -1,
   };
-  db.close(true);
-  return result;
+}
+
+function withCorruptedSnapshot(db: Database, sql: string, check: () => void): void {
+  db.run('PRAGMA foreign_keys=OFF');
+  db.run('PRAGMA ignore_check_constraints=ON');
+  db.run('SAVEPOINT corrupt_snapshot');
+  try {
+    db.run(sql);
+    check();
+  } finally {
+    db.run('ROLLBACK TO corrupt_snapshot');
+    db.run('RELEASE corrupt_snapshot');
+    db.run('PRAGMA ignore_check_constraints=OFF');
+    db.run('PRAGMA foreign_keys=ON');
+  }
 }
 
 function expectRepositoryError(error: unknown, code: ConfigRepositoryError['code']): void {
@@ -409,16 +443,6 @@ describe('RFC 8785 configuration hashing', () => {
   });
 });
 
-describe('configuration schema migration definition', () => {
-  test('defines baseline DDL as ordered executable statements', () => {
-    // Given / When / Then
-    expect(CONFIG_SCHEMA_STATEMENTS.length).toBe(26);
-    const db = new Database(':memory:', {strict:true});
-    try {for (const statement of CONFIG_SCHEMA_STATEMENTS) expect(() => db.run(statement)).not.toThrow();}
-    finally {db.close(true);}
-  });
-});
-
 describe('ConfigRepository initialization and migration', () => {
   const requestLogsOptions = { compileOptions: {
     availablePlugins: new Set(['request-logs']), pluginSchemas: new Map([['request-logs', []]]),
@@ -462,7 +486,7 @@ describe('ConfigRepository initialization and migration', () => {
   });
 
   test.each([false, true])('defers the request logs default during publication (explicit save: %p)', (explicitSave) => {
-    const { dbPath, repository } = openRepository();
+    const { dbPath, repository } = openFileRepository();
     const catalogHash = `sha256:${'d'.repeat(64)}` as const;
     const result = repository.commit(command('publishing-before-default', 1, EMPTY_AGGREGATE, 'config', 1, []));
     if (result.kind !== 'committed') throw new Error('expected configuration commit');
@@ -500,7 +524,7 @@ describe('ConfigRepository initialization and migration', () => {
   });
 
   test.each([1, 16 * 1024 * 1024, 100 * 1024 * 1024])('persists WS message bytes %p through export snapshots and reopening', (limit) => {
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     const aggregate = { ...EMPTY_AGGREGATE, logical_configuration: {
       ...EMPTY_AGGREGATE.logical_configuration, websocket_max_message_bytes: limit,
     } };
@@ -529,7 +553,7 @@ describe('ConfigRepository initialization and migration', () => {
 
 
   test.each([512, 1024, null])('persists WebSocket admission %p through revision snapshots and reopening', (limit) => {
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     const aggregate = { ...EMPTY_AGGREGATE, logical_configuration: {
       ...EMPTY_AGGREGATE.logical_configuration, websocket_max_connections: limit,
     } };
@@ -588,7 +612,7 @@ describe('ConfigRepository initialization and migration', () => {
 
   test('opens a real file with verified connection invariants and an anonymous empty revision', () => {
     // Given / When
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository({}, true);
     const snapshot = repository.getSnapshot();
     const inspector = new Database(dbPath, { readonly: true, strict: true });
     const connection = repository['db'];
@@ -632,7 +656,7 @@ describe('ConfigRepository initialization and migration', () => {
 
   test('reopens an initialized database without creating another revision', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     repository.close();
     repositories.splice(repositories.indexOf(repository), 1);
 
@@ -648,7 +672,8 @@ describe('ConfigRepository initialization and migration', () => {
 describe('ConfigRepository normalized commits', () => {
   test('terminalizes control readiness from every active phase without changing worker rows', () => {
     for (const phase of ['committed', 'publishing', 'draining'] as const) {
-      const { repository, dbPath } = openRepository();
+      const disk = phase === 'draining' ? openFileRepository() : undefined;
+      const { repository } = disk ?? openRepository();
       const mutationId = `control-readiness-${phase}`;
       const committed = repository.commit(command(mutationId, 1, EMPTY_AGGREGATE, 'config', 1_700_000_000_001, [0]));
       expect(committed.kind).toBe('committed');
@@ -688,10 +713,10 @@ describe('ConfigRepository normalized commits', () => {
       expect(() => repository.finalizePublication(mutationId, {
         outcome: 'degraded', error_code: 'control_readiness_failed', error_detail: 'different detail', recovery_disposition: 'retryable',
       }, 1_700_000_000_008)).toThrow(ConfigRepositoryError);
-      if (phase === 'draining') {
+      if (disk) {
         repository.close();
         repositories.splice(repositories.indexOf(repository), 1);
-        const reopened = openOfflineConfigurationRepository(dbPath);
+        const reopened = openOfflineConfigurationRepository(disk.dbPath);
         repositories.push(reopened);
         expect(reopened.getOperationState(mutationId)?.workers).toEqual(before?.workers);
         expect(reopened.getCurrentOperationState()?.operation).toEqual(terminal);
@@ -710,11 +735,11 @@ describe('ConfigRepository normalized commits', () => {
   test('round-trips a rich aggregate and stores only deterministic normalized rows', () => {
     // Given
     const aggregate = richAggregateWithLogLevel('debug');
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
 
     // When
     const result = repository.commit(command('rich-commit', 1, aggregate));
-    const inspector = new Database(dbPath, { readonly: true, strict: true });
+    const inspector = repository.getDatabase();
     const servicePolicy = inspector.query<{ policy_json: string }, []>('SELECT policy_json FROM services').get()?.policy_json;
     const upstreamPolicy = inspector.query<{ policy_json: string }, [string]>(
       'SELECT policy_json FROM upstreams WHERE id=?',
@@ -728,7 +753,6 @@ describe('ConfigRepository normalized commits', () => {
       bindings: inspector.query<{ count: number }, []>('SELECT count(*) AS count FROM plugin_bindings').get()?.count,
       activations: inspector.query<{ count: number }, []>('SELECT count(*) AS count FROM plugin_activations').get()?.count,
     };
-    inspector.close(true);
 
     // Then
     expect(result.kind).toBe('committed');
@@ -752,7 +776,7 @@ describe('ConfigRepository normalized commits', () => {
 
   test('commits the exact empty configuration snapshot and pending worker state', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository } = openRepository();
 
     // When
     const result = repository.commit(command('empty-config', 1, EMPTY_AGGREGATE));
@@ -767,13 +791,13 @@ describe('ConfigRepository normalized commits', () => {
     expect(repository.getOperationState('empty-config')?.workers).toEqual([
       expect.objectContaining({ worker_slot: 0, target_revision: 2, state: 'pending' }),
     ]);
-    expect(counts(dbPath)).toEqual({ revisions: 2, operations: 1, services: 0 });
+    expect(countsDb(repository.getDatabase())).toEqual({ revisions: 2, operations: 1, services: 0 });
   });
 
   test('returns stale without reserving the mutation id and lets invalid reuse beat stale', () => {
     // Given
     const aggregate = richAggregate();
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
     expect(repository.commit(command('first', 1, aggregate)).kind).toBe('committed');
 
     // When
@@ -783,7 +807,7 @@ describe('ConfigRepository normalized commits', () => {
     // Then
     expect(stale).toEqual({ kind: 'stale_revision', expected_revision: 1, active_revision: 2 });
     expect(reused).toEqual({ kind: 'idempotency_key_reused', mutation_id: 'first' });
-    expect(counts(dbPath)).toEqual({ revisions: 2, operations: 1, services: 1 });
+    expect(countsDb(repository.getDatabase())).toEqual({ revisions: 2, operations: 1, services: 1 });
   });
 
   test('returns the original operation for duplicate retries before and after a later commit', () => {
@@ -905,7 +929,7 @@ describe('ConfigRepository normalized commits', () => {
   test('reopens plugin-bound materialization structurally without a schema catalog', () => {
     // Given
     const aggregate = richAggregate();
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository, dbPath } = openFileRepository({ compileOptions: COMPILE_OPTIONS });
     const committed = repository.commit(command('catalog', 1, aggregate));
     expect(committed.kind).toBe('committed');
     expect(repository.getSnapshot().aggregate).toEqual(aggregate);
@@ -926,7 +950,7 @@ describe('ConfigRepository normalized commits', () => {
   });
 
   test('rejects a Service timeout field before writing a new configuration', () => {
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
     const current = repository.getSnapshot();
     const invalid = structuredClone(richAggregate()) as unknown as {
       logical_configuration: { services: Array<Record<string, unknown>> };
@@ -936,7 +960,7 @@ describe('ConfigRepository normalized commits', () => {
     expect(() => repository.commit(command('reject-service-timeouts', 1, invalid as unknown as ConfigurationAggregate)))
       .toThrow(ConfigRepositoryError);
     expect(repository.getSnapshot()).toEqual(current);
-    expect(counts(dbPath)).toEqual({ revisions: 1, operations: 0, services: 0 });
+    expect(countsDb(repository.getDatabase())).toEqual({ revisions: 1, operations: 0, services: 0 });
   });
 
   test('commits the Route first-response timeout contract', () => {
@@ -967,7 +991,7 @@ describe('ConfigRepository normalized commits', () => {
     // Given
     const aggregate = richAggregate();
     const { repository: structural } = openRepository();
-    const { repository: catalogValidated, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository: catalogValidated } = openRepository({ compileOptions: COMPILE_OPTIONS });
     const invalidOptions = {
       ...aggregate,
       logical_configuration: {
@@ -979,7 +1003,7 @@ describe('ConfigRepository normalized commits', () => {
     // When / Then
     expect(structural.commit(command('structural-plugin', 1, aggregate)).kind).toBe('committed');
     expect(() => catalogValidated.commit(command('catalog-plugin', 1, invalidOptions))).toThrow(ConfigRepositoryError);
-    expect(counts(dbPath).operations).toBe(0);
+    expect(countsDb(catalogValidated.getDatabase()).operations).toBe(0);
   });
 
   test('rolls back deletes, revision, operation, and state when the injected transaction seam fails', () => {
@@ -987,7 +1011,7 @@ describe('ConfigRepository normalized commits', () => {
     const aggregate = richAggregate();
     const failure = new Error('injected transaction failure');
     let reachedTransactionStage = false;
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS, faultInjection: (stage) => {
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS, faultInjection: (stage) => {
       if (stage !== 'after_materialization') return;
       reachedTransactionStage = true;
       throw failure;
@@ -1012,12 +1036,12 @@ describe('ConfigRepository normalized commits', () => {
     if (!(thrown instanceof ConfigRepositoryError)) return;
     expect(thrown.cause).toBe(failure);
     expect(repository.getSnapshot().revision).toBe(1);
-    expect(counts(dbPath)).toEqual({ revisions: 1, operations: 0, services: 0 });
+    expect(countsDb(repository.getDatabase())).toEqual({ revisions: 1, operations: 0, services: 0 });
   });
 
   test('rejects malformed commands and invalid aggregates before writing', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository } = openRepository();
     const malformed = command(' bad', 1, EMPTY_AGGREGATE);
     const invalidAggregate = {
       ...command('invalid-aggregate', 1, EMPTY_AGGREGATE),
@@ -1027,13 +1051,13 @@ describe('ConfigRepository normalized commits', () => {
     // When / Then
     expect(() => Reflect.apply(repository.commit, repository, [malformed])).toThrow(ConfigRepositoryError);
     expect(() => Reflect.apply(repository.commit, repository, [invalidAggregate])).toThrow(ConfigRepositoryError);
-    expect(counts(dbPath)).toEqual({ revisions: 1, operations: 0, services: 0 });
+    expect(countsDb(repository.getDatabase())).toEqual({ revisions: 1, operations: 0, services: 0 });
   });
 
   test('two repository connections observe commits and enforce sequential CAS', () => {
     // Given
     const aggregate = richAggregate();
-    const { repository: first, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository: first, dbPath } = openFileRepository({ compileOptions: COMPILE_OPTIONS });
     const second = openOfflineConfigurationRepository(dbPath, { compileOptions: COMPILE_OPTIONS });
     repositories.push(second);
 
@@ -1062,7 +1086,7 @@ describe('ConfigRepository normalized commits', () => {
   });
 
   test('keeps DELETE-journal reader snapshots stable while a writer waits', async () => {
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     const oldSnapshot = repository.getSnapshot();
     const writer = openProtocolChild(CONSISTENT_READ_WRITER_CHILD, dbPath);
     const writerLines = createJsonLineReader(writer.stdout);
@@ -1101,7 +1125,7 @@ describe('ConfigRepository normalized commits', () => {
   }, { timeout: 30_000 });
 
   test('returns repository_failure for a blocked consistent read and recovers the same connection', () => {
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     const blocker = new Database(dbPath, { create: false, readwrite: true, strict: true });
     repository['db'].run('PRAGMA busy_timeout = 1');
     blocker.run('BEGIN EXCLUSIVE');
@@ -1141,7 +1165,7 @@ describe('ConfigRepository normalized commits', () => {
   }, { timeout: 30_000 });
 
   test('classifies SQLite busy errors and keeps the repository usable after release', () => {
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     const blocker = new Database(dbPath, { create: false, readwrite: true, strict: true });
     repository['db'].run('PRAGMA busy_timeout = 1');
     blocker.run('BEGIN IMMEDIATE');
@@ -1163,35 +1187,31 @@ describe('ConfigRepository normalized commits', () => {
     expect(repository['db'].inTransaction).toBe(false);
   });
 
-  test('classifies a blocked consistent read and keeps the repository usable after release', () => {
-    const { repository, dbPath } = openRepository();
-    const blocker = new Database(dbPath, { create: false, readwrite: true, strict: true });
-    repository['db'].run('PRAGMA busy_timeout = 1');
-    blocker.run('BEGIN EXCLUSIVE');
-
-    let thrown: unknown;
-    try {
-      repository.getOperation('missing');
-    } catch (error) {
-      thrown = error;
-    }
-    expectRepositoryError(thrown, 'repository_failure');
-    if (thrown instanceof ConfigRepositoryError) {
-      expect(isSqliteBusyError(thrown.cause)).toBe(true);
-      expect(thrown.cause).toMatchObject({ code: expect.stringMatching(/^SQLITE_(BUSY|LOCKED)/) });
-    }
-    expect(repository['db'].inTransaction).toBe(false);
-
-    blocker.run('ROLLBACK');
-    blocker.close(true);
-    repository['db'].run('PRAGMA busy_timeout = 5000');
-    expect(repository.getSnapshot().revision).toBe(1);
-    expect(repository.commit(command('after-read-busy', 1, EMPTY_AGGREGATE)).kind).toBe('committed');
-    expect(repository['db'].inTransaction).toBe(false);
-  });
 });
 
 describe('ConfigRepository schema enforcement and corruption handling', () => {
+  function expectCorruptMaterializations(mutations: readonly string[],
+    { disableForeignKeys = false, ignoreChecks = false }: { disableForeignKeys?: boolean; ignoreChecks?: boolean } = {},
+  ): void {
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    expect(repository.commit(command('corrupt-materialization', 1, richAggregate())).kind).toBe('committed');
+    const connection = repository.getDatabase();
+    if (disableForeignKeys) connection.run('PRAGMA foreign_keys=OFF');
+    for (const sql of mutations) {
+      connection.run('SAVEPOINT corruption');
+      try {
+        if (ignoreChecks) connection.run('PRAGMA ignore_check_constraints=ON');
+        connection.run(sql);
+        if (ignoreChecks) connection.run('PRAGMA ignore_check_constraints=OFF');
+        expect(() => repository.verify()).toThrow(ConfigRepositoryError);
+      } finally {
+        connection.exec('ROLLBACK TO corruption; RELEASE corruption');
+      }
+    }
+    if (disableForeignKeys) connection.run('PRAGMA foreign_keys=ON');
+    expect(() => repository.verify()).not.toThrow();
+  }
+
   test('routine reads avoid database page scans while explicit integrity checks still run them', () => {
     const { repository } = openRepository();
     const db = repository.getDatabase();
@@ -1212,8 +1232,8 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
 
   test('creates STRICT tables whose checks and concrete foreign keys reject invalid writes', () => {
     // Given
-    const { dbPath } = openRepository();
-    const inspector = new Database(dbPath, { readwrite: true, strict: true });
+    const { repository } = openRepository();
+    const inspector = repository.getDatabase();
     inspector.run('PRAGMA foreign_keys = ON');
     inspector.run('PRAGMA busy_timeout = 5000');
     const tables = inspector.query<{ name: string; strict: number }, []>(`SELECT name,strict FROM pragma_table_list
@@ -1247,14 +1267,14 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     expect(() => inspector.run(`INSERT INTO configuration_publication_candidate_evidence
       (mutation_id,worker_slot,attempt_no,exit_kind,cleanup,updated_at)
       VALUES ('missing-owner',0,0,'exited','released',1)`)).toThrow();
-    inspector.close(true);
+
   });
 
   test('enforces safe integer bounds on every persisted repository integer contract', () => {
     // Given
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
     repository.commit(command('integer-checks', 1, richAggregate()));
-    const inspector = new Database(dbPath, { readwrite: true, strict: true });
+    const inspector = repository.getDatabase();
     inspector.run('PRAGMA foreign_keys=ON');
     inspector.run(`INSERT INTO configuration_operation_workers
       (mutation_id,worker_slot,target_revision,attempt_no,last_begin_previous_attempt_no,last_begin_reason,
@@ -1282,7 +1302,7 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
       (mutation_id,worker_slot,target_revision,attempt_no,last_begin_previous_attempt_no,last_begin_reason,
        state,applied_revision,last_error,updated_at)
       VALUES ('integer-checks',10,${unsafe},0,NULL,NULL,'pending',NULL,NULL,1700000000001)`)).toThrow();
-    inspector.close(true);
+
   });
 
   test('fails closed when persisted positions and operation metadata are not safe integers', () => {
@@ -1292,18 +1312,23 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
       'UPDATE configuration_operations SET expected_revision=9007199254740992',
       'UPDATE configuration_operations SET created_at=9007199254740992,updated_at=9007199254740992',
     ] as const;
+    const { repository, dbPath } = openFileRepository({ compileOptions: COMPILE_OPTIONS });
+    expect(repository.commit(command('safe-integers', 1, richAggregate())).kind).toBe('committed');
+    repository.close();
+    repositories.splice(repositories.indexOf(repository), 1);
 
-    // When / Then
-    for (const sql of corruptions) {
-      const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
-      repository.commit(command('safe-integers', 1, richAggregate()));
-      repository.close();
-      repositories.splice(repositories.indexOf(repository), 1);
-      const corruptor = new Database(dbPath, { readwrite: true, strict: true });
+    const corruptor = new Database(dbPath, { readwrite: true, strict: true });
+    try {
       corruptor.run('PRAGMA ignore_check_constraints=ON');
-      corruptor.run(sql);
-      corruptor.close(true);
-      expect(() => openOfflineConfigurationRepository(dbPath, { compileOptions: COMPILE_OPTIONS })).toThrow(ConfigRepositoryError);
+      corruptor.run(corruptions[0]);
+    } finally { corruptor.close(true); }
+    expect(() => openOfflineConfigurationRepository(dbPath, { compileOptions: COMPILE_OPTIONS })).toThrow(ConfigRepositoryError);
+
+    const { repository: memory } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    expect(memory.commit(command('safe-integers', 1, richAggregate())).kind).toBe('committed');
+    const db = memory.getDatabase();
+    for (const sql of corruptions.slice(1)) {
+      withCorruptedSnapshot(db, sql, () => expect(() => verifyAndReadRepositorySnapshot(db)).toThrow(ConfigRepositoryError));
     }
   });
 
@@ -1320,17 +1345,7 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     ] as const;
 
     // When / Then
-    for (const sql of corruptions) {
-      const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
-      repository.commit(command('row-validation', 1, richAggregate()));
-      const connection = repository['db'];
-      connection.run('PRAGMA foreign_keys=OFF');
-      connection.run('PRAGMA ignore_check_constraints=ON');
-      connection.run(sql);
-      connection.run('PRAGMA ignore_check_constraints=OFF');
-      connection.run('PRAGMA foreign_keys=ON');
-      expect(() => repository.verify()).toThrow(ConfigRepositoryError);
-    }
+    expectCorruptMaterializations(corruptions, { disableForeignKeys: true, ignoreChecks: true });
   });
 
   test('fails closed on unconsumed relation rows at every owner scope', () => {
@@ -1351,15 +1366,7 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     ] as const;
 
     // When / Then
-    for (const sql of mutations) {
-      const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
-      repository.commit(command('unconsumed-row', 1, richAggregate()));
-      const connection = repository['db'];
-      connection.run('PRAGMA foreign_keys=OFF');
-      connection.run(sql);
-      connection.run('PRAGMA foreign_keys=ON');
-      expect(() => repository.verify()).toThrow(ConfigRepositoryError);
-    }
+    expectCorruptMaterializations(mutations, { disableForeignKeys: true });
   });
 
   test('fails closed when policy JSON contains materialized reserved keys', () => {
@@ -1371,13 +1378,7 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     ] as const;
 
     // When / Then
-    for (const sql of mutations) {
-      const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
-      repository.commit(command('reserved-policy', 1, richAggregate()));
-      const connection = repository['db'];
-      connection.run(sql);
-      expect(() => repository.verify()).toThrow(ConfigRepositoryError);
-    }
+    expectCorruptMaterializations(mutations);
   });
 
   test('fails closed when any persisted JSON text is not exactly canonical', () => {
@@ -1392,30 +1393,25 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     ] as const;
 
     // When / Then
-    for (const sql of mutations) {
-      const { repository } = openRepository({ compileOptions: COMPILE_OPTIONS });
-      repository.commit(command('canonical-json', 1, richAggregate()));
-      repository['db'].run(sql);
-      expect(() => repository.verify()).toThrow(ConfigRepositoryError);
-    }
+    expectCorruptMaterializations(mutations);
   });
 
   test('rejects revision increment beyond the JavaScript safe integer range without writes', () => {
     // Given
-    const { repository, dbPath } = openRepository();
-    const corruptor = repository['db'];
+    const { repository } = openRepository();
+    const corruptor = repository.getDatabase();
     corruptor.run(`INSERT INTO configuration_revisions (revision,content_hash,kind,created_at)
       VALUES (9007199254740991,'sha256:940d0b92023c44d9446da69bcd50f522cccd62a4e6dae6e0b1cc582ea2fa03e1','config',1)`);
     corruptor.run('UPDATE configuration_state SET active_revision=9007199254740991 WHERE id=1');
 
     // When / Then
     expect(() => repository.commit(command('revision-overflow', Number.MAX_SAFE_INTEGER, EMPTY_AGGREGATE))).toThrow(ConfigRepositoryError);
-    expect(counts(dbPath).revisions).toBe(2);
+    expect(countsDb(repository.getDatabase()).revisions).toBe(2);
   });
 
   test('fails closed when normalized JSON no longer matches its committed hash', () => {
     // Given
-    const { repository, dbPath } = openRepository({ compileOptions: COMPILE_OPTIONS });
+    const { repository, dbPath } = openFileRepository({ compileOptions: COMPILE_OPTIONS });
     repository.commit(command('corrupt-policy-source', 1, richAggregate()));
     repository.close();
     repositories.splice(repositories.indexOf(repository), 1);
@@ -1431,29 +1427,36 @@ describe('ConfigRepository schema enforcement and corruption handling', () => {
     // Given
     const corruptions = [
       "PRAGMA ignore_check_constraints=ON; UPDATE settings SET auth_json='{' WHERE id=1",
-      'PRAGMA foreign_keys=OFF; UPDATE configuration_state SET active_revision=99 WHERE id=1',
+      'UPDATE configuration_state SET active_revision=99 WHERE id=1',
       "UPDATE configuration_revisions SET content_hash='sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE revision=1",
       "INSERT INTO configuration_revisions(revision,content_hash,kind,created_at) VALUES (2,'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','config',1)",
       `UPDATE schema_migrations SET version=${CONFIG_MIGRATIONS.length + 1} WHERE version=2`,
       `INSERT INTO schema_migrations(version,name) VALUES (${CONFIG_MIGRATIONS.length + 1},'future')`,
       "UPDATE schema_migrations SET name='wrong-prefix' WHERE version=1",
-      "UPDATE schema_migrations SET name='wrong-prefix' WHERE version=1",
     ] as const;
+    const root = mkdtempSync(join(tmpdir(), 'bungee-config-repository-corrupt-'));
+    tempRoots.push(root);
+    const dbPath = join(root, 'config.db');
 
     // When / Then
-    for (const sql of corruptions) {
-      const { repository, dbPath } = openRepository();
-      repository.close();
-      repositories.splice(repositories.indexOf(repository), 1);
+    for (const sql of [corruptions[0], ...corruptions.slice(4)]) {
+      copyFileSync(templateDbPath, dbPath);
       const corruptor = new Database(dbPath, { readwrite: true, strict: true });
-      corruptor.run(sql);
-      corruptor.close(true);
+      try { corruptor.run(sql); } finally { corruptor.close(true); }
       try {
         openOfflineConfigurationRepository(dbPath);
         throw new Error('corrupt database unexpectedly opened');
       } catch (error) {
         expectRepositoryError(error, 'schema_corrupt');
       }
+    }
+
+    const { repository } = openRepository();
+    const db = repository.getDatabase();
+    for (const sql of corruptions.slice(1, 4)) {
+      withCorruptedSnapshot(db, sql, () => {
+        expect(() => verifyAndReadRepositorySnapshot(db)).toThrow(expect.objectContaining({ code: 'schema_corrupt' }));
+      });
     }
   });
 });

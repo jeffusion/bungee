@@ -392,7 +392,7 @@ export async function waitUntil(
       lastError = error;
       if (error instanceof Error && error.message.startsWith('master exited')) throw error;
     }
-    await Bun.sleep(50);
+    await Bun.sleep(15);
   }
   throw new Error(`${message}${lastError === undefined ? '' : `: ${String(lastError)}`}`);
 }
@@ -511,6 +511,7 @@ async function stopOwnedIngress(master: OwnedMaster, options: StopOwnedMasterOpt
     throw new OwnedMasterShutdownError(`owned ingress SIGTERM failed: ${errorMessage(error)}`, false, { cause: error });
   }
   const deadline = Date.now() + (options.graceTimeoutMs ?? 15_000);
+  let pollMs = 10;
   for (;;) {
     const state = await inspectWorkerIdentity(ingress);
     if (state === 'gone' || state === 'different') return;
@@ -523,7 +524,8 @@ async function stopOwnedIngress(master: OwnedMaster, options: StopOwnedMasterOpt
         false,
       );
     }
-    await Bun.sleep(50);
+    await Bun.sleep(pollMs);
+    pollMs = Math.min(50, pollMs * 2);
   }
 }
 
@@ -532,6 +534,7 @@ async function waitForOwnedWorkersExited(master: OwnedMaster, timeoutMs: number)
     throw new Error('worker inventory was never authoritatively captured');
   }
   const deadline = Date.now() + timeoutMs;
+  let pollMs = 10;
   for (;;) {
     const states = await Promise.all([...master.workers.values()].map(async (worker) => ({
       worker,
@@ -544,7 +547,8 @@ async function waitForOwnedWorkersExited(master: OwnedMaster, timeoutMs: number)
       const remaining = states.filter(({ state }) => state === 'same').map(({ worker }) => `${worker.pid}/${worker.workerInstanceId}`);
       throw new Error(`owned worker process identity still matches after shutdown: ${remaining.join(',')}`);
     }
-    await Bun.sleep(50);
+    await Bun.sleep(pollMs);
+    pollMs = Math.min(50, pollMs * 2);
   }
 }
 

@@ -127,7 +127,7 @@ test.each(['enable', 'put', 'import'] as const)('$entry activation persists the 
   const { createConfigControlApi } = await import('../../src/master-runtime/control-api');
   const graph = chain();
   const compile = { pluginSchemas: new Map([['consumer', []], ['intermediate', []], ['provider', []]]), pluginDependencies: graph };
-  const repository = ConfigRepository.open(`${tempRoot()}/config.db`, { compileOptions: compile });
+  const repository = ConfigRepository.open(':memory:', { compileOptions: compile });
   const credentials = createManagementAuthFixture(() => repository.getSnapshot().aggregate);
   let time = 1_700_000_000_000;
   const settle = () => {
@@ -216,9 +216,7 @@ test.each(['enable', 'put', 'import'] as const)('$entry activation persists the 
     expect((await api.handle(request('/api/plugins/provider/disable')))?.status).toBe(202);
     expect(repository.getSnapshot().aggregate.plugin_activations).toEqual([]);
   } finally { credentials.dispose(); repository.close(); }
-// This case performs several durable commits and authentication preflights;
-// Windows filesystem latency can exceed Bun's default five-second test budget.
-}, 20_000);
+});
 
 
 test('global providers cannot be bound to route/service/upstream scopes', async () => {

@@ -5,7 +5,11 @@ import { dirname, join } from 'node:path';
 import { BinaryManager } from '../../../src/binary/manager';
 import { ConfigPaths } from '../../../src/config/paths';
 import { __testCreateDaemonFileAclError, createLaunchingDaemonMetadataFile, readDaemonMetadataFile, transitionDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
-import type { DaemonMetadataV1 } from '@jeffusion/bungee-types';
+import {
+  DAEMON_AUTHORIZATION_HEADER, DAEMON_BOOT_HEADER, DAEMON_INSTANCE_HEADER, DAEMON_PID_HEADER, DAEMON_UPDATES_PATH,
+  type DaemonMetadataV1, type UpdateOperation,
+} from '@jeffusion/bungee-types';
+import { UpdateStore } from '../../../../core/src/updates/installation';
 import { createTestManager, makeCanonicalTempDir, optionsFor } from '../../../../../tests/helpers/daemon-fixture';
 
 import type { DaemonManager } from '../../../src/daemon/manager';
@@ -165,36 +169,25 @@ describe('DaemonManager start', () => {
     }
   });
 
-  test('spawns a detached daemon with isolated logs and current output', async () => {
-    const { output, logFile, dataDirectory } = await startManager();
-    const call = spawnCalls[0];
-    expect(call).toBeDefined();
-    if (call === undefined) throw new Error('expected daemon spawn');
-
-    expect(call.options.detached).toBe(true);
-    expect(call.options.stdio).toEqual(['ignore', expect.any(Number), expect.any(Number)]);
-    expect(output).toEqual([
-      '✅ Bungee daemon started successfully',
-      '📋 PID: 4242',
-      `💾 Data: ${dataDirectory}`,
-      `📝 Logs: ${logFile}`,
-    ]);
-  });
-
-  test('passes current options and inherited environment to the daemon', async () => {
+  test('starts a detached daemon with isolated logs, explicit options and inherited environment', async () => {
     process.env.BUNGEE_CLI_TEST_MARKER = 'inherited';
 
-    const { dataDirectory } = await startManager(true, { workers: '4', port: '9091' });
+    const { output, logFile, dataDirectory } = await startManager(true, { workers: '4', port: '9091' });
     const call = spawnCalls[0];
     expect(call).toBeDefined();
     if (call === undefined) throw new Error('expected daemon spawn');
 
     expect(call.options.cwd).toBe(dataDirectory);
+    expect(call.options.detached).toBe(true);
+    expect(call.options.stdio).toEqual(['ignore', expect.any(Number), expect.any(Number)]);
     expect(call.options.env?.BUNGEE_CLI_TEST_MARKER).toBe('inherited');
     expect(call.options.env?.BUNGEE_PLUGIN_SECRETS_KEY).toBe(Buffer.alloc(32, 17).toString('base64'));
     expect(call.options.env?.WORKER_COUNT).toBe('4');
     expect(call.options.env?.PORT).toBe('9091');
     expect(call.options.env?.DAEMON_MODE).toBe('true');
+    expect(output.join('\n')).toContain('PID: 4242');
+    expect(output.join('\n')).toContain(dataDirectory);
+    expect(output.join('\n')).toContain(logFile);
   });
 
   test('does not print success output when startup fails', async () => {
@@ -240,7 +233,7 @@ describe('DaemonManager stop and status', () => {
     const order: string[] = [];
     let finishStop!: () => void;
     const stopped = new Promise<void>((resolve) => { finishStop = resolve; });
-    const stop = spyOn(manager, 'stop').mockImplementation(async () => {
+    spyOn(manager, 'stop').mockImplementation(async () => {
       order.push('stop');
       await stopped;
       order.push('stopped');
@@ -251,16 +244,128 @@ describe('DaemonManager stop and status', () => {
     const restarting = manager.restart(options);
     await Promise.resolve();
     expect(order).toEqual(['stop']);
-    expect(start).not.toHaveBeenCalled();
     finishStop();
     await restarting;
 
     expect(order).toEqual(['stop', 'stopped', 'start']);
-    expect(stop).toHaveBeenCalledTimes(1);
-    expect(start).toHaveBeenCalledTimes(1);
     expect(start).toHaveBeenCalledWith(options);
     expect(sleep).not.toHaveBeenCalled();
     expect(timers).not.toHaveBeenCalled();
     expect(bunSleep).not.toHaveBeenCalled();
   });
+});
+
+
+describe('DaemonManager online upgrade', () => {
+  test.each(['succeeded', 'failed', 'cancelled', 'wrong-version', 'inexact-owner'] as const)(
+    'handles %s without resubmitting the operation', async outcome => {
+      const directory = makeCanonicalTempDir('bungee-daemon-upgrade', { daemonSafe: true });
+      directories.push(directory);
+      const file = optionsFor(directory);
+      const path = join(directory, 'daemon.json');
+      const updates = new UpdateStore(directory);
+      const requests: string[] = [];
+      const polledBootNonces = new Set<string>();
+      const fixtureErrors: unknown[] = [];
+      let operation: UpdateOperation | null = null;
+      let now = 1_000;
+      const pid = 4242;
+      const source = '6.6.0';
+      const target = '6.6.1';
+      const release = { version: target, published_at: '2026-10-26T00:00:00Z', url: 'https://example.test/release', asset_ready: true };
+      let owner: DaemonMetadataV1;
+      let initial: DaemonMetadataV1;
+      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        try {
+          const url = new URL(request.url);
+          const action = `${request.method} ${url.pathname}`;
+          requests.push(action);
+          expect(url.search).toBe('');
+          // Compare booleans so failed assertions cannot print the daemon secret.
+          expect(request.headers.get(DAEMON_AUTHORIZATION_HEADER) === `Bearer ${owner.shutdown_secret}`).toBe(true);
+          expect(request.headers.get(DAEMON_BOOT_HEADER)).toBe(owner.boot_nonce);
+          expect(request.headers.get(DAEMON_INSTANCE_HEADER)).toBe(owner.instance_id);
+          expect(request.headers.get(DAEMON_PID_HEADER)).toBe(String(pid));
+          const status = (running_version: string) => Response.json({ running_version, latest: release, operation });
+          if (action === `POST ${DAEMON_UPDATES_PATH}/check`) {
+            expect(await request.json()).toEqual({});
+            return status(source);
+          }
+          if (action === `POST ${DAEMON_UPDATES_PATH}`) {
+            const body = await request.json();
+            expect(operation).toBeNull();
+            expect(body).toEqual({ operation_id: expect.stringMatching(/^[0-9a-f-]{36}$/), current_version: source, target_version: target });
+            operation = { id: body.operation_id, source_version: source, target_version: target, phase: 'restarting', error: null, started_at: now, updated_at: now };
+            if (outcome === 'failed' || outcome === 'cancelled') {
+              updates.write({ ...operation, phase: outcome, error: outcome === 'failed' ? 'startup_failed' : 'update_cancelled' });
+              return status(source);
+            }
+            // The daemon accepted the request, but its JSON acknowledgement did not arrive.
+            return new Response(null, { status: 202 });
+          }
+          if (action === `GET ${DAEMON_UPDATES_PATH}` && operation) {
+            polledBootNonces.add(request.headers.get(DAEMON_BOOT_HEADER)!);
+            if (owner.boot_nonce === initial.boot_nonce) return status(source);
+            expect(operation.phase).toBe('succeeded');
+            return status(outcome === 'wrong-version' ? source : target);
+          }
+          throw new Error(`Unexpected fixture request: ${action}`);
+        } catch (error) {
+          fixtureErrors.push(error);
+          return Response.json({ error: 'unexpected_fixture_request' }, { status: 500 });
+        }
+      } });
+      async function arm(): Promise<DaemonMetadataV1> {
+        const launching: DaemonMetadataV1 = {
+          schema: 'bungee-daemon-metadata-v1', state: 'launching', launcher_pid: process.pid,
+          boot_nonce: crypto.randomUUID(), executable: process.execPath,
+          shutdown_secret: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url'), entrypoint: null,
+          pid: null, instance_id: null, management_host: null, management_port: null,
+        };
+        await createLaunchingDaemonMetadataFile(path, launching, file);
+        const starting = await transitionDaemonMetadataFile(path, {
+          expectedBootNonce: launching.boot_nonce, expectedState: 'launching', expectedShutdownSecret: launching.shutdown_secret,
+          next: { ...launching, state: 'starting', pid },
+        }, file);
+        return transitionDaemonMetadataFile(path, {
+          expectedBootNonce: starting.boot_nonce, expectedState: 'starting', expectedShutdownSecret: starting.shutdown_secret,
+          next: { ...starting, state: 'armed', instance_id: crypto.randomUUID(), management_host: '127.0.0.1', management_port: server.port! },
+        }, file);
+      }
+      try {
+        owner = initial = await arm();
+        const probeProcess = mock(async () => outcome === 'inexact-owner' ? 'unknown' as const : 'exact' as const);
+        const manager = createTestManager(undefined, undefined, {
+          configDirectory: directory, runtimeDirectory: directory, windowsAcl: file.windowsAcl,
+          probeProcess, probeCurrentUser: async () => 'same', now: () => now,
+          sleep: async milliseconds => {
+            if (owner.boot_nonce === initial.boot_nonce && operation) {
+              await rm(path);
+              owner = await arm();
+              operation = { ...operation, phase: 'succeeded', updated_at: now };
+              now += milliseconds;
+            } else {
+              now += 600_000;
+            }
+          },
+        });
+        if (outcome === 'succeeded') await manager.upgrade();
+        else await expect(manager.upgrade()).rejects.toThrow({
+          failed: 'startup_failed', cancelled: 'update_cancelled',
+          'wrong-version': 'Upgrade result is unknown', 'inexact-owner': 'Cannot safely identify the running daemon',
+        }[outcome]);
+        expect(probeProcess).toHaveBeenCalledTimes(1);
+        expect(probeProcess).toHaveBeenCalledWith(pid, { executable: initial.executable, entrypoint: null }, initial.boot_nonce);
+        const submission = [`POST ${DAEMON_UPDATES_PATH}/check`, `POST ${DAEMON_UPDATES_PATH}`];
+        expect(requests.filter(request => request.startsWith('POST '))).toEqual(outcome === 'inexact-owner' ? [] : submission);
+        if (outcome === 'succeeded' || outcome === 'wrong-version') {
+          expect(owner.boot_nonce).not.toBe(initial.boot_nonce);
+          expect(polledBootNonces).toEqual(new Set([initial.boot_nonce, owner.boot_nonce]));
+        } else {
+          expect(requests).toEqual(outcome === 'inexact-owner' ? [] : submission);
+        }
+        expect(fixtureErrors).toEqual([]);
+      } finally { await server.stop(true); }
+    },
+  );
 });

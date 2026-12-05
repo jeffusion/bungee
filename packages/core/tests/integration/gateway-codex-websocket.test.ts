@@ -801,7 +801,7 @@ test('each WS generation starts with an independent model identity declaration',
  const env=await setup([{protocol:'chat_completions',provider:'zai',model:'glm-5.3',target,plugins:[{name:'codex-router',path,options:{models:[],outboundMutation:{model:'GLM-5.3',identity}}}]},
    {protocol:'chat_completions',provider:'zai',model:'glm-5.3',target}]);
  try{
-   for(const model of ['m0','m1']){const start=env.events.length;env.client.send(JSON.stringify({type:'response.create',model,input:'hello',reasoning:{effort:'high'}}));expect((await env.terminal(start)).at(-1).type).toBe('response.completed');await Bun.sleep(20);}
+   for(const model of ['m0','m1']){const start=env.events.length;env.client.send(JSON.stringify({type:'response.create',model,input:'hello',reasoning:{effort:'high'}}));expect((await env.terminal(start)).at(-1).type).toBe('response.completed');}
    expect(bodies.map(body=>body.model)).toEqual(['GLM-5.3','glm-5.3']);expect(bodies.every(body=>!('annotations' in body))).toBe(true);
  }finally{await env.close();upstream.stop(true);}
 });
@@ -830,4 +830,41 @@ test('Gemini WS bridges signed tools and previous_response_id over HTTP SSE',asy
   expect(parts).toContainEqual({functionCall:{id:'wire-call',name:'bungee_tool_0',args:{q:'first'}},thoughtSignature:'b3BhcXVlLXNpZ25hdHVyZQ=='});
   expect(parts).toContainEqual({functionResponse:{id:'wire-call',name:'bungee_tool_0',response:{output:'found'}}});
  }finally{await env.close();upstream.stop(true);}
+});
+
+
+test('a native WebSocket terminal allows immediate continuation with completed history', async () => {
+  const calls: unknown[] = [];
+  const output = {type: 'message', role: 'assistant', content: [{type: 'output_text', text: 'fixture answer'}]};
+  const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request, server) {
+    if (new URL(request.url).pathname === '/responses' && server.upgrade(request)) return;
+    return new Response('Expected /responses WebSocket', {status: 400});
+  }, websocket: {message(socket, raw) {
+    const request = JSON.parse(String(raw));
+    expect(request).toMatchObject({type: 'response.create', model: 'm0'});
+    calls.push(request.input);
+    const response = {id: `turn-${calls.length}`, object: 'response', status: 'completed', model: 'm0', output: [output]};
+    socket.send(JSON.stringify({type: 'response.created', response: {...response, status: 'in_progress', output: []}}));
+    socket.send(JSON.stringify({type: 'response.completed', response}));
+  }}});
+  try {
+    const env = await setup([{protocol: 'responses', target: `http://127.0.0.1:${upstream.port}`, ws: true}]);
+    const receive = (event: MessageEvent) => {
+      const frame = JSON.parse(String(event.data));
+      if (frame.type === 'response.completed' && frame.response.id === 'turn-1') {
+        env.client.send(JSON.stringify({type: 'response.create', model: 'm0', previous_response_id: frame.response.id, input: 'next'}));
+      }
+    };
+    try {
+      env.client.addEventListener('message', receive);
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'first'}));
+      await waitUntil(() => env.events.some(event => event.type === 'error' || event.response?.id === 'turn-2' && event.type === 'response.completed'));
+      expect(env.events.filter(event => event.type === 'error')).toEqual([]);
+      expect(env.events.filter(event => event.type === 'response.completed').map(event => event.response.id)).toEqual(['turn-1', 'turn-2']);
+      expect(calls).toEqual(['first', [{role: 'user', content: 'first'}, output, {role: 'user', content: 'next'}]]);
+    } finally {
+      env.client.removeEventListener('message', receive);
+      await env.close();
+    }
+  } finally { upstream.stop(true); }
 });

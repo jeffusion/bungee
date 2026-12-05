@@ -453,7 +453,7 @@ test('short queue deadline aborts, quiesces, fences first, and disambiguates wit
     let recoveryCommit = false;
     let recoveryStarted = false;
     let commitCalls = 0;
-    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 20,
+    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 10,
       onAdmissionResolved: ({ outcome }) => { events.push(`resolved:${outcome}`); },
     });
     attachFake(controller, {
@@ -474,7 +474,7 @@ test('short queue deadline aborts, quiesces, fences first, and disambiguates wit
       },
       lease: async () => status({ active: kind === 'active' || recoveryCommit ? target : null, prepared: null, retired: [] }),
       status: async () => {
-        if (recoveryStarted) await Bun.sleep(35);
+        if (recoveryStarted) await Bun.sleep(20);
         return status({ active: kind === 'active' || recoveryCommit ? target : null, prepared: null, retired: [] });
       },
     });
@@ -506,7 +506,7 @@ test('short queue deadline aborts, quiesces, fences first, and disambiguates wit
       expect(events.indexOf('resolved:committed') >= 0).toBe(kind !== 'absent');
       expect(commitCalls).toBe(kind === 'prepared' ? 1 : 0);
       expect(events.slice(fenceIndex + 1).filter((event) => event === '/commit').length).toBe(kind === 'prepared' ? 1 : 0);
-      await Bun.sleep(10);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -527,7 +527,7 @@ test('prepared commit execution deadline recovers the original promise without a
     let commitCalls = 0;
     let commitAbortAck = false;
     let recoveryCommit = false;
-    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 20,
+    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 10,
       onAdmissionResolved: ({ outcome }) => { events.push(`resolved:${outcome}`); },
     });
     attachFake(controller, {
@@ -579,7 +579,7 @@ test('prepare execution deadline recovers the original promise from signed prepa
     const events: string[] = [];
     const unhandled: unknown[] = [];
     let prepareCalls = 0;
-    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 20 });
+    const controller = new MasterIngressController({ ...options(), startupTimeoutMs: 10 });
     attachFake(controller, {
       command: async (...args: unknown[]) => {
         if (args[2] !== '/prepare') return;
@@ -994,7 +994,7 @@ test('unknown, aborted, and malformed discovery results never spawn ingress', as
 test('timed-out discovery never spawns ingress', async () => {
   let spawns = 0;
   const controller = new MasterIngressController({
-    ...options(),
+    ...options(), startupTimeoutMs: 15,
     fetch: () => new Promise<Response>(() => undefined),
     spawn: (() => { spawns += 1; throw new Error('must not spawn'); }) as never,
   });
@@ -2039,7 +2039,7 @@ test('a new boot replaces the captured identity only when the old ingress is pro
       await controller.disconnect();
     }
   }
-}, 10_000);
+});
 
 test('a same-boot re-attach refreshes its capture without probing ownership release', async () => {
   const events: string[] = [];
@@ -2159,7 +2159,7 @@ test('a first real spawn establishes ownership even though waitForIdentityAfterS
     prototype.status = original.status;
     await controller.disconnect();
   }
-}, 10_000);
+});
 
 test('an old authenticated boot without a capture still blocks a real spawned replacement', async () => {
   const kills: string[] = [];
@@ -2222,7 +2222,7 @@ test('an old authenticated boot without a capture still blocks a real spawned re
     prototype.status = original.status;
     await controller.disconnect();
   }
-}, 10_000);
+});
 
 for (const scenario of ['unknown', 'threw'] as const) {
   test(`shutdown diagnostics preserve ${scenario} OS probes and the failed command cause`, async () => {

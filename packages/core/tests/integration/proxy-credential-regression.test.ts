@@ -289,6 +289,7 @@ describe('proxy credential regressions', () => {
   test('silent upstream SSE outlives Bun idle timeout within the route request deadline', async () => {
     installProvider();
     const encoder = new TextEncoder();
+    const observedTimeouts: Array<number | boolean | undefined> = [];
     let finishTimer: ReturnType<typeof setTimeout> | undefined;
     const server = Bun.serve({
       hostname: '127.0.0.1', port: 0, idleTimeout: 0,
@@ -301,7 +302,7 @@ describe('proxy credential regressions', () => {
             finishTimer = setTimeout(() => {
               controller.enqueue(encoder.encode('data: {"value":"last"}\n\n'));
               controller.close();
-            }, 15_000);
+            }, 200);
           },
           cancel() { clearTimeout(finishTimer); },
         }), { headers: { 'content-type': 'text/event-stream' } });
@@ -310,17 +311,19 @@ describe('proxy credential regressions', () => {
     global.fetch = ((input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       const options = init as RequestInit & { timeout?: number | boolean };
+      observedTimeouts.push(options?.timeout);
       // Accelerate Bun's five-minute default while preserving the proxy's override.
       const acceleratedOptions: RequestInit & { timeout: number | boolean } = {
-        ...options, timeout: options?.timeout ?? 1000,
+        ...options, timeout: options?.timeout ?? 100,
       };
       return originalFetch(`http://127.0.0.1:${server.port}${url.pathname}`, acceleratedOptions);
     }) as typeof fetch;
 
     let result: Awaited<ReturnType<typeof run>> | undefined;
     try {
-      result = await run({ stream: true, route: { ...route, timeouts: { request_ms: 25_000 } } });
+      result = await run({ stream: true, route: { ...route, timeouts: { request_ms: 5_000 } } });
       const text = await result.response.text();
+      expect(observedTimeouts).toEqual([false]);
       expect(text).toContain('"value":"first"');
       expect(text).toContain('"value":"last"');
       expect(await result.completion).toEqual({ status: 'completed' });
@@ -329,7 +332,7 @@ describe('proxy credential regressions', () => {
       clearTimeout(finishTimer);
       server.stop(true);
     }
-  }, 30_000);
+  });
 
   test('JSON responses invoke declared onResponse and settle through generic completion', async () => {
     installProvider();

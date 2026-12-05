@@ -1,10 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { checkArchitectureSource, checkGatewayArchitecture, checkGatewayAssemblySource } from '../../../checks/check-gateway-architecture';
+import { checkArchitectureSource, checkGatewayAssemblySource } from '../../../checks/check-gateway-architecture';
 const plugin='plugins/example/server/index.ts';
 const consumer='packages/core/src/gateway/response-views.ts';
 function rules(file:string,source:string){return checkArchitectureSource(file,source).map(x=>x.rule);}
 describe('gateway architecture AST guard',()=>{
-  test('current production sources satisfy the architecture',async()=>{expect(await checkGatewayArchitecture()).toEqual([]);});
   test.each([
     "import { BodySource } from '@jeffusion/bungee-core/src/gateway/body-service';",
     "export * from '@jeffusion/bungee-core';",

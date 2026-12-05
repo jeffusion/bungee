@@ -300,7 +300,7 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
 
   test('message caps: real ws upstream reports 1009; Bun native downstream rejects before callback with 1006', async () => {
     const up = await upstream({ connected: (socket, request) => {
-      if (request.url === '/upstream-large') setTimeout(() => socket.send('x'.repeat(1025)), 10);
+      if (request.url === '/upstream-large') socket.once('message', () => socket.send('x'.repeat(1025)));
       else socket.on('message', (data, binary) => socket.send(data, { binary }));
     } });
     const gate = gateway(up.url, { maxMessageBytes: 1024 });
@@ -308,7 +308,8 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     // Bun 1.4.2 aborts the socket before invoking message, so no bridge code can
     // replace this native wire behavior with a graceful 1009 close frame.
     incoming.send('x'.repeat(1025)); expect((await incomingClose).code).toBe(1006);
-    const outgoing = await client(`${gate.url}/upstream-large`); expect((await closed(outgoing)).code).toBe(1009);
+    const outgoing = await client(`${gate.url}/upstream-large`); const outgoingClose = closed(outgoing);
+    outgoing.send('ready'); expect((await outgoingClose).code).toBe(1009);
     await until(() => gate.bridge.stats.connections === 0);
   });
 
@@ -316,14 +317,15 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     let upstreamCloseCode: number | undefined;
     const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
     const up = await upstream({ connected: (socket, request) => {
-      if (request.url === '/abrupt-upstream') setTimeout(() => socket.terminate(), 10);
+      if (request.url === '/abrupt-upstream') socket.once('message', () => socket.terminate());
       else {
         socket.on('message', (data) => socket.send(data.toString()));
         socket.on('close', (code) => { upstreamCloseCode = code; });
       }
     } });
     const gate = gateway(up.url, {}, { onDownstreamTransport(value) { facts.push(value); } });
-    const first = await client(`${gate.url}/abrupt-upstream`); expect((await closed(first)).code).toBe(1011);
+    const first = await client(`${gate.url}/abrupt-upstream`); const firstClose = closed(first);
+    first.send('ready'); expect((await firstClose).code).toBe(1011);
     expect(facts.at(-1)).toMatchObject({ closeCode: 1011, delivery: 'pending' });
     const second = await client(`${gate.url}/abrupt-client`);
     const echo = nextMessage(second); second.send('already delivered');
@@ -337,10 +339,11 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
 
   test('upstream fragmented receive count is bounded independently of payload bytes', async () => {
     const up = await upstream({ connected: (socket) => {
-      setTimeout(() => { socket.send('a', { fin: false }); socket.send('b', { fin: false }); socket.send('c', { fin: true }); }, 10);
+      socket.once('message', () => { socket.send('a', { fin: false }); socket.send('b', { fin: false }); socket.send('c', { fin: true }); });
     } });
     const gate = gateway(up.url, { maxFragments: 2 }); const socket = await client(gate.url);
-    expect((await closed(socket)).code).toBe(1008);
+    const done = closed(socket); socket.send('ready');
+    expect((await done).code).toBe(1008);
   });
 
   test('admission bounds sockets and handshakes; stopAccepting cancels pending and rejects late commits', async () => {
@@ -396,7 +399,7 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     }));
     console.info(`WebSocket baseline: 8 x 2MiB round trips in ${(performance.now() - started).toFixed(1)}ms; RSS=${(process.memoryUsage().rss / 1024 / 1024).toFixed(1)}MiB`);
     expect(gate.bridge.stats.connections).toBe(8);
-  }, 10_000);
+  });
 
   test('slow downstream pauses upstream and resumes on native drain without resending -1 queued messages', async () => {
     let producer: WebSocket | undefined;
@@ -429,15 +432,15 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     expect(facts.at(-1)?.deliveredThrough).toBe(deliveredThrough);
     const states = facts.map(({ delivery, deliveredThrough, code, closeCode }) => JSON.stringify([delivery, deliveredThrough, code, closeCode]));
     expect(states.every((state, index) => state !== states[index - 1])).toBe(true);
-  }, 10_000);
+  });
 
   test('a slow upstream cannot pause Bun input: excess queued client messages close with 1013', async () => {
     // Use native TCP pause. Bun's Node-compatible HTTP server's paused readable
     // can continue buffering network input, so ws.pause on that server would
     // not be a reliable slow-network fixture.
-    const gate = gateway(slowUpstream(), { maxMessageBytes: 512 * 1024, maxBufferedBytes: 1024 * 1024, maxTotalBufferedBytes: 2 * 1024 * 1024 });
+    const gate = gateway(slowUpstream(), { maxMessageBytes: 128 * 1024, maxBufferedBytes: 256 * 1024, maxTotalBufferedBytes: 512 * 1024 });
     const socket = await client(gate.url); const done = closed(socket);
-    const payload = Buffer.alloc(512 * 1024);
+    const payload = Buffer.alloc(128 * 1024);
     let peakBufferedBytes = 0;
     for (let index = 0; index < 128 && socket.readyState === WebSocket.OPEN; index++) {
       socket.send(payload); await delay(1); peakBufferedBytes = Math.max(peakBufferedBytes, gate.bridge.stats.bufferedBytes);
@@ -450,11 +453,11 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
 
   test('forced stop is bounded for a peer that does not consume or acknowledge close frames', async () => {
     let recordedCode: number | undefined;
-    const gate = gateway(slowUpstream(), {}, { onClose(code) { recordedCode = code; } });
+    const gate = gateway(slowUpstream(), { closeTimeoutMs: 50 }, { onClose(code) { recordedCode = code; } });
     const socket = await client(gate.url); socket.pause();
     const started = performance.now(); await gate.bridge.stop();
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(performance.now() - started).toBeGreaterThanOrEqual(150);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(35);
     expect(gate.bridge.stats.connections).toBe(0);
     // Bun confirms native close immediately with its locally sent code even
     // if the remote peer is paused; this is native closure, not a peer ack.
@@ -463,12 +466,12 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
 
   test('multiple bridge instances share the process send budget instead of multiplying it', async () => {
     const url = slowUpstream();
-    const limits = { maxMessageBytes: 512 * 1024, maxBufferedBytes: 4 * 1024 * 1024, maxTotalBufferedBytes: 4 * 1024 * 1024 };
+    const limits = { maxMessageBytes: 128 * 1024, maxBufferedBytes: 1024 * 1024, maxTotalBufferedBytes: 1024 * 1024 };
     const first = gateway(url, limits); const second = gateway(url, limits);
     const sockets = await Promise.all([client(first.url), client(second.url)]);
     let outcome: { code: number; reason: string } | undefined;
     for (const socket of sockets) void closed(socket).then((value) => { outcome ??= value; });
-    const payload = Buffer.alloc(512 * 1024);
+    const payload = Buffer.alloc(128 * 1024);
     let peak = 0;
     for (let index = 0; index < 128 && !outcome; index++) {
       for (const socket of sockets) if (socket.readyState === WebSocket.OPEN) socket.send(payload);

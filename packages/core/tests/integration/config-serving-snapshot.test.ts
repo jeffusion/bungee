@@ -31,9 +31,7 @@ const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 
 function openRepository(options: ConfigRepositoryOptions = {}): ConfigRepository {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-serving-snapshot-'));
-  roots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'), options);
+  const repository = ConfigRepository.open(':memory:', options);
   repositories.push(repository);
   return repository;
 }

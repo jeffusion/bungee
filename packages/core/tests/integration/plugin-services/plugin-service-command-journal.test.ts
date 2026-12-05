@@ -1294,11 +1294,13 @@ describe('CommandJournal', () => {
 });
 
 describe('peer journal Host maintenance', () => {
-  test('resumes namespaces after storage restart, advances past 128 pending rows, and preserves receipts', async () => {
+  test('resumes namespaces across maintenance pages after storage restart and preserves receipts', async () => {
     const { createPluginPeerJournalResolver } = await import('../../../src/plugin-services/peer-journal');
     const { PluginStateClient } = await import('../../../src/plugin-state/client');
     const directory=fs.mkdtempSync(path.join(os.tmpdir(),'peer-journal-worker-'));directories.push(directory);
     const file=path.join(directory,'plugin-state.db');
+    const pendingRows=10;
+    const page={namespaceLimit:1,recordLimit:4};
     let client=await PluginStateClient.open(file,{initialize:true,limits:WIDE,maxPendingRequests:256,closeTimeoutMs:200});
     let terminal=false;
     const make=()=>createPluginPeerJournalResolver({client,authorizeRecovery:request=>terminal
@@ -1308,9 +1310,9 @@ describe('peer journal Host maintenance', () => {
     try {
       const first=make(),accepted=first.resolve(request)!;
       let started=0;let allStarted!:()=>void;const begun=new Promise<void>(resolve=>{allStarted=resolve;});
-      for(let index=0;index<140;index++)void accepted.execute(execution({operationId:`pending-${index}`,deduplication:'none',
+      for(let index=0;index<pendingRows;index++)void accepted.execute(execution({operationId:`pending-${index}`,deduplication:'none',
         resultRetentionMs:10,maxResultBytes:128,quotaBytes:1_048_576,business:()=>{
-          if(++started===140)allStarted();return new Promise<RpcJson>(()=>undefined);
+          if(++started===pendingRows)allStarted();return new Promise<RpcJson>(()=>undefined);
         }})).catch(()=>undefined);
       await begun;
       const committed=first.resolve({...request,service:'other'})!;
@@ -1321,16 +1323,20 @@ describe('peer journal Host maintenance', () => {
       await expect(client.close()).rejects.toMatchObject({code:'close_unconfirmed'});
       client=await PluginStateClient.open(file,{limits:WIDE});
       const restarted=make(),observed=restarted.resolve(request)!,other=restarted.resolve({...request,service:'other'})!;
-      const initial=await restarted.maintain({namespaceLimit:1,recordLimit:128});expect(initial.recovered).toBe(0);
-      expect((await observed.inspect('pending-139',{subject:'caller-a'})).status).toBe('pending');
+      const initial=await restarted.maintain(page);expect(initial.recovered).toBe(0);
+      expect((await observed.inspect(`pending-${pendingRows-1}`,{subject:'caller-a'})).status).toBe('pending');
       terminal=true;await new Promise(resolve=>setTimeout(resolve,20));
       let recovered=0,collected=initial.collected;
       for(let index=0;index<12;index++) {
-        const result=await restarted.maintain({namespaceLimit:1,recordLimit:128});
+        const result=await restarted.maintain(page);
+        expect(result.recovered).toBeLessThanOrEqual(page.recordLimit);
         expect(result.failures).toEqual([]);recovered+=result.recovered;collected+=result.collected;
+        if(recovered>=pendingRows && collected>=1)break;
       }
-      expect(recovered).toBe(140);expect(collected).toBe(1);
-      for(let index=0;index<140;index++)expect((await observed.inspect(`pending-${index}`,{subject:'caller-a'})).status).toBe('unknown');
+      expect(recovered).toBe(pendingRows);expect(collected).toBe(1);
+      const inspected=await Promise.all(Array.from({length:pendingRows},(_,index)=>
+        observed.inspect(`pending-${index}`,{subject:'caller-a'})));
+      for(const result of inspected)expect(result.status).toBe('unknown');
       expect((await observed.status()).reservedBytes).toBeGreaterThan(0);
       expect((await other.inspect('expired-result',{subject:'caller-a'})).status).toBe('expired');
       await restarted.close();await client.close();

@@ -210,7 +210,7 @@ test('recovery uses durable members, separates exit/cleanup and ignores unrelate
   const old = await completedWorker(onlineWorker('40000000-0000-4000-8000-000000000001', '50000000-0000-4000-8000-000000000001', 40101, 41101));
   const next = onlineWorker('40000000-0000-4000-8000-000000000002', '50000000-0000-4000-8000-000000000002', 40102, 41102);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: old.identity.worker_instance_id });
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const committed = repository.commit({ mutation_id: 'retirement-authority', expected_revision: 1,
     aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] },
     kind: 'config', created_at: 1, target_worker_slots: [] });
@@ -244,7 +244,7 @@ test('recovery uses durable members, separates exit/cleanup and ignores unrelate
     expect(await workers.confirmPreviousWorkersExited(registry, replacements)).toBe(true);
     expect(repository.getPublicationRetirement('retirement-authority')?.evidence[0]).toMatchObject({ exit_state: 'confirmed', cleanup_state: 'failed' });
     await rm(path);
-    // The durable confirmed fence survives descriptor removal and reopen.
+    // The durable confirmed fence survives descriptor removal.
     expect(await workers.confirmPreviousWorkersExited(registry, replacements)).toBe(true);
     expect(repository.getRetiredWorkerInstanceIds()).toContain(old.identity.worker_instance_id);
     expect(old.shutdowns).toBe(0);
@@ -256,7 +256,7 @@ test('reclaims an expired completed terminal descriptor only after the signed re
   let completed = await completedWorker(onlineWorker('40000000-0000-4000-8000-000000000045',
     '50000000-0000-4000-8000-000000000045', 43245, 44245));
   const identity: ProcessIdentityControl = { ...fakeIdentityControl().control, probeInstance: async () => 'dead' };
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = launchRepositoryFixture(repository);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: completed.identity.worker_instance_id });
   const publication = { mutation_id: 'completed-launch-cleanup', attempt_no: 1, drain_recovery_generation: 0 };
@@ -402,19 +402,17 @@ function putOwned(workerFactory: SupervisedConfigWorkerFactory, process: object)
 }
 
 test('does not inherit rate-limit ingress environment from the master', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-rate-env-'));
-  try {
-    const onlyPort = await spawnedEnvironment(directory, { BUNGEE_INGRESS_SUPERVISION_PORT: '3010' });
-    expect(onlyPort.BUNGEE_INGRESS_SUPERVISION_PORT).toBeUndefined();
-    const forged = await spawnedEnvironment(directory, {
-      BUNGEE_INGRESS_SUPERVISION_PORT: '3010',
-      BUNGEE_INGRESS_PROCESS_INSTANCE_ID: '70000000-0000-4000-8000-000000000001',
-      BUNGEE_INGRESS_BOOT_NONCE: '70000000-0000-4000-8000-000000000002',
-    });
-    expect(forged.BUNGEE_INGRESS_SUPERVISION_PORT).toBeUndefined();
-    expect(forged.BUNGEE_INGRESS_PROCESS_INSTANCE_ID).toBeUndefined();
-    expect(forged.BUNGEE_INGRESS_BOOT_NONCE).toBeUndefined();
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  const directory = join(tmpdir(), 'bungee-factory-rate-env-');
+  const onlyPort = await spawnedEnvironment(directory, { BUNGEE_INGRESS_SUPERVISION_PORT: '3010' });
+  expect(onlyPort.BUNGEE_INGRESS_SUPERVISION_PORT).toBeUndefined();
+  const forged = await spawnedEnvironment(directory, {
+    BUNGEE_INGRESS_SUPERVISION_PORT: '3010',
+    BUNGEE_INGRESS_PROCESS_INSTANCE_ID: '70000000-0000-4000-8000-000000000001',
+    BUNGEE_INGRESS_BOOT_NONCE: '70000000-0000-4000-8000-000000000002',
+  });
+  expect(forged.BUNGEE_INGRESS_SUPERVISION_PORT).toBeUndefined();
+  expect(forged.BUNGEE_INGRESS_PROCESS_INSTANCE_ID).toBeUndefined();
+  expect(forged.BUNGEE_INGRESS_BOOT_NONCE).toBeUndefined();
 });
 
 test('worker script and compiled launches retain their shape and carry exact non-secret replacement markers', async () => {
@@ -456,35 +454,31 @@ test('worker script and compiled launches retain their shape and carry exact non
 });
 
 test('strips bootstrap secrets case-insensitively from worker children', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-bootstrap-env-'));
-  try {
-    const spawned = await spawnedEnvironment(directory, {
-      bUnGeE_dAeMoN_mEtAdAtA_pAtH: '/tmp/metadata',
-      BUNGEE_DAEMON_BOOT_NONCE: 'boot',
-      bungee_daemon_shutdown_secret: 'secret',
-    });
-    expect(Object.keys(spawned).some((name) => name.toLowerCase().includes('daemon_'))).toBeFalse();
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  const directory = join(tmpdir(), 'bungee-factory-bootstrap-env-');
+  const spawned = await spawnedEnvironment(directory, {
+    bUnGeE_dAeMoN_mEtAdAtA_pAtH: '/tmp/metadata',
+    BUNGEE_DAEMON_BOOT_NONCE: 'boot',
+    bungee_daemon_shutdown_secret: 'secret',
+  });
+  expect(Object.keys(spawned).some((name) => name.toLowerCase().includes('daemon_'))).toBeFalse();
 });
 
 test('strips every listed root-only environment name regardless of casing and keeps business environment', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-root-env-'));
+  const directory = join(tmpdir(), 'bungee-factory-root-env-');
   const mixedCase = (name: string): string => name.split('').map((char, index) => /[a-z]/i.test(char)
     ? index % 2 === 0 ? char.toUpperCase() : char.toLowerCase() : char).join('');
-  try {
-    const env = Object.fromEntries([
-      ...STRIPPED_ROOT_ENV_NAMES.map((name) => [mixedCase(name), 'must-not-cross']),
-      ['BUNGEE_TEST_BUSINESS_ENV', 'keep-me'],
-    ]);
-    const spawned = await spawnedEnvironment(directory, env);
-    expect(spawned.BUNGEE_TEST_BUSINESS_ENV).toBe('keep-me');
-    const stripped = new Set(STRIPPED_ROOT_ENV_NAMES.map((name) => name.toLowerCase()));
-    expect(Object.keys(spawned).some((name) => stripped.has(name.toLowerCase()))).toBeFalse();
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  const env = Object.fromEntries([
+    ...STRIPPED_ROOT_ENV_NAMES.map((name) => [mixedCase(name), 'must-not-cross']),
+    ['BUNGEE_TEST_BUSINESS_ENV', 'keep-me'],
+  ]);
+  const spawned = await spawnedEnvironment(directory, env);
+  expect(spawned.BUNGEE_TEST_BUSINESS_ENV).toBe('keep-me');
+  const stripped = new Set(STRIPPED_ROOT_ENV_NAMES.map((name) => name.toLowerCase()));
+  expect(Object.keys(spawned).some((name) => stripped.has(name.toLowerCase()))).toBeFalse();
 });
 
 test('injects only an explicit complete rate-limit ingress session', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-rate-session-'));
+  const directory = join(tmpdir(), 'bungee-factory-rate-session-');
   const session = {
     supervisionPort: 3011,
     expectedIngress: {
@@ -492,20 +486,18 @@ test('injects only an explicit complete rate-limit ingress session', async () =>
       boot_nonce: '70000000-0000-4000-8000-000000000004',
     },
   } as const;
-  try {
-    const spawned = await spawnedEnvironment(directory, {
-      BUNGEE_INGRESS_SUPERVISION_PORT: '3010',
-      BUNGEE_INGRESS_PROCESS_INSTANCE_ID: '70000000-0000-4000-8000-000000000001',
-      BUNGEE_INGRESS_BOOT_NONCE: '70000000-0000-4000-8000-000000000002',
-    }, session);
-    expect(spawned.BUNGEE_INGRESS_SUPERVISION_PORT).toBe('3011');
-    expect(spawned.BUNGEE_INGRESS_PROCESS_INSTANCE_ID).toBe(session.expectedIngress.process_instance_id);
-    expect(spawned.BUNGEE_INGRESS_BOOT_NONCE).toBe(session.expectedIngress.boot_nonce);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  const spawned = await spawnedEnvironment(directory, {
+    BUNGEE_INGRESS_SUPERVISION_PORT: '3010',
+    BUNGEE_INGRESS_PROCESS_INSTANCE_ID: '70000000-0000-4000-8000-000000000001',
+    BUNGEE_INGRESS_BOOT_NONCE: '70000000-0000-4000-8000-000000000002',
+  }, session);
+  expect(spawned.BUNGEE_INGRESS_SUPERVISION_PORT).toBe('3011');
+  expect(spawned.BUNGEE_INGRESS_PROCESS_INSTANCE_ID).toBe(session.expectedIngress.process_instance_id);
+  expect(spawned.BUNGEE_INGRESS_BOOT_NONCE).toBe(session.expectedIngress.boot_nonce);
 });
 
 test('updates the rate-limit session for future spawns without changing an existing worker environment', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-rate-session-update-'));
+  const directory = join(tmpdir(), 'bungee-factory-rate-session-update-');
   const environments: NodeJS.ProcessEnv[] = [];
   const child = {
     pid: 12_345,
@@ -548,20 +540,17 @@ test('updates the rate-limit session for future spawns without changing an exist
     expect(environments[1]?.BUNGEE_INGRESS_BOOT_NONCE).toBe(second.expectedIngress.boot_nonce);
   } finally {
     workerFactory.disconnectAll();
-    await rm(directory, { recursive: true, force: true });
   }
 });
 
 test('rejects incomplete rate-limit ingress sessions', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-rate-invalid-'));
-  try {
-    await expect(spawnedEnvironment(directory, {}, {
-      supervisionPort: 65_536,
-      expectedIngress: { process_instance_id: '70000000-0000-4000-8000-000000000003', boot_nonce: '70000000-0000-4000-8000-000000000004' },
-    })).rejects.toThrow('rate-limit ingress port');
-    await expect(spawnedEnvironment(directory, {}, { supervisionPort: 3010 } as SupervisedWorkerRateLimitSession))
-      .rejects.toThrow('rate-limit ingress identity');
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  const directory = join(tmpdir(), 'bungee-factory-rate-invalid-');
+  await expect(spawnedEnvironment(directory, {}, {
+    supervisionPort: 65_536,
+    expectedIngress: { process_instance_id: '70000000-0000-4000-8000-000000000003', boot_nonce: '70000000-0000-4000-8000-000000000004' },
+  })).rejects.toThrow('rate-limit ingress port');
+  await expect(spawnedEnvironment(directory, {}, { supervisionPort: 3010 } as SupervisedWorkerRateLimitSession))
+    .rejects.toThrow('rate-limit ingress identity');
 });
 
 test('orphan cleanup inventories overlapping slot workers and shuts down only the fresh-unprotected B', async () => {
@@ -1145,7 +1134,7 @@ test('orphan cleanup keeps ownership and reports exitUnknown when the failed gra
 
 test('a new attempt requires all prior serving targets to exit and persists the identity fence before reuse', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-publication-target-exit-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const worker = onlineWorker(randomUUID(), randomUUID(), 40111, 41111);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
   const workers = factory(directory, [], undefined, fakeIdentityControl(() => 'mismatch').control,
@@ -1245,7 +1234,7 @@ test('awaits durable launch intent registration before the native fork and fails
 
 test('fences a pre-ready reservation without a launch intent as not_started', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-pre-ready-fence-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const workers = factory(directory, [], undefined, fakeIdentityControl().control,
     async () => TEST_KERNEL_BOOT_ID, fixture, launchRepositoryFixture(repository));
@@ -1269,7 +1258,7 @@ test('fences a pre-ready reservation without a launch intent as not_started', as
 
 test('serving-set confirmation requires signed cleanup even after a physical exit row and settles both ledgers', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-serving-cleanup-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000b1', '50000000-0000-4000-8000-0000000000b1', 45101, 46101);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
@@ -1321,7 +1310,7 @@ test('serving-set confirmation requires signed cleanup even after a physical exi
 
 test('pre-ready candidate whose launch already settled still writes the missing candidate proof', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-pre-ready-settled-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000b2', '50000000-0000-4000-8000-0000000000b2', 45102, 46102);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
@@ -1350,7 +1339,7 @@ test('pre-ready candidate whose launch already settled still writes the missing 
 
 test('an admitted live pre-ready launch is not released just because unsettled launches are empty', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-pre-ready-admitted-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000b3', '50000000-0000-4000-8000-0000000000b3', 45103, 46103);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
@@ -1377,7 +1366,7 @@ test('an admitted live pre-ready launch is not released just because unsettled l
 
 test('a pre-ready attempt without durable allocation facts is not released', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-pre-ready-no-facts-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const workers = factory(directory, [], undefined, fakeIdentityControl().control,
     async () => TEST_KERNEL_BOOT_ID, fixture,
@@ -1398,7 +1387,7 @@ test('a pre-ready attempt without durable allocation facts is not released', asy
 
 test('debt-only pass fences a crashed reservation without forking', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-debt-reservation-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const allocation = { mutation_id: 'debt-reservation', worker_slot: 0, attempt_no: 1 } as const;
   const launchRepository = {
@@ -1423,7 +1412,7 @@ test('debt-only pass fences a crashed reservation without forking', async () => 
 
 test('a startup launch stays unknown until signed cleanup arrives, then releases', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-debt-startup-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000c1', '50000000-0000-4000-8000-0000000000c1', 45104, 46104);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
@@ -1458,7 +1447,7 @@ test('a startup launch stays unknown until signed cleanup arrives, then releases
 
 test('debt-only pass leaves every legal admitted member alone even with a free guard', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-debt-legal-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = onlineWorker('40000000-0000-4000-8000-0000000000c2', '50000000-0000-4000-8000-0000000000c2', 45105, 46105);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
@@ -1490,7 +1479,7 @@ test('debt-only pass leaves every legal admitted member alone even with a free g
 
 test.each([false, true])('an admitted startup with frozen=%s reclaims only capacity from its free original guard', async (frozen) => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-startup-capacity-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const worker = onlineWorker(randomUUID(), randomUUID(), 45107, 46107);
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });
   const endedOwners: string[] = [];
@@ -1610,7 +1599,7 @@ test('startup capacity recovery resumes after an interruption between durable ex
 
 test('only exact failed cleanup and the free original guard reclaim an admitted, exited launch', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-factory-reclaim-'));
-  const repository = ConfigRepository.open(join(directory, 'config.db'));
+  const repository = ConfigRepository.open(':memory:');
   const fixture = configurationRepositoryFixture(repository);
   const worker = await completedWorker(onlineWorker(randomUUID(), randomUUID(), 45106, 46106));
   const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: worker.identity.worker_instance_id });

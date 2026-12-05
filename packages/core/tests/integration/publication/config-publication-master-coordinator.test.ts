@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DEFAULT_PUBLICATION_POLICY, type ConfigurationAggregate, type Sha256Digest } from '@jeffusion/bungee-types';
@@ -395,13 +395,44 @@ class FakeAdmissionController implements WorkerAdmissionController {
   }
 }
 
-function openRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
-  const root = mkdtempSync(join(tmpdir(), 'bungee-master-publication-'));
-  roots.push(root);
-  const repository = ConfigRepository.open(join(root, 'config.db'));
+let templateRoot: string | undefined;
+let templateDbPath: string;
+let startupRepository: ConfigRepository;
+
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'bungee-master-publication-template-'));
+  templateDbPath = join(templateRoot, 'config.db');
+  ConfigRepository.open(templateDbPath).close();
+  startupRepository = ConfigRepository.open(':memory:');
+  startupRepository.getDatabase().exec('PRAGMA query_only=ON');
+});
+
+afterAll(() => {
+  startupRepository?.close();
+  if (templateRoot !== undefined) rmSync(templateRoot, { recursive: true, force: true });
+});
+
+function readonlyStartupRepository(): { readonly repository: ConfigRepository } {
+  launchLedger = startupRepository;
+  return { repository: startupRepository };
+}
+
+function openRepository(): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:');
   repositories.push(repository);
   launchLedger = repository;
-  return { repository, dbPath: join(root, 'config.db') };
+  return { repository };
+}
+
+function openFileRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
+  const root = mkdtempSync(join(tmpdir(), 'bungee-master-publication-'));
+  roots.push(root);
+  const dbPath = join(root, 'config.db');
+  copyFileSync(templateDbPath, dbPath);
+  const repository = ConfigRepository.open(dbPath);
+  repositories.push(repository);
+  launchLedger = repository;
+  return { repository, dbPath };
 }
 
 function reopen(repository: ConfigRepository, dbPath: string): ConfigRepository {
@@ -488,7 +519,7 @@ afterEach(() => {
 describe('MasterConfigPublicationCoordinator', () => {
   for (const retirementFrozen of [false, true]) {
     test(`publishing recovery preserves immutable serving attempts across the pre-admission crash window (retirement frozen=${retirementFrozen})`, async () => {
-      const opened = openRepository();
+      const opened = openFileRepository();
       const mutation = `pre-admission-authority-${retirementFrozen}`;
       commit(opened.repository, mutation, [0, 1]);
       opened.repository.beginPublication(mutation, CREATED_AT + 1);
@@ -634,7 +665,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('starts current revision without creating a durable operation', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const events: string[] = [];
     const factory = new FakeFactory(events);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -677,7 +708,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('commits the exact ready current set before reporting startup ready', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const events: string[] = [];
     const admission = new FakeAdmissionController(events);
     const factory = new FakeFactory(events);
@@ -707,7 +738,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test.each(['prepare', 'commit'] as const)('cleans newly ready current workers and preserves existing admission when %s is known to fail', async (phase) => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const events: string[] = [];
     const existing = new FakeWorker(0, 40, events);
@@ -746,7 +777,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('fails current startup on timeout and cleans every new worker listener and timer', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new ManualScheduler();
     const factory = new FakeFactory([]);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -769,7 +800,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('repairs a missing slot around a published admitted survivor without restarting it', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const existing = new FakeWorker(0, 10, []);
     const admission = new WorkerAdmissionRegistry();
@@ -804,7 +835,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('keeps unproven retired workers owned when startup drain cannot confirm exit', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const events: string[] = [];
     const scheduler = new ManualScheduler();
@@ -842,7 +873,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('rejects wrong-generation existing workers before repairing current capacity', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const factory = new FakeFactory([]);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -891,7 +922,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('rejects malformed generated instance ids before startup factory effects', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const factory = new FakeFactory([]);
     const coordinator = new MasterConfigPublicationCoordinator({
       repository, workerFactory: factory, workerCount: 1,
@@ -944,7 +975,6 @@ describe('MasterConfigPublicationCoordinator', () => {
       expect(old.sent).toEqual([]);
       expect(spawnedEvents).toEqual([]);
     },
-    30_000,
   );
 
   test('rejects a replacement that reuses the old process object without terminating it', async () => {
@@ -973,7 +1003,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('does not signal a current-startup process whose PID conflicts with an existing worker', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const existing = new FakeWorker(0, 70, []);
     const spawnedEvents: string[] = [];
@@ -1066,11 +1096,11 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('rejects malformed old process sets before spawning replacements', async () => {
     // Given / When / Then
+    const { repository } = openRepository();
+    commit(repository, 'invalid-old', [0]);
+    const active = repository.getActivePublication();
+    if (active === null) throw new Error('active publication missing');
     for (const malformed of ['pid', 'generation', 'duplicate-reference'] as const) {
-      const { repository } = openRepository();
-      commit(repository, `invalid-old-${malformed}`, [0]);
-      const active = repository.getActivePublication();
-      if (active === null) throw new Error('active publication missing');
       const scheduler = new ManualScheduler();
       const factory = new FakeFactory([]);
       const identity = malformed === 'generation'
@@ -1097,11 +1127,11 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('rejects distinct old workers with duplicate slot PID or instance', async () => {
     // Given / When / Then
+    const { repository } = openRepository();
+    commit(repository, 'duplicate-old', [0, 1]);
+    const active = repository.getActivePublication();
+    if (active === null) throw new Error('active publication missing');
     for (const duplicate of ['slot', 'pid', 'instance'] as const) {
-      const { repository } = openRepository();
-      commit(repository, `duplicate-old-${duplicate}`, [0, 1]);
-      const active = repository.getActivePublication();
-      if (active === null) throw new Error('active publication missing');
       const sharedInstance = '30000000-0000-4000-8000-000000000099';
       const first = new FakeWorker(0, 10, [], true, {
         master_generation: MASTER_GENERATION,
@@ -1128,7 +1158,7 @@ describe('MasterConfigPublicationCoordinator', () => {
       expect(pending).rejects.toMatchObject({ code: 'invalid_options' });
       expect(factory.workers).toEqual([]);
     }
-  }, 30_000);
+  });
 
   test('marks draining before draining old workers and finalizes only after exit proof', async () => {
     // Given
@@ -1428,8 +1458,9 @@ describe('MasterConfigPublicationCoordinator', () => {
       if (active === null) throw new Error('active publication missing');
       const factory = new FakeFactory([]);
       const old = new FakeWorker(0, 10, []);
+      const scheduler = new ManualScheduler();
       const coordinator = new MasterConfigPublicationCoordinator({
-        repository, workerFactory: factory, workerCount: 1,
+        repository, workerFactory: factory, workerCount: 1, scheduler,
         clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
       });
       const pending = coordinator.publish(active, [serving(old, 1, active.snapshot.content_hash)]);
@@ -1452,6 +1483,7 @@ describe('MasterConfigPublicationCoordinator', () => {
         default:
           throw new Error(`unexpected signal: ${signal}`);
       }
+      await fireSchedulerRounds(scheduler);
       const outcome = await pending;
       expect(outcome).toMatchObject({ kind: 'degraded', error_code: 'replacement_convergence_failed' });
       expect(old.sent).toEqual([]);
@@ -1525,8 +1557,9 @@ describe('MasterConfigPublicationCoordinator', () => {
       const active = repository.getActivePublication();
       if (active === null) throw new Error('active publication missing');
       const factory = new FakeFactory([]);
+      const scheduler = new ManualScheduler();
       const coordinator = new MasterConfigPublicationCoordinator({
-        repository, workerFactory: factory, workerCount: 1,
+        repository, workerFactory: factory, workerCount: 1, scheduler,
         clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
         ...PROCESS_OPTIONS,
       });
@@ -1547,6 +1580,7 @@ describe('MasterConfigPublicationCoordinator', () => {
         content_hash: active.snapshot.content_hash, plugin_catalog_hash: PLUGIN_CATALOG_HASH,
         private_port: 41_000, plugin_runtime_generation: 0,
         required_plugins: [], serving_plugins: [], publication });
+      await fireSchedulerRounds(scheduler);
       const outcome = await pending;
       expect(outcome).toMatchObject({ kind: 'degraded', failures: [
         expect.objectContaining({ code: 'mismatched_message' }),
@@ -1557,42 +1591,66 @@ describe('MasterConfigPublicationCoordinator', () => {
   test('requires exact drain hash and publication before accepting drained ACK', async () => {
     // Given / When / Then
     for (const mismatch of ['hash', 'publication'] as const) {
-      const { repository } = openRepository();
-      commit(repository, `drain-ack-${mismatch}`, [0], { ...AGGREGATE,
-        logical_configuration: { ...AGGREGATE.logical_configuration,
-          publication: { ...DEFAULT_PUBLICATION_POLICY, worker_exit_timeout_ms: 1_000 } } });
-      const active = repository.getActivePublication();
-      if (active === null) throw new Error('active publication missing');
-      const factory = new FakeFactory([]);
-      const old = new FakeWorker(0, mismatch === 'hash' ? 40 : 41, []);
-      const coordinator = new MasterConfigPublicationCoordinator({
-        repository, workerFactory: factory, workerCount: 1,
-        clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
-      });
-      const pending = coordinator.publish(active, [serving(old, 1, active.snapshot.content_hash)]);
-      await flushMicrotasks();
-      const replacement = factory.workers[0];
-      const target = repository.getActivePublication()?.targets[0];
-      if (replacement === undefined || target === undefined) throw new Error('replacement missing');
-      publicationReady(replacement, { mutation_id: active.operation.mutation_id,
-        attempt_no: target.attempt_no, drain_recovery_generation: target.drain_recovery_generation },
-      active.snapshot.revision, active.snapshot.content_hash);
-      await flushMicrotasks();
-      await waitForDrainTerminalSubscription(old);
-      old.emit({ status: 'worker-drained', pid: old.pid, revision: 1,
-        content_hash: mismatch === 'hash' ? `sha256:${'f'.repeat(64)}` : active.snapshot.content_hash,
-        plugin_catalog_hash: PLUGIN_CATALOG_HASH,
-        publication: mismatch === 'publication'
-          ? { mutation_id: 'wrong', attempt_no: 1, drain_recovery_generation: 0 } : null });
-      old.drainStatus = async () => old.drainEvidence;
-      old.exit();
-      const outcome = await pending;
+      let fakeNow = Date.now();
+      const now = spyOn(Date, 'now').mockImplementation(() => fakeNow);
+      try {
+        const { repository } = openRepository();
+        commit(repository, `drain-ack-${mismatch}`, [0], { ...AGGREGATE,
+          logical_configuration: { ...AGGREGATE.logical_configuration,
+            publication: { ...DEFAULT_PUBLICATION_POLICY, worker_exit_timeout_ms: 1_000 } } });
+        const active = repository.getActivePublication();
+        if (active === null) throw new Error('active publication missing');
+        const factory = new FakeFactory([]);
+        const old = new FakeWorker(0, mismatch === 'hash' ? 40 : 41, []);
+        const timers = new Set<{ delayMs: number; callback: () => void }>();
+        const scheduler: PublicationScheduler = {
+          schedule(delayMs, callback) {
+            const entry = { delayMs, callback };
+            timers.add(entry);
+            return { cancel() { timers.delete(entry); } };
+          },
+        };
+        const coordinator = new MasterConfigPublicationCoordinator({
+          repository, workerFactory: factory, workerCount: 1, scheduler,
+          clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
+        });
+        let settled = false;
+        const pending = coordinator.publish(active, [serving(old, 1, active.snapshot.content_hash)])
+          .finally(() => { settled = true; });
+        await flushMicrotasks();
+        const replacement = factory.workers[0];
+        const target = repository.getActivePublication()?.targets[0];
+        if (replacement === undefined || target === undefined) throw new Error('replacement missing');
+        publicationReady(replacement, { mutation_id: active.operation.mutation_id,
+          attempt_no: target.attempt_no, drain_recovery_generation: target.drain_recovery_generation },
+        active.snapshot.revision, active.snapshot.content_hash);
+        await flushMicrotasks();
+        await waitForDrainTerminalSubscription(old);
+        old.emit({ status: 'worker-drained', pid: old.pid, revision: 1,
+          content_hash: mismatch === 'hash' ? `sha256:${'f'.repeat(64)}` : active.snapshot.content_hash,
+          plugin_catalog_hash: PLUGIN_CATALOG_HASH,
+          publication: mismatch === 'publication'
+            ? { mutation_id: 'wrong', attempt_no: 1, drain_recovery_generation: 0 } : null });
+        old.drainStatus = async () => old.drainEvidence;
+        old.exit();
+        for (let round = 0; round < 50 && !settled; round++) {
+          await flushMicrotasks();
+          if (settled || timers.size === 0) continue;
+          const entries = [...timers];
+          fakeNow += Math.min(...entries.map(entry => entry.delayMs));
+          for (const entry of entries) if (timers.delete(entry)) entry.callback();
+        }
+        expect(settled).toBe(true);
+        const outcome = await pending;
 
-      expect(await old.verifyExactExit()).toMatchObject({ exited: true, pid: old.pid });
-      expect(old.events.some((event) => event.startsWith(`terminate:${old.pid}:`))).toBeFalse();
-      expect(repository.getActivePublication()?.operation.state).toBe('draining');
-      expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
-        error: [expect.objectContaining({ acknowledgementFailure: expect.objectContaining({ code: 'mismatched_message' }), exitEvidence: null })] });
+        expect(await old.verifyExactExit()).toMatchObject({ exited: true, pid: old.pid });
+        expect(old.events.some((event) => event.startsWith(`terminate:${old.pid}:`))).toBeFalse();
+        expect(repository.getActivePublication()?.operation.state).toBe('draining');
+        expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
+          error: [expect.objectContaining({ acknowledgementFailure: expect.objectContaining({ code: 'mismatched_message' }), exitEvidence: null })] });
+      } finally {
+        now.mockRestore();
+      }
     }
   });
 
@@ -1769,7 +1827,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('reopens publishing and fences every target with master recovery attempts', async () => {
     // Given
-    const opened = openRepository();
+    const opened = openFileRepository();
     commit(opened.repository, 'publishing-recovery', [0, 1]);
     opened.repository.beginPublication('publishing-recovery', CREATED_AT + 1);
     opened.repository.beginWorkerAttempt('publishing-recovery', 0, 0, 'initial', CREATED_AT + 2);
@@ -1840,7 +1898,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('reopens committed publication and begins master recovery attempts', async () => {
     // Given
-    const opened = openRepository();
+    const opened = openFileRepository();
     commit(opened.repository, 'committed-recovery', [0]);
     const repository = reopen(opened.repository, opened.dbPath);
     const factory = new FakeFactory([]);
@@ -1972,7 +2030,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('fences draining recovery once, admits fresh workers, and refuses to finalize without old-generation exit proof', async () => {
     // Given
-    const opened = openRepository();
+    const opened = openFileRepository();
     commit(opened.repository, 'draining-recovery', [0]);
     opened.repository.beginPublication('draining-recovery', CREATED_AT + 1);
     opened.repository.beginWorkerAttempt('draining-recovery', 0, 0, 'initial', CREATED_AT + 2);
@@ -2386,7 +2444,7 @@ describe('MasterConfigPublicationCoordinator', () => {
   test('returns startup outcome unknown for send, partial spawn, and unconfirmed cleanup failures', async () => {
     // Given / When / Then
     for (const failure of ['send', 'spawn', 'unconfirmed'] as const) {
-      const { repository } = openRepository();
+      const { repository } = readonlyStartupRepository();
       const scheduler = new ManualScheduler();
       const factory = new FakeFactory([]);
       if (failure === 'spawn') factory.failAtSpawn = 2;
@@ -2452,33 +2510,11 @@ describe('MasterConfigPublicationCoordinator', () => {
     await startup;
     const publish = coordinator.publish(active, []);
     const sameMutation = coordinator.publish(active, [serving(new FakeWorker(0, 99, []), 1, active.snapshot.content_hash)]);
+    const startupDuringPublish = coordinator.startCurrent(repository.getSnapshot());
     const recoveryOverlap = coordinator.recoverAndPublish();
-    expect(sameMutation).rejects.toMatchObject({ code: 'concurrent_publication' });
+    await expect(sameMutation).rejects.toMatchObject({ code: 'concurrent_publication' });
+    await expect(startupDuringPublish).rejects.toMatchObject({ code: 'concurrent_publication' });
     expect(recoveryOverlap).rejects.toMatchObject({ code: 'concurrent_publication' });
-    await flushMicrotasks();
-    await fireSchedulerRounds(scheduler);
-    await publish;
-  });
-
-  test('rejects startCurrent while publish owns the coordinator lease', async () => {
-    // Given
-    const { repository } = openRepository();
-    commit(repository, 'publish-blocks-start', [0]);
-    const active = repository.getActivePublication();
-    if (active === null) throw new Error('active publication missing');
-    const scheduler = new ManualScheduler();
-    const factory = new FakeFactory([]);
-    const coordinator = new MasterConfigPublicationCoordinator({
-      repository, workerFactory: factory, workerCount: 1, scheduler,
-      clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
-    });
-
-    // When
-    const publish = coordinator.publish(active, []);
-    const startup = coordinator.startCurrent(repository.getSnapshot());
-
-    // Then
-    expect(startup).rejects.toMatchObject({ code: 'concurrent_publication' });
     await flushMicrotasks();
     await fireSchedulerRounds(scheduler);
     await publish;
@@ -2486,7 +2522,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('settles every startup waiter immediately when one of multiple sends throws', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new ManualScheduler();
     const factory = new FakeFactory([]);
     const originalSpawn = factory.spawn.bind(factory);
@@ -2512,7 +2548,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('handles synchronous timeout scheduling without TDZ or leaked timeout state', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new SynchronousScheduler();
     const factory = new FakeFactory([]);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -2531,7 +2567,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('settles from waiter timeout when worker control send never settles', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new ManualScheduler();
     const factory = new FakeFactory([]);
     const originalSpawn = factory.spawn.bind(factory);
@@ -2684,7 +2720,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('cleans installed startup message listener when exit subscription initialization throws', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const factory = new FakeFactory([]);
     const originalSpawn = factory.spawn.bind(factory);
     factory.spawn = (identity): FakeWorker => {
@@ -2718,7 +2754,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('removes both startup subscriptions when scheduler initialization throws', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new ManualScheduler();
     scheduler.scheduleFailures = 1;
     const factory = new FakeFactory([]);
@@ -2774,7 +2810,7 @@ describe('MasterConfigPublicationCoordinator', () => {
   });
 
   test('preserves an existing current worker private port without restarting it', async () => {
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const existing = new FakeWorker(0, 10, []);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -2796,7 +2832,7 @@ describe('MasterConfigPublicationCoordinator', () => {
   });
 
   test('rejects existing current evidence from a different plugin catalog', async () => {
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const existing = new FakeWorker(0, 10, []);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -2810,7 +2846,7 @@ describe('MasterConfigPublicationCoordinator', () => {
   });
 
   test('rejects invalid current serving evidence before spawning', async () => {
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const snapshot = repository.getSnapshot();
     const factory = new FakeFactory([]);
     const coordinator = new MasterConfigPublicationCoordinator({
@@ -2830,41 +2866,44 @@ describe('MasterConfigPublicationCoordinator', () => {
     expect(factory.workers).toEqual([]);
   });
 
-  test.each([
-    ['zero private port', (evidence: ServingConfigWorker): ServingConfigWorker => ({
-      ...evidence, private_port: 0,
-    })],
-    ['wrong catalog hash', (evidence: ServingConfigWorker): ServingConfigWorker => ({
-      ...evidence, plugin_catalog_hash: OTHER_PLUGIN_CATALOG_HASH,
-    })],
-    ['malformed publication', (evidence: ServingConfigWorker): ServingConfigWorker => ({
-      ...evidence, publication: { mutation_id: 'invalid publication', attempt_no: 0, drain_recovery_generation: -1 },
-    })],
-  ])('rejects %s old serving evidence before repository mutation or spawn', async (_caseName, invalidate) => {
+  test('rejects invalid old serving evidence before repository mutation or spawn', async () => {
+    const cases = [
+      ['zero private port', (evidence: ServingConfigWorker): ServingConfigWorker => ({
+        ...evidence, private_port: 0,
+      })],
+      ['wrong catalog hash', (evidence: ServingConfigWorker): ServingConfigWorker => ({
+        ...evidence, plugin_catalog_hash: OTHER_PLUGIN_CATALOG_HASH,
+      })],
+      ['malformed publication', (evidence: ServingConfigWorker): ServingConfigWorker => ({
+        ...evidence, publication: { mutation_id: 'invalid publication', attempt_no: 0, drain_recovery_generation: -1 },
+      })],
+    ] as const;
     const { repository } = openRepository();
     commit(repository, 'invalid-old-serving', [0]);
     const active = repository.getActivePublication();
     if (active === null) throw new Error('active publication missing');
-    const factory = new FakeFactory([]);
-    const originalSpawn = factory.spawn.bind(factory);
-    factory.spawn = (identity): FakeWorker => {
-      const replacement = originalSpawn(identity);
-      replacement.sendError = new Error('replacement failed');
-      return replacement;
-    };
-    const coordinator = new MasterConfigPublicationCoordinator({
-      repository, workerFactory: factory, workerCount: 1,
-      clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
-    });
-    const old = invalidate(serving(new FakeWorker(0, 10, []), 1, active.snapshot.content_hash));
+    for (const [, invalidate] of cases) {
+      const factory = new FakeFactory([]);
+      const originalSpawn = factory.spawn.bind(factory);
+      factory.spawn = (identity): FakeWorker => {
+        const replacement = originalSpawn(identity);
+        replacement.sendError = new Error('replacement failed');
+        return replacement;
+      };
+      const coordinator = new MasterConfigPublicationCoordinator({
+        repository, workerFactory: factory, workerCount: 1,
+        clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
+      });
+      const old = invalidate(serving(new FakeWorker(0, 10, []), 1, active.snapshot.content_hash));
 
-    expect(coordinator.publish(active, [old])).rejects.toMatchObject({ code: 'invalid_options' });
-    expect(factory.workers).toEqual([]);
-    expect(repository.getActivePublication()?.operation.state).toBe('committed');
+      await expect(coordinator.publish(active, [old])).rejects.toMatchObject({ code: 'invalid_options' });
+      expect(factory.workers).toEqual([]);
+      expect(repository.getActivePublication()?.operation.state).toBe('committed');
+    }
   });
 
   test('rejects a malformed coordinator plugin catalog hash', () => {
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     expect(() => Reflect.construct(BaseMasterConfigPublicationCoordinator, [{
       repository, workerFactory: new FakeFactory([]), workerCount: 1,
       clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
@@ -2886,13 +2925,16 @@ describe('MasterConfigPublicationCoordinator', () => {
       worker.terminationError = new Error('terminate failed');
       return worker;
     };
+    const scheduler = new ManualScheduler();
     const coordinator = new MasterConfigPublicationCoordinator({
-      repository, workerFactory: factory, workerCount: 1,
+      repository, workerFactory: factory, workerCount: 1, scheduler,
       clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
     });
 
     // When
-    const outcome = await coordinator.publish(active, []);
+    const pending = coordinator.publish(active, []);
+    await fireSchedulerRounds(scheduler);
+    const outcome = await pending;
 
     // Then
     expect(outcome).toMatchObject({ kind: 'outcome_unknown', code: 'worker_exit_unconfirmed' });
@@ -2912,8 +2954,9 @@ describe('MasterConfigPublicationCoordinator', () => {
     const old = new FakeWorker(0, 10, []);
     old.exitSubscribeFailures = 2;
     old.terminateExits = false;
+    const scheduler = new ManualScheduler();
     const coordinator = new MasterConfigPublicationCoordinator({
-      repository, workerFactory: factory, workerCount: 1,
+      repository, workerFactory: factory, workerCount: 1, scheduler,
       clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
     });
 
@@ -2925,6 +2968,7 @@ describe('MasterConfigPublicationCoordinator', () => {
     if (worker === undefined || target === undefined) throw new Error('replacement target missing');
     publicationReady(worker, { mutation_id: 'drain-init-total', attempt_no: target.attempt_no,
       drain_recovery_generation: target.drain_recovery_generation }, 2, active.snapshot.content_hash);
+    await fireSchedulerRounds(scheduler);
     const outcome = await pending;
 
     // Then
@@ -2938,7 +2982,7 @@ describe('MasterConfigPublicationCoordinator', () => {
 
   test('ignores throwing unsubscribe and cancel callbacks without rejecting startup', async () => {
     // Given
-    const { repository } = openRepository();
+    const { repository } = readonlyStartupRepository();
     const scheduler = new ManualScheduler();
     scheduler.cancelFails = true;
     const factory = new FakeFactory([]);

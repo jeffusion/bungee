@@ -1,22 +1,50 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadImmutableControlArtifact } from '../../../src/plugin-control/artifact-loader';
 import type { ControlHostContext, PluginControl } from '../../../src/plugin-control/contracts';
+import { parsePluginManifestText } from '../../../src/plugin-manifest-catalog';
 import { PluginManifestCatalog } from '../../../src/plugin-manifest-catalog/catalog';
 import { PluginStateClient } from '../../../src/plugin-state/client';
 import { createAsyncMasterStats, migrateAccessDatabaseAsync } from '../../../src/master-runtime/observability-client';
 import type { MasterStatsApi } from '../../../src/master-runtime/master-stats';
 import type { TokenStatsMeteringStorage } from '../../../src/plugin.types.ts';
-import { BUILTINS } from '../../helpers/plugin-manifest-catalog';
 
-test('repository control artifacts load through the built public package SDK', async () => {
-  const catalog = await PluginManifestCatalog.build({ scanDirectories: [BUILTINS] });
-  const controls = catalog.records().filter(record => record.controlPath !== undefined);
-  expect(controls.length).toBeGreaterThan(0);
-  for (const record of controls) expect(typeof (await loadImmutableControlArtifact(record)).createControl).toBe('function');
-}, 30_000);
+const builtRoot = resolve(import.meta.dir, '../../../dist/plugins');
+const sourceRoot = resolve(import.meta.dir, '../../../../../plugins');
+const builtinNames = [
+  'anthropic-request-sanitizer', 'anthropic-tool-name-transformer', 'chatgpt-oauth', 'codex-router',
+  'deepseek-reasoning-fix', 'key-access', 'key-rate-limit', 'llm-protocol-adapter', 'llm-tps',
+  'model-mapping', 'models-dev', 'request-body-redaction', 'request-logs', 'signature-repair',
+  'token-budget', 'token-metering', 'token-stats', 'user-auth',
+];
+let catalogPromise: ReturnType<typeof PluginManifestCatalog.build> | undefined;
+function builtCatalog() {
+  return catalogPromise ??= PluginManifestCatalog.build({ scanDirectories: [builtRoot] });
+}
+
+test('distribution catalog preserves all built-in manifests and loads their controls', async () => {
+  const catalog = await builtCatalog();
+  expect(catalog.names()).toEqual(builtinNames);
+  for (const record of catalog.records()) {
+    const name = record.name;
+    const source = parsePluginManifestText(await Bun.file(join(sourceRoot, name, 'manifest.json')).text());
+    expect(record.manifest).toEqual({
+      ...source,
+      main: 'index.js',
+      ...(source.control ? { control: { ...source.control, entry: 'control.js' } } : {}),
+      ...(source.ingress ? { ingress: { ...source.ingress, entry: 'ingress.js' } } : {}),
+    });
+    expect(record.mainPath).toBe(await realpath(join(builtRoot, name, 'index.js')));
+    if (record.controlPath) {
+      expect(typeof (await loadImmutableControlArtifact(record)).createControl).toBe('function');
+      const contents = await Bun.file(record.controlPath).text();
+      expect(contents).not.toContain('aliasedRequire');
+      expect(contents).not.toContain('winston-daily-rotate-file');
+    }
+  }
+});
 
 test('formal token statistics and budget bundles start against the real plugin-state Worker', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bungee-built-control-start-'));
@@ -25,7 +53,7 @@ test('formal token statistics and budget bundles start against the real plugin-s
   const controls: PluginControl[] = [];
   const lifetime = new AbortController();
   try {
-    const catalog = await PluginManifestCatalog.build({ scanDirectories: [resolve(import.meta.dir, '../../../dist/plugins')] });
+    const catalog = await builtCatalog();
     state = await PluginStateClient.open(join(directory, 'plugin-state.db'), { initialize: true });
     const accessDatabase = join(directory, 'access.db');
     await migrateAccessDatabaseAsync(accessDatabase);
@@ -60,4 +88,4 @@ test('formal token statistics and budget bundles start against the real plugin-s
     await state?.close();
     await rm(directory, { recursive: true, force: true });
   }
-}, 30_000);
+});

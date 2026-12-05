@@ -5,11 +5,11 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {gzipSync,zstdCompressSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
-import {createPublicRequestForwarder} from '../../packages/core/src/public-listener/forwarding';
+import {createPublicRequestForwarder} from '../../src/public-listener/forwarding';
 const encoder=new TextEncoder();const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 async function worker(target:string){
   const root=await mkdtemp(join(tmpdir(),'bungee-opaque-process-'));
-  const source=`import {handleRequest} from ${JSON.stringify(resolve(import.meta.dir,'../../packages/core/src/worker/request/handler.ts'))};
+  const source=`import {handleRequest} from ${JSON.stringify(resolve(import.meta.dir,'../../src/worker/request/handler.ts'))};
     const cfg={routes:[{path:'/test',endpoints:[{target:${JSON.stringify(target)}}]}]};
     const logging={accessLogWriter:{write(){},updateResponseBodyId(){},updateProtocolOutcome(){}},fileLogWriter:{write(){}}};
     const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(req){return handleRequest(req,cfg,{logging});}});
@@ -36,7 +36,7 @@ test('real ingress → worker child → upstream preserves compressed/malformed/
       const res=await Bun.fetch(pipeline.url+'/test',{method:'POST',body:Uint8Array.from(bytes),headers:{'content-type':type,'content-encoding':coding},decompress:false});const output=new Uint8Array(await res.arrayBuffer());expect(res.status).toBe(200);expect(hash(received.at(-1)!.bytes)).toBe(hash(bytes));expect(hash(output)).toBe(hash(bytes));expect(received.at(-1)!.coding).toBe(coding);expect(res.headers.get('content-encoding')).toBe(coding);
     }
   }finally{await pipeline.close();}
-},15000);
+});
 test('real ingress streams request and response chunks before their respective EOF',async()=>{
   let firstUpload!:()=>void;const uploadObserved=new Promise<void>(resolve=>{firstUpload=resolve;});
   let responseFinish!:()=>void;const responseGate=new Promise<void>(resolve=>{responseFinish=resolve;});
@@ -49,4 +49,4 @@ test('real ingress streams request and response chunks before their respective E
     const pending=Bun.fetch(pipeline.url+'/test',{method:'POST',body:bytes,decompress:false});await Promise.race([uploadObserved,Bun.sleep(2000).then(()=>{throw new Error('upload buffered until EOF');})]);finishUpload();
     const response=await pending;const reader=response.body!.getReader();expect(new TextDecoder().decode((await reader.read()).value)).toBe('response-first');responseFinish();expect(new TextDecoder().decode((await reader.read()).value)).toBe('response-last');expect((await reader.read()).done).toBe(true);
   }finally{finishUpload();responseFinish();await pipeline.close();}
-},15000);
+});

@@ -54,6 +54,26 @@ describe('test scope selection', () => {
     const value = plan(['plugins/a/server/index.ts']);
     expect(value.files.integration).toEqual(['plugins/a','plugins/b','plugins/c','packages/core','root'].map(m => entry(m,'integration')).sort());
   });
+  test('plugin server changes select package integration consumers of the plugin', () => {
+    const cli = entry('packages/cli','integration');
+    const relations = buildRelations({ ...snapshot, 'plugins/a/server/api.ts': 'export const value = 1;',
+      [cli]: "import {value} from '../../../../plugins/a/server/api';" });
+    const result = plan(['plugins/a/server/index.ts'], { relations });
+    expect(result.mode).toBe('affected');
+    expect(result.files.integration).toEqual(['plugins/a','plugins/b','plugins/c','packages/cli','packages/core','root'].map(m => entry(m,'integration')).sort());
+  });
+  test('plugin changes select CLI recovery that uses the built plugin', async () => {
+    const cli = 'packages/cli/tests/integration/commands/recovery-file.test.ts';
+    const manifest = 'plugins/user-auth/manifest.json';
+    const relations = buildRelations(Object.fromEntries(await Promise.all([cli, manifest].map(async file =>
+      [file, await Bun.file(new URL(`../../../../${file}`, import.meta.url)).text()] as const))));
+    const result = plan(['plugins/user-auth/server/control.ts'], {
+      paths: [...paths, cli, entry('plugins/user-auth', 'integration')], relations,
+    });
+    expect(result.mode).toBe('affected');
+    expect(result.build).toBe(true);
+    expect(result.files.integration).toContain(cli);
+  });
   test('manifest includes dependent integrations and multiple edits form a sorted union', () => {
     const value = plan(['plugins/a/manifest.json','packages/cli/src/index.ts','docs/a.md','plugins/a/manifest.json']);
     expect(value.files.integration).toEqual(['plugins/a','plugins/b','plugins/c','packages/core','packages/cli','root'].map(m => entry(m,'integration')).sort());

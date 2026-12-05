@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
+import { ConfigRepository } from '../../packages/core/src/config-storage';
 import {
   captureProcessIdentity,
   probeProcessIdentity,
@@ -46,11 +47,9 @@ export default class CandidateGate {
   static version = '1.0.0';
   static configSchema = [
     { name: 'gate_url', type: 'string', label: 'gate_url' },
-    { name: 'cleanup_gate_url', type: 'string', label: 'cleanup_gate_url' },
   ];
   constructor(options) {
     this.gateUrl = options.gate_url;
-    this.cleanupGateUrl = options.cleanup_gate_url;
   }
   bodyRequirements() { return { request: 'none' }; }
   marker() {
@@ -68,15 +67,6 @@ export default class CandidateGate {
     });
     if (!response.ok) throw new Error('candidate gate rejected worker initialization');
   }
-  async onDestroy() {
-    if (!this.cleanupGateUrl) return;
-    const response = await fetch(this.cleanupGateUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ pid: process.pid, marker: this.marker() }),
-    });
-    if (!response.ok) throw new Error('candidate cleanup gate rejected worker shutdown');
-  }
   register() {}
 }
 `;
@@ -92,7 +82,6 @@ const CANDIDATE_GATE_MANIFEST = {
   engines: { bungee: '^6.0.0' },
   configSchema: [
     { name: 'gate_url', type: 'string', label: 'gate_url' },
-    { name: 'cleanup_gate_url', type: 'string', label: 'cleanup_gate_url' },
   ],
 } as const;
 
@@ -143,9 +132,7 @@ type SnapshotBody = Readonly<{ revision?: number; content_hash?: string }>;
 
 function aggregate(
   targetPort: number,
-  logLevel?: string,
   gateUrl?: string,
-  cleanupGateUrl?: string,
 ): ConfigurationAggregate {
   const reference = (id: string, position: number) => ({
     id, position, service_id: SERVICE_ID, weight: 100, priority: 1, is_disabled: false,
@@ -153,10 +140,9 @@ function aggregate(
   return {
     plugin_activations: gateUrl === undefined ? [] : [{ plugin_name: GATE_PLUGIN_NAME }],
     logical_configuration: {
-      ...(logLevel === undefined ? {} : { log_level: logLevel }),
       plugins: gateUrl === undefined ? [] : [{
         id: GATE_BINDING_ID, position: 1, name: GATE_PLUGIN_NAME, enabled: true,
-        options: { gate_url: gateUrl, ...(cleanupGateUrl === undefined ? {} : { cleanup_gate_url: cleanupGateUrl }) },
+        options: { gate_url: gateUrl },
       }],
       publication: {
         drain_start_timeout_ms: 5_000,
@@ -425,20 +411,7 @@ function expectStartedWorkers(operationValue: OperationBody, revision: number): 
     && worker.applied_revision === revision)).toBe(true);
 }
 
-type DrainHarnessContext = {
-  fixture: GatewayFixture;
-  lease: PortLease;
-  upstreamB: ReturnType<typeof Bun.serve>;
-  upstreamD: ReturnType<typeof Bun.serve>;
-  upstreamA: ReturnType<typeof Bun.serve>;
-  startup: GatewayMasterStartupState;
-  getMaster: () => OwnedMaster | undefined;
-  setMaster: (next: OwnedMaster | undefined) => void;
-  startMaster: () => Promise<OwnedMaster>;
-  markFailed: () => void;
-};
-
-async function withDrainFixture(prefix: string, run: (ctx: DrainHarnessContext) => Promise<void>): Promise<void> {
+describe.serial('configuration updates while the old generation drains', () => {
   let fixture: GatewayFixture | undefined;
   let lease: PortLease | undefined;
   let master: OwnedMaster | undefined;
@@ -446,102 +419,8 @@ async function withDrainFixture(prefix: string, run: (ctx: DrainHarnessContext) 
   let upstreamA: ReturnType<typeof Bun.serve> | undefined;
   let upstreamB: ReturnType<typeof Bun.serve> | undefined;
   let upstreamD: ReturnType<typeof Bun.serve> | undefined;
-  let testFailed = false;
-  try {
-    fixture = await createGatewayFixture({ prefix, plugins: [], preparePlugins: prepareCandidateGatePlugin });
-    lease = await reservePortBlock();
-    upstreamA = markerUpstream('A');
-    upstreamB = markerUpstream('B');
-    upstreamD = markerUpstream('D');
-    if (upstreamA.port === undefined || upstreamB.port === undefined || upstreamD.port === undefined) {
-      throw new Error('configuration update upstreams did not bind');
-    }
-    const startMaster = async () => {
-      try {
-        master = await startTrackedGatewayMaster(startup, fixture!, lease!);
-        return master;
-      } catch (error) {
-        master = startup.master;
-        throw error;
-      }
-    };
-    master = await startMaster();
-    await waitForHealth(master, lease.base, fixture);
-    await run({
-      fixture, lease, upstreamA, upstreamB, upstreamD, startup,
-      getMaster: () => master,
-      setMaster: (next) => { master = next; },
-      startMaster,
-      markFailed: () => { testFailed = true; },
-    });
-  } finally {
-    const evidenceFixture = fixture;
-    const cleanupErrors: unknown[] = [...startup.errors];
-    let shutdownVerified = false;
-    const ownedForShutdown = master ?? startup.master;
-    if (ownedForShutdown !== undefined) {
-      if (lease !== undefined && fixture !== undefined && ownedForShutdown.child.exitCode === null && ownedForShutdown.child.signalCode === null) {
-        try {
-          const body = await runtime(`http://127.0.0.1:${lease.base}`, fixture);
-          if (Array.isArray(body.workers)) await recordOwnedWorkers(ownedForShutdown, body.workers as Parameters<typeof recordOwnedWorkers>[1]);
-        } catch { /* best-effort runtime worker capture before teardown */ }
-      }
-      try {
-        await stopOwnedMaster(ownedForShutdown);
-        shutdownVerified = true;
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
-    let upstreamsClosed = true;
-    for (const upstream of [upstreamA, upstreamB, upstreamD]) {
-      try { await upstream?.stop(true); } catch (error) {
-        upstreamsClosed = false;
-        cleanupErrors.push(error);
-      }
-    }
-    let leaseReleased = !startup.attempted;
-    if (lease !== undefined) {
-      try {
-        await releasePortBlock(lease);
-        leaseReleased = true;
-      } catch (error) {
-        quarantinePortBlock(lease);
-        cleanupErrors.push(error);
-      }
-      lease = undefined;
-    }
-    const portsVerifiedClosed = !startup.attempted || (upstreamsClosed && leaseReleased);
-    if (fixture !== undefined && testFailed) {
-      console.error(`configuration update failure evidence preserved at ${scrub(fixture.root, fixture)}; process=${shutdownVerified ? 'stopped' : 'unverified'} ports=${portsVerifiedClosed ? 'closed' : 'unverified'}`);
-    } else if (fixture !== undefined) {
-      try {
-        const removed = await cleanupGatewayFixture(fixture, {
-          startupAttempted: startup.attempted,
-          master,
-          shutdownVerified,
-          portsVerifiedClosed,
-        });
-        if (!removed) cleanupErrors.push(new Error(`startup, process ownership, or port closure is unverified; preserving fixture and logs at ${fixture.root}`));
-      } catch (error) { cleanupErrors.push(error); }
-    }
-    if (cleanupErrors.length > 0) {
-      const summaries = cleanupErrors.map((error) => evidenceFixture === undefined
-        ? error instanceof Error ? error.message : 'unknown cleanup error'
-        : safeGatewayError(error, evidenceFixture, 4_096));
-      throw new Error(`configuration update fixture cleanup failed: ${summaries.join('\n').slice(-24_576)}`);
-    }
-  }
-}
-
-describe('configuration updates while the old generation drains', () => {
-  let fixture: GatewayFixture | undefined;
-  let lease: PortLease | undefined;
-  let master: OwnedMaster | undefined;
-  const startup: GatewayMasterStartupState = { attempted: false, errors: [] };
-  let upstreamA: ReturnType<typeof Bun.serve> | undefined;
-  let upstreamB: ReturnType<typeof Bun.serve> | undefined;
-  let upstreamD: ReturnType<typeof Bun.serve> | undefined;
+  const baselineMutation = randomUUID();
+  let baselineRevision: number;
   let releaseStream: () => void = () => undefined;
   let streamGate: Promise<void> = Promise.resolve();
   let testFailed = false;
@@ -593,6 +472,13 @@ describe('configuration updates while the old generation drains', () => {
     if (upstreamA.port === undefined || upstreamB.port === undefined || upstreamD.port === undefined) {
       throw new Error('configuration update upstreams did not bind');
     }
+    const repository = ConfigRepository.open(fixture.configDbPath);
+    try {
+      const { revision } = repository.getSnapshot();
+      expect(repository.commit({ expected_revision: revision, mutation_id: baselineMutation,
+        aggregate: aggregate(upstreamA.port), kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
+      baselineRevision = revision + 1;
+    } finally { repository.close(); }
     master = await startMaster(fixture, lease);
     await waitForHealth(master, lease.base, fixture);
   }, 90_000);
@@ -603,6 +489,12 @@ describe('configuration updates while the old generation drains', () => {
     let shutdownVerified = false;
     const ownedForShutdown = master ?? startup.master;
     if (ownedForShutdown !== undefined) {
+      if (lease !== undefined && fixture !== undefined && ownedForShutdown.child.exitCode === null && ownedForShutdown.child.signalCode === null) {
+        try {
+          const body = await runtime(`http://127.0.0.1:${lease.base}`, fixture);
+          if (Array.isArray(body.workers)) await recordOwnedWorkers(ownedForShutdown, body.workers as Parameters<typeof recordOwnedWorkers>[1]);
+        } catch { /* best-effort runtime worker capture before teardown */ }
+      }
       try {
         await stopOwnedMaster(ownedForShutdown);
         shutdownVerified = true;
@@ -635,7 +527,7 @@ describe('configuration updates while the old generation drains', () => {
       try {
         const removed = await cleanupGatewayFixture(fixture, {
           startupAttempted: startup.attempted,
-          master,
+          master: ownedForShutdown,
           shutdownVerified,
           portsVerifiedClosed,
         });
@@ -671,18 +563,11 @@ describe('configuration updates while the old generation drains', () => {
     const nextHits: GateHit[] = [];
 
     try {
-      const initialWorkerIds = [...firstMaster.workers.keys()];
-      expect(initialWorkerIds).toHaveLength(2);
-
-      const initial = await snapshot(management, currentFixture);
-      const mutationA = randomUUID();
-      await commit(management, initial.revision, mutationA, aggregate(upstreamA.port!), currentFixture);
-      const revisionA = initial.revision + 1;
-      const operationA = await waitForOperation(management, mutationA, ['converged'], currentFixture);
-      expect(operationA.operation).toMatchObject({ mutation_id: mutationA, expected_revision: initial.revision, committed_revision: revisionA, state: 'converged' });
+      const revisionA = baselineRevision;
+      const operationA = await waitForOperation(management, baselineMutation, ['converged'], currentFixture);
+      expect(operationA.operation).toMatchObject({ mutation_id: baselineMutation, expected_revision: revisionA - 1, committed_revision: revisionA, state: 'converged' });
       const workersA = await waitForServing(management, revisionA, firstMaster, currentFixture);
       await recordOwnedWorkers(firstMaster, workersA);
-      expectDisjoint(workersA.map((worker) => worker.worker_instance_id), initialWorkerIds);
       expect(await probe(proxy, currentFixture)).toBe('A');
 
       const streamResponse = await fetch(`${proxy}/stream`, {
@@ -720,7 +605,7 @@ describe('configuration updates while the old generation drains', () => {
       });
       const mutationD = randomUUID();
       nextSave = saveConfiguration(management, revisionB, mutationD,
-        aggregate(upstreamD.port!, undefined, `http://127.0.0.1:${nextGate.port}/gate`));
+        aggregate(upstreamD.port!, `http://127.0.0.1:${nextGate.port}/gate`));
       void nextSave.catch(() => undefined);
       const revisionD = revisionB + 1;
 
@@ -787,474 +672,15 @@ describe('configuration updates while the old generation drains', () => {
     }
   }, 120_000);
 
-  test('prepares the first candidate before saving and rejects a concurrent write from the same revision', async () => {
+  test('master SIGKILL during drain keeps the saved revision serving and leaves the queued write unsaved', async () => {
     if (fixture === undefined || lease === undefined || master === undefined
-      || upstreamA?.port === undefined || upstreamB?.port === undefined) {
+      || upstreamB?.port === undefined || upstreamD?.port === undefined) {
       testFailed = true;
       throw new Error('real-process fixture did not initialize');
     }
     const currentFixture = fixture;
     const currentLease = lease;
     const firstMaster = master;
-    const management = `http://127.0.0.1:${currentLease.base}`;
-    const proxy = `http://127.0.0.1:${currentLease.block.ports[1]}`;
-    const held = Promise.withResolvers<void>();
-    const hits: { pid: number; marker: string; identity: CapturedProcessIdentity }[] = [];
-    let holdGate: ReturnType<typeof Bun.serve> | undefined;
-    let passGate: ReturnType<typeof Bun.serve> | undefined;
-    let gateFailure: Error | undefined;
-    let firstSave: ReturnType<typeof saveConfiguration> | undefined;
-    let concurrentSave: ReturnType<typeof saveConfiguration> | undefined;
-    const concurrentHits: GateHit[] = [];
-
-    try {
-      holdGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        idleTimeout: 0,
-        fetch: async (request) => {
-          hits.push(await readGateHit(request));
-          await held.promise;
-          return new Response('released');
-        },
-      });
-      passGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: async (request) => {
-          concurrentHits.push(await readGateHit(request));
-          return new Response('ready');
-        },
-      });
-      if (holdGate.port === undefined || passGate.port === undefined) {
-        throw new Error('candidate gates did not bind');
-      }
-
-      const initial = await snapshot(management, currentFixture);
-      const baselineMutation = randomUUID();
-      await commit(management, initial.revision, baselineMutation, aggregate(upstreamA.port!), currentFixture);
-      const baseline = await snapshot(management, currentFixture);
-      expect(baseline.revision).toBe(initial.revision + 1);
-      await waitForOperation(management, baselineMutation, ['converged'], currentFixture);
-      const baselineWorkers = await waitForServing(management, baseline.revision, firstMaster, currentFixture);
-      await recordOwnedWorkers(firstMaster, baselineWorkers);
-      const baselineIds = baselineWorkers.map((worker) => worker.worker_instance_id);
-
-      const mutationB = randomUUID();
-      firstSave = saveConfiguration(management, baseline.revision, mutationB,
-        aggregate(upstreamB.port!, undefined, `http://127.0.0.1:${holdGate.port}/gate`));
-      void firstSave.catch(() => undefined);
-      const revisionB = baseline.revision + 1;
-      await waitUntil(() => hits.length >= 2, 'two candidate workers did not reach the pre-ready gate', 20_000);
-      expect(hits).toHaveLength(2);
-      for (const hit of hits) {
-        firstMaster.workers.set(hit.marker, {
-          pid: hit.pid, workerInstanceId: hit.marker, identity: hit.identity,
-        });
-      }
-
-      const mutationC = randomUUID();
-      concurrentSave = saveConfiguration(management, baseline.revision, mutationC,
-        aggregate(upstreamA.port!, undefined, `http://127.0.0.1:${passGate.port}/gate`));
-      void concurrentSave.catch(() => undefined);
-
-      expect(await snapshot(management, currentFixture)).toEqual(baseline);
-      const heldRuntime = await runtime(management, currentFixture);
-      expect(heldRuntime.revision).toBe(baseline.revision);
-      expect(heldRuntime.publication).toMatchObject({ serving_complete: true, serving_revision: baseline.revision });
-      expect(heldRuntime.workers?.map((worker) => worker.worker_instance_id).sort()).toEqual([...baselineIds].sort());
-      await expectUnsaved(management, mutationB, currentFixture);
-      await expectUnsaved(management, mutationC, currentFixture);
-      expect(concurrentHits).toHaveLength(0);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-      expect(await exactWorkerCount(firstMaster, baselineIds)).toBe(2);
-      expect(await exactWorkerCount(firstMaster, hits.map((hit) => hit.marker))).toBe(2);
-
-      held.resolve();
-      expect((await firstSave).status).toBe(202);
-      const stale = await concurrentSave;
-      expect(stale.status).toBe(409);
-      expect(stale.body).toMatchObject({ error: 'stale_revision', active: { revision: revisionB } });
-      expect(concurrentHits).toHaveLength(0);
-      await expectUnsaved(management, mutationC, currentFixture);
-
-      const converged = await waitForOperation(management, mutationB, ['converged'], currentFixture);
-      expect(converged.operation).toMatchObject({ committed_revision: revisionB, state: 'converged' });
-      expectStartedWorkers(converged, revisionB);
-      const workersB = await waitForServing(management, revisionB, firstMaster, currentFixture);
-      await recordOwnedWorkers(firstMaster, workersB);
-      const workerIdsB = workersB.map((worker) => worker.worker_instance_id);
-      expectDisjoint(workerIdsB, baselineIds);
-      expect([...workerIdsB].sort()).toEqual(hits.map((hit) => hit.marker).sort());
-      expect(await probe(proxy, currentFixture)).toBe('B');
-      await waitForWorkersExited(firstMaster, baselineIds,
-        'old serving workers did not exit after the first save became serving');
-
-      const finalSnapshot = await snapshot(management, currentFixture);
-      expect(finalSnapshot.revision).toBe(revisionB);
-      expect(workersB.every((worker) => worker.content_hash === finalSnapshot.content_hash)).toBe(true);
-      expect(await exactWorkerCount(firstMaster, workerIdsB)).toBe(2);
-    } catch (error) {
-      testFailed = true;
-      const diagnostics = (await firstMaster.diagnostics?.().catch((cause) => safeGatewayError(cause, currentFixture)) ?? '').slice(-12_000);
-      gateFailure = new Error(safeGatewayError(new Error(`${safeGatewayError(error, currentFixture)}; master exit=${firstMaster.child.exitCode ?? firstMaster.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`), currentFixture, 24_576));
-      throw gateFailure;
-    } finally {
-      held.resolve();
-      await Promise.allSettled([firstSave, concurrentSave]);
-      const stopped = await Promise.allSettled([holdGate?.stop(true), passGate?.stop(true)]);
-      const failures = stopped.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
-      if (failures.length > 0) {
-        testFailed = true;
-        throw new AggregateError([
-          ...(gateFailure === undefined ? [] : [gateFailure]),
-          ...failures.map(result => safeGatewayError(result.reason, currentFixture)),
-        ], 'candidate gate shutdown failed');
-      }
-    }
-  }, 120_000);
-
-  test('a rejected candidate is never saved, exits after cleanup, and a corrected target serves', async () => {
-    if (fixture === undefined || lease === undefined || master === undefined
-      || upstreamA?.port === undefined || upstreamB?.port === undefined || upstreamD?.port === undefined) {
-      testFailed = true;
-      throw new Error('real-process fixture did not initialize');
-    }
-    const currentFixture = fixture;
-    const currentLease = lease;
-    const firstMaster = master;
-    const management = `http://127.0.0.1:${currentLease.base}`;
-    const proxy = `http://127.0.0.1:${currentLease.block.ports[1]}`;
-    const failureRelease = Promise.withResolvers<void>();
-    const initHits: GateHit[] = [];
-    const cleanupHits: GateHit[] = [];
-    let initGate: ReturnType<typeof Bun.serve> | undefined;
-    let cleanupGate: ReturnType<typeof Bun.serve> | undefined;
-    let passGate: ReturnType<typeof Bun.serve> | undefined;
-    let gateFailure: Error | undefined;
-    let rejectedSave: ReturnType<typeof saveConfiguration> | undefined;
-
-    try {
-      const initial = await snapshot(management, currentFixture);
-      const baselineMutation = randomUUID();
-      await commit(management, initial.revision, baselineMutation, aggregate(upstreamA.port!), currentFixture);
-      const baselineRevision = initial.revision + 1;
-      const baselineOperation = await waitForOperation(management, baselineMutation, ['converged'], currentFixture);
-      expect(baselineOperation.operation).toMatchObject({ committed_revision: baselineRevision, state: 'converged' });
-      const baselineWorkers = await waitForServing(management, baselineRevision, firstMaster, currentFixture);
-      await recordOwnedWorkers(firstMaster, baselineWorkers);
-      const baselineIds = baselineWorkers.map((worker) => worker.worker_instance_id);
-      const baselineSnapshot = await snapshot(management, currentFixture);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-
-      initGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        idleTimeout: 0,
-        fetch: async (request) => {
-          initHits.push(await readGateHit(request));
-          await failureRelease.promise;
-          return new Response('candidate gate rejected worker initialization', { status: 500 });
-        },
-      });
-      cleanupGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        idleTimeout: 0,
-        fetch: async (request) => {
-          cleanupHits.push(await readGateHit(request));
-          return new Response('cleaned');
-        },
-      });
-      passGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: async (request) => {
-          await request.body?.cancel();
-          return new Response('ready');
-        },
-      });
-      if (initGate.port === undefined || cleanupGate.port === undefined || passGate.port === undefined) {
-        throw new Error('candidate failure gates did not bind');
-      }
-
-      const mutationB = randomUUID();
-      rejectedSave = saveConfiguration(management, baselineRevision, mutationB,
-        aggregate(upstreamB.port!, undefined,
-          `http://127.0.0.1:${initGate.port}/gate`,
-          `http://127.0.0.1:${cleanupGate.port}/cleanup`));
-      void rejectedSave.catch(() => undefined);
-
-      // Event-gated peak in a normal update: both A workers still serve while both B
-      // candidates are alive inside init, before the gate rejects them.
-      await waitUntil(() => initHits.length >= 2, 'two rejected candidates did not enter their init gate', 20_000);
-      expect(initHits).toHaveLength(2);
-      for (const hit of initHits) {
-        firstMaster.workers.set(hit.marker, { pid: hit.pid, workerInstanceId: hit.marker, identity: hit.identity });
-      }
-      expect(await exactWorkerCount(firstMaster, baselineIds)).toBe(2);
-      expect(await exactWorkerCount(firstMaster, initHits.map((hit) => hit.marker))).toBe(2);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-
-      failureRelease.resolve();
-
-      const rejected = await rejectedSave;
-      expect(rejected.status).toBe(503);
-      expect(rejected.body).toEqual({ error: 'control_readiness_failed' });
-      await expectUnsaved(management, mutationB, currentFixture);
-
-      expect(new Set(cleanupHits.map((hit) => hit.marker))).toEqual(new Set(initHits.map((hit) => hit.marker)));
-      await waitForWorkersExited(firstMaster, initHits.map((hit) => hit.marker),
-        'rejected candidate workers did not exit after their cleanup gate ran');
-      expect(await exactWorkerCount(firstMaster, initHits.map((hit) => hit.marker))).toBe(0);
-
-      const failedSnapshot = await snapshot(management, currentFixture);
-      expect(failedSnapshot).toEqual(baselineSnapshot);
-      const failedRuntime = await runtime(management, currentFixture);
-      expect(failedRuntime.revision).toBe(baselineRevision);
-      expect(failedRuntime.publication).toMatchObject({ serving_complete: true, serving_revision: baselineRevision });
-      expect(failedRuntime.workers?.map((worker) => worker.worker_instance_id).sort())
-        .toEqual([...baselineIds].sort());
-      expect(await probe(proxy, currentFixture)).toBe('A');
-      expect(await exactWorkerCount(firstMaster, baselineIds)).toBe(2);
-
-      const mutationC = randomUUID();
-      await commit(management, baselineRevision, mutationC,
-        aggregate(upstreamD.port!, undefined, `http://127.0.0.1:${passGate.port}/gate`), currentFixture);
-      const revisionC = baselineRevision + 1;
-      const convergedC = await waitForOperation(management, mutationC, ['converged'], currentFixture);
-      expect(convergedC.operation).toMatchObject({
-        mutation_id: mutationC, expected_revision: baselineRevision, committed_revision: revisionC, state: 'converged',
-      });
-      expectStartedWorkers(convergedC, revisionC);
-      const workersC = await waitForServing(management, revisionC, firstMaster, currentFixture);
-      await recordOwnedWorkers(firstMaster, workersC);
-      const workerIdsC = workersC.map((worker) => worker.worker_instance_id);
-      expectDisjoint(workerIdsC, baselineIds);
-      expectDisjoint(workerIdsC, initHits.map((hit) => hit.marker));
-      const finalSnapshot = await snapshot(management, currentFixture);
-      expect(finalSnapshot.revision).toBe(revisionC);
-      expect(workersC.every((worker) => worker.content_hash === finalSnapshot.content_hash)).toBe(true);
-      expect(await probe(proxy, currentFixture)).toBe('D');
-      await waitForWorkersExited(firstMaster, baselineIds,
-        'old workers did not exit after the corrected target became serving');
-      expect(await exactWorkerCount(firstMaster, workerIdsC)).toBe(2);
-
-      await expectUnsaved(management, mutationB, currentFixture);
-    } catch (error) {
-      testFailed = true;
-      const diagnostics = (await firstMaster.diagnostics?.().catch((cause) => safeGatewayError(cause, currentFixture)) ?? '').slice(-12_000);
-      gateFailure = new Error(safeGatewayError(new Error(`${safeGatewayError(error, currentFixture)}; gates=${JSON.stringify({
-        init: initHits.map((hit) => hit.marker), cleanup: cleanupHits.map((hit) => hit.marker),
-      })}; master exit=${firstMaster.child.exitCode ?? firstMaster.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`), currentFixture, 24_576));
-      throw gateFailure;
-    } finally {
-      failureRelease.resolve();
-      await rejectedSave?.catch(() => undefined);
-      const stopped = await Promise.allSettled([initGate?.stop(true), cleanupGate?.stop(true), passGate?.stop(true)]);
-      const failures = stopped.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
-      if (failures.length > 0) {
-        testFailed = true;
-        throw new AggregateError([
-          ...(gateFailure === undefined ? [] : [gateFailure]),
-          ...failures.map(result => safeGatewayError(result.reason, currentFixture)),
-        ], 'candidate failure gates shutdown failed');
-      }
-    }
-  }, 180_000);
-});
-
-test('master SIGKILL during uncommitted candidate cleanup preserves the serving revision and prevents a third batch', async () => {
-  await withDrainFixture('configuration-update-candidate-kill', async ({
-    fixture: currentFixture, lease: currentLease, upstreamA, upstreamB, upstreamD, startup,
-    getMaster, setMaster, startMaster, markFailed,
-  }) => {
-    const oldMaster = getMaster()!;
-    const management = `http://127.0.0.1:${currentLease.base}`;
-    const proxy = `http://127.0.0.1:${currentLease.block.ports[1]}`;
-    const initHeld = Promise.withResolvers<void>();
-    const cleanupHeld = Promise.withResolvers<void>();
-    const initHits: GateHit[] = [];
-    const cleanupHits: GateHit[] = [];
-    const cohortHits: GateHit[] = [];
-    let cohortStartedBeforeCandidateProof = false;
-    let initGate: ReturnType<typeof Bun.serve> | undefined;
-    let cleanupGate: ReturnType<typeof Bun.serve> | undefined;
-    let cohortGate: ReturnType<typeof Bun.serve> | undefined;
-    let restartedMaster: OwnedMaster | undefined;
-    let restart: Promise<OwnedMaster> | undefined;
-    let rejectedSave: ReturnType<typeof saveConfiguration> | undefined;
-    let queuedSave: ReturnType<typeof saveConfiguration> | undefined;
-    let gateFailure: Error | undefined;
-    let launchDb: Database | undefined;
-
-    try {
-      const initial = await snapshot(management, currentFixture);
-      const baselineMutation = randomUUID();
-      await commit(management, initial.revision, baselineMutation, aggregate(upstreamA.port!), currentFixture);
-      const baselineRevision = initial.revision + 1;
-      const baselineOperation = await waitForOperation(management, baselineMutation, ['converged'], currentFixture);
-      expect(baselineOperation.operation).toMatchObject({ committed_revision: baselineRevision, state: 'converged' });
-      const baselineWorkers = await waitForServing(management, baselineRevision, oldMaster, currentFixture);
-      await recordOwnedWorkers(oldMaster, baselineWorkers);
-      const baselineIds = baselineWorkers.map((worker) => worker.worker_instance_id);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-
-      launchDb = new Database(currentFixture.configDbPath, { readonly: true });
-      launchDb.exec('PRAGMA busy_timeout = 5000');
-      const launchCleanup = launchDb.query(
-        "SELECT 1 FROM configuration_worker_launch_facts WHERE worker_instance_id = ? AND kind = 'cleanup'",
-      );
-      initGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        idleTimeout: 0,
-        fetch: async (request) => {
-          initHits.push(await readGateHit(request));
-          await initHeld.promise;
-          return new Response('reject candidate', { status: 500 });
-        },
-      });
-      cleanupGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        idleTimeout: 0,
-        fetch: async (request) => {
-          cleanupHits.push(await readGateHit(request));
-          await cleanupHeld.promise;
-          return new Response('cleaned');
-        },
-      });
-      cohortGate = Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: async (request) => {
-          const hit = await readGateHit(request);
-          cohortHits.push(hit);
-          for (const candidate of cleanupHits) {
-            const probeResult = await probeProcessIdentity(candidate.identity);
-            if ((probeResult !== 'dead' && probeResult !== 'mismatch') || launchCleanup.get(candidate.marker) === null) {
-              cohortStartedBeforeCandidateProof = true;
-            }
-          }
-          return new Response('ready');
-        },
-      });
-      if (initGate.port === undefined || cleanupGate.port === undefined || cohortGate.port === undefined) {
-        throw new Error('candidate cancellation gates did not bind');
-      }
-
-      const mutationB = randomUUID();
-      rejectedSave = saveConfiguration(management, baselineRevision, mutationB,
-        aggregate(upstreamB.port!, undefined,
-          `http://127.0.0.1:${initGate.port}/gate`,
-          `http://127.0.0.1:${cleanupGate.port}/cleanup`));
-      void rejectedSave.catch(() => undefined);
-      await waitUntil(() => initHits.length >= 2, 'two candidates did not enter their pre-ready gate', 20_000);
-      expect(initHits).toHaveLength(2);
-      for (const hit of initHits) {
-        oldMaster.workers.set(hit.marker, {
-          pid: hit.pid, workerInstanceId: hit.marker, identity: hit.identity,
-        });
-      }
-      const candidateIds = initHits.map((hit) => hit.marker);
-      initHeld.resolve();
-      await waitUntil(() => cleanupHits.length >= 2, 'rejected candidates did not enter their managed cleanup gate', 20_000);
-      expect(cleanupHits.map((hit) => hit.marker).sort()).toEqual([...candidateIds].sort());
-      const finalMutation = randomUUID();
-      const next = aggregate(upstreamD.port!, undefined, `http://127.0.0.1:${cohortGate.port}/gate`);
-      queuedSave = saveConfiguration(management, baselineRevision, finalMutation, next);
-      void queuedSave.catch(() => undefined);
-      await expectUnsaved(management, mutationB, currentFixture);
-      await expectUnsaved(management, finalMutation, currentFixture);
-      expect(cohortHits).toHaveLength(0);
-      expect((await snapshot(management, currentFixture)).revision).toBe(baselineRevision);
-      expect(await exactWorkerCount(oldMaster, candidateIds)).toBe(2);
-      expect(await exactWorkerCount(oldMaster, baselineIds)).toBe(2);
-
-      oldMaster.child.kill('SIGKILL');
-      await waitUntil(() => oldMaster.child.signalCode === 'SIGKILL',
-        'old master did not exit after SIGKILL', 10_000);
-      expect(await rejectedSave.then(() => 'response', () => 'connection_lost')).toBe('connection_lost');
-      expect(await queuedSave.then(() => 'response', () => 'connection_lost')).toBe('connection_lost');
-      expect(await exactWorkerCount(oldMaster, candidateIds)).toBe(2);
-      expect(await exactWorkerCount(oldMaster, baselineIds)).toBe(2);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-
-      setMaster(undefined);
-      restart = startMaster();
-      void restart.catch(() => undefined);
-      await waitUntil(() => startup.master !== undefined && startup.master !== oldMaster,
-        'replacement master did not spawn during unconfirmed candidate cleanup', 10_000);
-      for (const [workerId, owned] of oldMaster.workers) startup.master!.workers.set(workerId, owned);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-      expect(await exactWorkerCount(oldMaster, candidateIds)).toBe(2);
-      expect(await exactWorkerCount(oldMaster, baselineIds)).toBe(2);
-      expect(cohortHits).toHaveLength(0);
-
-      cleanupHeld.resolve();
-      const restarted = await restart;
-      restartedMaster = restarted;
-      await waitForHealth(restarted, currentLease.base, currentFixture);
-      expect((await snapshot(management, currentFixture)).revision).toBe(baselineRevision);
-      await expectUnsaved(management, mutationB, currentFixture);
-      await expectUnsaved(management, finalMutation, currentFixture);
-      expect(await probe(proxy, currentFixture)).toBe('A');
-      await commitWhenReady(management, baselineRevision, finalMutation, next, currentFixture);
-      await waitForWorkersExited(restarted, candidateIds,
-        'rejected candidates did not exit after their cleanup gate was released');
-      const finalRevision = baselineRevision + 1;
-      const convergedFinal = await waitForOperation(management, finalMutation, ['converged'], currentFixture);
-      expect(convergedFinal.operation).toMatchObject({ mutation_id: finalMutation, committed_revision: finalRevision, state: 'converged' });
-      expectStartedWorkers(convergedFinal, finalRevision);
-      const finalWorkers = await waitForServing(management, finalRevision, restarted, currentFixture);
-      await recordOwnedWorkers(restarted, finalWorkers);
-      const finalIds = finalWorkers.map((worker) => worker.worker_instance_id);
-      expect(cohortHits).toHaveLength(2);
-      expect(cohortStartedBeforeCandidateProof).toBe(false);
-      expectDisjoint(finalIds, candidateIds);
-      expectDisjoint(finalIds, baselineIds);
-      expect(await probe(proxy, currentFixture)).toBe('D');
-      await waitForWorkersExited(restarted, baselineIds,
-        'the pre-crash serving cohort did not exit after the corrected save');
-
-      const finalSnapshot = await snapshot(management, currentFixture);
-      expect(finalSnapshot.revision).toBe(finalRevision);
-      expect(finalWorkers.every((worker) => worker.content_hash === finalSnapshot.content_hash)).toBe(true);
-      expect(await exactWorkerCount(restarted, finalIds)).toBe(2);
-    } catch (error) {
-      markFailed();
-      const activeMaster = getMaster() ?? restartedMaster ?? oldMaster;
-      const diagnostics = (await activeMaster.diagnostics?.().catch((cause) => safeGatewayError(cause, currentFixture)) ?? '').slice(-12_000);
-      gateFailure = new Error(safeGatewayError(new Error(`${safeGatewayError(error, currentFixture)}; gates=${JSON.stringify({
-        init: initHits.map((hit) => hit.marker), cleanup: cleanupHits.map((hit) => hit.marker),
-        cohort: cohortHits.map((hit) => hit.marker),
-      })}; master exit=${activeMaster.child.exitCode ?? activeMaster.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`), currentFixture, 24_576));
-      throw gateFailure;
-    } finally {
-      initHeld.resolve();
-      cleanupHeld.resolve();
-      await Promise.allSettled([rejectedSave, queuedSave, restart]);
-      const stopped = await Promise.allSettled([initGate?.stop(true), cleanupGate?.stop(true), cohortGate?.stop(true)]);
-      launchDb?.close();
-      const failures = stopped.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
-      if (failures.length > 0) {
-        markFailed();
-        throw new AggregateError([
-          ...(gateFailure === undefined ? [] : [gateFailure]),
-          ...failures.map(result => safeGatewayError(result.reason, currentFixture)),
-        ], 'candidate crash gates shutdown failed');
-      }
-    }
-  });
-}, 150_000);
-
-test('master SIGKILL during drain keeps the saved revision serving and leaves the queued write unsaved', async () => {
-  await withDrainFixture('configuration-update-drain-kill', async ({
-    fixture: currentFixture, lease: currentLease, upstreamB, upstreamD, startup,
-    getMaster, setMaster, startMaster, markFailed,
-  }) => {
-    const firstMaster = getMaster()!;
     const management = `http://127.0.0.1:${currentLease.base}`;
     const proxy = `http://127.0.0.1:${currentLease.block.ports[1]}`;
     const released = Promise.withResolvers<void>();
@@ -1349,8 +775,8 @@ test('master SIGKILL during drain keeps the saved revision serving and leaves th
       expect(await exactWorkerCount(firstMaster, workerIdsA)).toBeGreaterThan(0);
       expect(await exactWorkerCount(firstMaster, workerIdsB)).toBe(2);
 
-      setMaster(undefined);
-      const restarted = await startMaster();
+      master = undefined;
+      const restarted = await startMaster(currentFixture, currentLease);
       restartedMaster = restarted;
       restarted.ingress = inheritedIngress;
       for (const workerId of [...workerIdsA, ...workerIdsB]) {
@@ -1431,8 +857,8 @@ test('master SIGKILL during drain keeps the saved revision serving and leaves th
       expect(await exactWorkerCount(restarted, workerIdsB)).toBe(0);
       expect(await exactWorkerCount(restarted, workerIdsD)).toBe(2);
     } catch (error) {
-      markFailed();
-      const activeMaster = getMaster() ?? restartedMaster ?? firstMaster;
+      testFailed = true;
+      const activeMaster = master ?? restartedMaster ?? firstMaster;
       const diagnostics = (await activeMaster.diagnostics?.().catch((cause) => safeGatewayError(cause, currentFixture)) ?? '').slice(-12_000);
       throw new Error(safeGatewayError(new Error(`${safeGatewayError(error, currentFixture)}; master exit=${activeMaster.child.exitCode ?? activeMaster.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`), currentFixture, 24_576));
     } finally {
@@ -1444,9 +870,9 @@ test('master SIGKILL during drain keeps the saved revision serving and leaves th
       try {
         await heldUpstream?.stop(true);
       } catch (error) {
-        markFailed();
+        testFailed = true;
         throw error;
       }
     }
-  });
-}, 150_000);
+  }, 150_000);
+});

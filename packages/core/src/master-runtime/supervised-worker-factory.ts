@@ -218,6 +218,13 @@ export class SupervisedConfigWorkerFactoryError extends Error {
   }
 }
 
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
+  try { await Promise.race([promise, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
 function identityKey(identity: ConfigProcessIdentity): string {
   return JSON.stringify([identity.master_generation, identity.worker_instance_id, identity.worker_slot]);
 }
@@ -1525,12 +1532,12 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           if (evidence !== null) break;
           const left = deadline - Date.now();
           if (left <= 0) break;
-          await Promise.race([exited, Bun.sleep(Math.min(left, 5))]);
+          await raceWithTimeout(exited, Math.min(left, 5));
         }
       } finally { unsubscribe(); }
       return evidence;
     }
-    try { await Promise.race([exited, Bun.sleep(this.options.shutdownTimeoutMs)]); }
+    try { await raceWithTimeout(exited, this.options.shutdownTimeoutMs); }
     finally { unsubscribe(); }
     if (evidence !== null) return evidence;
     // Spawned fallback: an exact OS probe after its existing bounded wait. An unknown
@@ -1673,13 +1680,13 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           exit = await this.waitForExactExit(process);
         }
         if (process.origin === 'spawned' && exit === null) {
-          await Promise.race([exitPromise, Bun.sleep(this.options.shutdownTimeoutMs)]);
+          await raceWithTimeout(exitPromise, this.options.shutdownTimeoutMs);
         }
         if (process.origin === 'spawned' && exit === null) {
           // Force fails closed by design; the fallback call is kept so ownership is
           // simply retained when no proof arrives.
           try { await process.terminate('force'); } catch { /* retain unknown exit */ }
-          await Promise.race([exitPromise, Bun.sleep(this.options.shutdownTimeoutMs)]);
+          await raceWithTimeout(exitPromise, this.options.shutdownTimeoutMs);
         }
         if (exit === null && process.origin !== 'adopted' && typeof process.verifyExactExit === 'function') {
           // Spawned fallback only; an adopted worker already had its bounded exact wait.

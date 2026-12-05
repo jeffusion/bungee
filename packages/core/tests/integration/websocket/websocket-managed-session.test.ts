@@ -265,7 +265,7 @@ describe('managed WebSocket sessions', () => {
     expect(received).toEqual(Array.from({ length: 12 }, (_, index) => index));
     expect(gate.bridge.stats.downstreamDrainEvents).toBeGreaterThan(0);
     await gate.bridge.stop(); expect(gate.bridge.stats.processBufferedBytes).toBe(0);
-  }, 10_000);
+  });
 
   test('handler failures close sessions; binary views remain read-only', async () => {
     let kind: string | undefined; let calls = 0;

@@ -29,7 +29,13 @@ const AGGREGATE: ConfigurationAggregate = {
 const roots: string[] = [];
 const repositories: ConfigRepository[] = [];
 
-function openRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
+function openRepository(): { readonly repository: ConfigRepository } {
+  const repository = ConfigRepository.open(':memory:');
+  repositories.push(repository);
+  return { repository };
+}
+
+function openFileRepository(): { readonly repository: ConfigRepository; readonly dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'bungee-config-recovery-'));
   roots.push(root);
   const dbPath = join(root, 'config.db');
@@ -136,7 +142,7 @@ describe('ConfigRepository active publication recovery', () => {
 
   test('returns committed snapshot and sorted frozen targets and can begin recovered publication', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     commit(repository, 'recover-committed', [4, 1]);
     claim(repository);
     const reopened = reopen(repository, dbPath);
@@ -183,7 +189,7 @@ describe('ConfigRepository active publication recovery', () => {
 
   test('reopens publishing recovery byte-equivalently without resetting persisted worker results', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     commit(repository, 'recover-publishing', [7, 2, 5]);
     claim(repository);
     repository.beginPublication('recover-publishing', CREATED_AT + 1);
@@ -265,7 +271,7 @@ describe('ConfigRepository active publication recovery', () => {
 
   test('rejects reviving a historical terminal operation as a second publication owner', () => {
     // Given
-    const { repository, dbPath } = openRepository();
+    const { repository, dbPath } = openFileRepository();
     commit(repository, 'historical-operation', [0]);
     claim(repository);
     repository.beginPublication('historical-operation', CREATED_AT + 1);

@@ -2,6 +2,10 @@ import {expect, test} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {PLUGIN_DURABLE_STATE_SCHEMA_SQL, PluginDurableStateStore} from '../../../../packages/core/src/plugin-durable-state';
 import {createControl, recoverIdentity, readManagementSetup, addUserOffline, resetUserPasswordOffline} from '../../server/control';
+import { installFastPasswordHash } from '../helpers/password-hash';
+
+installFastPasswordHash();
+
 const password = 'previous-owner-password-2026', nextPassword = 'recovered-owner-password-2026';
 function fixture() {
   const db = new Database(':memory:'); db.exec(PLUGIN_DURABLE_STATE_SCHEMA_SQL);

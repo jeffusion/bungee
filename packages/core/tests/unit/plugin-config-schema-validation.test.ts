@@ -1,18 +1,21 @@
 import { describe, expect, test } from 'bun:test';
-import { resolve } from 'node:path';
 import { parseNormalizeCompile } from '../../src/config-storage';
-import { buildPluginManifestCatalog } from '../../src/plugin-manifest-catalog';
-
-const BUILTINS = resolve(import.meta.dir, '../../../../plugins');
+import { parsePluginManifestText } from '../../src/plugin-manifest-catalog';
 const BINDING_ID = 'abcdefab-cdef-4abc-8def-abcdefabcdef';
 
-async function compileOptions() {
-  return (await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] })).toCompileOptions();
+async function compileOptions(name: string) {
+  const file = new URL(`../../../../plugins/${name}/manifest.json`, import.meta.url);
+  const manifest = parsePluginManifestText(await Bun.file(file).text());
+  return {
+    availablePlugins: new Set([manifest.name]),
+    pluginSchemas: new Map([[manifest.name, manifest.configSchema]]),
+    pluginConstraints: new Map([[manifest.name, manifest.configConstraints ?? []]]),
+  };
 }
 
 describe('catalog-backed plugin option validation', () => {
   test('accepts explicit adapter protocol fields and rejects missing or unsupported pairs', async () => {
-    const options = await compileOptions();
+    const options = await compileOptions('llm-protocol-adapter');
     const valid = parseNormalizeCompile({ plugins: [{
       id: BINDING_ID, name: 'llm-protocol-adapter', options: { sourceProtocol: 'anthropic_messages', targetProtocol: 'chat_completions' },
     }] }, options);
@@ -31,7 +34,7 @@ describe('catalog-backed plugin option validation', () => {
   });
 
   test('accepts only exact model mapping records', async () => {
-    const options = await compileOptions();
+    const options = await compileOptions('model-mapping');
     expect(parseNormalizeCompile({ plugins: [{
       id: BINDING_ID, name: 'model-mapping', options: { modelMappings: [{ source: 'a', target: 'b' }] },
     }] }, options).ok).toBe(true);

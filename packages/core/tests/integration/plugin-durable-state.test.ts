@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLUGIN_DURABLE_STATE_SCHEMA_SQL, PluginDurableStateStore, DurableStateConflictError, type DurableJson } from '../../packages/core/src/plugin-durable-state';
+import { PLUGIN_DURABLE_STATE_SCHEMA_SQL, PluginDurableStateStore, DurableStateConflictError, type DurableJson } from '../../src/plugin-durable-state';
 
 const databases: Database[] = [];
 const directories: string[] = [];

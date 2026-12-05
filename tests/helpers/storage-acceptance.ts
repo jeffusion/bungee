@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { cp, mkdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { captureProcessIdentity, probeProcessIdentity, type CapturedProcessIdentity } from '../../packages/core/src/master-runtime/process-identity';
 import { initializePluginSecretsKey } from '../../packages/cli/src/config/plugin-secrets-key';
@@ -25,6 +25,7 @@ export async function runStorageAcceptance(binary?: string) {
   const password = randomBytes(24).toString('base64url');
   const setup = { username: 'acceptance-owner', password, passwordConfirmation: password };
   const configDb = join(root, 'bungee.db');
+  const pluginsDir = join(root, 'plugins');
   const env = {
     ...process.env,
     HOME: root,
@@ -37,7 +38,7 @@ export async function runStorageAcceptance(binary?: string) {
     DATA_DIR: root,
     BUNGEE_PLUGIN_SECRETS_KEY: randomBytes(32).toString('base64'),
     BUNGEE_INCLUDE_SYSTEM_PLUGINS: 'false',
-    PLUGINS_DIR: resolve(import.meta.dir, '../../packages/core/dist/plugins'),
+    PLUGINS_DIR: pluginsDir,
     HOST: '127.0.0.1',
     BUNGEE_MANAGEMENT_HOST: '127.0.0.1',
     WORKER_COUNT: '1',
@@ -79,6 +80,11 @@ export async function runStorageAcceptance(binary?: string) {
   };
 
   try {
+    const distPlugins = resolve(import.meta.dir, '../../packages/core/dist/plugins');
+    await mkdir(pluginsDir);
+    for (const name of ['user-auth', 'request-logs']) {
+      await cp(join(distPlugins, name), join(pluginsDir, name), { recursive: true });
+    }
     upstream = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,

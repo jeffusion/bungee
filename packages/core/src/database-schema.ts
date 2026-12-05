@@ -1,5 +1,4 @@
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
-import { canonicalJson } from './config-storage/content-hash';
+import type { Database } from 'bun:sqlite';
 import { sqliteAll } from './config-storage/sqlite-query';
 type SchemaRow = { readonly name: string; readonly sql: string | null };
 type TableListRow = { readonly name: string; readonly type: string; readonly ncol: number; readonly wr: number; readonly strict: number };
@@ -17,25 +16,8 @@ type IndexColumnRow = {
   readonly desc: number; readonly coll: string; readonly key: number;
 };
 
-function pragmaName(name: string): string {
-  return `'${name.replaceAll("'", "''")}'`;
-}
-
 function normalizedSql(sql: string | null): string {
   return (sql ?? '').match(/'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|[^'"`\[]+/g)?.map(token => /^['"`\[]/.test(token) ? token : token.replace(/\s+/g,' ')).join('').trim() ?? '';
-}
-
-function indexDescriptor(db: Database, table: string): readonly unknown[] {
-  const indexes = sqliteAll<IndexRow, [string]>(db, 'SELECT name,"unique",origin,partial FROM pragma_index_list(?)', table);
-  return indexes.map((index) => ({
-    unique: index.unique,
-    origin: index.origin,
-    partial: index.partial,
-    columns: sqliteAll<IndexColumnRow, SQLQueryBindings[]>(
-      db,
-      `PRAGMA index_xinfo(${pragmaName(index.name)})`,
-    ).map(({ seqno, cid, name, desc, coll, key }) => ({ seqno, cid, name, desc, coll, key })),
-  })).sort((left, right) => canonicalJson(left).localeCompare(canonicalJson(right)));
 }
 
 export function databaseSchemaDescriptor(db: Database): string {
@@ -45,22 +27,35 @@ export function databaseSchemaDescriptor(db: Database): string {
     WHERE schema='main' AND name NOT LIKE 'sqlite_%' ORDER BY name`);
   const objects = sqliteAll<SchemaRow & { readonly type: string; readonly tbl_name: string }, []>(db, `SELECT type,name,tbl_name,sql
     FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`).map((row) => ({
-      type: row.type, name: row.name, table: row.tbl_name, sql: normalizedSql(row.sql),
+      name: row.name, sql: normalizedSql(row.sql), table: row.tbl_name, type: row.type,
     }));
-  return canonicalJson({
+  // Select and construct keys in sorted order so the descriptor can be serialized directly.
+  const columns = db.query<ColumnRow, [string]>(`SELECT cid,dflt_value,hidden,name,"notnull",pk,type
+    FROM pragma_table_xinfo(?) ORDER BY cid`);
+  const foreignKeys = db.query<ForeignKeyRow, [string]>(`SELECT "from",id,"match",on_delete,on_update,seq,"table","to"
+    FROM pragma_foreign_key_list(?) ORDER BY id,seq`);
+  const indexes = db.query<IndexRow, [string]>('SELECT name,"unique",origin,partial FROM pragma_index_list(?)');
+  const indexColumns = db.query<IndexColumnRow, [string]>('SELECT cid,coll,"desc",key,name,seqno FROM pragma_index_xinfo(?)');
+  return JSON.stringify({
     objects,
     tables: tables.map((table) => ({
+      columns: columns.all(table.name),
+      foreignKeys: foreignKeys.all(table.name),
+      indexes: indexes.all(table.name).map((index) => {
+        const item = {
+          columns: indexColumns.all(index.name),
+          origin: index.origin,
+          partial: index.partial,
+          unique: index.unique,
+        };
+        return { key: JSON.stringify(item), item };
+      }).sort((left, right) => left.key.localeCompare(right.key)).map(({ item }) => item),
       name: table.name,
-      type: table.type,
       ncol: table.ncol,
-      wr: table.wr,
-      strict: table.strict,
       sql: normalizedSql(definitions.get(table.name) ?? null),
-      columns: sqliteAll<ColumnRow, [string]>(db, `SELECT cid,name,type,"notnull",dflt_value,pk,hidden
-        FROM pragma_table_xinfo(?) ORDER BY cid`, table.name),
-      foreignKeys: sqliteAll<ForeignKeyRow, [string]>(db, `SELECT id,seq,"table","from","to",on_update,on_delete,"match"
-        FROM pragma_foreign_key_list(?) ORDER BY id,seq`, table.name),
-      indexes: indexDescriptor(db, table.name),
+      strict: table.strict,
+      type: table.type,
+      wr: table.wr,
     })),
   });
 }

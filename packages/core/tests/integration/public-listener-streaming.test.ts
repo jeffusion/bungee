@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { restoreWorkerTransportRequest, generateWorkerTransportSecret, getTrustedDataIdentity } from '../../src/config-worker/private-transport';
 import type { LogObservationBinding, LogRequestInit, LogTransportPatch, LogSemanticFact } from '../../src/gateway/request-log-contracts';
@@ -273,7 +273,7 @@ describe('public listener streaming and admission snapshots', () => {
       await runtime.stop();
       await Promise.all(servers.splice(0).map((server) => server.stop(true)));
     }
-  }, 40_000);
+  });
 
   test('strips the control next-authorization header from unmatched proxy requests', async () => {
     // Given
@@ -352,7 +352,7 @@ describe('public listener streaming and admission snapshots', () => {
     expect(await response.text()).toBe(String(512 * 1024));
   });
 
-  test('keeps a real Bun SSE stream alive beyond ten seconds during graceful listener drain', async () => {
+  test('disables the public idle timeout and completes a real SSE stream during graceful drain', async () => {
     // Given
     let releaseResponse: (() => void) | undefined;
     const worker = privateServer(() => new Response(new ReadableStream({ start(controller) {
@@ -364,7 +364,21 @@ describe('public listener streaming and admission snapshots', () => {
     } }), { headers: { 'content-type': 'text/event-stream' } }));
     const registry = new WorkerAdmissionRegistry();
     await (await registry.prepare([servingWorker(0, serverPort(worker))])).commit();
-    const publicServer = startPublic(registry);
+    const originalServe = Bun.serve.bind(Bun);
+    let idleTimeout: number | undefined;
+    const serve = spyOn(Bun, 'serve').mockImplementation(new Proxy(originalServe, {
+      apply(target, thisArg, args) {
+        idleTimeout = args[0].idleTimeout;
+        return Reflect.apply(target, thisArg, args);
+      },
+    }));
+    let publicServer: ReturnType<typeof startPublic>;
+    try {
+      publicServer = startPublic(registry);
+    } finally {
+      serve.mockRestore();
+    }
+    expect(idleTimeout).toBe(0);
 
     // When
     const response = await fetch(`${publicServer.url}/events`);
@@ -373,13 +387,12 @@ describe('public listener streaming and admission snapshots', () => {
 
     // Then
     expect(new TextDecoder().decode(first?.value)).toBe('data: first\n\n');
-    await new Promise((resolve) => setTimeout(resolve, 11_000));
     const draining = worker.stop(false);
     releaseResponse?.();
     expect(new TextDecoder().decode((await reader?.read())?.value)).toBe('data: second\n\n');
     await draining;
     expect((await reader?.read())?.done).toBeTrue();
-  }, 20_000);
+  });
 
   test('propagates client abort to the selected private request', async () => {
     // Given

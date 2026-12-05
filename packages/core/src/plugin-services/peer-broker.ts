@@ -629,6 +629,7 @@ export type ControlPeerSession = Readonly<{
 
 export interface ControlPeerBrokerOptions {
   readonly services: PluginPeerServiceHost;
+  readonly directoryRefreshIntervalMs?: number;
   /** Stable control instance id (the published master generation); known late. */
   readonly instance: () => string;
   /** Current controller authority; `null` before the supervision lease exists. */
@@ -714,7 +715,7 @@ export class ControlPeerBroker {
     // One bounded, coalesced refresh serves every peer: a worker's publication
     // set changes as its plugins (re)initialize, and routing must follow the
     // REAL directory instead of a one-shot snapshot.
-    this.#directoryLoop = new DirectoryRefreshLoop(() => this.#refreshDirectories(), 1_000);
+    this.#directoryLoop = new DirectoryRefreshLoop(() => this.#refreshDirectories(), options.directoryRefreshIntervalMs ?? 1_000);
     this.channels = new PluginPeerChannelHub({
       process: 'control',
       peerProcess: 'worker',
@@ -1250,6 +1251,9 @@ export class ControlPeerBroker {
 
 export interface WorkerPeerBrokerOptions {
   readonly services: PluginPeerServiceHost;
+  readonly directoryRefreshIntervalMs?: number;
+  readonly executorVerifyIntervalMs?: number;
+  readonly onExecutorVerified?: () => void;
   /** This worker's real supervision credential; never a plugin-supplied value. */
   readonly credential: SupervisionProcessCredential;
   readonly masterGeneration: string;
@@ -1346,9 +1350,9 @@ export class WorkerPeerBroker {
 
   constructor(options: WorkerPeerBrokerOptions) {
     this.#options = options;
-    this.#directoryLoop = new DirectoryRefreshLoop(() => this.#loadDirectory(), 1_000);
+    this.#directoryLoop = new DirectoryRefreshLoop(() => this.#loadDirectory(), options.directoryRefreshIntervalMs ?? 1_000);
     // Runs through retirement: a drain may be waiting on exactly this dead executor.
-    this.#executorLoop = new DirectoryRefreshLoop(() => this.#verifyExecutors(), 1_000);
+    this.#executorLoop = new DirectoryRefreshLoop(() => this.#verifyExecutors(), options.executorVerifyIntervalMs ?? 1_000);
     this.channels = new PluginPeerChannelHub({
       process: 'worker',
       peerProcess: 'control',
@@ -1704,16 +1708,18 @@ export class WorkerPeerBroker {
   /** Only a complete authenticated identity plus positive OS evidence releases barriers. */
   async #verifyExecutors(): Promise<void> {
     if (this.#disposed) return;
-    if (this.#executorProofs.size === 0) { this.#releaseSuperseded(); return; }
-    const boot = await readKernelBootId();
-    for (const [link, proof] of [...this.#executorProofs]) {
-      const state = proof.boot !== boot ? 'dead' : await probeProcessIdentity(proof.physical);
-      if (this.#disposed || (state !== 'dead' && state !== 'mismatch')) continue;
-      if (this.#executorProofs.get(link) !== proof) continue;
-      link.confirmRemoteStopped();
-      this.#executorProofs.delete(link);
+    if (this.#executorProofs.size > 0) {
+      const boot = await readKernelBootId();
+      for (const [link, proof] of [...this.#executorProofs]) {
+        const state = proof.boot !== boot ? 'dead' : await probeProcessIdentity(proof.physical);
+        if (this.#disposed || (state !== 'dead' && state !== 'mismatch')) continue;
+        if (this.#executorProofs.get(link) !== proof) continue;
+        link.confirmRemoteStopped();
+        this.#executorProofs.delete(link);
+      }
     }
     this.#releaseSuperseded();
+    if (!this.#disposed) this.#options.onExecutorVerified?.();
   }
 
   /**

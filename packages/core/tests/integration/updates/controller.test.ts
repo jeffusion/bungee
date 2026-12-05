@@ -12,29 +12,42 @@ const roots: string[] = [];
 const controllers: UpdateController[] = [];
 afterEach(async () => { for (const controller of controllers.splice(0)) { controller.cancel(); await controller.wait(); } for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-function fixture(options: { restart?: (activate: () => string, token: string, signal: AbortSignal) => Promise<void>; corrupt?: boolean; rejectDownload?: boolean; checkGate?: Promise<void>; admit?:()=>Promise<void> } = {}) {
+let releaseArchive: { bytes: Buffer; digest: string } | undefined;
+function writeReleaseDirectory(directory: string, binary: string, version: string): void {
+  mkdirSync(join(directory, 'plugins','example'), { recursive: true });
+  writeFileSync(join(directory,binary), `#!/bin/sh\nprintf '${version}\\n'\n`); chmodSync(join(directory,binary),0o755);
+  writeFileSync(join(directory,'plugins','example','manifest.json'),'{}');
+  writeFileSync(join(directory,'plugins','example','index.js'),'export default {}');
+}
+
+function fixture(options: { restart?: (activate: () => string, token: string, signal: AbortSignal) => Promise<void>; corrupt?: boolean; rejectDownload?: boolean; checkGate?: Promise<void>; holdDownload?: (signal: AbortSignal) => Promise<void>; admit?:()=>Promise<void> } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bungee-updates-')); roots.push(root);
   const binary = getBinaryName(), asset = getAssetName();
-  for (const version of ['1.0.0','1.1.0']) {
-    const directory = join(root, version === '1.0.0' ? 'bin' : 'fixture', version);
-    mkdirSync(join(directory, 'plugins','example'), { recursive: true });
-    writeFileSync(join(directory,binary), `#!/bin/sh\nprintf '${version}\\n'\n`); chmodSync(join(directory,binary),0o755);
-    writeFileSync(join(directory,'plugins','example','manifest.json'),'{}');
-    writeFileSync(join(directory,'plugins','example','index.js'),'export default {}');
-  }
+  writeReleaseDirectory(join(root, 'bin', '1.0.0'), binary, '1.0.0');
   writeFileSync(join(root,'version.txt'),'1.0.0\n');
-  const archive = join(root,'release.tar.gz');
-  const packed = Bun.spawnSync(['tar','-czf',archive,'-C',join(root,'fixture','1.1.0'),binary,'plugins']);
-  if (packed.exitCode !== 0) throw new Error(packed.stderr.toString());
-  const bytes = readFileSync(archive);
+  if (!releaseArchive) {
+    const source = join(root, 'fixture', '1.1.0');
+    writeReleaseDirectory(source, binary, '1.1.0');
+    const archive = join(root,'release.tar.gz');
+    const packed = Bun.spawnSync(['tar','-czf',archive,'-C',source,binary,'plugins']);
+    if (packed.exitCode !== 0) throw new Error(packed.stderr.toString());
+    const bytes = readFileSync(archive);
+    releaseArchive = { bytes, digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}` };
+  }
+  const { bytes, digest } = releaseArchive;
   const url = `https://github.com/jeffusion/bungee/releases/download/v1.1.0/${asset}`;
   const metadata = { tag_name:'v1.1.0',draft:false,prerelease:false,published_at:'2026-10-26T00:00:00Z',
     html_url:'https://github.com/jeffusion/bungee/releases/tag/v1.1.0',assets:[{name:asset,state:'uploaded',size:bytes.length,
-      digest:`sha256:${createHash('sha256').update(bytes).digest('hex')}`,browser_download_url:url}] };
+      digest,browser_download_url:url}] };
   const calls = { checks:0, downloads:0 };
-  const http = (async (input: string | URL | Request) => {
+  const http = (async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input) === RELEASE_API) { calls.checks++; await options.checkGate; return Response.json(metadata); }
-    if (String(input) === url) { calls.downloads++; if (options.rejectDownload) return new Response('unavailable',{status:503}); return new Response(options.corrupt ? Buffer.alloc(bytes.length) : bytes); }
+    if (String(input) === url) {
+      calls.downloads++;
+      if (options.holdDownload) await options.holdDownload(init!.signal!);
+      if (options.rejectDownload) return new Response('unavailable',{status:503});
+      return new Response(options.corrupt ? Buffer.alloc(bytes.length) : bytes);
+    }
     throw new Error(`Unexpected update URL: ${input}`);
   }) as typeof fetch;
   const controller = new UpdateController({ version:'1.0.0', root, compiled:true, executable:join(root,'bin','1.0.0',binary),http,
@@ -78,6 +91,28 @@ test('browser downloads wait for a matching second confirmation; duplicate confi
   expect((await Promise.all([post('/confirm'),post('/confirm')])).map(response=>response.status)).toEqual([202,202]);
   await controller.wait();expect(restarts).toBe(1);expect(selectedVersion(root)).toBe('1.1.0');
   expect((await post('/confirm')).status).toBe(202);expect(restarts).toBe(1);
+});
+
+test('stopping while downloading cancels the operation without staging or activating', async () => {
+  const started = Promise.withResolvers<void>();
+  let restarts = 0;
+  const { controller, request, root } = fixture({
+    restart: async () => { restarts++; },
+    holdDownload: signal => new Promise<void>((_, reject) => {
+      if (signal.aborted) { reject(signal.reason); return; }
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started.resolve();
+    }),
+  });
+  await controller.request(request, true);
+  await started.promise;
+  expect(controller.status().operation?.phase).toBe('downloading');
+  controller.cancel();
+  expect((await controller.wait()).operation).toMatchObject({ phase: 'cancelled', error: 'update_cancelled' });
+  expect(restarts).toBe(0);
+  expect(selectedVersion(root)).toBe('1.0.0');
+  expect(existsSync(join(root, 'update.lock'))).toBe(false);
+  expect(existsSync(join(root, 'bin', '1.1.0'))).toBe(false);
 });
 
 test('stopping while awaiting confirmation cancels the staged download without activating it', async () => {
