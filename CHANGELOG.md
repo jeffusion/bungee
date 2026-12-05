@@ -1,3 +1,10 @@
+## [6.19.2](https://github.com/jeffusion/bungee/compare/v6.19.1...v6.19.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **core:** 修复配置存储超时恢复死锁与观测 Worker 自愈 ([6c15035](https://github.com/jeffusion/bungee/commit/6c15035b8fb82d6c53011bca84370f7d68b9ccab))
+
 ## [6.19.1](https://github.com/jeffusion/bungee/compare/v6.19.0...v6.19.1) (2026-12-05)
 
 
