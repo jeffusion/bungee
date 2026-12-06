@@ -14,7 +14,7 @@ import type { TokenStatsMeteringStorage } from '../../../src/plugin.types.ts';
 const builtRoot = resolve(import.meta.dir, '../../../dist/plugins');
 const sourceRoot = resolve(import.meta.dir, '../../../../../plugins');
 const builtinNames = [
-  'anthropic-request-sanitizer', 'anthropic-tool-name-transformer', 'chatgpt-oauth', 'codex-router',
+  'agy-router', 'anthropic-request-sanitizer', 'anthropic-tool-name-transformer', 'chatgpt-oauth', 'codex-router',
   'deepseek-reasoning-fix', 'key-access', 'key-rate-limit', 'llm-protocol-adapter', 'llm-tps',
   'model-mapping', 'models-dev', 'request-body-redaction', 'request-logs', 'signature-repair',
   'token-budget', 'token-metering', 'token-stats', 'user-auth',

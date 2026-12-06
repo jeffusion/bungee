@@ -1155,7 +1155,10 @@ async function executeHttpRequestInternal(
     if (dispatch.canonicalInput) runtimeContext?.onCanonicalInput?.(dispatch.canonicalInput);
     if (dispatch.diagnostics?.length) reqLogger.addStep('codex_router_conversion',{requestId,protocol:dispatch.protocol,diagnostics:dispatch.diagnostics});
     route = dispatch.route;
-    if (dispatch.target && !requestSnapshot.is_json_body) await readSnapshotJson(requestSnapshot, 'internal-dispatch-selected', true);
+    if (dispatch.target && !requestSnapshot.is_json_body) {
+      await readSnapshotJson(requestSnapshot, 'internal-dispatch-selected', true);
+      if (dispatch.context.body === undefined) dispatch.context.body = structuredClone(requestSnapshot.body);
+    }
     const entryBody = requestSnapshot.body;
     if (dispatch.target) {
       requestSnapshot.body = dispatch.context.body;
