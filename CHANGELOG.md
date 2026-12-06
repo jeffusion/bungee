@@ -1,3 +1,10 @@
+# [6.22.0](https://github.com/jeffusion/bungee/compare/v6.21.0...v6.22.0) (2026-12-06)
+
+
+### Features
+
+* **dashboard:** 调整成功率统计口径排除进行中与取消并单列取消数 ([bf13818](https://github.com/jeffusion/bungee/commit/bf13818328fda82a2f9d2a0db5de2793aad184d5))
+
 # [6.21.0](https://github.com/jeffusion/bungee/compare/v6.20.0...v6.21.0) (2026-12-06)
 
 
