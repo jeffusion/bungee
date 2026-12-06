@@ -29,3 +29,14 @@ test('CI proof gate requires docker build on code changes and skipped docker on 
   expect(await accepted(proofGateScript, { plan:{result:'success',outputs:{mode:'none'}},test:{result:'success'},docker:{result:'skipped'} })).toBe(true);
   expect(await accepted(proofGateScript, { plan:{result:'success',outputs:{mode:'none'}},test:{result:'success'},docker:{result:'success'} })).toBe(false);
 });
+test('Release downstream publish jobs guard against transitive skipped full-tests', () => {
+  const releaseWorkflow = Bun.YAML.parse(readFileSync(new URL('../../../../.github/workflows/release.yml', import.meta.url), 'utf8')) as any;
+  for (const jobName of ['publish-docker', 'publish-binaries']) {
+    const job = releaseWorkflow.jobs[jobName];
+    expect(job.needs).toBe('release');
+    expect(job.if).toContain('always()');
+    expect(job.if).toContain('!cancelled()');
+    expect(job.if).toContain("needs.release.result == 'success'");
+    expect(job.if).toContain("needs.release.outputs.published == 'true'");
+  }
+});
