@@ -14,17 +14,24 @@ async function compileOptions(name: string) {
 }
 
 describe('catalog-backed plugin option validation', () => {
-  test('accepts explicit adapter protocol fields and rejects missing or unsupported pairs', async () => {
+  test('accepts explicit adapter protocol fields and rejects missing or unsupported protocols', async () => {
     const options = await compileOptions('llm-protocol-adapter');
     const valid = parseNormalizeCompile({ plugins: [{
       id: BINDING_ID, name: 'llm-protocol-adapter', options: { sourceProtocol: 'anthropic_messages', targetProtocol: 'chat_completions' },
     }] }, options);
     expect(valid.ok).toBe(true);
 
-    expect(parseNormalizeCompile({ plugins: [{ id: BINDING_ID, name: 'llm-protocol-adapter', options: { sourceProtocol: 'responses', targetProtocol: 'gemini_generate_content' } }] }, options).ok).toBe(true);
+    for (const [sourceProtocol, targetProtocol] of [
+      ['responses', 'gemini_generate_content'],
+      ['gemini_generate_content', 'responses'],
+    ]) {
+      expect(parseNormalizeCompile({ plugins: [{
+        id: BINDING_ID, name: 'llm-protocol-adapter', options: { sourceProtocol, targetProtocol },
+      }] }, options).ok).toBe(true);
+    }
 
     for (const pluginOptions of [
-      { sourceProtocol: 'gemini_generate_content', targetProtocol: 'responses' },
+      { sourceProtocol: 'gemini_generate_content', targetProtocol: 'unsupported_protocol' },
       { sourceProtocol: 'anthropic_messages' },
     ]) {
       expect(parseNormalizeCompile({ plugins: [{
