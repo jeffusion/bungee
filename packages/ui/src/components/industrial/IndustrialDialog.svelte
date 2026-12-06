@@ -2,6 +2,7 @@
      Keep scrollBody=false around inline dropdowns (Bits UI 0.22 has no Select portal). -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import X from 'lucide-svelte/icons/x';
   import * as Dialog from '$components/ui/dialog';
   import CornerBrackets from './CornerBrackets.svelte';
   let {
@@ -31,13 +32,20 @@
   onOutsideClick={(event) => { if (busy) event.preventDefault(); }} {onOpenChange}>
   <Dialog.Content bind:el={content} onClosed={closed} class="nx-panel-raised nx-bracketed flex max-h-[calc(100dvh-2rem)] flex-col gap-0 rounded-none border-carbon-600 bg-carbon-800 p-0 shadow-industrial overflow-visible"
     style={`width: min(${width}, calc(100vw - 2rem)); max-width: calc(100vw - 2rem)`}
-    closeDisabled={busy} {closeLabel} closeClass="right-4 top-3 inline-flex h-7 w-7 items-center justify-center border-2 border-carbon-500 bg-transparent text-zinc-400 opacity-100 !ring-0 !ring-offset-0 ![box-shadow:none] !outline-0 focus:!outline-0 hover:border-nexus-500 hover:text-nexus-300 focus:border-nexus-500 focus:text-nexus-300 focus:bg-nexus-500/10">
+    showClose={false}>
     <CornerBrackets />
-    <header class="nx-panel-head shrink-0 pr-14">
+    <header class="nx-panel-head shrink-0 gap-3">
       <div class="min-w-0 space-y-1.5">
         <div class="nx-panel-head-title"><span class="nx-stripe shrink-0" aria-hidden="true"></span><Dialog.Title class="font-mono text-sm font-bold uppercase tracking-command break-words">{title}</Dialog.Title></div>
         {#if description}<Dialog.Description class="text-sm text-zinc-400 break-words">{description}</Dialog.Description>{/if}
       </div>
+      <Dialog.Close
+        disabled={busy}
+        class="shrink-0 inline-flex h-7 w-7 items-center justify-center rounded-none border-2 border-carbon-500 bg-transparent text-zinc-400 transition-colors hover:border-nexus-500 hover:text-nexus-300 focus:border-nexus-500 focus:text-nexus-300 focus:bg-nexus-500/10 !ring-0 !ring-offset-0 ![box-shadow:none] !outline-0 focus:!outline-0 disabled:pointer-events-none disabled:opacity-50"
+      >
+        <X class="h-4 w-4" />
+        <span class="sr-only">{closeLabel}</span>
+      </Dialog.Close>
     </header>
     <div data-dialog-body class="min-h-0 px-4 py-4 space-y-4" class:overflow-y-auto={scrollBody} class:overflow-visible={!scrollBody}>
       {@render body()}

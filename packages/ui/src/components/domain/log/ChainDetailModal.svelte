@@ -14,6 +14,7 @@
     getStatusToneClass,
   } from './outcomes';
   import LogDetailContent from './LogDetailContent.svelte';
+  import ProcessingTimeline from './ProcessingTimeline.svelte';
   import { LoadingIndicator } from '$components/industrial';
   import IndustrialDialog from '../../industrial/IndustrialDialog.svelte';
 
@@ -187,16 +188,21 @@
           </div>
         </div>
 
+        <ProcessingTimeline chain={c} attempts={chainDetail.attempts} />
+
         <section aria-labelledby="chain-main-title" class="nx-panel-sunken p-3 sm:p-4">
           <h4 id="chain-main-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">
             {t(c.scope === 'connection' ? 'logs.chain.connectionDetail' : 'logs.chain.clientRequest')}
           </h4>
-          <LogDetailContent log={c} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
+          <LogDetailContent log={c} parentPath={c.path} parentTransportType={c.transportType} />
         </section>
 
         {#if chainDetail.attempts.length}
           <section aria-labelledby="chain-attempts-title">
-            <h4 id="chain-attempts-title" class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.timelineTitle')}</h4>
+            <div class="mb-3 flex flex-wrap items-baseline gap-2 font-mono text-xs">
+              <h4 id="chain-attempts-title" class="font-bold uppercase tracking-command text-zinc-100">{t('logs.chain.timelineTitle')}</h4>
+              <span class="text-zinc-400">{t('logs.chain.attemptsSummary', { values: { count: chainDetail.attempts.length } })}</span>
+            </div>
             <div class="space-y-2">
               {#each chainDetail.attempts as attempt, index (attempt.requestId)}
                 {@const isExpanded = !!expandedAttempts[index]}
@@ -246,7 +252,7 @@
                   <div id={`chain-attempt-content-${index}`} role="region" aria-labelledby={`chain-attempt-trigger-${index}`} hidden={!isExpanded} class="min-w-0 border-t border-carbon-600 py-3 px-3 sm:px-4">
                     {#if isExpanded}
                       {#key attempt.requestId}
-                        <LogDetailContent log={attempt} showHeader={false} embedded={true} parentPath={c.path} parentTransportType={c.transportType} />
+                        <LogDetailContent log={attempt} parentPath={c.path} parentTransportType={c.transportType} />
                       {/key}
                     {/if}
                   </div>
@@ -254,6 +260,8 @@
               {/each}
             </div>
           </section>
+        {:else if c.scope === 'request'}
+          <p class="border border-dashed border-carbon-600 px-3 py-2.5 text-sm text-zinc-400">{t('logs.chain.noUpstreamAttempts')}</p>
         {/if}
       {/if}
     </div>

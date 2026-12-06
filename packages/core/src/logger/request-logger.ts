@@ -278,10 +278,9 @@ export class RequestLogger {
     return this.preparationPhase = this.phase = { step: 'request_preparation', startedAt: this.startTime };
   }
 
-  startPhase(step: string): RequestPhase {
-    const now = requestLogNow();
-    this.endPhase(this.phase, now);
-    return this.phase = { step, startedAt: now };
+  startPhase(step: string, startedAt = requestLogNow()): RequestPhase {
+    this.endPhase(this.phase, startedAt);
+    return this.phase = { step, startedAt };
   }
 
   transitionPhase(phase: RequestPhase | undefined, step: string): RequestPhase | undefined {
@@ -289,10 +288,15 @@ export class RequestLogger {
     return this.startPhase(step);
   }
 
-  endPhase(phase = this.phase, endedAt = requestLogNow()): void {
+  endPhase(phase = this.phase, endedAt = requestLogNow(), detail?: unknown): void {
     if (!phase || phase !== this.phase) return;
     this.phase = undefined;
-    this.appendSteps([{ step: phase.step, timestamp: endedAt, duration: endedAt - phase.startedAt }]);
+    this.appendSteps([{
+      step: phase.step,
+      timestamp: endedAt,
+      duration: Math.max(0, endedAt - phase.startedAt),
+      ...(detail === undefined ? {} : { detail: JSON.parse(JSON.stringify(detail)) }),
+    }]);
   }
 
   private appendSteps(steps: ProcessingStep[]): void {

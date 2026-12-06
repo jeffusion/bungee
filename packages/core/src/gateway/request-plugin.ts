@@ -1051,6 +1051,7 @@ async function executeHttpRequestInternal(
 
     const routeMatchStart = requestLogNow();
     const routeDecision = requireGatewayResult(await gatewayHooks().onGatewayRoute.promise({request:req,config}), 'onGatewayRoute');
+    const routeMatchEndedAt = requestLogNow();
     let route = routeDecision.route;
 
     if (!route) {
@@ -1073,7 +1074,9 @@ async function executeHttpRequestInternal(
     }
     if (logging) attemptApplicationFactory = transport.requestLogApplication?.applicationFactory
       ?? selectRequestLogApplicationFactory(entryLogHooks, gatewayHooks(), { method: req.method, path: url.pathname, transportType: 'http' });
-    reqLogger.addStepWithDuration('route_matched', routeMatchStart, requestLogNow(), { path: route.path });
+    if (requestPreparation) reqLogger.endPhase(requestPreparation, routeMatchStart);
+    reqLogger.addStepWithDuration('route_matched', routeMatchStart, routeMatchEndedAt, { path: route.path });
+    requestPreparation = reqLogger.startPhase('request_preparation', routeMatchEndedAt);
 
     // 记录原始请求头和请求体（转换前）
     const originalHeaders: Record<string, string> = {};
@@ -1209,12 +1212,15 @@ async function executeHttpRequestInternal(
     if (!requestSnapshot.is_json_body && (selectionNeedsBody || routeNeedsBody || routeDemand.request !== 'none')) await readSnapshotJson(requestSnapshot,
       selectionNeedsBody ? 'selection-expression' : routeDemand.request !== 'none' ? 'plugin-body-demand' : 'route-expression',
       routeDemand.request === 'json-write' && !['GET','HEAD'].includes(req.method));
-    reqLogger.addStep('request_body_plan',{mode:requestBodySource?.mode,reasons:requestBodySource?.reasons ?? [],replay:requestBodySource?.replayable ?? false,source:'wire'});
-    reqLogger.addStepWithDuration('request_snapshot_created', snapshotStart, requestLogNow(), {
+    const snapshotEndedAt = requestLogNow();
+    if (requestPreparation) reqLogger.endPhase(requestPreparation, snapshotStart);
+    reqLogger.addStepWithDuration('request_snapshot_created', snapshotStart, snapshotEndedAt, {
       method: requestSnapshot.method,
       hasBody: !!requestSnapshot.body,
-      bodyType: requestSnapshot.is_json_body ? 'json' : 'binary'
+      bodyType: requestSnapshot.is_json_body ? 'json' : 'binary',
     });
+    reqLogger.addStep('request_body_plan',{mode:requestBodySource?.mode,reasons:requestBodySource?.reasons ?? [],replay:requestBodySource?.replayable ?? false,source:'wire'});
+    requestPreparation = reqLogger.startPhase('request_preparation', snapshotEndedAt);
 
     // 构建表达式上下文（用于 upstream 条件过滤）
     const expressionContext: ExpressionContext = {

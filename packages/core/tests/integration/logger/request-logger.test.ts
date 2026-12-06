@@ -666,6 +666,61 @@ describe('RequestLogger.complete', () => {
     } finally { clock.mockRestore(); wall.mockRestore(); }
   });
 
+  test('explicit phase boundaries preserve action timing, detail snapshots and token identity', () => {
+    let now = 10;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const at = (offset: number) => performance.timeOrigin + offset;
+    try {
+      const logger = new RequestLogger(new Request('http://localhost/phases'), undefined, null);
+      now = 35;
+      const response = logger.startPhase('response_processing', at(15));
+      const plugin = logger.startPhase('plugin_response', at(20));
+      const detail = { count: 1, plugins: ['example'] };
+      logger.endPhase(plugin, at(25), detail);
+      detail.plugins.push('later');
+      const continuation = logger.startPhase('response_processing', at(25));
+      logger.endPhase(response, at(27));
+      logger.endPhase(plugin, at(28));
+      logger.endPhase(continuation, at(30));
+      expect(logger.getSteps()).toEqual([
+        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
+        { step: 'response_processing', timestamp: at(20), duration: 5 },
+        { step: 'plugin_response', timestamp: at(25), duration: 5, detail: { count: 1, plugins: ['example'] } },
+        { step: 'response_processing', timestamp: at(30), duration: 5 },
+      ]);
+    } finally { clock.mockRestore(); }
+  });
+
+  test('ending a failed hook phase leaves no enclosing phase to close', () => {
+    let now = 10;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const at = (offset: number) => performance.timeOrigin + offset;
+    try {
+      const outbound = new RequestLogger(new Request('http://localhost/phases'), undefined, null);
+      const inbound = new RequestLogger(new Request('http://localhost/phases'), undefined, null);
+      const beforeRequest = outbound.startPhase('plugin_before_request', at(15));
+      outbound.endPhase(beforeRequest, at(20));
+      now = 25;
+      outbound.endPhase();
+      expect(outbound.getSteps()).toEqual([
+        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
+        { step: 'plugin_before_request', timestamp: at(20), duration: 5 },
+      ]);
+
+      inbound.startPhase('response_processing', at(15));
+      const response = inbound.startPhase('plugin_response', at(20));
+      inbound.endPhase(response, at(25));
+      inbound.endPhase();
+      inbound.addStepWithDuration('plugin_error', at(25), at(30));
+      expect(inbound.getSteps()).toMatchObject([
+        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
+        { step: 'response_processing', timestamp: at(20), duration: 5 },
+        { step: 'plugin_response', timestamp: at(25), duration: 5 },
+        { step: 'plugin_error', timestamp: at(30), duration: 5 },
+      ]);
+    } finally { clock.mockRestore(); }
+  });
+
   test('root publishes preparation before transport and attempts cannot replace main steps', async () => {
     const ownerId = `${crypto.randomUUID()}:${crypto.randomUUID()}`;
     const observationOwnerId = `${crypto.randomUUID()}:${crypto.randomUUID()}`;

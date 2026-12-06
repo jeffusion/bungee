@@ -1,18 +1,11 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
   import {
-    httpStatusLabel,
-    diagnosticExport,
     transportTypeLabel,
-    transportTone,
     protocolTone,
-    resultStateTone,
-    entryResultPresentation,
-    getStatusToneClass,
     transportExplanation,
   } from './outcomes';
   import JsonBodyViewer from './JsonBodyViewer.svelte';
-  import ProcessingTimeline from './ProcessingTimeline.svelte';
   import type { ContentPart, ContentView, LogDiagnosticEntry, LogEntry, TransportType } from '$api/logs';
   import { getContent, loadBodyById, loadHeaderById } from '$api/logs';
   import { LoadingIndicator, SegmentedControl } from '$components/industrial';
@@ -20,16 +13,10 @@
 
   let {
     log,
-    onClose,
-    showHeader = true,
-    embedded = false,
     parentPath,
     parentTransportType,
   }: {
     log: LogEntry | LogDiagnosticEntry;
-    onClose?: () => void;
-    showHeader?: boolean;
-    embedded?: boolean;
     parentPath?: string;
     parentTransportType?: TransportType | null;
   } = $props();
@@ -38,21 +25,23 @@
 
   let isDiagnostic = $derived('diagnostic' in log && log.diagnostic === true);
 
-  let showTransportType = $derived(!(embedded && parentTransportType !== undefined && log.transportType === parentTransportType));
+  let showTransportType = $derived(parentTransportType === undefined || log.transportType !== parentTransportType);
   let hasTransformedPath = $derived(!!(log.transformedPath && log.transformedPath !== log.path));
-  let showPath = $derived(hasTransformedPath || !embedded || log.path !== parentPath);
+  let showPath = $derived(hasTransformedPath || log.path !== parentPath);
   let hasProtocolFacts = $derived(
     ('protocolOutcome' in log && !!log.protocolOutcome) ||
     ('transportCode' in log && !!log.transportCode) ||
     ('protocolCode' in log && !!log.protocolCode) ||
     ('connectionId' in log && !!log.connectionId) ||
-    (!embedded && !!log.scope) ||
     log.closeCode !== undefined,
   );
   let hasRequestInfo = $derived(showTransportType || hasProtocolFacts || showPath || !!log.query);
 
-  type ActiveTab = 'original' | 'transformed' | 'response';
-  let activeTab = $state<ActiveTab>('original');
+  type Tab = 'input' | 'output' | 'sent' | 'response';
+  let selectedTab = $state<Tab>();
+  const activeTab = $derived<Tab>(isDiagnostic
+    ? selectedTab === 'response' ? 'response' : 'sent'
+    : selectedTab === 'output' ? 'output' : 'input');
 
   // Generation & independent request counters
   let recordGeneration = $state(0);
@@ -95,10 +84,10 @@
   let loadingOriginalBody = $state(false);
   let originalBodyError = $state<string | null>(null);
 
-  let transformedRawBody = $state<unknown>(undefined);
-  let transformedBodyLoaded = $state(false);
-  let loadingTransformedBody = $state(false);
-  let transformedBodyError = $state<string | null>(null);
+  let sentRawBody = $state<unknown>(undefined);
+  let sentBodyLoaded = $state(false);
+  let loadingSentBody = $state(false);
+  let sentBodyError = $state<string | null>(null);
 
   let responseRawBody = $state<unknown>(undefined);
   let responseBodyLoaded = $state(false);
@@ -118,40 +107,12 @@
   let loadingResponseHeaders = $state(false);
   let responseHeadersError = $state<string | null>(null);
 
-  // Copy feedback state
-  let copyFeedback = $state(false);
-  let copyError = $state(false);
   let copyCandidateFeedback = $state<Record<string, boolean>>({});
 
   const BODY_VIEWER_DEFAULT_EXPAND_DEPTH = 2;
 
-  function formatTime(timestamp: number): string {
-    return new Date(timestamp).toLocaleString();
-  }
-
-  function formatDuration(ms: number): string {
-    if (ms < 1000) return `${Number(ms.toFixed(2))}ms`;
-    if (ms < 60000) return `${(ms / 1000).toFixed(2)}s`;
-    const totalSec = Math.round(ms / 1000);
-    const minutes = Math.floor(totalSec / 60);
-    const seconds = totalSec % 60;
-    return `${minutes}m ${seconds}s`;
-  }
-
-  function getRequestTypeToneClass(requestType?: string): string {
-    if (requestType === 'final') return 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300';
-    if (requestType === 'retry') return 'border-amber-500/60 bg-amber-500/10 text-amber-300';
-    if (requestType === 'recovery') return 'border-nexus-500/60 bg-nexus-500/10 text-nexus-300';
-    return 'border-carbon-500 bg-carbon-700/50 text-zinc-400';
-  }
-
   function chipClass(tone = 'border-carbon-500 bg-carbon-700/50 text-zinc-300'): string {
     return `inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-[10px] uppercase tracking-command ${tone}`;
-  }
-
-  function getRequestTypeLabel(requestType?: string): string {
-    if (!requestType) return '-';
-    return t(`logs.requestType_${requestType}`);
   }
 
   function bodyContentType(headers: Record<string, string> | null): string {
@@ -202,10 +163,10 @@
     loadingOriginalBody = false;
     originalBodyError = null;
 
-    transformedRawBody = undefined;
-    transformedBodyLoaded = false;
-    loadingTransformedBody = false;
-    transformedBodyError = null;
+    sentRawBody = undefined;
+    sentBodyLoaded = false;
+    loadingSentBody = false;
+    sentBodyError = null;
 
     responseRawBody = undefined;
     responseBodyLoaded = false;
@@ -225,7 +186,7 @@
     responseHeadersError = null;
   }
 
-  export async function loadContent(direction: 'input' | 'output', force = false) {
+  async function loadContent(direction: 'input' | 'output', force = false) {
     if (isDiagnostic) return;
     const cached = direction === 'input' ? inputContent : outputContent;
     if (!force && cached && cached.view.capture.state !== 'pending') return;
@@ -419,23 +380,23 @@
     }
   }
 
-  async function loadTransformedBody() {
-    if (!log.reqBodyId || transformedBodyLoaded || loadingTransformedBody) return;
+  async function loadSentBody() {
+    if (!log.reqBodyId || sentBodyLoaded || loadingSentBody) return;
     const currentGen = recordGeneration;
     const seq = ++reqBodySeq;
-    loadingTransformedBody = true;
-    transformedBodyError = null;
+    loadingSentBody = true;
+    sentBodyError = null;
     try {
       const body = await loadBodyById(log.reqBodyId);
       if (currentGen !== recordGeneration || seq !== reqBodySeq) return;
-      transformedRawBody = body;
-      transformedBodyLoaded = true;
+      sentRawBody = body;
+      sentBodyLoaded = true;
     } catch (err: any) {
       if (currentGen !== recordGeneration || seq !== reqBodySeq) return;
-      transformedBodyError = err.message || 'Failed to load request body';
+      sentBodyError = err.message || 'Failed to load request body';
     } finally {
       if (currentGen === recordGeneration && seq === reqBodySeq) {
-        loadingTransformedBody = false;
+        loadingSentBody = false;
       }
     }
   }
@@ -461,46 +422,34 @@
     }
   }
 
-  async function loadActiveTabData(tab: ActiveTab) {
-    if (tab === 'original') {
-      if (log.originalReqHeaderId) void loadOriginalHeaders();
-      if (!isDiagnostic) {
-        if ('input' in log && log.input && log.input.capture.state !== 'empty') {
-          void loadContent('input');
-        } else if (log.originalReqBodyId) {
-          void loadOriginalBody();
-        }
-      } else {
-        if (log.originalReqBodyId) void loadOriginalBody();
-      }
-      return;
-    }
-
-    if (tab === 'transformed') {
-      if (log.reqHeaderId) void loadRequestHeaders();
-      if (log.reqBodyId) void loadTransformedBody();
-      return;
-    }
-
-    if (tab === 'response') {
-      if (log.respHeaderId) void loadResponseHeaders();
-      if (!isDiagnostic) {
-        if ('output' in log && log.output && log.output.capture.state !== 'empty') {
-          void loadContent('output');
-        } else if (log.respBodyId) {
-          void loadResponseBody();
-        }
-      } else {
-        if (log.respBodyId) void loadResponseBody();
-      }
-      return;
+  function loadActiveTabData(tab: Tab) {
+    switch (tab) {
+      case 'input':
+        void loadOriginalHeaders();
+        if ('input' in log && log.input.capture.state !== 'empty') void loadContent('input');
+        else void loadOriginalBody();
+        break;
+      case 'output':
+        void loadResponseHeaders();
+        if ('output' in log && log.output.capture.state !== 'empty') void loadContent('output');
+        else void loadResponseBody();
+        break;
+      case 'sent':
+        void loadRequestHeaders();
+        void loadSentBody();
+        break;
+      case 'response':
+        void loadResponseHeaders();
+        void loadRequestHeaders(); // Accept is needed when the response omits Content-Type.
+        void loadResponseBody();
+        break;
     }
   }
 
-  function selectTab(nextTab: ActiveTab) {
+  function selectTab(nextTab: Tab) {
     if (nextTab === activeTab) return;
-    activeTab = nextTab;
-    void loadActiveTabData(nextTab);
+    selectedTab = nextTab;
+    loadActiveTabData(nextTab);
   }
 
   function groupParts(parts: ContentPart[]): Array<{ groupId: string; label: string; parts: ContentPart[]; textOnly: string }> {
@@ -550,74 +499,13 @@
     }
   }
 
-  function buildFullExportData(): Record<string, unknown> {
-    return {
-      ...log,
-      ...(isDiagnostic
-        ? {}
-        : {
-            result: 'result' in log ? log.result : undefined,
-            transport: 'transport' in log ? log.transport : undefined,
-          }),
-      loadedData: {
-        originalRequestHeaders,
-        requestHeaders,
-        responseHeaders,
-        inputContent,
-        outputContent,
-        inputNativeBody: inputNativeRaw,
-        outputNativeBody: outputNativeRaw,
-        originalRequestBody: originalRawBody,
-        transformedRequestBody: transformedRawBody,
-        responseBody: responseRawBody,
-      },
-    };
-  }
-
-  async function copyFullLogJson() {
-    try {
-      const data = buildFullExportData();
-      await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
-      copyFeedback = true;
-      copyError = false;
-      setTimeout(() => { copyFeedback = false; }, 2000);
-    } catch (error) {
-      console.error('Failed to copy log JSON:', error);
-      copyError = true;
-      setTimeout(() => { copyError = false; }, 3000);
-    }
-  }
-
-  function downloadJson() {
-    const data = buildFullExportData();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `log-${log.requestId}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  let tabInitialized = false;
-
   $effect(() => {
     const nextKey = computeRecordKey(log);
     if (nextKey !== activeRecordKey) {
       activeRecordKey = nextKey;
       recordGeneration++;
       clearAllCaches();
-      if (!tabInitialized) {
-        tabInitialized = true;
-        if (isDiagnostic && !log.originalReqHeaderId && !log.originalReqBodyId && (log.reqHeaderId || log.reqBodyId)) {
-          activeTab = 'transformed';
-        } else if (isDiagnostic && !log.originalReqHeaderId && !log.originalReqBodyId && !log.reqHeaderId && !log.reqBodyId && log.respBodyId) {
-          activeTab = 'response';
-        } else {
-          activeTab = 'original';
-        }
-      }
-      void loadActiveTabData(activeTab);
+      loadActiveTabData(activeTab);
     }
   });
 </script>
@@ -663,6 +551,21 @@
 
     {#if content}
       {@const view = content.view}
+      {@const part = content.parts[0]}
+      {@const singleJson = content.parts.length === 1 && part?.type === 'json' && !part.group ? part : undefined}
+      {@const sameAsNative = view.contentRef.state === 'available' && view.nativeRef.state === 'available' && view.contentRef.ref === view.nativeRef.ref}
+      {@const isRunning = 'result' in log && log.result?.state === 'running'}
+      {#if singleJson && sameAsNative && view.capture.state === 'available' && view.projection === 'complete' && !isRunning}
+        <JsonBodyViewer
+          value={singleJson.value}
+          emptyText={t('logs.content.emptyNotice')}
+          copyText={t('common.copy')}
+          copiedText={t('common.copied')}
+          expandAllText={t('common.expandAll')}
+          collapseAllText={t('common.collapseAll')}
+          defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
+        />
+      {:else}
       {@const groups = groupParts(content.parts)}
       <div class="space-y-4">
       <!-- Capture state banner -->
@@ -677,7 +580,7 @@
               {t('logs.content.partialNotice')}
             </span>
           {/if}
-          {#if view.capture.state === 'pending' || ('result' in log && log.result?.state === 'running')}
+          {#if view.capture.state === 'pending' || isRunning}
             <button
               type="button"
               class="nx-btn-ghost nx-btn-xs text-nexus-300 hover:text-nexus-200 ml-2"
@@ -693,7 +596,7 @@
         </div>
 
         <!-- Native evidence toggle button -->
-        {#if view.nativeRef.state === 'available'}
+        {#if view.nativeRef.state === 'available' && !sameAsNative}
           <button
             type="button"
             class="nx-btn-ghost nx-btn-xs text-nexus-300 hover:text-nexus-200"
@@ -713,7 +616,7 @@
       </div>
 
       <!-- Native raw body drawer (preserves null / false / 0 primitives) -->
-      {#if showNative && nativeLoaded}
+      {#if !sameAsNative && showNative && nativeLoaded}
         <div class="border border-carbon-600 bg-carbon-950 p-3 space-y-2">
           <div class="flex items-center justify-between">
             <span class="font-mono text-[11px] font-bold uppercase tracking-command text-nexus-400">
@@ -782,7 +685,9 @@
                     </div>
                   {:else if part.type === 'json'}
                     <div class="space-y-1">
-                      <div class="text-[10px] font-mono text-zinc-400">{t('logs.content.jsonPart', { values: { index: pIdx + 1 } })}</div>
+                      {#if !singleJson}
+                        <div class="text-[10px] font-mono text-zinc-400">{t('logs.content.jsonPart', { values: { index: pIdx + 1 } })}</div>
+                      {/if}
                       <JsonBodyViewer
                         value={part.value}
                         emptyText={t('logs.content.emptyNotice')}
@@ -810,6 +715,7 @@
         </div>
       {/if}
     </div>
+      {/if}
   {:else if loading}
     <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
       <LoadingIndicator label="" size="sm" centered={false} />
@@ -821,546 +727,361 @@
   </div>
 {/snippet}
 
-<div
-  class={embedded
-    ? 'w-full flex flex-col p-0'
-    : 'nx-panel-raised nx-bracketed relative w-full max-w-6xl h-full flex flex-col p-0'}
-  role={embedded ? 'group' : 'dialog'}
-  aria-labelledby={embedded ? undefined : 'modal-title'}
-  data-testid="logs-detail-content"
->
-  {#if !embedded}
-    <span class="nx-corner nx-corner-tl" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-tr" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-bl" aria-hidden="true"></span>
-    <span class="nx-corner nx-corner-br" aria-hidden="true"></span>
-  {/if}
-
-  {#if showHeader}
-    <!-- Header with actions -->
-    <div class="flex items-center justify-between px-6 py-3 border-b border-carbon-600 bg-carbon-900">
-      <h3 id="modal-title" class="flex items-center gap-2.5 font-mono text-sm font-bold uppercase tracking-command text-zinc-100">
-        <span class="nx-stripe" aria-hidden="true"></span>
-        {t('logs.detail.title')}
-      </h3>
-      <div class="flex items-center gap-2">
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-sm"
-          onclick={copyFullLogJson}
-          title={t('logs.detail.copyToClipboard')}
-        >
-          {#if copyFeedback}
-            <span class="text-emerald-300">{t('logs.detail.copied')}</span>
-          {:else if copyError}
-            <span class="text-red-300">{t('common.copyFailed')}</span>
-          {:else}
-            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-            </svg>
-            <span class="hidden md:inline">{t('logs.detail.copyToClipboard')}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-sm"
-          onclick={downloadJson}
-          title={t('logs.detail.downloadJson')}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-          </svg>
-          <span class="hidden md:inline">{t('logs.detail.downloadJson')}</span>
-        </button>
-        {#if onClose}
-          <button
-            type="button"
-            class="inline-flex items-center justify-center h-7 w-7 border-2 border-carbon-500 hover:border-nexus-500 hover:text-nexus-300 transition-colors"
-            onclick={onClose}
-            aria-label={t('common.close')}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  <!-- Scrollable content -->
-  <div class={embedded ? 'flex-1 overflow-y-auto px-2 py-2 space-y-4' : 'flex-1 overflow-y-auto px-6 py-4 space-y-6'}>
-    {#if !embedded}
-      <!-- Overview Card -->
-      <div class="nx-panel-sunken p-4">
-        <h4 class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.overview')}</h4>
-        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-          {#if !isDiagnostic && 'result' in log && log.result}
-            {@const presentation = entryResultPresentation(log, t)}
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.result')}</div>
-              <span class={chipClass(resultStateTone(log.result.state))} title={presentation.title}>
-                {presentation.text}
-              </span>
-            </div>
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.detail.status')}</div>
-              <span class={chipClass(getStatusToneClass(log.status))}>{httpStatusLabel(log.status)}</span>
-            </div>
-          {:else}
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.upstreamStatus')}</div>
-              <span class={chipClass(getStatusToneClass(log.status))}>{httpStatusLabel(log.status)}</span>
-            </div>
-            {#if 'transportOutcome' in log && log.transportOutcome}
-              <div>
-                <div class="text-xs opacity-60 mb-1">{t('logs.transportOutcome')}</div>
-                <span class={chipClass(transportTone(log.transportOutcome))}>
-                  {t(`logs.transport.${log.transportOutcome}`)}
-                </span>
-              </div>
-            {/if}
-          {/if}
-
+<div class="min-w-0 px-2 py-2 space-y-4" data-testid="logs-detail-content">
+  <!-- Path & Query & Protocol Info -->
+  {#if hasRequestInfo}
+  <div class="text-xs">
+    <h4 class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100 sr-only">{t('logs.detail.requestInfo')}</h4>
+    <div class="space-y-2">
+      <div class="flex items-center gap-3 flex-wrap">
+        {#if showTransportType}
           <div>
-            <div class="text-xs opacity-60 mb-1">{t('logs.transportType')}</div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.transportType')}</div>
             <span class={chipClass()}>{transportTypeLabel(log.transportType)}</span>
           </div>
-
+        {/if}
+        {#if 'connectionId' in log && log.connectionId}
           <div>
-            <div class="text-xs opacity-60 mb-1">{t('logs.detail.method')}</div>
-            <span class={chipClass()}>{log.method || ('operation' in log && log.operation) || '—'}</span>
-          </div>
-
-          <div>
-            <div class="text-xs opacity-60 mb-1">{t('logs.requestType')}</div>
-            <span class={chipClass(getRequestTypeToneClass(log.requestType))} title={t(`logs.requestType_${log.requestType}_desc`)}>
-              {getRequestTypeLabel(log.requestType)}
-            </span>
-          </div>
-
-          <div>
-            <div class="text-xs opacity-60 mb-1">{t('logs.detail.duration')}</div>
-            <div class="font-semibold font-mono text-zinc-200">
-              {'result' in log && log.result?.state === 'running' ? t('logs.resultStates.running') : formatDuration(log.duration)}
-            </div>
-          </div>
-
-          <div>
-            <div class="text-xs opacity-60 mb-1">{t('logs.detail.timestamp')}</div>
-            <div class="text-xs font-mono text-zinc-400">{formatTime(log.timestamp)}</div>
-          </div>
-
-          {#if ('transport' in log && log.transport?.closeCode !== undefined) || log.closeCode !== undefined}
-            {@const code = ('transport' in log && log.transport?.closeCode !== undefined) ? log.transport.closeCode : log.closeCode}
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.closeCode')}</div>
-              <span class={chipClass(code === 1000 || code === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{code}</span>
-            </div>
-          {/if}
-
-          <div class="col-span-2 md:col-span-3 lg:col-span-6">
-            <div class="text-xs opacity-60 mb-1">{t('logs.detail.requestId')}</div>
-            <div class="font-mono text-xs text-zinc-300 break-all">{log.requestId}</div>
-          </div>
-
-          <div class="col-span-2 md:col-span-3 lg:col-span-6">
-            <div class="text-xs opacity-60 mb-1">{t('logs.detail.path')}</div>
-            <div class="font-mono text-xs bg-carbon-700/60 p-2 text-zinc-200 break-all border border-carbon-600">{log.path}</div>
-          </div>
-        </div>
-      </div>
-    {/if}
-
-    <ProcessingTimeline {log} />
-
-    <!-- Path & Query & Protocol Info -->
-    {#if hasRequestInfo}
-    <div class={embedded ? 'text-xs' : 'nx-panel-sunken p-4'}>
-      <h4 class="mb-3 font-mono text-xs font-bold uppercase tracking-command text-zinc-100 {embedded ? 'hidden' : ''}">{t('logs.detail.requestInfo')}</h4>
-      <div class="space-y-2">
-        <div class="flex items-center gap-3 flex-wrap">
-          {#if showTransportType}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.transportType')}</div>
-              <span class={chipClass()}>{transportTypeLabel(log.transportType)}</span>
-            </div>
-          {/if}
-          {#if !embedded && log.scope}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.scopeTitle')}</div>
-              <span class={chipClass()}>{t(`logs.scope.${log.scope}`)}</span>
-            </div>
-          {/if}
-          {#if 'connectionId' in log && log.connectionId}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.connectionId')}</div>
-              <span class="font-mono text-xs break-all text-zinc-300 select-all" title={log.connectionId}>{log.connectionId}</span>
-            </div>
-          {/if}
-          {#if 'protocolOutcome' in log && log.protocolOutcome}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.protocolOutcome')}</div>
-              <span class={chipClass(protocolTone(log.protocolOutcome))}>{t(`logs.protocolOutcome.${log.protocolOutcome}`)}</span>
-            </div>
-          {/if}
-          {#if 'transportCode' in log && log.transportCode}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.transportCode')}</div>
-              <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')} title={transportExplanation(log.transportCode) ? t(transportExplanation(log.transportCode)!) : log.transportCode}>
-                {log.transportCode}
-              </span>
-            </div>
-          {/if}
-          {#if 'protocolCode' in log && log.protocolCode}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.protocolCode')}</div>
-              <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')}>{log.protocolCode}</span>
-            </div>
-          {/if}
-          {#if embedded && isDiagnostic && log.closeCode !== undefined}
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.closeCode')}</div>
-              <span class={chipClass(log.closeCode === 1000 || log.closeCode === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{log.closeCode}</span>
-            </div>
-          {/if}
-        </div>
-
-        {#if hasTransformedPath}
-          <div class={embedded ? 'grid grid-cols-1 md:grid-cols-2 gap-2' : 'space-y-2'}>
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.originalPath')}</div>
-              <div class={embedded ? 'font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200' : 'font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200'}>{log.path}</div>
-            </div>
-            <div>
-              <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.transformedPath')}</div>
-              <div class={embedded ? 'font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200' : 'font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200'}>{log.transformedPath}</div>
-            </div>
-          </div>
-        {:else if showPath}
-          <div>
-            <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.path')}</div>
-            <div class={embedded ? 'font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200' : 'font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200'}>{log.path}</div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.connectionId')}</div>
+            <span class="font-mono text-xs break-all text-zinc-300 select-all" title={log.connectionId}>{log.connectionId}</span>
           </div>
         {/if}
-
-        {#if log.query}
+        {#if 'protocolOutcome' in log && log.protocolOutcome}
           <div>
-            <div class={embedded ? 'text-[11px] opacity-60 mb-0.5' : 'text-xs opacity-60 mb-1'}>{t('logs.detail.query')}</div>
-            <div class={embedded ? 'font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200' : 'font-mono text-sm bg-carbon-700/60 p-2 break-all border border-carbon-600 text-zinc-200'}>{log.query}</div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.protocolOutcome')}</div>
+            <span class={chipClass(protocolTone(log.protocolOutcome))}>{t(`logs.protocolOutcome.${log.protocolOutcome}`)}</span>
+          </div>
+        {/if}
+        {#if 'transportCode' in log && log.transportCode}
+          <div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.transportCode')}</div>
+            <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')} title={transportExplanation(log.transportCode) ? t(transportExplanation(log.transportCode)!) : log.transportCode}>
+              {log.transportCode}
+            </span>
+          </div>
+        {/if}
+        {#if 'protocolCode' in log && log.protocolCode}
+          <div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.protocolCode')}</div>
+            <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')}>{log.protocolCode}</span>
+          </div>
+        {/if}
+        {#if isDiagnostic && log.closeCode !== undefined}
+          <div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.closeCode')}</div>
+            <span class={chipClass(log.closeCode === 1000 || log.closeCode === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{log.closeCode}</span>
+          </div>
+        {/if}
+      </div>
+
+      {#if hasTransformedPath}
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.originalPath')}</div>
+            <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.path}</div>
+          </div>
+          <div>
+            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.transformedPath')}</div>
+            <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.transformedPath}</div>
+          </div>
+        </div>
+      {:else if showPath}
+        <div>
+          <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.path')}</div>
+          <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.path}</div>
+        </div>
+      {/if}
+
+      {#if log.query}
+        <div>
+          <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.query')}</div>
+          <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.query}</div>
+        </div>
+      {/if}
+    </div>
+  </div>
+  {/if}
+
+  <!-- Route & Upstream / Transformer -->
+  {#if log.routePath || ('transformer' in log && log.transformer)}
+    <div class="flex items-center gap-4 flex-wrap text-xs font-mono">
+      {#if log.routePath}
+        <div>
+          <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.routePath')}:</span>
+          <span class="text-zinc-200">{log.routePath}</span>
+        </div>
+      {/if}
+      {#if 'transformer' in log && log.transformer}
+        <div>
+          <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.transformer')}:</span>
+          <span class="text-zinc-200">{log.transformer}</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- Error Info -->
+  {#if log.errorMessage}
+    <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300 flex items-start gap-2">
+      <svg xmlns="http://www.w3.org/2000/svg" class="stroke-current shrink-0 h-5 w-5 mt-0.5" fill="none" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
+      </svg>
+      <div>
+        <div class="font-bold">{t('logs.detail.errorInfo')}</div>
+        <div class="font-mono text-sm break-words normal-case">{log.errorMessage}</div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Auth Info -->
+  {#if ('authLevel' in log && log.authLevel) || ('authSuccess' in log && log.authSuccess !== undefined)}
+    <div>
+      <h4 class="mb-2 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.authInfo')}</h4>
+      <div class="grid grid-cols-2 gap-4">
+        {#if 'authLevel' in log && log.authLevel}
+          <div>
+            <div class="text-xs opacity-60 mb-1">{t('logs.detail.authLevel')}</div>
+            <div class="text-sm font-mono text-zinc-200">{log.authLevel}</div>
+          </div>
+        {/if}
+        {#if 'authSuccess' in log && log.authSuccess !== undefined}
+          <div>
+            <div class="text-xs opacity-60 mb-1">{t('logs.detail.authResult')}</div>
+            <span class={chipClass(log.authSuccess ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-red-500/60 bg-red-500/10 text-red-300')}>
+              {log.authSuccess ? t('logs.detail.authSuccess') : t('logs.detail.authFailed')}
+            </span>
           </div>
         {/if}
       </div>
     </div>
-    {/if}
+  {/if}
 
-    <!-- Route & Upstream / Transformer -->
-    {#if log.routePath || ('transformer' in log && log.transformer) || (!embedded && (log.upstream || ('attemptUpstream' in log && log.attemptUpstream)))}
-      {#if embedded}
-        <div class="flex items-center gap-4 flex-wrap text-xs font-mono">
-          {#if log.routePath}
-            <div>
-              <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.routePath')}:</span>
-              <span class="text-zinc-200">{log.routePath}</span>
-            </div>
-          {/if}
-          {#if 'transformer' in log && log.transformer}
-            <div>
-              <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.transformer')}:</span>
-              <span class="text-zinc-200">{log.transformer}</span>
-            </div>
-          {/if}
+  <div class="mt-1">
+    <div class="pt-1 pb-2 flex justify-center">
+      <SegmentedControl
+        ariaLabel={t('logs.detail.title')}
+        options={isDiagnostic ? [
+          { value: 'sent', label: t('logs.detail.tabUpstreamRequest') },
+          { value: 'response', label: t('logs.detail.tabUpstreamResponse') },
+        ] : [
+          { value: 'input', label: t('logs.content.input') },
+          { value: 'output', label: t('logs.content.output') },
+        ]}
+        value={activeTab}
+        onchange={(next) => selectTab(next as Tab)}
+      />
+    </div>
+
+    <div class="p-2 min-h-[220px]">
+      {#if activeTab === 'input'}
+        <div class="space-y-6">
+          <!-- Headers Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestHeaders')}</div>
+            {#if loadingOriginalHeaders}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if originalHeadersError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{originalHeadersError}</span>
+              </div>
+            {:else if originalRequestHeaders && Object.keys(originalRequestHeaders).length > 0}
+              <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
+                {#each Object.entries(originalRequestHeaders ?? {}) as [key, value]}
+                  <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
+                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-xs text-zinc-200 break-all">{value}</div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="border border-carbon-600 bg-carbon-900/60">
+                <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Body Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestBody')}</div>
+            {#if !isDiagnostic && ('input' in log && log.input && log.input.capture.state !== 'empty')}
+              {@render canonicalContentView(
+                'input',
+                inputContent,
+                loadingInputContent,
+                inputContentError,
+                showInputNative,
+                inputNativeLoaded,
+                inputNativeRaw,
+                loadingInputNative,
+                inputNativeError
+              )}
+            {:else if loadingOriginalBody}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if originalBodyError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{originalBodyError}</span>
+              </div>
+            {:else if originalBodyLoaded && originalRawBody !== undefined}
+              <JsonBodyViewer
+                value={getDisplayBody(originalRawBody, originalRequestHeaders)}
+                emptyText={t('logs.detail.noBody')}
+                copyText={t('common.copy')}
+                copiedText={t('common.copied')}
+                copyFailedText={t('common.copyFailed')}
+                copySelectionText={t('common.copySelection')}
+                copyAllContentText={t('common.copyAllContent')}
+                expandAllText={t('common.expandAll')}
+                collapseAllText={t('common.collapseAll')}
+                defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
+              />
+            {:else}
+              <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
+            {/if}
+          </div>
+        </div>
+      {:else if activeTab === 'sent'}
+        <div class="space-y-6">
+          <!-- Headers Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.upstreamRequestHeaders')}</div>
+            {#if loadingRequestHeaders}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if requestHeadersError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{requestHeadersError}</span>
+              </div>
+            {:else if requestHeaders && Object.keys(requestHeaders).length > 0}
+              <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
+                {#each Object.entries(requestHeaders ?? {}) as [key, value]}
+                  <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
+                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-xs text-zinc-200 break-all">{value}</div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="border border-carbon-600 bg-carbon-900/60">
+                <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Body Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.upstreamRequestBody')}</div>
+            {#if loadingSentBody}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if sentBodyError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{sentBodyError}</span>
+              </div>
+            {:else if sentBodyLoaded && sentRawBody !== undefined}
+              <JsonBodyViewer
+                value={getDisplayBody(sentRawBody, requestHeaders)}
+                emptyText={t('logs.detail.noBody')}
+                copyText={t('common.copy')}
+                copiedText={t('common.copied')}
+                copyFailedText={t('common.copyFailed')}
+                copySelectionText={t('common.copySelection')}
+                copyAllContentText={t('common.copyAllContent')}
+                expandAllText={t('common.expandAll')}
+                collapseAllText={t('common.collapseAll')}
+                defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
+              />
+            {:else}
+              <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
+            {/if}
+          </div>
         </div>
       {:else}
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {#if log.routePath}
-            <div class="nx-panel-sunken p-4">
-              <h4 class="mb-2 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.routePath')}</h4>
-              <div class="font-mono text-sm text-zinc-200">{log.routePath}</div>
-            </div>
-          {/if}
-          {#if log.upstream || ('attemptUpstream' in log && log.attemptUpstream)}
-            <div class="nx-panel-sunken p-4">
-              <h4 class="mb-2 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.upstream')}</h4>
-              <div class="font-mono text-sm mb-2 text-zinc-200">{('attemptUpstream' in log && log.attemptUpstream) || log.upstream}</div>
-              {#if 'transformer' in log && log.transformer}
-                <div class="text-xs opacity-60">{t('logs.detail.transformer')}: {log.transformer}</div>
-              {/if}
-            </div>
-          {/if}
+        <div class="space-y-6">
+          <!-- Headers Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t(isDiagnostic ? 'logs.detail.upstreamResponseHeaders' : 'logs.detail.responseHeaders')}</div>
+            {#if loadingResponseHeaders}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if responseHeadersError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{responseHeadersError}</span>
+              </div>
+            {:else if responseHeaders && Object.keys(responseHeaders).length > 0}
+              <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
+                {#each Object.entries(responseHeaders ?? {}) as [key, value]}
+                  <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
+                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-xs text-zinc-200 break-all">{value}</div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="border border-carbon-600 bg-carbon-900/60">
+                <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Body Section -->
+          <div>
+            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t(isDiagnostic ? 'logs.detail.upstreamResponseBody' : 'logs.detail.responseBody')}</div>
+            {#if !isDiagnostic && ('output' in log && log.output && log.output.capture.state !== 'empty')}
+              {@render canonicalContentView(
+                'output',
+                outputContent,
+                loadingOutputContent,
+                outputContentError,
+                showOutputNative,
+                outputNativeLoaded,
+                outputNativeRaw,
+                loadingOutputNative,
+                outputNativeError
+              )}
+            {:else if loadingResponseBody}
+              <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
+                <LoadingIndicator label="" size="sm" centered={false} />
+                <span class="text-sm">{t('common.loading')}</span>
+              </div>
+            {:else if responseBodyError}
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+                <span class="text-sm">{responseBodyError}</span>
+              </div>
+            {:else if responseBodyLoaded && responseRawBody !== undefined}
+              <JsonBodyViewer
+                value={getDisplayBody(
+                  responseRawBody,
+                  responseHeaders,
+                  isDiagnostic ? requestHeaders : originalRequestHeaders
+                )}
+                emptyText={t('logs.detail.noBody')}
+                copyText={t('common.copy')}
+                copiedText={t('common.copied')}
+                copyFailedText={t('common.copyFailed')}
+                copySelectionText={t('common.copySelection')}
+                copyAllContentText={t('common.copyAllContent')}
+                expandAllText={t('common.expandAll')}
+                collapseAllText={t('common.collapseAll')}
+                defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
+              />
+            {:else}
+              <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
+            {/if}
+          </div>
         </div>
       {/if}
-    {/if}
-
-    <!-- Error Info -->
-    {#if log.errorMessage}
-      <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300 flex items-start gap-2">
-        <svg xmlns="http://www.w3.org/2000/svg" class="stroke-current shrink-0 h-5 w-5 mt-0.5" fill="none" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
-        </svg>
-        <div>
-          <div class="font-bold">{t('logs.detail.errorInfo')}</div>
-          <div class="font-mono text-sm break-words normal-case">{log.errorMessage}</div>
-        </div>
-      </div>
-    {/if}
-
-    <!-- Auth Info -->
-    {#if ('authLevel' in log && log.authLevel) || ('authSuccess' in log && log.authSuccess !== undefined)}
-      <div class={embedded ? '' : 'nx-panel-sunken p-4'}>
-        <h4 class="mb-2 font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.authInfo')}</h4>
-        <div class="grid grid-cols-2 gap-4">
-          {#if 'authLevel' in log && log.authLevel}
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.detail.authLevel')}</div>
-              <div class="text-sm font-mono text-zinc-200">{log.authLevel}</div>
-            </div>
-          {/if}
-          {#if 'authSuccess' in log && log.authSuccess !== undefined}
-            <div>
-              <div class="text-xs opacity-60 mb-1">{t('logs.detail.authResult')}</div>
-              <span class={chipClass(log.authSuccess ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-red-500/60 bg-red-500/10 text-red-300')}>
-                {log.authSuccess ? t('logs.detail.authSuccess') : t('logs.detail.authFailed')}
-              </span>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {/if}
-
-    <!-- Three Tabs with Headers and Body together -->
-    <div class={embedded ? 'mt-1' : 'nx-panel-sunken'}>
-      <div class={embedded ? 'pt-1 pb-2 flex justify-center' : 'px-4 pt-4 pb-2 flex justify-center'}>
-        <SegmentedControl
-          ariaLabel={t('logs.detail.title')}
-          options={[
-            { value: 'original', label: t(isDiagnostic ? 'logs.detail.tabOriginalRequest' : 'logs.content.input') },
-            { value: 'transformed', label: t('logs.detail.tabFinalRequest') },
-            { value: 'response', label: t(isDiagnostic ? 'logs.detail.tabResponse' : 'logs.content.output') },
-          ]}
-          value={activeTab}
-          onchange={(next) => selectTab(next as ActiveTab)}
-        />
-      </div>
-
-      <div class={embedded ? 'p-2 min-h-[220px]' : 'p-4 min-h-[400px]'}>
-        <!-- TAB 1: Original Request -->
-        {#if activeTab === 'original'}
-          <div class="space-y-6">
-            <!-- Headers Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestHeaders')}</div>
-              {#if loadingOriginalHeaders}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if originalHeadersError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{originalHeadersError}</span>
-                </div>
-              {:else if originalRequestHeaders && Object.keys(originalRequestHeaders).length > 0}
-                <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
-                  {#each Object.entries(originalRequestHeaders ?? {}) as [key, value]}
-                    <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                      <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
-                      <div class="text-xs text-zinc-200 break-all">{value}</div>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="border border-carbon-600 bg-carbon-900/60">
-                  <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
-                </div>
-              {/if}
-            </div>
-
-            <!-- Body Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestBody')}</div>
-              {#if !isDiagnostic && ('input' in log && log.input && log.input.capture.state !== 'empty')}
-                {@render canonicalContentView(
-                  'input',
-                  inputContent,
-                  loadingInputContent,
-                  inputContentError,
-                  showInputNative,
-                  inputNativeLoaded,
-                  inputNativeRaw,
-                  loadingInputNative,
-                  inputNativeError
-                )}
-              {:else if loadingOriginalBody}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if originalBodyError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{originalBodyError}</span>
-                </div>
-              {:else if originalBodyLoaded && originalRawBody !== undefined}
-                <JsonBodyViewer
-                  value={getDisplayBody(originalRawBody, originalRequestHeaders)}
-                  emptyText={t('logs.detail.noBody')}
-                  copyText={t('common.copy')}
-                  copiedText={t('common.copied')}
-                  copyFailedText={t('common.copyFailed')}
-                  copySelectionText={t('common.copySelection')}
-                  copyAllContentText={t('common.copyAllContent')}
-                  expandAllText={t('common.expandAll')}
-                  collapseAllText={t('common.collapseAll')}
-                  defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
-                />
-              {:else}
-                <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-
-        <!-- TAB 2: Transformed Request -->
-        {#if activeTab === 'transformed'}
-          <div class="space-y-6">
-            <!-- Headers Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestHeaders')}</div>
-              {#if loadingRequestHeaders}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if requestHeadersError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{requestHeadersError}</span>
-                </div>
-              {:else if requestHeaders && Object.keys(requestHeaders).length > 0}
-                <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
-                  {#each Object.entries(requestHeaders ?? {}) as [key, value]}
-                    <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                      <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
-                      <div class="text-xs text-zinc-200 break-all">{value}</div>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="border border-carbon-600 bg-carbon-900/60">
-                  <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
-                </div>
-              {/if}
-            </div>
-
-            <!-- Body Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.requestBody')}</div>
-              {#if loadingTransformedBody}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if transformedBodyError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{transformedBodyError}</span>
-                </div>
-              {:else if transformedBodyLoaded && transformedRawBody !== undefined}
-                <JsonBodyViewer
-                  value={getDisplayBody(transformedRawBody, requestHeaders)}
-                  emptyText={t('logs.detail.noBody')}
-                  copyText={t('common.copy')}
-                  copiedText={t('common.copied')}
-                  copyFailedText={t('common.copyFailed')}
-                  copySelectionText={t('common.copySelection')}
-                  copyAllContentText={t('common.copyAllContent')}
-                  expandAllText={t('common.expandAll')}
-                  collapseAllText={t('common.collapseAll')}
-                  defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
-                />
-              {:else}
-                <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-
-        <!-- TAB 3: Response -->
-        {#if activeTab === 'response'}
-          <div class="space-y-6">
-            <!-- Headers Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.responseHeaders')}</div>
-              {#if loadingResponseHeaders}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-3">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if responseHeadersError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{responseHeadersError}</span>
-                </div>
-              {:else if responseHeaders && Object.keys(responseHeaders).length > 0}
-                <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
-                  {#each Object.entries(responseHeaders ?? {}) as [key, value]}
-                    <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                      <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
-                      <div class="text-xs text-zinc-200 break-all">{value}</div>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="border border-carbon-600 bg-carbon-900/60">
-                  <div class="px-3 py-2 text-xs font-mono text-zinc-500">{t('logs.detail.noHeaders')}</div>
-                </div>
-              {/if}
-            </div>
-
-            <!-- Body Section -->
-            <div>
-              <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.responseBody')}</div>
-              {#if !isDiagnostic && ('output' in log && log.output && log.output.capture.state !== 'empty')}
-                {@render canonicalContentView(
-                  'output',
-                  outputContent,
-                  loadingOutputContent,
-                  outputContentError,
-                  showOutputNative,
-                  outputNativeLoaded,
-                  outputNativeRaw,
-                  loadingOutputNative,
-                  outputNativeError
-                )}
-              {:else if loadingResponseBody}
-                <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
-                  <LoadingIndicator label="" size="sm" centered={false} />
-                  <span class="text-sm">{t('common.loading')}</span>
-                </div>
-              {:else if responseBodyError}
-                <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
-                  <span class="text-sm">{responseBodyError}</span>
-                </div>
-              {:else if responseBodyLoaded && responseRawBody !== undefined}
-                <JsonBodyViewer
-                  value={getDisplayBody(
-                    responseRawBody,
-                    responseHeaders,
-                    requestHeaders ?? originalRequestHeaders
-                  )}
-                  emptyText={t('logs.detail.noBody')}
-                  copyText={t('common.copy')}
-                  copiedText={t('common.copied')}
-                  copyFailedText={t('common.copyFailed')}
-                  copySelectionText={t('common.copySelection')}
-                  copyAllContentText={t('common.copyAllContent')}
-                  expandAllText={t('common.expandAll')}
-                  collapseAllText={t('common.collapseAll')}
-                  defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
-                />
-              {:else}
-                <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </div>
     </div>
   </div>
 </div>
