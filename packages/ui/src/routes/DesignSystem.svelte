@@ -107,6 +107,12 @@ const resetSelectOptions = [{ value: 'final', label: '最终请求 / Final' }, {
 
   // BSegmentedControl demo state
   let bSegValue = $state('12h');
+  let compactSegValue = $state('all');
+  const compactSegOptions = [
+    { value: 'all', label: 'All', count: 12 },
+    { value: 'active', label: 'Active', count: 8 },
+    { value: 'idle', label: 'Idle', count: 4 },
+  ];
 
 // BDropdownAction demo state
 let bDropdownSelected = $state('');
@@ -879,6 +885,11 @@ const bSelectOptions = [
         <div class="space-y-3">
           <BSegmentedControl options={segOptions} bind:value={bSegValue} ariaLabel="b-segmented control" />
           <p class="font-mono text-[11px] uppercase tracking-command text-zinc-300">Selected: {bSegValue}</p>
+
+          <div class="space-y-1.5 border-t border-carbon-600 pt-3">
+            <span class="nx-label">// COMPACT FILTER WITH COUNTS</span>
+            <BSegmentedControl size="sm" options={compactSegOptions} bind:value={compactSegValue} ariaLabel="compact segmented filter" />
+          </div>
           
           <div class="border-t border-carbon-600 pt-3 space-y-1.5">
             <span class="nx-label">// STANDARD SEGMENTED CONTROL</span>
