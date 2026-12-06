@@ -50,7 +50,7 @@ WebSocket worker 的下游是 ingress 私有连接，操作通过同连接的输
 
 流式响应可能先返回 HTTP 200，然后发生协议错误、超时或取消。HTTP 状态码保留真实值，不能在流结束后改成 500。
 
-客户端总览与趋势的 `requestCounts` 包含全部六态：`running`、`succeeded`、`failed`、`cancelled`、`incomplete`、`unconfirmed`。完成率（API 字段 `successRate`）和失败率的分母均为全部已结束请求，即 `succeeded + failed + cancelled + incomplete + unconfirmed`；`running` 不参与。取消、部分完成、无法确认分别计数，不并入失败，因此完成率与失败率不要求合计 100%。分母为零时 API 返回 `null`，包括历史空桶；界面显示 `—`，趋势保留断点，不将其当作零或 100%。
+客户端总览与趋势的 `requestCounts` 保留全部六态：`running`、`succeeded`、`failed`、`cancelled`、`incomplete`、`unconfirmed`。成功率（`successRate`）和失败率（`failureRate`）分别以 `succeeded` 和 `failed` 为分子，共用分母 `succeeded + failed + incomplete + unconfirmed`。`running` 和 `cancelled` 不参与比例计算；取消仍计入总请求数和 `requestCounts.cancelled`。部分完成和无法确认不是失败，因此两个比例不一定合计 100%。分母为零时（包括只有进行中或已取消请求的窗口或时间桶），API 返回 `null`，界面显示 `—`，趋势保留断点。
 
 Dashboard 的 `totalRequests`、`requestCounts` 和 `upstreams` 只包含请求及其尝试；`totalConnections`、`connectionCounts` 和 `connectionUpstreams` 单独提供连接及其尝试，不相加后再称为请求数。`avgResponseTime` 是所选窗口内主请求耗时的平均值（毫秒），不是 `history.responseTime` 各时间桶均值的平均。
 
@@ -61,11 +61,11 @@ Dashboard 的 `totalRequests`、`requestCounts` 和 `upstreams` 只包含请求�
 
 空窗口计数为零。上游统计的单位为 `attempt`，只按该次尝试自身的事实计算诊断，不提供主请求六态计数，也不套用最终主请求结果：
 
-- HTTP 请求尝试：传输完成、状态为 2xx/3xx，且没有协议诊断或协议明确完成时计为成功；传输失败、状态为 4xx/5xx 或协议失败时计为失败。
-- WebSocket 操作尝试：协议明确报告成功终态，且没有传输失败或取消反证时计为成功；协议失败或传输失败时计为失败。不将发送入队、取消、部分完成或缺少终态推断为成功。
+- HTTP 请求尝试：状态为 2xx/3xx 时，没有协议诊断则要求传输完成才计为成功；有明确的协议完成终态时，传输为完成或取消均可计为成功。这只说明该次尝试的协议结果，不代表主请求已完成公共交付。传输失败、状态为 4xx/5xx 或协议失败时计为失败。
+- WebSocket 操作尝试：协议明确报告成功终态，且传输未标记为失败、取消或进行中时计为成功；协议失败或传输失败时计为失败。不将发送入队、取消、部分完成或缺少终态推断为成功。
 - WebSocket 连接尝试：真实上游握手返回 101 且传输完成时计为成功；传输失败或实际握手响应为 4xx/5xx 时计为失败。这里只表示握手完成，不要求应用操作终态，也不表示连接生命周期正常结束。
 
-上游 `httpStatusCounts` 只统计 HTTP 尝试，WebSocket 不计入 `statusOther`；`transportCounts` 保留全部尝试的原始传输事实，不因协议成功而改写为传输完成。上游成功率和失败率均以全部尝试为分母，未确认和取消等尝试可以使二者之和小于 100%。
+上游 `httpStatusCounts` 只统计 HTTP 尝试，WebSocket 不计入 `statusOther`；`transportCounts` 保留全部尝试的原始传输事实，不因协议成功而改写。每次尝试按失败、成功、取消、进行中、其他的顺序归入第一个匹配的类别。成功率和失败率的分母排除归类为取消或进行中的尝试；分母为零时返回 `null`。`cancelledRequests` 记录归类为取消的尝试数；`totalRequests` 和流量占比仍按全部尝试计算。
 
 日志查询和导出使用单值 `resultState` 筛选六态，`status` 与 `transportType` 筛选原生事实，`scope=request|connection` 区分请求和连接；非法值返回 400。省略 scope 时返回两类主记录，分页总数表示记录数，不是请求数。尝试从同 scope 的关联详情读取，连接详情不卷入其上各个操作的尝试。时间窗口为 `[startTime, endTime)`。JSON/CSV 导出与列表使用相同筛选。
 

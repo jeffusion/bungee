@@ -1,27 +1,4 @@
-import type { DashboardStats, StatsHistoryV2, RequestCounts, UpstreamOutcomeStats } from '../../types';
-
-export function terminalTotal(counts: RequestCounts | undefined): number {
-  if (!counts) return 0;
-  return (
-    (counts.succeeded ?? 0) +
-    (counts.failed ?? 0) +
-    (counts.cancelled ?? 0) +
-    (counts.incomplete ?? 0) +
-    (counts.unconfirmed ?? 0)
-  );
-}
-
-export function successRate(counts: RequestCounts): number | null {
-  const denominator = terminalTotal(counts);
-  if (denominator === 0) return null;
-  return ((counts.succeeded ?? 0) / denominator) * 100;
-}
-
-export function failureRate(counts: RequestCounts): number | null {
-  const denominator = terminalTotal(counts);
-  if (denominator === 0) return null;
-  return ((counts.failed ?? 0) / denominator) * 100;
-}
+import type { DashboardStats, StatsHistoryV2, UpstreamOutcomeStats } from '../../types';
 
 export function successHistory(history: StatsHistoryV2 | null): number[] {
   if (!history?.successRate) return [];
@@ -41,6 +18,7 @@ export function dashboardMetrics(snapshot: DashboardStats) {
     successRate: snapshot.successRate,
     failureRate: snapshot.failureRate,
     failedRequests: snapshot.requestCounts.failed,
+    cancelledRequests: snapshot.requestCounts.cancelled,
     avgResponseTime: snapshot.avgResponseTime,
   };
 }

@@ -407,7 +407,7 @@
     const pair = comparison ? [values[comparison.previous], values[comparison.current]] : [];
     const needsRequests = success || definition.id === 'kpi.latency';
     const hasSamples = comparison && history && [comparison.previous, comparison.current]
-      .every(index => Number.isFinite(history!.requests[index]) && history!.requests[index] > 0);
+      .every(index => success ? Number.isFinite(values[index]) : Number.isFinite(history!.requests[index]) && history!.requests[index] > 0);
     const trend = needsRequests && !hasSamples ? null : bucketTrend(pair, success);
     const isNew = !needsRequests && pair[0] === 0 && Number.isFinite(pair[1]) && pair[1] > 0;
     const formatTime = (timestamp: number) => new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -415,13 +415,16 @@
     const trendTitle = comparison && history && currentStart != null
       ? `${$_('dashboardLayout.bucketComparison')} ${formatTime(Date.parse(history.timestamps[comparison.previous]))}–${formatTime(currentStart)} → ${formatTime(currentStart)}–${formatTime(currentStart + comparison.intervalMs)} · ${selectedRange}`
       : '';
+    const cancelledRequests = success ? calculatedStats?.cancelledRequests ?? 0 : 0;
     return {
+      valueTitle: success && !$isLoading ? $_('dashboard.kpiChainTooltip.successRate') : undefined,
       value: value == null ? null : definition.id === 'kpi.requests' ? formatCompactNumber(value) : success ? value.toFixed(1) : definition.id === 'kpi.rpm' ? value.toFixed(2) : value.toFixed(0),
       unit: success ? '%' : definition.id === 'kpi.latency' ? 'MS' : definition.id === 'kpi.rpm' ? 'REQ/M' : 'REQ',
       tone: success && value != null ? rateTone(value) : 'auto', trend,
       trendChange: isNew ? 'up' : undefined,
       trendLabel: isNew ? $_('dashboardLayout.newActivity') : trend == null ? '—' : `${trend >= 0 ? '+' : ''}${trend.toFixed(1)}${success ? ' pp' : '%'}`,
-      trendCaption: $_(selectedRange === '1h' ? 'dashboardLayout.previousMinute' : selectedRange === '24h' ? 'dashboardLayout.previousHour' : 'dashboardLayout.previousBucket'),
+      trendCaption: $_(selectedRange === '1h' ? 'dashboardLayout.previousMinute' : selectedRange === '24h' ? 'dashboardLayout.previousHour' : 'dashboardLayout.previousBucket')
+        + (cancelledRequests > 0 && !$isLoading ? ` · ${$_('dashboardLayout.cancelledRequests')} ${cancelledRequests.toLocaleString()}` : ''),
       trendTitle,
       trendDirection: definition.id === 'kpi.latency' ? 'down' : 'up',
     };
@@ -446,6 +449,9 @@
   <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] leading-relaxed">
     <span class="text-zinc-300">{$_('dashboardLayout.successfulRequests')} {row.successRequests ?? '—'} · {row.successRate != null ? `${row.successRate.toFixed(2)}%` : '—'}</span>
     <span class:text-red-300={(row.failedRequests ?? 0) > 0} class="text-zinc-400">{$_('dashboardLayout.failedRequests')} {row.failedRequests ?? '—'} · {row.failureRate != null ? `${row.failureRate.toFixed(2)}%` : '—'}</span>
+    {#if row.cancelledRequests > 0}
+      <span class="text-zinc-400">{$_('dashboardLayout.cancelledAttempts')} {row.cancelledRequests.toLocaleString()}</span>
+    {/if}
   </div>
 {/snippet}
 
@@ -550,8 +556,13 @@
         <div class="flex h-full min-h-0 flex-col gap-2.5" data-testid={definition.id === 'chart.requests' ? 'dashboard-chart-traffic' : undefined}>
           <div class="dashboard-chart-summary flex max-h-[22px] flex-wrap items-baseline gap-x-[18px] gap-y-1.5 overflow-hidden">
             <span class="flex items-baseline gap-1.5 font-display text-lg font-bold leading-none text-zinc-100">{values.length ? definition.id === 'chart.latency' ? Math.round(calculatedStats?.avgResponseTime ?? 0).toLocaleString() : definition.id === 'chart.success' ? calculatedStats?.successRate?.toFixed(2) ?? '—' : total.toLocaleString() : '—'}<small class="font-mono text-[10px] font-normal tracking-chiseled text-zinc-500">{unit}</small></span>
-            <span class="dashboard-stat">{$_('dashboardLayout.peak')} <b>{samples.length ? Math.max(...samples).toLocaleString() : '—'}</b></span>
-            {#if definition.id !== 'chart.latency'}
+            {#if definition.id === 'chart.success'}
+              <span class="dashboard-stat">{$_('dashboardLayout.lowest')} <b>{samples.length ? `${Math.min(...samples).toFixed(1)}%` : '—'}</b></span>
+              <span class="dashboard-stat">{$_('dashboardLayout.cancelledRequests')} <b>{calculatedStats?.cancelledRequests.toLocaleString() ?? '—'}</b></span>
+            {:else}
+              <span class="dashboard-stat">{$_('dashboardLayout.peak')} <b>{samples.length ? Math.max(...samples).toLocaleString() : '—'}</b></span>
+            {/if}
+            {#if definition.id === 'chart.requests' || definition.id === 'chart.errors'}
               <span class="dashboard-stat">{definition.id === 'chart.errors' ? $_('dashboardLayout.errorRate') : $_('dashboardLayout.average')} <b>{values.length ? definition.id === 'chart.errors' ? calculatedStats?.failureRate == null ? '—' : `${calculatedStats.failureRate.toFixed(2)}%` : samples.length ? (total / samples.length).toFixed(1) : '—' : '—'}</b></span>
             {/if}
           </div>
@@ -600,6 +611,7 @@
                   ] : [
                     { label: $_('dashboardLayout.successfulRequests'), value: row.successRequests ?? 0, tone: 'ok' },
                     { label: $_('dashboardLayout.failedRequests'), value: row.failedRequests ?? 0, tone: 'danger' },
+                    { label: $_('dashboardLayout.cancelledAttempts'), value: row.cancelledRequests, tone: 'neutral' },
                   ]} />
                 {@render outcomeSummary(row)}
               </div>

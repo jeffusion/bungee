@@ -59,7 +59,8 @@ export interface UpstreamFailureStats {
   totalRequests: number;
   failedRequests: number;
   successRequests: number;
-  failureRate: number;
+  failureRate: number | null;
+  cancelledRequests?: number;
 }
 
 export interface UnifiedUpstreamStats {
@@ -69,7 +70,8 @@ export interface UnifiedUpstreamStats {
   totalRequests: number;
   successRequests: number;
   failedRequests: number;
-  failureRate: number;
+  failureRate: number | null;
+  cancelledRequests?: number;
 }
 
 export interface UpstreamStatusCodeStats {
@@ -92,6 +94,7 @@ export interface UpstreamOutcomeStats extends UpstreamStatusCodeStats {
   failedRequests: number;
   successRate: number | null;
   failureRate: number | null;
+  cancelledRequests: number;
   status2xx: number;
   status3xx: number;
   status4xx: number;

@@ -34,7 +34,7 @@ export interface TimeSeriesStatsPoint {
 export interface UpstreamOutcomeStats extends Omit<TimeSeriesStatsPoint,'timestamp'|'avgResponseTime'|'requestCounts'> {
   scope: RequestLogScope;
   unit: 'attempt';
-  upstream: string; count: number; percentage: number;
+  upstream: string; count: number; percentage: number; cancelledRequests: number;
   status2xx: number; status3xx: number; status4xx: number; status5xx: number; statusOther: number; failed2xx: number;
 }
 export interface DashboardStats extends Omit<TimeSeriesStatsPoint,'timestamp'> {
@@ -203,9 +203,9 @@ export class LogQueryService {
     for (const state of RESULT_STATES) requestCounts[state]=row[state] ?? 0;
     for (const key of Object.keys(httpStatusCounts) as (keyof HttpStatusCounts)[]) httpStatusCounts[key]=row[key] ?? 0;
     for (const key of Object.keys(transportCounts) as (keyof TransportCounts)[]) transportCounts[key]=row['transport_'+key] ?? 0;
-    const ended=Object.entries(requestCounts).reduce((n,[state,count])=>n+(state==='running'?0:count),0);
+    const eligible = requestCounts.succeeded + requestCounts.failed + requestCounts.incomplete + requestCounts.unconfirmed;
     return { timestamp,totalRequests: row.total ?? 0,successRequests: requestCounts.succeeded,failedRequests: requestCounts.failed,
-      successRate:ended?requestCounts.succeeded/ended*100:null,failureRate:ended?requestCounts.failed/ended*100:null,
+      successRate:eligible?requestCounts.succeeded/eligible*100:null,failureRate:eligible?requestCounts.failed/eligible*100:null,
       avgResponseTime: row.duration ?? 0,requestCounts,httpStatusCounts,transportCounts };
   }
   async getStats(startTime?: number,endTime?: number): Promise<Omit<TimeSeriesStatsPoint,'timestamp'>> {
@@ -251,26 +251,53 @@ export class LogQueryService {
   }
   private upstreams(startTime: number,endTime: number,scope:RequestLogScope='request'): UpstreamOutcomeStats[] {
     // This endpoint counts upstream executions, not logical request results.
-    const succeeded=scope==='connection'
-      ? "transport_type='websocket' AND transport_outcome='completed' AND status=101"
-      : "(transport_type='http' AND transport_outcome='completed' AND status>=200 AND status<400 AND (protocol_outcome IS NULL OR protocol_outcome='completed')) OR (transport_type='websocket' AND protocol_outcome='completed' AND COALESCE(transport_outcome,'unknown') NOT IN ('failed','cancelled'))";
-    const failed=scope==='connection'
+    const failedSql = scope === 'connection'
       ? "transport_outcome='failed' OR status>=400"
       : "transport_outcome='failed' OR (transport_type='http' AND status>=400) OR protocol_outcome='failed'";
-    const rows=this.db.query(`SELECT COALESCE(attempt_upstream,upstream) AS target,COUNT(*) AS total,
-       SUM(${succeeded}) AS succeeded,
-       SUM(${failed}) AS failed,
+    const succeededSql = scope === 'connection'
+      ? "transport_type='websocket' AND transport_outcome='completed' AND status=101"
+      : `(
+          transport_type='http' AND status>=200 AND status<400 AND (
+            (protocol_outcome IS NULL AND transport_outcome='completed') OR
+            (protocol_outcome='completed' AND transport_outcome IN ('completed','cancelled'))
+          )
+        ) OR (
+          transport_type='websocket' AND protocol_outcome='completed' AND
+          COALESCE(transport_outcome,'unknown') NOT IN ('failed','cancelled','pending')
+        )`;
+    const cancelledSql = scope === 'connection'
+      ? "transport_outcome='cancelled'"
+      : "transport_outcome='cancelled' OR protocol_outcome='cancelled'";
+    const rows=this.db.query(`SELECT target,COUNT(*) AS total,
+       SUM(attempt_outcome='succeeded') AS succeeded,
+       SUM(attempt_outcome='failed') AS failed,
+       SUM(attempt_outcome='cancelled') AS cancelled_attempts,
+       SUM(attempt_outcome='pending') AS pending_attempts,
       ${[2,3,4,5].map(n=>`SUM(transport_type='http' AND status>=${n*100} AND status<${(n+1)*100}) AS status${n}xx`).join(',')},
        SUM(transport_type='http' AND status>=100 AND status<200) AS statusOther,
       ${['pending','completed','failed','cancelled','unknown'].map(state=>`SUM(COALESCE(transport_outcome,'unknown')='${state}') AS transport_${state}`).join(',')},
       SUM(transport_type='http' AND status BETWEEN 200 AND 299 AND transport_outcome='failed') AS failed2xx
-       FROM access_logs WHERE main_request=0 AND record_kind='attempt' AND scope=? AND timestamp>=? AND timestamp<?
-       AND COALESCE(attempt_upstream,upstream) IS NOT NULL GROUP BY target ORDER BY total DESC,target`).all(scope,startTime,endTime) as any[];
+       FROM (
+         SELECT COALESCE(attempt_upstream,upstream) AS target, transport_type, status, transport_outcome,
+           CASE
+             WHEN ${failedSql} THEN 'failed'
+             WHEN ${succeededSql} THEN 'succeeded'
+             WHEN ${cancelledSql} THEN 'cancelled'
+             WHEN transport_outcome='pending' THEN 'pending'
+             ELSE 'other'
+           END AS attempt_outcome
+         FROM access_logs WHERE main_request=0 AND record_kind='attempt' AND scope=? AND timestamp>=? AND timestamp<?
+           AND COALESCE(attempt_upstream,upstream) IS NOT NULL
+       ) GROUP BY target ORDER BY total DESC,target`).all(scope,startTime,endTime) as any[];
     const total=rows.reduce((n,row)=>n+row.total,0);
-    return rows.map(row=>{const {timestamp,avgResponseTime,requestCounts,...stats}=this.summary(row);
-      return {...stats,scope,unit:'attempt',upstream:row.target,count:stats.totalRequests,
-      percentage:total ? stats.totalRequests/total*100 : 0,successRate:stats.totalRequests ? stats.successRequests/stats.totalRequests*100 : 0,
-      failureRate:stats.totalRequests ? stats.failedRequests/stats.totalRequests*100 : 0,...stats.httpStatusCounts,failed2xx:row.failed2xx ?? 0};});
+    return rows.map(row=>{
+      const {timestamp,avgResponseTime,requestCounts,...stats}=this.summary(row);
+      const cancelledRequests = row.cancelled_attempts;
+      const eligible = stats.totalRequests - cancelledRequests - row.pending_attempts;
+      return {...stats,scope,unit:'attempt',upstream:row.target,count:stats.totalRequests,cancelledRequests,
+        percentage:total ? stats.totalRequests/total*100 : 0,successRate:eligible ? stats.successRequests/eligible*100 : null,
+        failureRate:eligible ? stats.failedRequests/eligible*100 : null,...stats.httpStatusCounts,failed2xx:row.failed2xx ?? 0};
+    });
   }
   async getDashboardStats(startTime:number,endTime:number,interval:'minute'|'30min'|'hour'|'day'):Promise<DashboardStats> {
     return this.db.transaction(()=>{
