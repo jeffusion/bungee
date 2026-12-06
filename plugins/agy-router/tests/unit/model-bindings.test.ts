@@ -3,7 +3,7 @@ import {
   buildBindingPreview, changeCatalogModel, changeCatalogProvider, changeManualModel, changeRowAlias, changeRowContextWindow,
   changeRowMode, createEmptyRow, createRowsFromBindings, deriveAlias, hydrateCatalogRow, serializeBindings, toggleRowManual,
   validateBindings, type AgyModelBinding,
-} from '../../../src/components/domain/agy-router/model-bindings';
+} from '../../ui/model-bindings';
 
 const targets = [{ type: 'service', id: 'service-id', label: 'Upstream' }] as const;
 const validationContext = { targets, targetsLoading: false, targetsError: false, catalogReady: true };
@@ -67,6 +67,15 @@ describe('AGY model binding drafts', () => {
 
     const longId = 'm'.repeat(512);
     expect(deriveAlias(rowsFrom({ ...catalogModel, alias: longId }), 1, longId)).toBe(`${'m'.repeat(510)}-2`);
+  });
+
+  test('rejects a saved forwarding route that matches the current entry route', () => {
+    const rows = rowsFrom({ ...catalogModel, target: { type: 'route', id: 'entry', protocol: 'responses' } });
+    const context = { ...validationContext, targets: [{ type: 'route', id: 'entry', label: '/entry' }] as const };
+    expect(validateBindings(rows, context).firstError).toBeNull();
+    expect(validateBindings(rows, { ...context, excludeRouteId: 'entry' }).firstError)
+      .toMatchObject({ field: 'target', key: 'invalidTarget' });
+    expect(validateBindings(rowsFrom(catalogModel), { ...validationContext, excludeRouteId: 'service-id' }).firstError).toBeNull();
   });
 
   test('reports field errors and every duplicated identity without exposing an unavailable target ID', () => {

@@ -535,6 +535,14 @@ rows, active marker, badges, shortcut DOM and scoped styles. Pages retain their
 section definitions and keyboard/save logic; the route template action is a
 `betweenPanels` snippet. The shortcut range follows the supplied item count.
 
+Plugin settings that select a route or service use
+`components/domain/plugin/PluginScopeWorkspace.svelte`. It owns the desktop
+rail, grouping, adaptive search and status filters, the narrow-screen searchable
+selector, and their scoped styles. Callers supply eligible items with stable
+keys (use `scopeItemKey` to distinguish route and service IDs), own the selection
+and draft state, and handle loading, confirmation, and persistence. The selector
+reflects only the selection accepted by the caller.
+
 ---
 
 ## 4. CSS utility classes

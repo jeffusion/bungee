@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { querystring } from 'svelte-spa-router';
+  import { parseRequestedScopeId } from '$components/domain/plugin/scope-workspace';
   import { _, isLoading } from 'svelte-i18n';
   import AlertCircle from 'lucide-svelte/icons/alert-circle';
   import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
@@ -127,7 +129,8 @@
       if (!mounted) return;
       routes = result;
       const fallback = result.find(item => item.binding)?.id ?? result[0]?.id ?? '';
-      openRoute(result.some(item => item.id === selected) ? selected : fallback);
+      const preferred = selected || parseRequestedScopeId($querystring, 'route');
+      openRoute(preferred && result.some(item => item.id === preferred) ? preferred : fallback);
     } catch {
       if (mounted) loadFailed = true;
     } finally {

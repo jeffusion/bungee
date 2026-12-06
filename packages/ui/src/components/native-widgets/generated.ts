@@ -6,6 +6,7 @@
 
 import type { ComponentType, SvelteComponent } from 'svelte';
 
+import AgyRouterSettingsPage from '@plugins/agy-router/ui/AgyRouterSettingsPage.svelte';
 import ChatgptAccountsPage from '@plugins/chatgpt-oauth/ui/AccountsPage.svelte';
 import ChatgptQuotaWidget from '@plugins/chatgpt-oauth/ui/ChatgptQuotaWidget.svelte';
 import KeyAccessKeyPolicy from '@plugins/key-access/ui/KeyPolicy.svelte';
@@ -29,6 +30,7 @@ import UserAuthLogin from '@plugins/user-auth/ui/Login.svelte';
 import UserAuthSetup from '@plugins/user-auth/ui/Setup.svelte';
 
 export const generatedWidgetRegistry: Record<string, ComponentType<SvelteComponent>> = {
+  AgyRouterSettingsPage,
   ChatgptAccountsPage,
   ChatgptQuotaWidget,
   KeyAccessKeyPolicy,
@@ -53,6 +55,7 @@ export const generatedWidgetRegistry: Record<string, ComponentType<SvelteCompone
 };
 
 export const componentSourceMap: Record<string, string> = {
+  AgyRouterSettingsPage: 'agy-router',
   ChatgptAccountsPage: 'chatgpt-oauth',
   ChatgptQuotaWidget: 'chatgpt-oauth',
   KeyAccessKeyPolicy: 'key-access',

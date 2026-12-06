@@ -1,12 +1,15 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
   import { getPluginText } from '$utils/plugin-i18n';
-  import { AGY_TARGET_PROTOCOLS } from '$components/domain/agy-router/model-bindings';
-  import { agyBindingId } from '@plugins/agy-router/server/config';
   import { createFormatter, isVirtualField } from '$utils/field-transform';
+  import { agyBindingId } from '@plugins/agy-router/server/config';
+  import { AGY_TARGET_PROTOCOLS } from '@plugins/agy-router/ui/model-bindings';
   import { loadCodexGatewayTargets, type CodexGatewayTarget } from '$components/domain/codex-router/gateway-targets';
   import {
+    buildAgyModelDisplayRows,
+    buildRedactionRuleDisplayRows,
     collectSchemaFieldNames,
+    type StructuredDisplayResult,
     displayConfigValue,
     displayModelBindings,
     hasDisplayValue,
@@ -29,7 +32,7 @@
   let targetsFailed = $state(false);
   const needsTargets = $derived(
     (pluginName === 'codex-router' && (hasDisplayValue(config.models) || hasDisplayValue(config.collaborationRelay)))
-    || (pluginName === 'agy-router' && hasDisplayValue(config.models))
+    || (pluginName === 'agy-router' && Array.isArray(config.models) && config.models.length > 0)
   );
   $effect(() => {
     if (!needsTargets) return;
@@ -50,10 +53,7 @@
     return `${kind}: ${translate('editor.targetUnavailable')} (${target.id})`;
   }
 
-  interface DisplayItem {
-    label: string;
-    value: string;
-  }
+  type DisplayItem = { label: string } & ({ value: string; rows?: never } | StructuredDisplayResult);
 
   let displayItems = $derived($isLoading ? [] : formatConfigForDisplay(schema, config));
 
@@ -61,9 +61,30 @@
    * 格式化配置为可显示的项列表
    */
   function formatConfigForDisplay(schema: any[], config: Record<string, any>): DisplayItem[] {
-    if (!schema || schema.length === 0 || !config || Object.keys(config).length === 0) {
-      return [];
+    if (!config || Object.keys(config).length === 0) return [];
+
+    if (pluginName === 'agy-router') {
+      const preview = buildAgyModelDisplayRows(config.models, {
+        resolveClientId: agyBindingId,
+        displayTarget,
+        protocolLabel: protocol => protocol ? AGY_TARGET_PROTOCOLS[protocol as keyof typeof AGY_TARGET_PROTOCOLS] ?? protocol : '',
+        modeLabel: mode => translate(mode === 'replace' ? 'editor.modeReplaceTag' : 'editor.modeAddTag'),
+        roleLabels: { planner: translate('editor.rolePlannerShort'), executor: translate('editor.roleExecutorShort') },
+        invalidLabel: $_('plugin.invalidItem'),
+      });
+      return preview ? [{ ...preview, label: translate(schema.find(field => field.name === 'models')?.label || 'models.label') }] : [];
     }
+    if (pluginName === 'request-body-redaction') {
+      const preview = buildRedactionRuleDisplayRows(config.rules, {
+        positionLabel: count => getPluginText('rules.position', pluginName, (id, opts) => $_(id, { ...opts, values: { count } })),
+        typeLabel: type => translate(`rules.${type}`),
+        replacementLabels: { default: translate('rules.default'), delete: translate('rules.delete'), custom: translate('rules.custom') },
+        invalidLabel: translate('rules.invalid'),
+      });
+      return preview ? [{ ...preview, label: translate(schema.find(field => field.name === 'rules')?.label || 'config.rules.label') }] : [];
+    }
+
+    if (!schema || schema.length === 0) return [];
 
     const items: DisplayItem[] = [];
     const processedFields = new Set<string>();
@@ -138,24 +159,6 @@
    * 根据字段类型格式化显示值
    */
   function formatFieldValue(field: any, value: any): string {
-    if (pluginName === 'agy-router' && field.name === 'models' && Array.isArray(value)) {
-      return value.map(binding => {
-        if (!binding || (typeof binding.alias !== 'string' && typeof binding.source !== 'string') || !binding.target || !['route', 'service'].includes(binding.target.type)) {
-          return displayConfigValue(binding);
-        }
-        const id = agyBindingId(binding);
-        const source = binding.label ? `${binding.label} (${id})` : id;
-        const protocol = AGY_TARGET_PROTOCOLS[binding.target.protocol as keyof typeof AGY_TARGET_PROTOCOLS] ?? binding.target.protocol;
-        const mode = translate(typeof binding.source === 'string' ? 'editor.modeReplaceTag' : 'editor.modeAddTag');
-        const roles = [
-          ...(binding.orchestratorPlanner ? [translate('editor.rolePlannerShort')] : []),
-          ...(binding.orchestratorExecutor ? [translate('editor.roleExecutorShort')] : []),
-        ];
-        const roleSummary = roles.length ? ` · ${roles.join(' / ')}` : '';
-        return `${mode}: ${source} → ${binding.model} · ${protocol} · ${displayTarget(binding.target)} · ${binding.contextWindow} tokens${roleSummary}`;
-      }).join('\n');
-    }
-
     if (pluginName === 'codex-router' && field.name === 'models') {
       return displayModelBindings(value, displayTarget, mode => translate(mode === 'add' ? 'editor.addModel' : 'editor.replaceModel'));
     }
@@ -216,10 +219,37 @@
 {#if displayItems.length > 0}
   <div class="space-y-1.5" data-testid="plugin-config-summary">
     {#each displayItems as item}
-      <div class="grid grid-cols-[minmax(80px,auto)_1fr] min-w-0 gap-2 border-l border-carbon-600 pl-2 text-xs">
-        <span class="font-mono uppercase tracking-command text-zinc-500">{item.label}:</span>
-        <span class="min-w-0 font-mono text-zinc-300 break-all whitespace-pre-line">{item.value}</span>
-      </div>
+      {#if item.rows}
+        <div class="min-w-0 space-y-1.5">
+          <div class="flex items-center gap-2">
+            <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{item.label}</span>
+            <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">{item.count}</span>
+          </div>
+          <ul aria-label={item.label} class="divide-y divide-carbon-600/80 border border-carbon-600 bg-carbon-900/40">
+            {#each item.rows as row}
+              <li class="min-w-0 space-y-1 px-2.5 py-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                  {#if row.tag}<span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">{row.tag}</span>{/if}
+                  <span class="min-w-0 break-words font-mono text-xs font-medium text-zinc-100 [overflow-wrap:anywhere]">{row.primary}</span>
+                  {#if row.secondary}<span class="min-w-0 text-xs text-zinc-400 [overflow-wrap:anywhere]">{row.secondary}</span>{/if}
+                  {#each row.badges ?? [] as badge}
+                    <span class="border border-carbon-500 px-1.5 py-0.5 text-[10px] text-zinc-300">{badge}</span>
+                  {/each}
+                </div>
+                {#if row.detail}<p class="font-mono text-[11px] text-zinc-400 [overflow-wrap:anywhere]">{row.detail}</p>{/if}
+              </li>
+            {/each}
+          </ul>
+          {#if item.overflow > 0}
+            <p class="px-2.5 py-1 font-mono text-[11px] text-zinc-400">{$_('plugin.moreItemsCount', { values: { count: item.overflow } })}</p>
+          {/if}
+        </div>
+      {:else}
+        <div class="grid grid-cols-[minmax(80px,auto)_1fr] min-w-0 gap-2 border-l border-carbon-600 pl-2 text-xs">
+          <span class="font-mono uppercase tracking-command text-zinc-500">{item.label}:</span>
+          <span class="min-w-0 font-mono text-zinc-300 break-all whitespace-pre-line">{item.value}</span>
+        </div>
+      {/if}
     {/each}
   </div>
 {/if}

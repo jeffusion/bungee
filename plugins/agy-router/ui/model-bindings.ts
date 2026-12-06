@@ -1,4 +1,4 @@
-import { AGY_MODEL_PREFIX, agyBindingId } from '../../../../../../plugins/agy-router/server/config';
+import { AGY_MODEL_PREFIX, agyBindingId } from '../server/config';
 
 export const AGY_TARGET_PROTOCOLS = {
   chat_completions: 'Chat Completions',
@@ -241,7 +241,7 @@ export function serializeBindings(rows: readonly AgyBindingRow[]): AgyModelBindi
 
 export type AgyFieldName = 'source' | 'alias' | 'provider' | 'model' | 'contextWindow' | 'target' | 'protocol' | 'label';
 export type AgyFieldErrorKey = 'sourceRequired' | 'sourcePrefixInvalid' | 'aliasInvalid' | 'providerRequired' | 'modelRequired'
-  | 'contextInvalid' | 'targetOnlyRequired' | 'protocolRequired' | 'labelInvalid' | 'clientIdConflict';
+  | 'contextInvalid' | 'targetOnlyRequired' | 'invalidTarget' | 'protocolRequired' | 'labelInvalid' | 'clientIdConflict';
 type FieldErrors = Partial<Record<AgyFieldName, AgyFieldErrorKey>>;
 export type AgyBindingsValidation = {
   byRowId: Record<number, FieldErrors>;
@@ -249,8 +249,8 @@ export type AgyBindingsValidation = {
   firstError: { rowIndex: number; rowId: number; field: AgyFieldName; key: AgyFieldErrorKey } | null;
 };
 
-export function validateBindings(rows: readonly AgyBindingRow[], { targets, targetsLoading, targetsError, catalogReady }: {
-  targets: readonly AgyGatewayTarget[]; targetsLoading: boolean; targetsError: boolean; catalogReady: boolean;
+export function validateBindings(rows: readonly AgyBindingRow[], { targets, targetsLoading, targetsError, catalogReady, excludeRouteId }: {
+  targets: readonly AgyGatewayTarget[]; targetsLoading: boolean; targetsError: boolean; catalogReady: boolean; excludeRouteId?: string;
 }): AgyBindingsValidation {
   const byRowId: Record<number, FieldErrors> = {};
   const advancedErrorRowIds = new Set<number>();
@@ -267,7 +267,8 @@ export function validateBindings(rows: readonly AgyBindingRow[], { targets, targ
     if (!row.manual && catalogReady && !provider?.trim()) errors.provider = 'providerRequired';
     if (!model.trim() || model.trim().length > AGY_MODEL_NAME_LIMIT) errors.model = 'modelRequired';
     if (!isValidContextWindow(contextWindow)) errors.contextWindow = 'contextInvalid';
-    if ((target.type !== 'route' && target.type !== 'service') || !target.id.trim() ||
+    if (excludeRouteId && target.type === 'route' && target.id === excludeRouteId) errors.target = 'invalidTarget';
+    else if ((target.type !== 'route' && target.type !== 'service') || !target.id.trim() ||
       (!targetsLoading && !targetsError && !targets.some(candidate => candidate.type === target.type && candidate.id === target.id))) {
       errors.target = 'targetOnlyRequired';
     }

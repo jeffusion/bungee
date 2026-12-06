@@ -1,7 +1,6 @@
 <script lang="ts">
   import { _ } from '$i18n';
   import { createParser, createFormatter, isVirtualField } from '$utils/field-transform';
-  import AgyModelsEditor from '$components/domain/agy-router/AgyModelsEditor.svelte';
   import CollaborationRelayEditor from '$components/domain/codex-router/CollaborationRelayEditor.svelte';
   import CodexModelsEditor from '$components/domain/codex-router/CodexModelsEditor.svelte';
   import ModelMappingEditor from '$components/domain/model-mapping/ModelMappingEditor.svelte';
@@ -209,7 +208,7 @@
   {#each schema as field (field.name)}
     {#if typeof field?.name === 'string' ? visibleFieldNames.has(field.name) : true}
       <div class="space-y-1.5">
-        {#if (pluginName === 'agy-router' || pluginName === 'codex-router') && field.name === 'models'}
+        {#if pluginName === 'codex-router' && field.name === 'models'}
           <div class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_(field.label)}</div>
         {:else if field.type !== 'boolean' && !(pluginName === 'codex-router' && field.name === 'collaborationRelay')}
           <label class="font-mono text-[11px] uppercase tracking-command text-zinc-400 block" for={field.name}>
@@ -282,12 +281,6 @@
             onblur={() => handleBlur(field)}
           />
 
-        {:else if pluginName === 'agy-router' && field.name === 'models'}
-          <AgyModelsEditor
-            value={Array.isArray(formattedValues[field.name]) ? formattedValues[field.name] : []}
-            onchange={models => handleChange(field.name, models)}
-            onvalidate={error => handleFieldValidation(field.name, error)}
-          />
         {:else if pluginName === 'codex-router' && field.name === 'models'}
           <CodexModelsEditor value={Array.isArray(formattedValues[field.name]) ? formattedValues[field.name] : []} onchange={models=>handleChange(field.name,models)} onvalidate={error=>handleFieldValidation(field.name,error)}/>
         {:else if pluginName === 'codex-router' && field.name === 'collaborationRelay'}

@@ -4,9 +4,9 @@
 
 ## 接入
 
-1. 启用 `agy-router`，在入口路由添加插件。入口上游配置为原版 CLI 账号对应的 Cloud Code origin。个人账号使用 `https://daily-cloudcode-pa.googleapis.com`。使用专用实例的根路由即可保留 Cloud Code 路径。
-2. 在插件的「模型绑定」里选择新增模型或替换原生模型，再选择上游模型、转发路由或服务及目标协议。目标可以接收 Chat Completions、Gemini GenerateContent 或 Responses，提供商凭据由目标配置管理。Responses 使用 HTTP SSE，网关在目标基址后拼接 `/responses`，公共 OpenAI API 的目标基址需包含 `/v1`。
-3. 保存前核对转发预览。把示例地址换成 Bungee 入口地址，使用已登录 Google 的原版 CLI 验证模型列表，再选择配置的模型发起生成。
+1. 创建入口路由，将上游配置为原版 CLI 账号对应的 Cloud Code origin。个人账号使用 `https://daily-cloudcode-pa.googleapis.com`。使用专用实例的根路由即可保留 Cloud Code 路径。
+2. 在「插件管理」启用 `agy-router`，打开「Antigravity 模型路由 → 设置」，选中入口路由。在「模型绑定」里选择新增模型或替换原生模型，再选择上游模型、转发路由或服务及目标协议。目标可以接收 Chat Completions、Gemini GenerateContent 或 Responses，提供商凭据由目标配置管理。Responses 使用 HTTP SSE，网关在目标基址后拼接 `/responses`，公共 OpenAI API 的目标基址需包含 `/v1`。
+3. 核对转发预览后保存。模型绑定仅对所选入口路由生效；清空并确认移除会解除该路由的插件绑定。把示例地址换成 Bungee 入口地址，使用已登录 Google 的原版 CLI 验证模型列表，再选择配置的模型发起生成。
 
 ```bash
 CLOUD_CODE_URL=http://127.0.0.1:8088 agy models
