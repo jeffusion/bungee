@@ -8,6 +8,7 @@
   import { DEFAULT_REQUEST_MS, setFirstResponseMs, setRequestMs } from '$utils/route-timeouts';
 
   export let route: Route;
+  export let routeId = '';
   export let errors: ValidationError[] = [];
   export let showOnly: 'path' | 'rewrite' | 'timeouts' | 'plugins' | undefined = undefined;
 
@@ -169,10 +170,7 @@
   {/if}
 
   {#if showOnly === undefined || showOnly === 'plugins'}
-    <div class="space-y-3">
-      <p class="text-sm text-zinc-400">{$_('routeEditor.routePluginsHelp')}</p>
-      <PluginEditor bind:plugins={route.plugins} label="" scope="route" />
-    </div>
+    <PluginEditor bind:plugins={route.plugins} label="" scope="route" scopeId={routeId} scopeName={route.path} />
   {/if}
 </div>
 

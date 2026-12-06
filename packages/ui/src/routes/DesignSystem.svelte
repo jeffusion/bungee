@@ -40,10 +40,23 @@ import {
   import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
+  import PluginScopeWorkspace from '$components/domain/plugin/PluginScopeWorkspace.svelte';
+  import { scopeItemKey, type PluginScopeItem } from '$components/domain/plugin/scope-workspace';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import PluginIcon from '$components/shell/PluginIcon.svelte';
   import { toast } from '$stores/toast';
   import { BAR_PALETTE } from '$components/charts/bar-colors';
+
+  const scopeExamples: PluginScopeItem[] = [
+    { key: scopeItemKey('route', 'demo'), id: 'demo', kind: 'route', label: '/demo', configured: true, meta: '2' },
+    { key: scopeItemKey('route', 'public'), id: 'public', kind: 'route', label: '/public/inference', configured: false },
+    { key: scopeItemKey('route', 'batch'), id: 'batch', kind: 'route', label: '/internal/batch/preview/with-a-long-path', configured: false },
+    { key: scopeItemKey('service', 'demo'), id: 'demo', kind: 'service', label: 'demo-service', configured: true, meta: '1' },
+    { key: scopeItemKey('service', 'inference'), id: 'inference', kind: 'service', label: 'inference-west', configured: true, meta: '3' },
+    { key: scopeItemKey('service', 'backup'), id: 'backup', kind: 'service', label: 'inference-backup', configured: false },
+  ];
+  let demoScopeKey = $state(scopeExamples[0].key);
+  const demoScope = $derived(scopeExamples.find(item => item.key === demoScopeKey));
 
   // Toggle demo state
   let toggleA = $state(true);
@@ -1172,6 +1185,19 @@ const bSelectOptions = [
           {/each}
         </div>
       </PanelCard>
+
+      <div class="min-w-0 md:col-span-2">
+        <PluginScopeWorkspace items={scopeExamples} selectedKey={demoScopeKey} onselect={key => { demoScopeKey = key; }}
+          testId="design-plugin-scope-workspace">
+          <PanelCard title="Plugin scope workspace" variant="flat" corners={false}>
+            <p class="text-sm text-zinc-400">Choose a route or service to inspect its settings. This example does not write configuration.</p>
+            <div class="mt-4 grid gap-1 border-l-2 border-carbon-500 pl-3">
+              <span class="nx-label">Selected target</span>
+              <code class="break-all text-sm text-zinc-100">{demoScope?.label}</code>
+            </div>
+          </PanelCard>
+        </PluginScopeWorkspace>
+      </div>
 
       <!-- Confirm Dialog -->
       <PanelCard title="Confirm Dialog" tag="MODAL" class="md:col-span-2">

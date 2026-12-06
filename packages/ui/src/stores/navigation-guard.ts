@@ -1,5 +1,5 @@
 import { get, readable, writable } from 'svelte/store';
-import { location } from 'svelte-spa-router';
+import { loc, location } from 'svelte-spa-router';
 import { _ } from '$i18n';
 import { isAuthenticated } from './auth';
 import { confirmAction } from './confirmation';
@@ -14,15 +14,20 @@ const hasUnsavedChanges = () => get(settingsDirty) || get(dashboardDirty) || get
 export const guardedLocation = readable(get(location), set => {
   if (typeof window === 'undefined') return;
   let current = get(location);
+  let currentHash = window.location.hash;
   set(current);
   let asking = false;
-  const show = (target: string) => {
+  const show = (target: string, hash: string, replace = false) => {
     const url = new URL(window.location.href);
-    url.hash = `#${target}`;
+    url.hash = hash;
     const changed = window.location.hash !== url.hash;
     const oldURL = window.location.href;
-    if (changed) history.pushState(history.state, '', url);
+    if (changed) {
+      if (replace) history.replaceState(history.state, '', url);
+      else history.pushState(history.state, '', url);
+    }
     current = target;
+    currentHash = hash;
     set(target);
     if (changed) window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL, newURL: url.href }));
   };
@@ -40,12 +45,16 @@ export const guardedLocation = readable(get(location), set => {
   };
   window.addEventListener('beforeunload', beforeUnload);
   document.addEventListener('click', click, true);
-  const unsubscribe = location.subscribe(target => {
-    if (target === current) return;
-    if (!hasUnsavedChanges() || !get(isAuthenticated)) {
-      current = target; set(target); return;
+  const unsubscribe = loc.subscribe(({ location: target }) => {
+    const pendingHash = window.location.hash;
+    if (target === current) {
+      if (!asking) currentHash = pendingHash;
+      return;
     }
-    if (asking) { show(current); return; }
+    if (!hasUnsavedChanges() || !get(isAuthenticated)) {
+      current = target; currentHash = pendingHash; set(target); return;
+    }
+    if (asking) { show(current, currentHash, true); return; }
     asking = true;
     const t = get(_);
     void confirmAction(get(dashboardDirty)
@@ -56,8 +65,8 @@ export const guardedLocation = readable(get(location), set => {
       asking = false;
       if (leave) {
         settingsDirty.set(false); dashboardDirty.set(false); menuDirty.set(false); editorDirty.set(false);
-        show(target);
-      } else show(current);
+        show(target, pendingHash);
+      } else show(current, currentHash, true);
     });
   });
   return () => { unsubscribe(); document.removeEventListener('click', click, true); window.removeEventListener('beforeunload', beforeUnload); };

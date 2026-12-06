@@ -61,6 +61,85 @@ export function displayConfigValue(value: unknown): string {
   return value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+export interface ConfigDisplayRow {
+  tag?: string;
+  primary: string;
+  secondary?: string;
+  detail?: string;
+  badges?: string[];
+}
+
+export interface StructuredDisplayResult {
+  count: number;
+  rows: ConfigDisplayRow[];
+  overflow: number;
+}
+
+export const DEFAULT_CONFIG_PREVIEW_LIMIT = 5;
+
+type DisplayTarget = { type: 'route' | 'service'; id: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildDisplayRows(value: unknown, limit: number, map: (item: unknown, index: number) => ConfigDisplayRow): StructuredDisplayResult | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const rows = value.slice(0, limit).map(map);
+  return { count: value.length, rows, overflow: Math.max(0, value.length - rows.length) };
+}
+
+export function buildAgyModelDisplayRows(value: unknown, {
+  resolveClientId, displayTarget, protocolLabel, modeLabel, roleLabels, invalidLabel, limit = DEFAULT_CONFIG_PREVIEW_LIMIT,
+}: {
+  resolveClientId: (binding: { alias?: string; source?: string }) => string;
+  displayTarget: (target: DisplayTarget) => string;
+  protocolLabel: (protocol: string | undefined) => string;
+  modeLabel: (mode: 'add' | 'replace') => string;
+  roleLabels: { planner: string; executor: string };
+  invalidLabel: string;
+  limit?: number;
+}): StructuredDisplayResult | null {
+  return buildDisplayRows(value, limit, binding => {
+    if (!isRecord(binding) || typeof binding.model !== 'string') return { primary: invalidLabel };
+    const { alias, source, target, label, contextWindow } = binding;
+    if ((typeof alias !== 'string' && typeof source !== 'string') || !isRecord(target)
+      || (target.type !== 'route' && target.type !== 'service') || typeof target.id !== 'string') return { primary: invalidLabel };
+
+    const primary = resolveClientId({ alias: typeof alias === 'string' ? alias : undefined, source: typeof source === 'string' ? source : undefined });
+    const secondary = typeof label === 'string' ? label.trim() : '';
+    const detail = [`→ ${binding.model}`, protocolLabel(typeof target.protocol === 'string' ? target.protocol : undefined), displayTarget({ type: target.type, id: target.id })];
+    if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) detail.push(`${contextWindow.toLocaleString()} tokens`);
+    return {
+      tag: modeLabel(typeof source === 'string' ? 'replace' : 'add'),
+      primary,
+      secondary: secondary && secondary !== primary ? secondary : undefined,
+      detail: detail.filter(Boolean).join(' · '),
+      badges: [
+        ...(binding.orchestratorPlanner === true ? [roleLabels.planner] : []),
+        ...(binding.orchestratorExecutor === true ? [roleLabels.executor] : []),
+      ],
+    };
+  });
+}
+
+export function buildRedactionRuleDisplayRows(value: unknown, {
+  positionLabel, typeLabel, replacementLabels, invalidLabel, limit = DEFAULT_CONFIG_PREVIEW_LIMIT,
+}: {
+  positionLabel: (position: number) => string;
+  typeLabel: (type: 'literal' | 'regex') => string;
+  replacementLabels: { default: string; delete: string; custom: string };
+  invalidLabel: string;
+  limit?: number;
+}): StructuredDisplayResult | null {
+  return buildDisplayRows(value, limit, (rule, index) => {
+    if (!isRecord(rule) || (rule.type !== 'literal' && rule.type !== 'regex') || typeof rule.pattern !== 'string'
+      || (rule.replacement !== undefined && typeof rule.replacement !== 'string')) return { primary: invalidLabel };
+    const mode = rule.replacement === undefined ? 'default' : rule.replacement === '' ? 'delete' : 'custom';
+    return { tag: typeLabel(rule.type), primary: positionLabel(index + 1), detail: `→ ${replacementLabels[mode]}` };
+  });
+}
+
 export function displayModelBindings(value: unknown, displayTarget: (target: { type: 'route' | 'service'; id: string }) => string, modeLabel: (mode: 'add' | 'replace') => string): string {
   if (!Array.isArray(value)) return displayConfigValue(value);
   return value.map(binding => {

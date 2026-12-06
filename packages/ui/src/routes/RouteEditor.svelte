@@ -588,7 +588,7 @@
         {:else if activeSection === 'plugins'}
           <PanelCard title={$_('routeEditor.builder.plugins')} tag={`N=${route.plugins?.length ?? 0}`}>
             <div data-testid="section-plugins">
-              <BasicInfoSection bind:route {errors} showOnly="plugins" />
+              <BasicInfoSection bind:route {errors} showOnly="plugins" routeId={baseline?.id ?? ''} />
             </div>
           </PanelCard>
 

@@ -1,7 +1,9 @@
 <script lang="ts">
   import { pluginConfigConstraintSatisfied } from '@jeffusion/bungee-types';
   import { createEventDispatcher, onMount, tick } from 'svelte';
-  import { PluginsAPI, type PluginSchema } from '$api/plugins';
+  import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
+  import { PluginsAPI, type Plugin, type PluginSchema } from '$api/plugins';
+  import { buildSeparatePluginEntries, isSeparatelyManagedPlugin, type SeparatePluginEntry } from './separate-management';
   import DynamicPluginForm from './DynamicPluginForm.svelte';
   import PluginConfigDisplay from './PluginConfigDisplay.svelte';
   import { _ } from '$i18n';
@@ -9,11 +11,11 @@
   import { isVirtualField } from '$utils/field-transform';
   import { getPluginText } from '$utils/plugin-i18n';
   import { Button } from '$components/ui/button';
-  import { BSelect, IndustrialDialog } from '$components/industrial';
+  import { BSelect, IndustrialDialog, StatusBadge } from '$components/industrial';
 
-  let { plugins = $bindable(), protectedBindingIds = [], label = 'Plugins', scope = '', scopeName = '' }:
+  let { plugins = $bindable(), protectedBindingIds = [], label = 'Plugins', scope = '', scopeName = '', scopeId = '' }:
     { plugins?: Array<EditorPluginBinding | string>; protectedBindingIds?: readonly string[]; label?: string;
-      scope?: 'global' | 'route' | 'service' | 'upstream' | ''; scopeName?: string } = $props();
+      scope?: 'global' | 'route' | 'service' | 'upstream' | ''; scopeName?: string; scopeId?: string } = $props();
   function isProtected(index: number): boolean {
     const binding = plugins?.[index];
     return typeof binding !== 'string' && !!binding?._uid && protectedBindingIds.includes(binding._uid);
@@ -21,13 +23,20 @@
 
   const dispatch = createEventDispatcher();
 
-  let availablePlugins = $state<PluginSchema[]>([]);
-  let globalPluginNames = $state(new Set<string>());
+  let allSchemas = $state<PluginSchema[]>([]);
+  let catalogPlugins = $state<Plugin[]>([]);
+  let catalogReady = $state(false);
+  const availablePlugins = $derived(allSchemas.filter(plugin => !isSeparatelyManagedPlugin(plugin.name)));
+  const globalPluginNames = $derived(new Set(catalogPlugins.filter(plugin => plugin.runtimeScope === 'global').map(plugin => plugin.name)));
+  const separatePlugins = $derived(buildSeparatePluginEntries({ scope, scopeId, plugins, catalog: catalogPlugins, schemas: allSchemas }));
+  const configuredSeparatePlugins = $derived(separatePlugins.filter(entry => entry.configured));
+  const availableSeparatePlugins = $derived(separatePlugins.filter(entry => !entry.configured));
   let visiblePlugins = $derived((plugins ?? []).map((plugin, index) => ({ plugin, index }))
     .filter(({ plugin }) => {
       const name = typeof plugin === 'string' ? plugin : plugin.name;
-      return name !== 'request-body-redaction' && (scope === 'global' || !globalPluginNames.has(name));
+      return !isSeparatelyManagedPlugin(name) && (scope === 'global' || !globalPluginNames.has(name));
     }));
+  const hasConfiguredPlugins = $derived(visiblePlugins.length > 0 || configuredSeparatePlugins.length > 0);
   let showAddDialog = $state(false);
   let selectedPluginName = $state<string | null>(null);
   let editingPluginIndex = $state<number | null>(null);
@@ -39,11 +48,11 @@
       const [schemas, catalog] = await Promise.all([
         PluginsAPI.getEnabledSchemas(scope || 'route'), PluginsAPI.list(),
       ]);
-      availablePlugins = Object.values(schemas).filter(plugin =>
-        plugin.name !== 'request-body-redaction' && (plugin.name !== 'agy-router' || scope === 'route'));
-      globalPluginNames = new Set(catalog.filter(plugin => plugin.runtimeScope === 'global').map(plugin => plugin.name));
+      allSchemas = Object.values(schemas);
+      catalogPlugins = catalog;
+      catalogReady = true;
 
-      if (availablePlugins.length === 0) {
+      if (allSchemas.length === 0) {
         console.warn('No enabled plugins available. Please enable plugins in Plugin Management first.');
       }
     } catch (error) {
@@ -199,27 +208,43 @@
     : []);
 </script>
 
+{#snippet pluginSettingsAction(entry: SeparatePluginEntry)}
+  {#if entry.href}
+    <a href={entry.href} class="nx-btn-outline nx-btn-sm inline-flex items-center gap-1.5">
+      {$_('plugin.openPluginSettings')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" />
+    </a>
+  {:else if catalogReady && !entry.pluginEnabled}
+    <a href="/#/plugins" class="nx-btn-ghost nx-btn-sm">{$_('nav.plugins')}</a>
+  {:else if entry.pluginEnabled && !scopeId}
+    <p class="text-xs text-zinc-400">{$_('plugin.saveRouteBeforeConfigure')}</p>
+  {/if}
+{/snippet}
+
 <div class="space-y-3">
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-2">
     <div class="min-w-0">
-      {#if label}
-        <div class="flex items-center gap-2">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {label}</span>
-          {#if scope}
-            <span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-command text-nexus-300">
-              {scope} scope
-            </span>
-          {/if}
-        </div>
-      {/if}
-      {#if scope && scopeName}
-        <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500 truncate">
-          Applies at {scope} boundary: <span class="text-zinc-300">{scopeName}</span>
-        </p>
-      {:else if scope}
-        <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500">
-          Applies at {scope} boundary
-        </p>
+      {#if scope === 'route'}
+        {#if hasConfiguredPlugins}<h3 class="nx-label">// {$_('plugin.configuredPlugins')}</h3>{/if}
+      {:else}
+        {#if label}
+          <div class="flex items-center gap-2">
+            <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {label}</span>
+            {#if scope}
+              <span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-command text-nexus-300">
+                {scope} scope
+              </span>
+            {/if}
+          </div>
+        {/if}
+        {#if scope && scopeName}
+          <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500 truncate">
+            Applies at {scope} boundary: <span class="text-zinc-300">{scopeName}</span>
+          </p>
+        {:else if scope}
+          <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500">
+            Applies at {scope} boundary
+          </p>
+        {/if}
       {/if}
     </div>
     <div class="flex-shrink-0">
@@ -236,7 +261,7 @@
     </div>
   </div>
 
-  {#if scope}
+  {#if scope && scope !== 'route'}
     <div class="border border-carbon-600 bg-carbon-950/50 px-3 py-2">
       <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div>
@@ -251,7 +276,7 @@
     </div>
   {/if}
 
-  {#if visiblePlugins.length > 0}
+  {#if hasConfiguredPlugins}
     <div class="space-y-2">
       {#each visiblePlugins as { plugin, index }}
         {@const pluginName = typeof plugin === 'string' ? plugin : plugin.name}
@@ -296,11 +321,46 @@
             </div>
         </div>
       {/each}
+      {#each configuredSeparatePlugins as entry (entry.name)}
+        {@const title = entry.plugin?.metadata?.name ?? entry.name}
+        <div class="min-w-0 space-y-3 border border-carbon-600 bg-carbon-950/60 p-3 shadow-industrial"
+          data-testid="separate-managed-plugin" data-plugin={entry.name} data-configured="true">
+          <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <h4 class="break-words text-sm font-semibold">{getPluginText(title, entry.name, $_)}</h4>
+              {#if catalogReady && !entry.pluginEnabled}<StatusBadge variant="muted">{$_('plugin.pluginDisabled')}</StatusBadge>{/if}
+              {#if !entry.bindingEnabled}<StatusBadge variant="muted">{$_('plugin.bindingDisabled')}</StatusBadge>{/if}
+            </div>
+            {@render pluginSettingsAction(entry)}
+          </div>
+          {#if entry.options && Object.keys(entry.options).length > 0}
+            <PluginConfigDisplay schema={entry.schema?.configSchema || []} pluginName={entry.name} config={entry.options} />
+          {/if}
+        </div>
+      {/each}
     </div>
   {:else}
     <div class="border-l-2 border-l-sky-500 bg-sky-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-sky-200">
       <span>{$_('plugin.noPluginsConfigured')}</span>
     </div>
+  {/if}
+
+  {#if availableSeparatePlugins.length}
+    <section class="space-y-2 border-t border-carbon-600 pt-3" aria-label={$_('plugin.availableDedicatedPlugins')} data-testid="available-separate-plugins">
+      <h3 class="nx-label">// {$_('plugin.availableDedicatedPlugins')}</h3>
+      {#each availableSeparatePlugins as entry (entry.name)}
+        {@const title = entry.plugin?.metadata?.name ?? entry.name}
+        {@const description = entry.plugin?.metadata?.description}
+        <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border border-carbon-600 bg-carbon-950/40 px-3 py-2.5"
+          data-testid="separate-managed-plugin" data-plugin={entry.name} data-configured="false">
+          <div class="min-w-0 space-y-1">
+            <h4 class="break-words text-sm font-semibold">{getPluginText(title, entry.name, $_)}</h4>
+            {#if description}<p class="break-words text-xs text-zinc-400">{getPluginText(description, entry.name, $_)}</p>{/if}
+          </div>
+          {@render pluginSettingsAction(entry)}
+        </div>
+      {/each}
+    </section>
   {/if}
 </div>
 
@@ -335,9 +395,7 @@
 
           {#if selectedPluginName && selectedPluginSchema.length > 0}
             <div class="border-t border-carbon-600 pt-3">
-              {#if selectedPluginName !== 'agy-router'}
-                <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
-              {/if}
+              <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
               <DynamicPluginForm
                 pluginName={selectedPluginName}
                 schema={selectedPluginSchema}
@@ -366,7 +424,7 @@
               {editingPluginIndex !== null ? $_('plugin.update') : $_('common.add')}
             </Button>
 {/snippet}
-<IndustrialDialog bind:open={showAddDialog} width="42rem" scrollBody={selectedPluginName === 'codex-router' || selectedPluginName === 'agy-router' || selectedPluginSchema.some(field => field.type === 'model_mapping')}
+<IndustrialDialog bind:open={showAddDialog} width="42rem" scrollBody={selectedPluginName === 'codex-router' || selectedPluginSchema.some(field => field.type === 'model_mapping')}
   title={editingPluginIndex !== null ? $_('plugin.editPlugin') : $_('plugin.addPlugin')}
   description={$_('plugin.pluginConfiguration')} closeLabel={$_('common.close')}
   returnFocus={dialogOpener} body={editorBody} footer={editorFooter}
