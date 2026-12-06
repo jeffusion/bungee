@@ -292,7 +292,9 @@ jobs:
 
   publish-docker:
     needs: release
-    if: needs.release.outputs.published == 'true'
+    # Upstream full-tests may legitimately be skipped; use always() so GitHub Actions
+    # does not propagate a transitive skip to downstream publish jobs.
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.published == 'true'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -335,7 +337,9 @@ jobs:
 
   publish-binaries:
     needs: release
-    if: needs.release.outputs.published == 'true'
+    # Upstream full-tests may legitimately be skipped; use always() so GitHub Actions
+    # does not propagate a transitive skip to downstream publish jobs.
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.published == 'true'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
