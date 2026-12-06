@@ -1,3 +1,10 @@
+## [6.19.5](https://github.com/jeffusion/bungee/compare/v6.19.4...v6.19.5) (2026-12-06)
+
+
+### Bug Fixes
+
+* **release:** 防止上游 full-tests 跳过导致下游分发任务被传递跳过 ([c40753f](https://github.com/jeffusion/bungee/commit/c40753f005b05950387ad4eacabb0e3f8a91291d))
+
 ## [6.19.4](https://github.com/jeffusion/bungee/compare/v6.19.3...v6.19.4) (2026-12-06)
 
 
