@@ -144,6 +144,8 @@ hooks.onStreamChunk.tap('example', envelope => {
 
 可选消费者独立取消、积压与超时；观察失败标记 incomplete，不将 unknown 记成零。安全准入、可靠预算等强制能力不能通过吞异常放行。
 
+SSE 回调可用 `DataAdmissionError` 的 `source: 'response_plugin'` 标记本地转换拒绝。宿主结束本次响应，将已脱敏的 SSE `details.event` 和 JSON `details.type` 分别写入尝试日志，并按 `response_plugin_failed` 记录结果。值缺失、无效或被脱敏时可使用 `[MISSING]`、`[INVALID]` 或 `[REDACTED]`。该失败不计入端点熔断。上游错误或缺失终态通过正常完成契约上报。
+
 ## 请求日志扩展
 
 `requestLogging` 能力要求全局 worker Hook 和 ingress 入口。宿主每个生效修订装配至多一个采集插件。Ingress 入口导出 `requestLogging = true`，由宿主验证并启用入站采集；Worker 注册 `onRequestLog` 启用采集。插件不构造主记录或自行判断请求结果。历史查询与采集启停独立。

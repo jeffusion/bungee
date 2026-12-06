@@ -180,6 +180,10 @@
         ],
         [
           "gemini_generate_content",
+          "responses"
+        ],
+        [
+          "gemini_generate_content",
           "chat_completions"
         ],
         [

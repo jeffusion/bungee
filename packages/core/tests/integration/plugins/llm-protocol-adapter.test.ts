@@ -50,8 +50,6 @@ const path=(protocol:string,stream=false)=>protocol==='responses'?'/v1/responses
 const wirePath=(source:string,target:string,stream=false)=>source!==target&&target==='gemini_generate_content'?`/v1beta/models/m:${stream?'streamGenerateContent':'generateContent'}`:path(target,stream);
 async function adapter(sourceProtocol:any,targetProtocol:any){const plugin=new Adapter({sourceProtocol,targetProtocol});await plugin.init({scope:{type:'route',routeId:'/v1'},initializationKind:'explicit-application',services:{consume:()=>catalog,rpc:{consume:()=>({get:async()=>null,put:async()=>null})},runBackground:(run:any)=>run(),onDispose(){}}} as any);const hooks=createPluginHooks();plugin.register(hooks);return {plugin,hooks};}
 for(const source of protocols)for(const target of protocols)for(const streaming of [false,true])test(`scoped actual request/shared body/response hooks ${source} → ${target} ${streaming?'SSE':'JSON'}`,async()=>{
-  const unsupported=(source==='gemini_generate_content'&&target==='responses');
-  if(unsupported){await expect(adapter(source,target)).rejects.toThrow('invalid_protocol_pair');return;}
   const {hooks}=await adapter(source,target);const raw=structuredClone(requests[source]);if(source!=='gemini_generate_content')raw.stream=streaming;
   const context:any={requestId:crypto.randomUUID(),method:'POST',url:new URL('http://local'+path(source,streaming)),headers:{},body:raw};
   await hooks.onBeforeRequest.promise(context);expect(context.url.pathname).toBe(wirePath(source,target,streaming));

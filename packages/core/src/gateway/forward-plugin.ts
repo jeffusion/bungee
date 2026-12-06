@@ -83,6 +83,7 @@ export interface ProxyAttemptOptions {
   readonly requestOverride?:GatewayRequestOverride;
   readonly servingRevision?: number;
   readonly attemptId: string;
+  readonly requestDeadlineMonotonicMs?: number;
   readonly beforeReuse?:(identity:import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
   readonly beforeSend?: (target: { url: string; model: string | null; body: unknown }) => Promise<void>;
   readonly onRequestDispatch?: () => void;
@@ -181,6 +182,26 @@ function headersForLog(headers: Headers, credentialHeaderNames: readonly string[
       : value;
   });
   return result;
+}
+
+function outboundDiagnosticValues(headers: Headers, url: URL): string[] {
+  const values = [...url.searchParams.values()];
+  headers.forEach((value, name) => {
+    if ((name === 'accept' || name === 'content-type') && /^(?:application\/json|text\/event-stream)(?:;\s*charset=utf-8)?$/i.test(value)) return;
+    values.push(value);
+    if (name.endsWith('authorization')) values.push(...value.split(/\s+/).slice(1));
+    if (name === 'cookie') {
+      for (const pair of value.split(';')) {
+        const separator = pair.indexOf('=');
+        if (separator >= 0) values.push(pair.slice(separator + 1).trim().replace(/^"|"$/g, ''));
+      }
+    }
+  });
+  return values.filter(Boolean);
+}
+
+function normalizePercentEscapes(value: string): string {
+  return value.replace(/%[\da-f]{2}/gi, escape => escape.toUpperCase());
 }
 
 type ManagedBy = { plugin: string; contributionId: string; bindingId: string };
@@ -1447,8 +1468,18 @@ export async function executeForward(
       }
       const rawViews=new ResponseViews(proxyRes,rawView,requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,attemptSignal,responseBodyOwners,true,rawBodyOwner);
       if (!attemptOptions?.nativeWebSocket) releaseProtocolFileLog = reqLogger?.deferFileLog();
+      let diagnosticSecrets: string[] | undefined;
+      const redactDiagnostic = (message: string) => {
+        diagnosticSecrets ??= [...credentialSecrets, ...outboundDiagnosticValues(fetchHeaders, finalTargetUrl)]
+          .flatMap(value => [value, JSON.stringify(value).slice(1, -1), new URLSearchParams([['', value]]).toString().slice(1), encodeURIComponent(value)])
+          .map(normalizePercentEscapes);
+        const text = normalizePercentEscapes(message);
+        if (diagnosticSecrets.some(value => value.length > 0 && value.length < 4 && text.includes(value))) return '[REDACTED]';
+        return sanitizeMessage(text, diagnosticSecrets);
+      };
       const rawContext:RawResponseContext=rawViews.context({responseOrigin,method:requestSnapshot.method,originalUrl,upstreamUrl:finalTargetUrl.href,clientIP,requestId,routeId,upstreamId:upstream_id,
-        attemptId:attemptOptions?.attemptId ?? requestId,signal:attemptSignal,redactDiagnostic:(message:string)=>sanitizeMessage(message,credentialSecrets)});
+        attemptId:attemptOptions?.attemptId ?? requestId,signal:attemptSignal,
+        deadlineMonotonicMs:Math.min(deadlineStartedAt+timeoutMs,attemptOptions?.requestDeadlineMonotonicMs ?? Infinity),redactDiagnostic});
       const reportUpstreamProtocol: NonNullable<RawResponseContext['reportUpstreamProtocol']> = proof => {
         try {
           if (!proof || !acceptsUpstreamProtocol || attemptOptions?.nativeWebSocket) return;

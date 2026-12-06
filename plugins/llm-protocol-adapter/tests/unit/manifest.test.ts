@@ -5,8 +5,8 @@ test('protocol adapter contributes bindings without a separate settings page', (
   expect(manifest.contributes?.settings).toBeUndefined();
 });
 
-test('manifest and service expose only the supported Gemini conversion direction',()=>{
+test('manifest exposes both Gemini and Responses conversion directions',()=>{
  const pairs=manifest.configConstraints[0].tuples;
- expect(pairs).toHaveLength(15);expect(pairs).toContainEqual(['responses','gemini_generate_content']);
- expect(pairs).not.toContainEqual(['gemini_generate_content','responses']);
+ expect(pairs).toHaveLength(16);expect(pairs).toContainEqual(['responses','gemini_generate_content']);
+ expect(pairs).toContainEqual(['gemini_generate_content','responses']);
 });

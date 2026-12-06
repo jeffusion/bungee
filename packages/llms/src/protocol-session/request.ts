@@ -1,10 +1,10 @@
 import { validateAgentMessage } from '../responses-codec/agent-messages';
 import { decodeResponsesRequest, ResponsesCodecError } from '../responses-codec';
 import { argumentObject, atParam, fail, list, record, string, limits, type JsonRecord } from '../responses-codec/common';
-import { decodeGeminiCallId, geminiInlineImage, geminiToolResponse, isGeminiSignatureCarrier, restoreGeminiHistory } from './gemini';
+import { checkedSignature, decodeGeminiCallId, geminiInlineImage, geminiToolResponse, isGeminiSignatureCarrier, restoreGeminiHistory } from './gemini';
 import { fields, integer, bool, textParts } from './validation';
 import { geminiSchemaToJson } from './schema';
-import type { LLMProtocol, ProtocolSessionContext, ProtocolRequestConversion } from './types';
+import type { ProtocolSessionContext, ProtocolRequestConversion } from './types';
 function message(input: JsonRecord[], role: string, content: unknown, style: 'chat' | 'anthropic' | 'gemini', path: string): void {
   if (!['system', 'developer', 'user', 'assistant'].includes(role))
     fail('unsupported_content', 'Unknown message role', `${path}.role`);
@@ -34,7 +34,8 @@ function toolDefinition(raw: unknown, style: 'chat' | 'anthropic' | 'gemini', pa
   };
 }
 /** The normative history is Responses items, not a provider plugin conversion chain. */
-export function canonicalRequest(raw: unknown, protocol: LLMProtocol, model: string): JsonRecord {
+function canonicalRequest(raw: unknown, context: ProtocolSessionContext, diagnostics: ProtocolRequestConversion['diagnostics']): JsonRecord {
+  const { sourceProtocol: protocol, model } = context;
   const b = record(raw, 'request');
   if (protocol === 'responses')
     return { ...b, model };
@@ -218,6 +219,9 @@ export function canonicalRequest(raw: unknown, protocol: LLMProtocol, model: str
     id: string;
     name: string;
   }>();
+  const projectSignature = context.targetProtocol === 'responses' ||
+    (context.targetProtocol === 'chat_completions' && context.allowLossyContinuation === true);
+  const signatureLimit = projectSignature ? limits(context.capabilities?.limits).maxArgumentBytes : undefined;
   let serial = 0;
   for (const [index, rawContent] of list(b.contents, 'contents').entries()) {
     const original = record(rawContent, 'content'), path = `contents[${index}]`;
@@ -226,10 +230,21 @@ export function canonicalRequest(raw: unknown, protocol: LLMProtocol, model: str
     if (c.role !== 'user' && c.role !== 'model')
       fail('unsupported_content', 'Gemini contents require user or model role', `${path}.role`);
     for (const [j, rawPart] of list(c.parts, 'parts').entries()) {
-      const p = record(rawPart, 'part'), at = `${path}.parts[${j}]`;
+      let p = record(rawPart, 'part');
+      const at = `${path}.parts[${j}]`;
       fields(p, ['text', 'thought', 'functionCall', 'functionResponse', 'thoughtSignature'], at, 'unsupported_content');
-      if (p.thoughtSignature !== undefined)
-        fail('unsupported_reasoning', 'Provider-bound thought signatures cannot cross protocols', `${at}.thoughtSignature`);
+      if (p.thoughtSignature !== undefined) {
+        const param = `${at}.thoughtSignature`;
+        if (signatureLimit === undefined || c.role !== 'model' || p.functionResponse !== undefined)
+          fail('unsupported_reasoning', 'Provider-bound thought signatures cannot cross protocols', param);
+        checkedSignature(p.thoughtSignature, signatureLimit);
+        const { thoughtSignature: _signature, ...content } = p;
+        diagnostics.push({ param, action: 'omitted', reason: context.targetProtocol === 'responses'
+          ? 'responses_gemini_signature_unavailable' : 'chat_gemini_signature_unavailable' });
+        if (content.thought !== undefined) bool(content.thought, `${at}.thought`);
+        if (content.text === undefined && content.functionCall === undefined) continue;
+        p = content;
+      }
       if ([p.text, p.functionCall, p.functionResponse].filter(v => v !== undefined).length !== 1)
         fail('unsupported_content', 'Part must contain exactly one content kind', at);
       if (p.functionCall !== undefined) {
@@ -463,13 +478,14 @@ function projectCodexPageSnapshot(raw: unknown, index: number, target: 'chat_com
   };
 }
 export function convertProtocolRequest(raw: unknown, context: ProtocolSessionContext): ProtocolRequestConversion {
-  const b = canonicalRequest(raw, context.sourceProtocol, context.model);
+  const projectionDiagnostics: ProtocolRequestConversion['diagnostics'] = [];
+  const b = canonicalRequest(raw, context, projectionDiagnostics);
   const target = context.targetProtocol;
   const responsesToGemini = context.sourceProtocol === 'responses' && target === 'gemini_generate_content';
+  const geminiToResponses = context.sourceProtocol === 'gemini_generate_content' && target === 'responses';
   const allowLossyContinuation = context.sourceProtocol === 'responses' && target === 'chat_completions' && context.allowLossyContinuation === true;
-  const pageSnapshotDiagnostics: ProtocolRequestConversion['diagnostics'] = [];
   if (context.sourceProtocol === 'responses' && (target === 'chat_completions' || target === 'gemini_generate_content') && Array.isArray(b.input))
-    b.input = b.input.map((item, index) => projectCodexPageSnapshot(item, index, target, pageSnapshotDiagnostics));
+    b.input = b.input.map((item, index) => projectCodexPageSnapshot(item, index, target, projectionDiagnostics));
   const originalInput = b.input;
   if(context.streaming!==undefined){bool(context.streaming,'context.streaming');if(b.stream!==undefined&&b.stream!==context.streaming)fail('invalid_payload','Request stream mode disagrees with transport context','stream');b.stream=context.streaming;}
   const chatConfigurationUpdates = allowLossyContinuation ? new Set<JsonRecord>() : undefined;
@@ -477,8 +493,10 @@ export function convertProtocolRequest(raw: unknown, context: ProtocolSessionCon
   const geminiHistory = responsesToGemini ? restoreGeminiHistory(b.input, limits(context.capabilities?.limits)) : undefined;
   if (geminiHistory) b.input = geminiHistory.input;
   const cap = { ...context.capabilities, agentMessageDelivery: context.agentMessageDelivery ?? context.capabilities?.agentMessageDelivery, omitOptionalWebSearch: true, preserveToolIdentityDescription: true, preserveRefusalContent: true }, policy = context.reasoningPolicy;
+  const geminiThinking = geminiToResponses && b.sourceThinking !== undefined ? record(b.sourceThinking, 'generationConfig.thinkingConfig') : undefined;
+  if (geminiThinking?.includeThoughts === true) b.reasoning = { summary: 'auto' };
   const reasoning = b.reasoning === undefined ? undefined : record(b.reasoning, 'reasoning');
-  const sourceThinking = b.sourceThinking;
+  const sourceThinking = geminiThinking && geminiThinking.thinkingLevel === undefined && geminiThinking.thinkingBudget === undefined ? undefined : b.sourceThinking;
   delete b.sourceThinking;
   const stop = b.stop;
   delete b.stop;
@@ -503,6 +521,17 @@ export function convertProtocolRequest(raw: unknown, context: ProtocolSessionCon
   if (configuration) mappedEffort = configuration.level;
   if (sourceThinking !== undefined && reasoning?.effort === undefined && policy?.targetEffort !== undefined)
     mappedEffort = string(policy.targetEffort, 'reasoningPolicy.targetEffort', true);
+  if (geminiThinking?.thinkingLevel !== undefined) {
+    const param = 'generationConfig.thinkingConfig.thinkingLevel';
+    if (geminiThinking.thinkingBudget !== undefined)
+      fail('unsupported_reasoning', 'Set a thinking level or a budget', param);
+    const level = string(geminiThinking.thinkingLevel, param, true).toLowerCase();
+    const effortMap = policy?.effortMap;
+    if (effortMap && Object.hasOwn(effortMap, level))
+      mappedEffort = string(effortMap[level], 'reasoningPolicy.effortMap', true);
+    if (mappedEffort === undefined)
+      fail('unsupported_reasoning', 'Gemini thinking level requires a verified Responses effort mapping', param);
+  }
   if (target === 'gemini_generate_content' && reasoning?.effort !== undefined && mappedEffort === undefined && policy?.geminiThinkingBudget === undefined && policy?.geminiThinkingLevel === undefined)
     fail('unsupported_reasoning', 'Gemini requires an explicit thinking budget or level', 'reasoning.effort');
   if (sourceThinking !== undefined) {
@@ -524,13 +553,28 @@ export function convertProtocolRequest(raw: unknown, context: ProtocolSessionCon
     for (const item of typeof b.input === 'string' ? [] : b.input as JsonRecord[])
       if (item.is_error === true)
         fail('unsupported_content', 'Responses tool results cannot preserve error authority', 'input');
+    if (geminiToResponses) {
+      delete b.n;
+      b.store = false;
+      if (Array.isArray(b.tools))
+        b.tools = (b.tools as JsonRecord[]).map(tool => ({ ...tool, strict: false }));
+      b.input = (b.input as JsonRecord[]).flatMap((item, index) => {
+        if (item.type === 'reasoning') {
+          // Gemini thoughts have no Responses reasoning item ID to replay.
+          validation.diagnostics.push({ param: `input[${index}]`, action: 'omitted', reason: 'responses_gemini_thought_history_unavailable' });
+          return [];
+        }
+        if (item.role !== 'assistant') return [item];
+        return [{ ...item, type: 'message', content: (item.content as JsonRecord[]).map(part => ({ type: 'output_text', text: part.text, annotations: [] })) }];
+      });
+    }
     const identity = new Map<string, {
       name: string;
       custom: boolean;
     }>();
     for (const [, t] of validation.toolNames)
       identity.set(t.name, { name: t.name, custom: t.custom });
-    return { body: b, canonicalHistory: validation.canonicalInput, diagnostics: validation.diagnostics, toolNames: identity,streaming:b.stream===true };
+    return { body: b, canonicalHistory: validation.canonicalInput, diagnostics: [...projectionDiagnostics, ...validation.diagnostics], toolNames: identity,streaming:b.stream===true };
   }
   const format = b.text === undefined ? undefined : record(b.text, 'text').format;
   if (target === 'anthropic_messages') {
@@ -580,7 +624,7 @@ export function convertProtocolRequest(raw: unknown, context: ProtocolSessionCon
   }
   const diagnostics = decoded.diagnostics;
   if (geminiHistory) for (const diagnostic of diagnostics) diagnostic.param = geminiHistory.sourceParam(diagnostic.param);
-  diagnostics.push(...pageSnapshotDiagnostics);
+  diagnostics.push(...projectionDiagnostics);
   if (configuration) diagnostics.push({ param: configuration.param, action: 'mapped', reason: responsesToGemini ? 'gemini_configuration_effort_update' : 'chat_configuration_effort_update' });
   if (target === 'gemini_generate_content' && decoded.body.parallel_tool_calls === true) {
     delete decoded.body.parallel_tool_calls;

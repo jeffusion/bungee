@@ -5,7 +5,7 @@ import { fields, integer } from './validation';
 import type { LLMProtocol, ProtocolSessionContext } from './types';
 import { encodeGeminiCallId, checkedSignature, geminiSignatureItem, geminiTextHash, readGeminiSignatures, geminiEnvelopeBytes } from './gemini';
 export function safeProtocolError(): JsonRecord { return { code: 'upstream_error', type: 'api_error', message: 'Upstream protocol request failed' }; }
-export function validateUsage(raw: unknown, protocol: LLMProtocol): void {
+export function validateUsage(raw: unknown, protocol: LLMProtocol, codexMetadata = false): void {
   if (raw === undefined || raw === null)
     return;
   const u = record(raw, 'usage');
@@ -27,13 +27,23 @@ export function validateUsage(raw: unknown, protocol: LLMProtocol): void {
   const keys =
     protocol === 'anthropic_messages' ? ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'] :
       ['input_tokens', 'output_tokens', 'total_tokens', 'input_tokens_details', 'output_tokens_details'];
-  fields(u, keys, 'usage', 'unsupported_response');
+  fields(u, codexMetadata ? [...keys, 'attribution'] : keys, 'usage', 'unsupported_response');
   for (const [key, value] of Object.entries(u)) {
+    if (codexMetadata && key === 'attribution') {
+      if (value != null) record(value, 'usage.attribution');
+      continue;
+    }
     if (key.endsWith('_details')) {
       const d = record(value, 'usage details');
-      fields(d, key.includes('output') || key.includes('completion') ? ['reasoning_tokens'] : ['cached_tokens', 'cache_creation_tokens'], `usage.${key}`, 'unsupported_response');
-      for (const [k, v] of Object.entries(d))
-        integer(v, `usage.${key}.${k}`);
+      const detailKeys = key === 'output_tokens_details' ? ['reasoning_tokens'] : ['cached_tokens', 'cache_creation_tokens'];
+      if (codexMetadata && key === 'input_tokens_details') detailKeys.push('cache_write_tokens', 'cache_write_tokens_details');
+      fields(d, detailKeys, `usage.${key}`, 'unsupported_response');
+      for (const [k, v] of Object.entries(d)) {
+        const path = `usage.${key}.${k}`;
+        if (codexMetadata && k === 'cache_write_tokens_details') {
+          if (v != null) record(v, path);
+        } else integer(v, path);
+      }
     }
     else
       integer(value, `usage.${key}`);
@@ -74,10 +84,28 @@ export function validateAnthropicBlock(b: JsonRecord, path: string): void {
   if (b.signature !== undefined)
     fail('unsupported_reasoning', 'Signed provider reasoning cannot cross protocols', `${path}.signature`);
 }
+export function validateEmptyLogprobs(raw: unknown, path: string): void {
+  if (raw !== undefined && (!Array.isArray(raw) || raw.length))
+    fail('unsupported_content', 'Log probabilities cannot cross protocols', path);
+}
 export function validateCanonicalResponse(raw: unknown, context: ProtocolSessionContext, itemOnly = false): JsonRecord {
   const b = record(raw, 'response');
   serialized(b, limits(context.capabilities?.limits).maxOutputBytes, 'response');
-  fields(b, ['id', 'object', 'created_at', 'model', 'status', 'output', 'usage', 'error', 'incomplete_details', 'metadata', 'parallel_tool_calls', 'tools', 'tool_choice', 'temperature', 'top_p', 'max_output_tokens', 'reasoning', 'text', 'store', 'background', 'truncation', 'previous_response_id', 'instructions', 'service_tier'], '', 'unsupported_response');
+  const geminiToResponses = context.sourceProtocol === 'gemini_generate_content' && context.targetProtocol === 'responses';
+  fields(b, ['id', 'object', 'created_at', 'model', 'status', 'output', 'usage', 'error', 'incomplete_details', 'metadata', 'parallel_tool_calls', 'tools', 'tool_choice', 'temperature', 'top_p', 'max_output_tokens', 'reasoning', 'text', 'store', 'background', 'truncation', 'previous_response_id', 'instructions', 'service_tier',
+    ...(geminiToResponses ? ['completed_at', 'max_tool_calls', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'top_logprobs', 'user',
+      'access_programs', 'frequency_penalty', 'image', 'input_transformations', 'moderation', 'presence_penalty', 'tool_usage'] : [])], '', 'unsupported_response');
+  if (geminiToResponses) {
+    for (const key of ['completed_at', 'max_tool_calls', 'top_logprobs'])
+      if (b[key] != null) integer(b[key], key);
+    for (const key of ['prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'user'])
+      if (b[key] != null) string(b[key], key);
+    for (const key of ['access_programs', 'image', 'moderation', 'tool_usage'])
+      if (b[key] != null) record(b[key], key);
+    for (const key of ['frequency_penalty', 'presence_penalty'])
+      if (b[key] != null && (typeof b[key] !== 'number' || !Number.isFinite(b[key]))) fail('invalid_payload', 'Expected finite number', key);
+    if (b.input_transformations != null) list(b.input_transformations, 'input_transformations');
+  }
   if (!itemOnly) { string(b.id, 'response.id', true); integer(b.created_at, 'response.created_at'); if (b.object !== undefined && b.object !== 'response') fail('unsupported_response', 'Unexpected response object kind', 'object'); }
   if (!['completed', 'incomplete', 'failed'].includes(String(b.status)))
     fail('missing_terminal', 'Response has no explicit supported terminal', 'status');
@@ -87,22 +115,26 @@ export function validateCanonicalResponse(raw: unknown, context: ProtocolSession
     if (!['max_output_tokens', 'content_filter'].includes(String(d.reason)))
       fail('unknown_terminal', 'Unknown incomplete reason', 'incomplete_details.reason');
   }
-  validateUsage(b.usage, 'responses');
+  validateUsage(b.usage, 'responses', geminiToResponses);
   const ids = new Set<string>();
   const output = list(b.output, 'output');
+  let projectedOutput: unknown[] | undefined;
   if (output.length > limits(context.capabilities?.limits).maxItems)
     fail('resource_limit', 'Too many output items', 'output');
   for (const [i, rawItem] of output.entries()) {
     const t = record(rawItem, 'output item'), path = `output[${i}]`;
     if (t.status !== undefined && !['in_progress', 'completed', 'incomplete'].includes(String(t.status))) fail('unsupported_response', 'Unknown item status', `${path}.status`);
     if (b.status === 'completed' && t.status !== undefined && t.status !== 'completed') fail('invalid_stream', 'Completed response contains an unfinished item', `${path}.status`);
-    fields(t, t.type === 'message' ? ['type', 'id', 'role', 'status', 'content'] : t.type === 'reasoning' ? ['type', 'id', 'summary', 'status', 'encrypted_content', 'content'] : t.type === 'function_call' ? ['type', 'id', 'status', 'name', 'namespace', 'call_id', 'arguments', 'encrypted_function_args'] : ['type', 'id', 'status', 'name', 'namespace', 'call_id', 'input'], path, 'unsupported_content');
+    fields(t, t.type === 'message' ? ['type', 'id', 'role', 'status', 'content', ...(geminiToResponses ? ['phase'] : [])] : t.type === 'reasoning' ? ['type', 'id', 'summary', 'status', 'encrypted_content', 'content'] : t.type === 'function_call' ? ['type', 'id', 'status', 'name', 'namespace', 'call_id', 'arguments', 'encrypted_function_args'] : ['type', 'id', 'status', 'name', 'namespace', 'call_id', 'input'], path, 'unsupported_content');
     if (t.type === 'message') {
       if (t.role !== 'assistant')
         fail('unsupported_content', 'Output message must be assistant', `${path}.role`);
+      if (t.phase != null && t.phase !== 'commentary' && t.phase !== 'final_answer')
+        fail('unsupported_content', 'Unknown output message phase', `${path}.phase`);
       for (const [j, rawPart] of list(t.content, 'content').entries()) {
         const p = record(rawPart, 'part');
-        fields(p, p.type === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations'], `${path}.content[${j}]`, 'unsupported_content');
+        fields(p, p.type === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations', ...(geminiToResponses ? ['logprobs'] : [])], `${path}.content[${j}]`, 'unsupported_content');
+        if (geminiToResponses) validateEmptyLogprobs(p.logprobs, `${path}.content[${j}].logprobs`);
         if (p.type === 'output_text')
           string(p.text, 'text');
         else if (p.type === 'refusal')
@@ -114,12 +146,30 @@ export function validateCanonicalResponse(raw: unknown, context: ProtocolSession
       }
     }
     else if (t.type === 'reasoning') {
-      if (t.encrypted_content != null && context.sourceProtocol === 'responses' && context.targetProtocol === 'gemini_generate_content')
-        readGeminiSignatures(t, limits(context.capabilities?.limits));
-      else if (t.encrypted_content != null)
-        fail('unsupported_reasoning', 'Opaque reasoning cannot cross protocols', path);
-      if (t.content != null)
-        fail('unsupported_reasoning', 'Opaque or raw reasoning output cannot cross protocols', path);
+      if (geminiToResponses) {
+        const { encrypted_content, content, ...summaryItem } = t;
+        if (encrypted_content != null) string(encrypted_content, `${path}.encrypted_content`);
+        if (content != null) {
+          for (const [j, rawPart] of list(content, `${path}.content`).entries()) {
+            const partPath = `${path}.content[${j}]`;
+            const part = record(rawPart, partPath);
+            fields(part, ['type', 'text'], partPath, 'unsupported_reasoning');
+            if (part.type !== 'reasoning_text')
+              fail('unsupported_reasoning', 'Unknown raw reasoning type', `${partPath}.type`);
+            string(part.text, `${partPath}.text`);
+          }
+        }
+        // Only the readable summary has a Gemini representation in this direction.
+        if (encrypted_content !== undefined || content !== undefined)
+          (projectedOutput ??= output.slice())[i] = summaryItem;
+      } else {
+        if (t.encrypted_content != null && context.sourceProtocol === 'responses' && context.targetProtocol === 'gemini_generate_content')
+          readGeminiSignatures(t, limits(context.capabilities?.limits));
+        else if (t.encrypted_content != null)
+          fail('unsupported_reasoning', 'Opaque reasoning cannot cross protocols', path);
+        if (t.content != null)
+          fail('unsupported_reasoning', 'Opaque or raw reasoning output cannot cross protocols', path);
+      }
       for (const rawPart of list(t.summary, 'summary')) {
         const p = record(rawPart, 'summary');
         fields(p, ['type', 'text'], path, 'unsupported_reasoning');
@@ -148,7 +198,7 @@ export function validateCanonicalResponse(raw: unknown, context: ProtocolSession
     else
       fail('unsupported_content', 'Unknown output item kind', path);
   }
-  return b;
+  return projectedOutput === undefined ? b : { ...b, output: projectedOutput };
 }
 export function canonicalUsage(raw: unknown): JsonRecord { return raw == null ? {} : record(raw, 'usage'); }
 export function wireUsage(raw: unknown, protocol: LLMProtocol): JsonRecord {
@@ -218,8 +268,10 @@ export function responseFromCanonical(raw: unknown, protocol: LLMProtocol, conte
           fail('unsupported_response', 'Chat JSON cannot retain reasoning after tool calls', 'output');
         thoughts.push(text);
       }
-      else
-        blocks.push(protocol === 'anthropic_messages' ? { type: 'thinking', thinking: text } : { text, thought: true });
+      else if (protocol === 'anthropic_messages')
+        blocks.push({ type: 'thinking', thinking: text });
+      else if (text || context.targetProtocol !== 'responses')
+        blocks.push({ text, thought: true });
     }
     else
       for (const p of t.content as JsonRecord[]) {

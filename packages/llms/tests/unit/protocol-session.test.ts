@@ -49,14 +49,10 @@ function code(fn: () => unknown, value: string, param?: string) {
   }
 }
 describe('pure protocol sessions, local fixtures for the complete declared matrix', () => {
-  test('description exposes 4 passthrough, 11 conversions, 1 unsupported pair', () => { const d = describeProtocolConversion(); expect(d.rulesVersion).toBe('1.0.6'); expect(d.matrix.filter(x => x.mode === 'convert')).toHaveLength(11); expect(d.matrix.filter(x => x.mode === 'passthrough')).toHaveLength(4); expect(d.matrix.filter(x => x.mode === 'unsupported')).toHaveLength(1); });
+  test('description exposes 4 passthrough and 12 conversions', () => { const d = describeProtocolConversion(); expect(d.rulesVersion).toBe('1.0.7'); expect(d.matrix.filter(x => x.mode === 'convert')).toHaveLength(12); expect(d.matrix.filter(x => x.mode === 'passthrough')).toHaveLength(4); });
   for (const source of LLM_PROTOCOLS)
     for (const target of LLM_PROTOCOLS) {
       const pair = describeProtocolConversion().matrix.find(x => x.sourceProtocol === source && x.targetProtocol === target)!;
-      if (pair.mode === 'unsupported') {
-        test(`${source}→${target}: explicitly rejected`, () => code(() => createProtocolSession(ctx(source, target)), 'unsupported_protocol_pair'));
-        continue;
-      }
       if (pair.mode === 'passthrough') {
         test(`${source}: request/response/events retain exact object identity`, () => {
           const r = request(source), s = createProtocolSession(ctx(source, target)); expect(s.convertRequest(r).body).toBe(r); const b = response(source, 'f'); expect(s.convertResponse(b)).toBe(b); const streaming = createProtocolSession(ctx(source, target)); streaming.convertRequest(r); for (const event of stream(source, 'f'))
@@ -260,9 +256,44 @@ test('plain reasoning history preserves portable blocks and never fabricates Ant
   expect((gemini.body.generationConfig as any).thinkingConfig).toBeUndefined();
 });
 test('Gemini OpenAPI tool and output schemas convert their dialect without deleting constraints', () => {
-  const raw = { ...request('gemini_generate_content'), tools: [{ functionDeclarations: [{ name: 'f', parameters: { type: 'OBJECT', properties: { q: { type: 'INTEGER', minimum: 1 }, label: { type: 'STRING', minLength: 2, nullable: true } }, required: ['q'] } }] }], generationConfig: { responseMimeType: 'application/json', responseSchema: { type: 'OBJECT', properties: { answer: { type: 'STRING', minLength: 2 } }, required: ['answer'] } } };
-  const c = createProtocolSession(ctx('gemini_generate_content', 'chat_completions')).convertRequest(raw); expect((c.body.tools as any[])[0].function.parameters).toMatchObject({ type: 'object', properties: { q: { type: 'integer', minimum: 1 }, label: { anyOf: [{ type: 'string', minLength: 2 }, { type: 'null' }] } }, required: ['q'] }); expect((c.body.response_format as any).json_schema.schema.properties.answer).toEqual({ type: 'string', minLength: 2 });
+  const raw = {
+    ...request('gemini_generate_content'),
+    tools: [{ functionDeclarations: [{ name: 'f', parameters: {
+      type: 'OBJECT', minProperties: '1', maxProperties: '3', required: ['q'],
+      properties: {
+        q: { type: 'INTEGER', minimum: 1 },
+        label: { type: 'STRING', minLength: 2, nullable: true },
+        steps: { type: 'ARRAY', minItems: '0', maxItems: '12', items: { type: 'STRING', maxLength: '32', default: '12' } },
+      },
+    } }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: { type: 'OBJECT', properties: { answer: { type: 'STRING', minLength: '2' } }, required: ['answer'] },
+    },
+  };
+  const c = createProtocolSession(ctx('gemini_generate_content', 'chat_completions')).convertRequest(raw);
+  expect((c.body.tools as any[])[0].function.parameters).toMatchObject({
+    type: 'object', minProperties: 1, maxProperties: 3, required: ['q'],
+    properties: {
+      q: { type: 'integer', minimum: 1 },
+      label: { anyOf: [{ type: 'string', minLength: 2 }, { type: 'null' }] },
+      steps: { type: 'array', minItems: 0, maxItems: 12, items: { type: 'string', maxLength: 32, default: '12' } },
+    },
+  });
+  expect((c.body.response_format as any).json_schema.schema.properties.answer).toEqual({ type: 'string', minLength: 2 });
   raw.tools[0].functionDeclarations[0].parameters = { type: 'OBJECT', propertyOrdering: ['q'] } as any; code(() => createProtocolSession(ctx('gemini_generate_content', 'chat_completions')).convertRequest(raw), 'unsupported_tool');
+});
+test('Gemini reports invalid or imprecise count constraints at the source field', () => {
+  for (const maxItems of ['', '1.5', '-1', '9007199254740992', false]) {
+    const raw = {
+      ...request('gemini_generate_content'),
+      tools: [{ functionDeclarations: [{ name: 'f', parameters: {
+        type: 'OBJECT', properties: { steps: { type: 'ARRAY', maxItems, items: { type: 'STRING' } } },
+      } }] }],
+    };
+    code(() => createProtocolSession(ctx('gemini_generate_content', 'chat_completions')).convertRequest(raw),
+      'invalid_payload', 'tools[0].functionDeclarations[0].parameters.properties.steps.maxItems');
+  }
 });
 test('refusal history retains authority where expressible and fails where it is not', () => {
   const raw = { model, input: [{ role: 'assistant', content: [{ type: 'refusal', refusal: 'cannot' }] }], max_output_tokens: 4096 };

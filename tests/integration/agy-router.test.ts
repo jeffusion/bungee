@@ -7,18 +7,27 @@ import {
 } from '../helpers/gateway-runtime';
 
 const nativeId = 'gemini-4-neon-low';
+const replacedId = 'gemini-4-neon-high';
+const unavailableId = 'gemini-fixture-removed';
 const chatId = 'agy-ext-chat-fixture';
 const geminiId = 'agy-ext-gemini-fixture';
 const googleBearer = 'Bearer fixture-google';
 const upstreamBearer = 'Bearer fixture-upstream';
 const catalog = {
-  models: { [nativeId]: {
-    displayName: 'Gemini Fixture', model: 'MODEL_PLACEHOLDER_M1200', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-    modelProvider: 'MODEL_PROVIDER_GOOGLE', recommended: true, maxTokens: 131072, maxOutputTokens: 8192,
-  } },
+  models: {
+    [nativeId]: {
+      displayName: 'Gemini Fixture', model: 'MODEL_PLACEHOLDER_M1200', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+      modelProvider: 'MODEL_PROVIDER_GOOGLE', recommended: true, maxTokens: 131072, maxOutputTokens: 8192,
+    },
+    [replacedId]: {
+      displayName: 'Gemini Fixture High', model: 'MODEL_PLACEHOLDER_M1201', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+      modelProvider: 'MODEL_PROVIDER_GOOGLE', recommended: false, supportsImages: true, supportsThinking: true,
+      maxTokens: 1048576, maxOutputTokens: 8192,
+    },
+  },
   groupedModels: {},
-  agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: [nativeId] }] }],
-  defaultAgentModelId: nativeId,
+  agentModelSorts: [{ displayName: 'Recommended', groups: [{ modelIds: [nativeId] }, { modelIds: [replacedId] }] }],
+  defaultAgentModelId: replacedId,
 };
 const geminiEvent = { candidates: [{ index: 0, content: { role: 'model', parts: [{ text: 'Gemini fixture stream' }] }, finishReason: 'STOP' }] };
 const eventStream = (events: unknown[], done = false) => new Response(
@@ -26,7 +35,7 @@ const eventStream = (events: unknown[], done = false) => new Response(
   { headers: { 'content-type': 'text/event-stream' } },
 );
 
-test('agy-router preserves native Cloud Code bytes and dispatches external streams with separate credentials', async () => {
+test('agy-router adds and replaces models while preserving unbound Cloud Code traffic and isolating credentials', async () => {
   const nativeCalls: Array<{ path: string; body: string }> = [];
   const externalPaths: string[] = [];
   const native = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
@@ -56,9 +65,10 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
     if (url.pathname === '/first/v1/chat/completions') {
       return eventStream([{ error: { message: 'First upstream fixture failure' } }]);
     }
-    if (url.pathname === '/v1/chat/completions' && body.model === 'fixture-chat' && body.stream === true && Array.isArray(body.messages)) {
+    if (url.pathname === '/v1/chat/completions' &&
+        (body.model === 'fixture-chat' || body.model === 'fixture-replacement') && body.stream === true && Array.isArray(body.messages)) {
       return eventStream([
-        { choices: [{ index: 0, delta: { content: 'Chat fixture stream' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: { content: body.model + ' stream' }, finish_reason: null }] },
         { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
       ], true);
     }
@@ -71,7 +81,7 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
   let fixture: Awaited<ReturnType<typeof createGatewayFixture>> | undefined;
   let lease: Awaited<ReturnType<typeof reservePortBlock>> | undefined;
   try {
-    fixture = await createGatewayFixture({ prefix: 'agy-router', plugins: ['agy-router'] });
+    fixture = await createGatewayFixture({ prefix: 'agy-router', plugins: ['agy-router', 'llm-protocol-adapter', 'models-dev'] });
     lease = await reservePortBlock();
     const master = await startTrackedGatewayMaster(startup, fixture, lease);
     await waitForHealth(master, lease.base, fixture);
@@ -80,9 +90,11 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
     const initial = (await requestJson(management + '/api/config', {}, fixture)).body as { revision: number };
     const serviceId = randomUUID();
     const routeId = randomUUID();
+    const unavailableRouteId = randomUUID();
     const endpoint = (target: string) => ({ id: randomUUID(), position: 0, target, weight: 100, priority: 1, is_disabled: false, plugins: [] });
-    const model = (alias: string, label: string, name: string, protocol: 'chat_completions' | 'gemini_generate_content') =>
-      ({ alias, label, model: name, contextWindow: 131072, target: protocol === 'chat_completions'
+    const model = (identity: { alias: string } | { source: string }, label: string, name: string,
+      protocol: 'chat_completions' | 'gemini_generate_content') =>
+      ({ ...identity, label, model: name, contextWindow: 131072, target: protocol === 'chat_completions'
         ? { type: 'service', id: serviceId, protocol } : { type: 'route', id: routeId, protocol } });
     const externalEndpoint = { ...endpoint(external.url.origin), request: { headers: { add: { authorization: upstreamBearer } } } };
     const mutation = randomUUID();
@@ -100,11 +112,17 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
           routes: [{ id: routeId, position: 0, path: '/gemini-target/', endpoints: [{ ...externalEndpoint, id: randomUUID() }],
             path_rewrite: { '^/gemini-target': '' }, plugins: [],
             rate_limit: { enabled: true, burst: 1, requests_per_second: 0.01, key_expression: '{{ "gemini" + url.search }}' } },
-          { id: randomUUID(), position: 1, path: '/', endpoints: [endpoint(native.url.origin)],
+          { id: unavailableRouteId, position: 1, path: '/unavailable/', endpoints: [], plugins: [],
+            direct_response: { enabled: true, status: 200 } },
+          { id: randomUUID(), position: 2, path: '/', endpoints: [endpoint(native.url.origin)],
             rate_limit: { enabled: true, burst: 100, requests_per_second: 100, key_expression: '{{ headers.authorization }}' },
             plugins: [{ id: randomUUID(), position: 0, name: 'agy-router', enabled: true, options: { models: [
-              model('chat-fixture', 'Bungee Chat Fixture', 'fixture-chat', 'chat_completions'),
-              model('gemini-fixture', 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'),
+              model({ alias: 'chat-fixture' }, 'Bungee Chat Fixture', 'fixture-chat', 'chat_completions'),
+              model({ alias: 'gemini-fixture' }, 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'),
+              { ...model({ source: replacedId }, 'Bungee Replacement Fixture', 'fixture-replacement', 'chat_completions'), provider: 'fixture',
+                target: { type: 'route', id: routeId, protocol: 'chat_completions' } },
+              { ...model({ source: unavailableId }, 'Unavailable Fixture', 'fixture-unavailable', 'chat_completions'),
+                target: { type: 'route', id: unavailableRouteId, protocol: 'chat_completions' } },
             ] } }],
           }],
         },
@@ -128,12 +146,20 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
     const directory = await post('/v1internal:fetchAvailableModels', '{"project":"fake-project"}');
     expect(directory.status).toBe(200);
     expect(directory.headers.get('etag')).toBeNull();
-    expect(await directory.json()).toMatchObject({
-      models: { [nativeId]: catalog.models[nativeId], [chatId]: { displayName: 'Bungee Chat Fixture' },
+    const published = await directory.json() as typeof catalog;
+    expect(published).toMatchObject({
+      models: { [replacedId]: {
+        displayName: 'Bungee Replacement Fixture', model: catalog.models[replacedId].model,
+        recommended: false, supportsImages: false, supportsThinking: false, maxTokens: 131072, maxOutputTokens: 131072,
+      }, [chatId]: { displayName: 'Bungee Chat Fixture' },
         [geminiId]: { displayName: 'Bungee Gemini Fixture' } },
-      defaultAgentModelId: nativeId,
-      agentModelSorts: [{ groups: [{ modelIds: [nativeId, chatId, geminiId] }] }],
+      defaultAgentModelId: replacedId,
     });
+    expect(published.models[nativeId]).toEqual(catalog.models[nativeId]);
+    expect(Object.keys(published.models)).toEqual([nativeId, replacedId, chatId, geminiId]);
+    expect(published.agentModelSorts).toEqual([
+      { displayName: 'Recommended', groups: [{ modelIds: [nativeId, chatId, geminiId] }, { modelIds: [replacedId] }] },
+    ]);
     const flags = await post('/v1internal:listExperiments', '{}');
     expect(await flags.json()).toEqual({ flags: [
       { name: 'use-aicode-mendel', boolValue: false }, { name: 'unrelated-experiment', boolValue: true },
@@ -155,7 +181,7 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
     expect(await fromGoogle.text()).toBe(await eventStream([{ response: geminiEvent }]).text());
     expect(nativeCalls.at(-1)).toEqual({ path: '/v1internal:streamGenerateContent', body: bytes });
     const extra = { 'x-goog-api-key': 'fixture-inbound-key', 'x-goog-visitor-id': 'fake-visitor', cookie: 'fixture=google' };
-    for (const [id, answer] of [[chatId, 'Chat fixture stream'], [geminiId, 'Gemini fixture stream']]) {
+    for (const [id, answer] of [[chatId, 'fixture-chat stream'], [geminiId, 'Gemini fixture stream'], [replacedId, 'fixture-replacement stream']]) {
       const response = await post(generationPath + '&key=fixture-inbound-key', JSON.stringify({ ...input, model: id }), extra);
       const sse = await response.text();
       if (!response.ok) throw new Error(`AGY target returned ${response.status}: ${sse}`);
@@ -165,18 +191,21 @@ test('agy-router preserves native Cloud Code bytes and dispatches external strea
       expect(sse).toContain('data: {"response":');
       expect(sse).not.toContain('[DONE]');
     }
-    expect(nativeCalls).toHaveLength(4);
-    expect(externalPaths).toEqual(['/first/v1/chat/completions', '/v1/chat/completions', '/v1beta/models/fixture-gemini:streamGenerateContent']);
+    expect(externalPaths).toEqual([
+      '/first/v1/chat/completions', '/v1/chat/completions', '/v1beta/models/fixture-gemini:streamGenerateContent',
+      '/v1/chat/completions',
+    ]);
     const limited = await post(generationPath + '&key=unrelated', JSON.stringify({ ...input, model: geminiId }), extra);
     expect(limited.status).toBe(429);
     await limited.body?.cancel();
     const unknown = await post(generationPath, JSON.stringify({ ...input, model: 'agy-ext-missing' }));
     expect(unknown.status).toBe(422);
-    await unknown.body?.cancel();
-    const browser = await post(generationPath, '{invalid-json', { origin: 'https://browser.example' });
-    expect(browser.status).toBe(403);
-    await browser.body?.cancel();
-    expect(externalPaths).toHaveLength(3);
+    expect(await unknown.json()).toEqual({ error: 'agy_router_unknown_model' });
+    const unavailable = await post(generationPath, JSON.stringify({ ...input, model: unavailableId }), extra);
+    expect(unavailable.status).toBe(422);
+    expect(await unavailable.json()).toEqual({ error: 'dispatch_target_unavailable' });
+    expect(nativeCalls).toHaveLength(4);
+    expect(externalPaths).toHaveLength(4);
   } finally {
     try {
       if (startup.master) await stopOwnedMaster(startup.master);

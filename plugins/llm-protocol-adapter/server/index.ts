@@ -21,6 +21,8 @@ export function targetPath(path: string, protocol: LLMProtocol, model: string, s
     const suffix = protocol === 'responses' ? '/responses' : protocol === 'chat_completions' ? '/chat/completions' : protocol === 'anthropic_messages' ? '/messages' : `/models/${encodeURIComponent(model)}:${streaming ? 'streamGenerateContent' : 'generateContent'}`;
     const prefix = path.replace(/\/(?:responses|chat\/completions|messages|models\/[^/]+:(?:streamGenerateContent|generateContent))$/, '');
     if (prefix === path) return path;
+    if (protocol === 'responses' && protocolForPath(path) === 'gemini_generate_content')
+        return prefix.replace(/\/v1(?:beta|alpha)$/, '/v1') + suffix;
     return (protocol === 'gemini_generate_content' ? prefix.replace(/\/v1(?:beta|alpha)?$/, '') + '/v1beta' : prefix) + suffix;
 }
 export default definePlugin(class implements Plugin {
@@ -43,7 +45,7 @@ export default definePlugin(class implements Plugin {
         if (context.scope?.type === 'global')
             context.services!.publish(CONVERSION_SERVICE_ID, CONVERSION_VERSION, this.service);
         this.applied = context.initializationKind !== 'automatic-provider';
-        if (this.applied && !this.service.describe().matrix.some(p => p.sourceProtocol === this.options?.sourceProtocol && p.targetProtocol === this.options?.targetProtocol && p.mode !== 'unsupported'))
+        if (this.applied && !this.service.describe().matrix.some(p => p.sourceProtocol === this.options?.sourceProtocol && p.targetProtocol === this.options?.targetProtocol))
             throw new Error('llm_adapter_invalid_protocol_pair');
         context.services!.onDispose(() => { this.service.dispose(); for (const value of this.active.values())
             value.session.dispose(); this.active.clear(); });
@@ -88,6 +90,7 @@ export default definePlugin(class implements Plugin {
                     ctx.body = structuredClone(result.body);
                     ctx.url.pathname = targetPath(ctx.url.pathname, this.options!.targetProtocol, model, result.streaming);
                     if (this.options!.targetProtocol === 'gemini_generate_content' && result.streaming) ctx.url.searchParams.set('alt', 'sse');
+                    if (source === 'gemini_generate_content' && this.options!.targetProtocol === 'responses' && ctx.url.searchParams.get('alt') === 'sse') ctx.url.searchParams.delete('alt');
                 }
             } catch (error) {
                 session?.dispose();

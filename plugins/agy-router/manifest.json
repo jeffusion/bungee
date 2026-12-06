@@ -20,15 +20,27 @@
     "description": "plugin.description",
     "icon": "alt_route"
   },
+  "dependencies": {
+    "models-dev": "^1.0.0",
+    "llm-protocol-adapter": "^1.0.0"
+  },
+  "services": {
+    "consumes": [
+      {
+        "plugin": "llm-protocol-adapter",
+        "id": "llm-protocol-adapter.conversion.v1",
+        "version": 1,
+        "process": "worker",
+        "kind": "local"
+      }
+    ]
+  },
   "configSchema": [
     {
       "name": "models",
       "type": "array",
       "label": "models.label",
       "default": [],
-      "validation": {
-        "max": 100
-      },
       "items": {
         "name": "binding",
         "type": "object",
@@ -38,9 +50,27 @@
             "name": "alias",
             "type": "string",
             "label": "editor.alias",
-            "required": true,
             "validation": {
-              "max": 48
+              "trimmed": true,
+              "min": 1
+            }
+          },
+          {
+            "name": "source",
+            "type": "string",
+            "label": "editor.source",
+            "validation": {
+              "trimmed": true,
+              "max": 512
+            }
+          },
+          {
+            "name": "provider",
+            "type": "string",
+            "label": "editor.provider",
+            "validation": {
+              "trimmed": true,
+              "max": 512
             }
           },
           {
@@ -68,9 +98,19 @@
             "label": "editor.context",
             "required": true,
             "validation": {
-              "min": 8192,
-              "max": 2000000
+              "min": 1,
+              "max": 9007199254740991
             }
+          },
+          {
+            "name": "orchestratorPlanner",
+            "type": "boolean",
+            "label": "editor.orchestratorPlanner"
+          },
+          {
+            "name": "orchestratorExecutor",
+            "type": "boolean",
+            "label": "editor.orchestratorExecutor"
           },
           {
             "name": "target",
@@ -85,18 +125,15 @@
   "translations": {
     "zh-CN": {
       "metadata.name": "Antigravity 模型路由",
-      "plugin.description": "向 Antigravity 模型目录添加 Bungee 路由或服务",
+      "plugin.description": "在 Antigravity 的模型列表中新增模型或替换原生模型",
       "models.label": "模型绑定",
       "editor.binding": "模型绑定",
-      "editor.alias": "模型别名",
-      "editor.aliasHint": "客户端使用带 agy-ext- 前缀的模型 ID。别名限 1–48 个小写英文字母、数字或连字符，首尾须为字母或数字。",
-      "editor.aliasInvalid": "请输入有效的模型别名，省略 agy-ext- 前缀。",
-      "editor.aliasConflict": "请为每条绑定使用不同的别名。",
+      "editor.alias": "客户端 ID 后缀",
       "editor.label": "显示名称（可选）",
       "editor.model": "上游模型 ID",
       "editor.modelRequired": "请填写上游模型 ID。",
       "editor.context": "上下文窗口（Token）",
-      "editor.contextInvalid": "请输入 8192 至 2000000 之间的整数。",
+      "editor.contextInvalid": "请输入正安全整数。",
       "editor.increase": "增加上下文窗口",
       "editor.decrease": "减少上下文窗口",
       "editor.target": "转发目标",
@@ -108,29 +145,47 @@
       "editor.noBindings": "尚未配置模型绑定。",
       "editor.remove": "移除",
       "editor.retry": "重试",
-      "editor.bindingLimit": "最多配置 100 条模型绑定。",
       "editor.route": "路由",
       "editor.service": "服务",
       "editor.targetType": "目标类型",
       "editor.targetTypePlaceholder": "选择目标类型",
       "editor.routePlaceholder": "选择路由",
       "editor.servicePlaceholder": "选择服务",
-      "editor.noOptions": "没有匹配的选项"
+      "editor.noOptions": "没有匹配的选项",
+      "editor.mode": "配置方式",
+      "editor.replaceModel": "替换原生模型",
+      "editor.source": "原生模型 ID",
+      "editor.sourceHint": "输入 agy models 列出的模型 ID，区分大小写。",
+      "editor.sourceRequired": "请输入有效的原生模型 ID。",
+      "editor.clientIdConflict": "每条绑定必须使用不同的客户端模型 ID。",
+      "editor.provider": "上游提供商",
+      "editor.manual": "手动输入",
+      "editor.fromCatalog": "从目录选择",
+      "editor.manualContext": "请填写该模型的上下文窗口。",
+      "editor.advanced": "高级设置",
+      "editor.preview": "转发预览",
+      "editor.orchestratorPlanner": "可作为规划者",
+      "editor.orchestratorExecutor": "可作为执行者",
+      "editor.loading": "正在加载模型目录…",
+      "editor.catalogError": "无法读取模型目录，可以手动填写上游模型。",
+      "editor.noCatalog": "目录暂无可选模型，可以手动填写。",
+      "editor.search": "搜索模型 ID 或名称",
+      "editor.empty": "没有匹配的模型",
+      "editor.loaded": "已加载",
+      "editor.complete": "已加载全部结果",
+      "editor.loadMore": "加载更多"
     },
     "en": {
       "metadata.name": "Antigravity Router",
-      "plugin.description": "Add Bungee routes or services to the Antigravity model catalog",
+      "plugin.description": "Add or replace models in the Antigravity model catalog",
       "models.label": "Model bindings",
       "editor.binding": "Model binding",
-      "editor.alias": "Model alias",
-      "editor.aliasHint": "Clients use the model ID with the agy-ext- prefix. Enter 1–48 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.",
-      "editor.aliasInvalid": "Enter a valid model alias without the agy-ext- prefix.",
-      "editor.aliasConflict": "Use a different alias for each model binding.",
+      "editor.alias": "Client model ID suffix",
       "editor.label": "Display name (optional)",
       "editor.model": "Upstream model ID",
       "editor.modelRequired": "Enter the upstream model ID.",
       "editor.context": "Context window (tokens)",
-      "editor.contextInvalid": "Enter an integer from 8192 to 2000000.",
+      "editor.contextInvalid": "Enter a positive safe integer.",
       "editor.increase": "Increase context window",
       "editor.decrease": "Decrease context window",
       "editor.target": "Forwarding target",
@@ -142,14 +197,35 @@
       "editor.noBindings": "No model bindings configured.",
       "editor.remove": "Remove",
       "editor.retry": "Retry",
-      "editor.bindingLimit": "Configure up to 100 model bindings.",
       "editor.route": "Route",
       "editor.service": "Service",
       "editor.targetType": "Target type",
       "editor.targetTypePlaceholder": "Select target type",
       "editor.routePlaceholder": "Select route",
       "editor.servicePlaceholder": "Select service",
-      "editor.noOptions": "No matching options"
+      "editor.noOptions": "No matching options",
+      "editor.mode": "Binding mode",
+      "editor.replaceModel": "Replace native model",
+      "editor.source": "Native model ID",
+      "editor.sourceHint": "Enter the case-sensitive model ID listed by agy models.",
+      "editor.sourceRequired": "Enter a valid native model ID.",
+      "editor.clientIdConflict": "Use a different client model ID for each binding.",
+      "editor.provider": "Upstream provider",
+      "editor.manual": "Enter manually",
+      "editor.fromCatalog": "Choose from catalog",
+      "editor.manualContext": "Enter the upstream model’s context window.",
+      "editor.advanced": "Advanced settings",
+      "editor.preview": "Forwarding preview",
+      "editor.orchestratorPlanner": "Available as planner",
+      "editor.orchestratorExecutor": "Available as executor",
+      "editor.loading": "Loading model catalog…",
+      "editor.catalogError": "Could not load the model catalog. You can enter the upstream model manually.",
+      "editor.noCatalog": "The catalog has no selectable models. You can enter a model manually.",
+      "editor.search": "Search model IDs or names",
+      "editor.empty": "No matching models",
+      "editor.loaded": "Loaded",
+      "editor.complete": "All results loaded",
+      "editor.loadMore": "Load more"
     }
   }
 }
