@@ -1,3 +1,11 @@
+# [6.21.0](https://github.com/jeffusion/bungee/compare/v6.20.0...v6.21.0) (2026-12-06)
+
+
+### Features
+
+* **request-body-redaction:** 优化脱敏配置页交互、简化路由状态并补充规则测试 ([0b218a6](https://github.com/jeffusion/bungee/commit/0b218a631fe6e13ba1aa8591cc560b87cc8a04a4))
+* **ui:** 升级全局 SegmentedControl 为凹槽金属键帽与 LED 指示灯样式 ([4161792](https://github.com/jeffusion/bungee/commit/4161792c6d668811381eadfb0370bd3f4745ede0))
+
 # [6.20.0](https://github.com/jeffusion/bungee/compare/v6.19.5...v6.20.0) (2026-12-06)
 
 
