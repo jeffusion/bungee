@@ -1,116 +1,52 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import { locale } from 'svelte-i18n';
-  import AlertCircle from 'lucide-svelte/icons/alert-circle';
+  import { _, isLoading } from 'svelte-i18n';
   import ArrowDown from 'lucide-svelte/icons/arrow-down';
   import ArrowRight from 'lucide-svelte/icons/arrow-right';
   import ArrowUp from 'lucide-svelte/icons/arrow-up';
+  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import FlaskConical from 'lucide-svelte/icons/flask-conical';
+  import Minimize2 from 'lucide-svelte/icons/minimize-2';
   import Plus from 'lucide-svelte/icons/plus';
-  import ShieldAlert from 'lucide-svelte/icons/shield-alert';
-  import ShieldPlus from 'lucide-svelte/icons/shield-plus';
   import Trash2 from 'lucide-svelte/icons/trash-2';
-  import { IndustrialToggle, PanelCard, SegmentedControl, StatusBadge } from '$components/industrial';
+  import WrapText from 'lucide-svelte/icons/wrap-text';
+  import { BDropdownAction, PanelCard, SegmentedControl } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { Textarea } from '$components/ui/textarea';
+  import { getPluginText } from '$utils/plugin-i18n';
   import { DEFAULT_REDACTION_REPLACEMENT, MAX_REDACTION_FIELD_LENGTH, MAX_REDACTION_RULES, validateRedactionRule } from '../rules';
 
-  let { value, label, onchange, onvalidate }: {
+  type Mode = 'default' | 'custom' | 'delete';
+  let { pluginName = 'request-body-redaction', value, onchange, onvalidate, copySources = [], oncopyfrom, previewOpen = false, previewControlsId = '', ontogglepreview }: {
+    pluginName?: string;
     value: unknown;
-    label: string;
     onchange: (rules: unknown[]) => void;
     onvalidate: (invalid: boolean) => void;
+    copySources?: Array<{ id: string; path: string; ruleCount: number }>;
+    previewOpen?: boolean;
+    previewControlsId?: string;
+    ontogglepreview?: () => void;
+    oncopyfrom?: (routeId: string) => void;
   } = $props();
 
-  const copy = $derived($locale?.startsWith('zh') ? {
-    sequence: '按序号自上而下依次执行，后续规则作用于前一条规则替换后的文本。',
-    singleHint: '匹配解析后 JSON 字符串值中的所有命中片段，不改写键名与非字符串字段。',
-    add: '添加规则',
-    addFirst: '添加第一条规则',
-    reset: '清空无效规则',
-    rule: '规则',
-    kind: '匹配方式',
-    literal: '字面文本',
-    regex: '正则表达式',
-    pattern: '匹配内容',
-    patternPlaceholderLiteral: '输入需要脱敏的敏感词或固定子串…',
-    patternPlaceholderRegex: '例如：(?i)acct-[0-9]{4,8}',
-    replacement: '替换输出',
-    replacementPlaceholder: '留空则直接删除匹配到的文本',
-    custom: '自定义替换',
-    emptyModeHint: '当前留空：命中内容将被直接删除。',
-    customHint: '按字面文本替换（$1 等不展开捕获组），留空则删除匹配内容。',
-    defaultCaption: '使用系统默认脱敏占位符，开启右侧开关可自定义或清空删除。',
-    modeDefault: `默认 ${DEFAULT_REDACTION_REPLACEMENT}`,
-    modeDelete: '删除匹配',
-    modeCustom: '自定义替换',
-    ruleError: '规则有误',
-    literalHint: '区分大小写 · 按字面子串匹配',
-    re2: 'RE2 语法（不带 /…/）· (?i) 忽略大小写',
-    up: '上移',
-    down: '下移',
-    remove: '删除',
-    limit: `已达上限：每条路由最多配置 ${MAX_REDACTION_RULES} 条规则。`,
-    overLimit: `规则数量超出上限（最多 ${MAX_REDACTION_RULES} 条），请删除多余规则。`,
-    emptyTitle: '尚未配置脱敏规则',
-    emptyDesc: '添加至少 1 条字面文本或 RE2 正则规则并保存，即可对经过此路由的出站 JSON 请求正文生效。',
-    invalidRule: '此条规则结构无效，请删除后重新创建。',
-    invalidType: '请选择有效的匹配方式。',
-    invalidPattern: '无效的 RE2 正则表达式（不支持反向引用和环视）。',
-    required: '请输入匹配内容。',
-    tooLong: `不得超过 ${MAX_REDACTION_FIELD_LENGTH} 个 UTF-16 代码单元。`,
-    invalidReplacement: '请输入有效的替换文本，或关闭自定义替换。',
-    invalidListTitle: '已保存的规则格式损坏',
-    invalidList: '当前路由保存的规则不是有效列表，请清空后重新创建规则。',
-  } : {
-    sequence: 'Rules execute top to bottom; each rule runs on the text produced by earlier rules.',
-    singleHint: 'Matches all occurrences inside JSON string values; keys and non-string primitives are untouched.',
-    add: 'Add rule',
-    addFirst: 'Add first rule',
-    reset: 'Clear invalid rules',
-    rule: 'Rule',
-    kind: 'Match type',
-    literal: 'Literal',
-    regex: 'Regex',
-    pattern: 'Match pattern',
-    patternPlaceholderLiteral: 'Enter exact text or sensitive substring…',
-    patternPlaceholderRegex: 'e.g. (?i)acct-[0-9]{4,8}',
-    replacement: 'Replacement',
-    replacementPlaceholder: 'Leave empty to strip matched text',
-    custom: 'Custom',
-    emptyModeHint: 'Empty custom value: matched text will be deleted.',
-    customHint: 'Inserted literally ($1 is not expanded); leave empty to delete matches.',
-    defaultCaption: 'Uses the default redaction token. Toggle Custom to override or strip.',
-    modeDefault: `Default ${DEFAULT_REDACTION_REPLACEMENT}`,
-    modeDelete: 'Strip match',
-    modeCustom: 'Custom text',
-    ruleError: 'Invalid',
-    literalHint: 'Case-sensitive exact substring',
-    re2: 'RE2 syntax without /…/ · (?i) ignores case',
-    up: 'Move up',
-    down: 'Move down',
-    remove: 'Delete',
-    limit: `Limit reached: up to ${MAX_REDACTION_RULES} rules per route.`,
-    overLimit: `Too many rules (max ${MAX_REDACTION_RULES}). Remove extra rules to save.`,
-    emptyTitle: 'No redaction rules yet',
-    emptyDesc: 'Add at least one literal or RE2 regex rule and save to redact outbound JSON request bodies on this route.',
-    invalidRule: 'Invalid rule structure. Delete and recreate it.',
-    invalidType: 'Select a valid match type.',
-    invalidPattern: 'Invalid RE2 expression (backreferences and lookarounds are not supported).',
-    required: 'Enter a pattern.',
-    tooLong: `Use no more than ${MAX_REDACTION_FIELD_LENGTH} UTF-16 code units.`,
-    invalidReplacement: 'Enter valid replacement text, or turn off Custom.',
-    invalidListTitle: 'Saved rules format is invalid',
-    invalidList: 'The saved rules list for this route is malformed. Clear and recreate it.',
-  });
-
   const uid = $props.id();
+  const t = (key: string, values?: Record<string, string | number>) =>
+    $isLoading ? '' : getPluginText(key, pluginName, (id, options) => $_(id, { ...options, values }));
   const rules = $derived(Array.isArray(value) ? value : []);
   const invalidList = $derived(value !== undefined && !Array.isArray(value));
   const rowErrors = $derived(rules.map(validateRedactionRule));
-  const invalid = $derived(invalidList || !rules.length || rules.length > MAX_REDACTION_RULES || rowErrors.some(Boolean));
+  const invalid = $derived(invalidList || rules.length > MAX_REDACTION_RULES || rowErrors.some(Boolean));
   let nextKey = 0;
   let keys = $state(untrack(() => rules.map(() => nextKey++)));
-  const types = $derived([{ value: 'literal', label: copy.literal }, { value: 'regex', label: copy.regex }]);
+  let multilineKeys = $state<Record<number, boolean>>({});
+  let modes = $state<Partial<Record<number, Mode>>>({});
+  const customCache: Partial<Record<number, string>> = {};
+  const types = $derived(['literal', 'regex'].map(value => ({ value, label: t(`rules.${value}`) })));
+  const replacements = $derived(['default', 'custom', 'delete'].map(value => ({ value, label: t(`rules.${value}`) })));
+  const sources = $derived(copySources.map(({ id, path, ruleCount }) => ({
+    value: id, label: t('rules.copySource', { path, rules: t('ui.ruleCount', { count: ruleCount }) }),
+  })));
 
   $effect(() => {
     const currentInvalid = invalid;
@@ -121,9 +57,23 @@
     onchange(rules.map((rule, i) => i === index ? { ...rule, ...fields } : rule));
   }
 
-  function setCustom(index: number, enabled: boolean) {
-    const { replacement: _, ...rule } = rules[index];
-    onchange(rules.map((item, i) => i !== index ? item : enabled ? { ...rule, replacement: '' } : rule));
+  function setMode(index: number, mode: string) {
+    if (mode !== 'default' && mode !== 'custom' && mode !== 'delete') return;
+    const key = keys[index];
+    const { replacement, ...rule } = rules[index];
+    if (typeof replacement === 'string' && replacement !== '') customCache[key] = replacement;
+    modes[key] = mode;
+    onchange(rules.map((item, i) => i !== index ? item : mode === 'default' ? rule
+      : { ...rule, replacement: mode === 'delete' ? '' : customCache[key] ?? '' }));
+  }
+
+  function clearAll() {
+    keys = [];
+    modes = {};
+    multilineKeys = {};
+    for (const key of Object.keys(customCache)) delete customCache[key];
+    onchange([]);
+    focusPattern(undefined);
   }
 
   function focusPattern(key: number | undefined) {
@@ -139,6 +89,10 @@
   }
 
   function remove(index: number) {
+    const key = keys[index];
+    delete modes[key];
+    delete multilineKeys[key];
+    delete customCache[key];
     keys = keys.filter((_, i) => i !== index);
     onchange(rules.filter((_, i) => i !== index));
     focusPattern(keys[index] ?? keys[index - 1]);
@@ -156,320 +110,166 @@
   }
 </script>
 
-<section aria-labelledby={`${uid}-title`} class="space-y-3">
-  <!-- Rules toolbar -->
-  <div class="flex flex-wrap items-start justify-between gap-3">
-    <div class="min-w-0 flex-1 space-y-1">
-      <div class="flex flex-wrap items-center gap-2.5">
-        <h3 id={`${uid}-title`} class="nx-field-label">// {label}</h3>
-        <span class="border border-carbon-600 bg-carbon-900 px-2 py-0.5 font-mono text-[10px] tracking-command {rules.length > MAX_REDACTION_RULES ? 'border-red-500/60 text-red-300' : 'text-zinc-400'}">
-          {rules.length} / {MAX_REDACTION_RULES}
-        </span>
-      </div>
-      <p class="text-xs text-zinc-400">
-        {rules.length > 1 ? copy.sequence : copy.singleHint}
-      </p>
-    </div>
+{#snippet editField(id: string, text: string, multiline: boolean, hint: string | undefined, error: boolean, required: boolean, oninput: (event: Event) => void)}
+  {#if multiline}
+    <Textarea {id} rows={2} class="min-h-[66px] resize-y {error ? 'border-red-500' : ''}" value={text} placeholder={hint}
+      spellcheck={false} aria-invalid={error} aria-required={required} aria-describedby={`${id}-help`} {oninput} />
+  {:else}
+    <Input {id} type="text" class={error ? 'border-red-500' : ''} value={text} placeholder={hint}
+      spellcheck={false} aria-invalid={error} aria-required={required} aria-describedby={`${id}-help`} {oninput} />
+  {/if}
+{/snippet}
 
-    {#if !invalidList && rules.length > 0}
-      <Button
-        id={`${uid}-add`}
-        variant="outline"
-        size="sm"
-        class="min-h-[44px] shrink-0 sm:min-h-0"
-        disabled={rules.length >= MAX_REDACTION_RULES}
-        onclick={add}
-      >
-        <Plus class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-        {copy.add}
+<section aria-labelledby={`${uid}-title`} class="space-y-3">
+  <div class="flex flex-wrap items-start justify-between gap-2">
+    <div class="min-w-0 space-y-1">
+      <div class="flex items-center gap-2">
+        <h3 id={`${uid}-title`} class="nx-field-label">{t('rules.title')}</h3>
+        <span class="font-mono text-sm tabular-nums {rules.length > MAX_REDACTION_RULES ? 'text-red-300' : 'text-zinc-400'}">{rules.length} / {MAX_REDACTION_RULES}</span>
+      </div>
+      {#if rules.length > 1}<p class="text-sm text-zinc-400">{t('rules.sequence')}</p>{/if}
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <Button variant={previewOpen ? 'secondary' : 'ghost'} size="sm" disabled={invalidList}
+        aria-expanded={previewOpen} aria-controls={previewOpen ? previewControlsId : undefined} onclick={ontogglepreview}>
+        <FlaskConical class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />{t('preview.title')}
       </Button>
-    {/if}
+      {#if sources.length}
+        <BDropdownAction items={sources} width="w-72 max-w-[calc(100vw-2rem)]" onselect={oncopyfrom}>
+          {#snippet trigger()}
+            {t('rules.copy')}
+            <ChevronDown class="ml-1.5 h-3.5 w-3.5" aria-hidden="true" />
+          {/snippet}
+        </BDropdownAction>
+      {/if}
+      {#if !invalidList && rules.length > 0}
+        <Button variant="ghost" size="sm" class="hover:text-red-300" onclick={clearAll}>{t('rules.clear')}</Button>
+      {/if}
+      {#if !invalidList}
+        <Button id={`${uid}-add`} variant="outline" size="sm" class="min-h-[44px] sm:min-h-0"
+          disabled={rules.length >= MAX_REDACTION_RULES} onclick={add}>
+          <Plus class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />{t('rules.add')}
+        </Button>
+      {/if}
+    </div>
   </div>
 
   {#if invalidList}
-    <div role="alert" class="flex flex-wrap items-center justify-between gap-4 border border-red-500/50 bg-red-500/5 p-4">
-      <div class="flex items-start gap-3">
-        <ShieldAlert class="mt-0.5 h-5 w-5 shrink-0 text-red-400" aria-hidden="true" />
-        <div class="space-y-1">
-          <p class="font-mono text-xs font-bold uppercase tracking-command text-red-300">{copy.invalidListTitle}</p>
-          <p class="text-sm text-zinc-300">{copy.invalidList}</p>
-        </div>
-      </div>
-      <Button
-        variant="destructive"
-        size="sm"
-        class="min-h-[44px] sm:min-h-0"
-        onclick={() => { onchange([]); focusPattern(undefined); }}
-      >
-        {copy.reset}
-      </Button>
+    <div role="alert" class="flex flex-wrap items-center justify-between gap-3 border-l-2 border-red-500 bg-red-500/5 p-3">
+      <p class="text-sm text-red-300">{t('rules.invalidList')}</p>
+      <Button variant="destructive" size="sm" onclick={() => { onchange([]); focusPattern(undefined); }}>{t('rules.reset')}</Button>
     </div>
-  {:else if rules.length === 0}
-    <div class="flex flex-col items-center justify-center gap-3 border border-dashed border-carbon-500 bg-carbon-950/60 px-6 py-10 text-center">
-      <span class="flex h-11 w-11 items-center justify-center border border-carbon-500 bg-carbon-900 text-nexus-400">
-        <ShieldPlus class="h-5 w-5" aria-hidden="true" />
-      </span>
-      <div class="max-w-md space-y-1">
-        <p class="font-mono text-xs font-bold uppercase tracking-command text-zinc-200">{copy.emptyTitle}</p>
-        <p class="text-sm text-zinc-400">{copy.emptyDesc}</p>
-      </div>
-      <Button
-        id={`${uid}-add`}
-        variant="outline"
-        size="sm"
-        class="mt-1 min-h-[44px] sm:min-h-0"
-        onclick={add}
-      >
-        <Plus class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-        {copy.addFirst}
-      </Button>
-    </div>
+  {:else if !rules.length}
+    <p class="border border-dashed border-carbon-500 p-3 text-sm text-zinc-400">{t('rules.empty')}</p>
   {:else}
-    <div class="space-y-3">
-      {#each rules as rule, index (keys[index])}
-        {@const id = `${uid}-${keys[index]}`}
-        {@const issue = rowErrors[index]}
-        {@const pattern = typeof rule?.pattern === 'string' ? rule.pattern : ''}
-        {@const replacement = rule?.replacement}
-        {@const custom = replacement !== undefined}
-        {@const isDeleteMode = custom && replacement === ''}
-        {@const stepNumber = String(index + 1).padStart(2, '0')}
+    {#each rules as rule, index (keys[index])}
+      {@const key = keys[index]}
+      {@const id = `${uid}-${key}`}
+      {@const issue = rowErrors[index]}
+      {@const pattern = typeof rule?.pattern === 'string' ? rule.pattern : ''}
+      {@const replacement = typeof rule?.replacement === 'string' ? rule.replacement : ''}
+      {@const mode = modes[key] ?? (rule?.replacement === undefined ? 'default' : rule.replacement === '' ? 'delete' : 'custom')}
+      {@const needsMultiline = /[\r\n]/.test(pattern) || /[\r\n]/.test(replacement)}
+      {@const multiline = needsMultiline || !!multilineKeys[key]}
+      {@const ruleName = t('rules.position', { count: index + 1 })}
+      {@const matchError = issue === 'invalidPattern' ? t(!pattern.length ? 'rules.required' : pattern.length > MAX_REDACTION_FIELD_LENGTH ? 'rules.tooLong' : 'rules.invalidPattern', { max: MAX_REDACTION_FIELD_LENGTH }) : ''}
+      {@const replaceError = issue === 'invalidReplacement' ? t(replacement.length > MAX_REDACTION_FIELD_LENGTH ? 'rules.tooLong' : 'rules.invalidReplacement', { max: MAX_REDACTION_FIELD_LENGTH }) : ''}
 
-        <PanelCard
-          corners={false}
-          headless
-          variant="flat"
-          flush
-          class="rule-card {issue ? 'border-red-500/60' : ''}"
-        >
-          <!-- Rule Step Header Bar -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-carbon-600/80 bg-carbon-900/70 px-3.5 py-2">
-            <div class="flex flex-wrap items-center gap-2.5">
-              <h4
-                id={`${id}-position`}
-                tabindex="-1"
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-bold uppercase tracking-command text-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500"
-              >
-                <span class="inline-flex h-5 min-w-[26px] items-center justify-center border {issue ? 'border-red-500/70 bg-red-500/15 text-red-300' : 'border-nexus-500/50 bg-nexus-500/15 text-nexus-300'} px-1 text-[10px]">
-                  #{stepNumber}
-                </span>
-                <span class="sr-only">{copy.rule} {index + 1}</span>
-              </h4>
-
-              {#if issue !== 'invalidRule'}
-                <SegmentedControl
-                  options={types}
-                  value={rule?.type}
-                  ariaLabel={copy.kind}
-                  class="min-h-[36px] sm:min-h-0"
-                  onchange={type => update(index, { type })}
-                />
-              {/if}
-            </div>
-
-            <div class="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end">
-              <div class="flex items-center gap-1.5">
-                {#if issue}
-                  <StatusBadge variant="fault">{copy.ruleError}</StatusBadge>
-                {/if}
-                {#if issue !== 'invalidRule'}
-                  <StatusBadge variant={!custom ? 'muted' : isDeleteMode ? 'standby' : 'info'}>
-                    {!custom ? copy.modeDefault : isDeleteMode ? copy.modeDelete : copy.modeCustom}
-                  </StatusBadge>
-                {/if}
-              </div>
-
-              <div class="flex items-center gap-1">
-                {#each [{ key: 'up', icon: ArrowUp, direction: -1 }, { key: 'down', icon: ArrowDown, direction: 1 }] as action (action.key)}
-                  {@const text = `${action.direction < 0 ? copy.up : copy.down} · ${copy.rule} ${index + 1}`}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    class="h-[36px] w-[36px] sm:h-[30px] sm:w-[30px]"
-                    aria-label={text}
-                    title={text}
-                    disabled={index + action.direction < 0 || index + action.direction >= rules.length}
-                    onclick={() => move(index, action.direction)}
-                  >
-                    <action.icon class="h-3.5 w-3.5" aria-hidden="true" />
-                  </Button>
-                {/each}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  class="h-[36px] w-[36px] text-zinc-400 hover:border-red-500 hover:bg-red-500/10 hover:text-red-300 sm:h-[30px] sm:w-[30px]"
-                  aria-label={`${copy.remove} · ${copy.rule} ${index + 1}`}
-                  title={copy.remove}
-                  onclick={() => remove(index)}
-                >
-                  <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
-                </Button>
-              </div>
-            </div>
+      <PanelCard headless corners={false} variant="flat" flush>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-carbon-600 bg-carbon-900/70 px-3 py-1.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <h4 id={`${id}-position`} tabindex="-1" class="font-mono text-sm font-semibold tabular-nums text-zinc-200" aria-label={ruleName}>#{index + 1}</h4>
+            {#if issue}<span class="text-sm text-red-300">{t('rules.invalid')}</span>{/if}
           </div>
-
-          <!-- Rule Body: Match -> Replacement Flow -->
-          <div class="p-3.5">
-            {#if issue === 'invalidRule'}
-              <div class="flex items-center gap-2 text-sm text-red-300">
-                <AlertCircle class="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{copy.invalidRule}</span>
-              </div>
-            {:else}
-              {#if issue === 'invalidType'}
-                <p class="mb-2 text-sm text-red-300">{copy.invalidType}</p>
-              {/if}
-
-              <div class="rule-flow">
-                <!-- Left column: Match Pattern -->
-                <div class="min-w-0 space-y-1.5">
-                  <div class="flex min-h-[36px] flex-wrap items-center justify-between gap-2">
-                    <label id={`${id}-pattern-label`} class="nx-field-label" for={`${id}-pattern`}>
-                      {copy.pattern}
-                    </label>
-                    <span class="font-mono text-[10px] text-zinc-500">
-                      {rule?.type === 'regex' ? copy.re2 : copy.literalHint}
-                    </span>
-                  </div>
-                  <Textarea
-                    id={`${id}-pattern`}
-                    rows={2}
-                    class="min-h-[66px] resize-y {issue === 'invalidPattern' ? 'border-red-500 focus-visible:border-red-400 focus-visible:ring-red-500/40' : ''}"
-                    value={pattern}
-                    placeholder={rule?.type === 'regex' ? copy.patternPlaceholderRegex : copy.patternPlaceholderLiteral}
-                    spellcheck={false}
-                    aria-required="true"
-                    aria-invalid={issue === 'invalidPattern'}
-                    aria-labelledby={`${id}-position ${id}-pattern-label`}
-                    aria-describedby={issue === 'invalidPattern' ? `${id}-pattern-help` : undefined}
-                    oninput={event => update(index, { pattern: (event.target as HTMLTextAreaElement).value })}
-                  />
-                  {#if issue === 'invalidPattern'}
-                    <p id={`${id}-pattern-help`} class="flex items-center gap-1.5 text-xs text-red-300">
-                      <AlertCircle class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>
-                        {!pattern.length ? copy.required : pattern.length > MAX_REDACTION_FIELD_LENGTH ? copy.tooLong : copy.invalidPattern}
-                      </span>
-                    </p>
-                  {/if}
-                </div>
-
-                <!-- Center connector arrow -->
-                <div class="rule-arrow" aria-hidden="true">
-                  <span class="rule-arrow-badge flex h-7 w-7 items-center justify-center border border-carbon-600 bg-carbon-900 text-nexus-400">
-                    <ArrowRight class="h-3.5 w-3.5" />
-                  </span>
-                </div>
-
-                <!-- Right column: Replacement Output -->
-                <div class="min-w-0 space-y-1.5">
-                  <div class="flex min-h-[36px] items-center justify-between gap-2">
-                    <label
-                      id={`${id}-replacement-label`}
-                      class="nx-field-label"
-                      for={custom ? `${id}-replacement` : `${id}-custom`}
-                    >
-                      {copy.replacement}
-                    </label>
-                    <div class="-mr-2 flex items-center gap-1">
-                      <label for={`${id}-custom`} class="cursor-pointer font-mono text-[10px] uppercase tracking-command text-zinc-400">
-                        {copy.custom}
-                      </label>
-                      <IndustrialToggle
-                        id={`${id}-custom`}
-                        label={copy.custom}
-                        checked={custom}
-                        onchange={enabled => setCustom(index, enabled)}
-                      />
-                    </div>
-                  </div>
-
-                  {#if custom}
-                    <Textarea
-                      id={`${id}-replacement`}
-                      rows={2}
-                      class="min-h-[66px] resize-y {issue === 'invalidReplacement' ? 'border-red-500 focus-visible:border-red-400 focus-visible:ring-red-500/40' : isDeleteMode ? 'border-amber-500/50' : ''}"
-                      spellcheck={false}
-                      placeholder={copy.replacementPlaceholder}
-                      value={typeof replacement === 'string' ? replacement : ''}
-                      aria-labelledby={`${id}-position ${id}-replacement-label`}
-                      aria-invalid={issue === 'invalidReplacement'}
-                      aria-describedby={`${id}-replacement-help`}
-                      oninput={event => update(index, { replacement: (event.target as HTMLTextAreaElement).value })}
-                    />
-                    <p
-                      id={`${id}-replacement-help`}
-                      class="text-xs {issue === 'invalidReplacement' ? 'text-red-300' : isDeleteMode ? 'text-amber-300' : 'text-zinc-400'}"
-                    >
-                      {issue === 'invalidReplacement'
-                        ? typeof replacement === 'string' && replacement.length > MAX_REDACTION_FIELD_LENGTH ? copy.tooLong : copy.invalidReplacement
-                        : isDeleteMode ? copy.emptyModeHint : copy.customHint}
-                    </p>
-                  {:else}
-                    <div class="flex min-h-[66px] flex-col justify-center gap-1 border border-dashed border-carbon-500 bg-carbon-950/70 px-3 py-2">
-                      <div class="flex items-center gap-2">
-                        <span class="border border-nexus-500/40 bg-nexus-500/10 px-2 py-0.5 font-mono text-xs font-medium text-nexus-300">
-                          {DEFAULT_REDACTION_REPLACEMENT}
-                        </span>
-                      </div>
-                      <p class="text-xs text-zinc-500">{copy.defaultCaption}</p>
-                    </div>
-                  {/if}
-                </div>
-              </div>
+          <div class="flex items-center gap-1">
+            {#if issue !== 'invalidRule'}
+              {@const multilineLabel = t(needsMultiline ? 'rules.requiresMultiline' : multiline ? 'rules.singleline' : 'rules.multiline')}
+              <Button variant="ghost" size="icon" class="h-[44px] w-[44px] sm:h-8 sm:w-8" aria-label={multilineLabel} title={multilineLabel}
+                aria-pressed={multiline} disabled={needsMultiline} onclick={() => { multilineKeys[key] = !multiline; }}>
+                {#if multiline}<Minimize2 class="h-3.5 w-3.5" aria-hidden="true" />{:else}<WrapText class="h-3.5 w-3.5" aria-hidden="true" />{/if}
+              </Button>
             {/if}
+            {#each [{ icon: ArrowUp, key: 'up', direction: -1 }, { icon: ArrowDown, key: 'down', direction: 1 }] as action (action.key)}
+              {@const text = t(`rules.${action.key}`, { rule: ruleName })}
+              <Button variant="ghost" size="icon" class="h-[44px] w-[44px] sm:h-8 sm:w-8" aria-label={text} title={text}
+                disabled={index + action.direction < 0 || index + action.direction >= rules.length} onclick={() => move(index, action.direction)}>
+                <action.icon class="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            {/each}
+            <Button variant="ghost" size="icon" class="h-[44px] w-[44px] hover:text-red-300 sm:h-8 sm:w-8"
+              aria-label={t('rules.remove', { rule: ruleName })} title={t('rules.remove', { rule: ruleName })} onclick={() => remove(index)}>
+              <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
           </div>
-        </PanelCard>
-      {/each}
-    </div>
+        </div>
 
+        <div class="p-3">
+          {#if issue === 'invalidRule'}
+            <p class="text-sm text-red-300">{t('rules.invalidRule')}</p>
+          {:else}
+            {#if issue === 'invalidType'}<p class="mb-2 text-sm text-red-300">{t('rules.invalidType')}</p>{/if}
+            <div class="rule-flow min-w-0 gap-x-3 gap-y-2">
+              <div class="match-header flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <label class="nx-field-label" for={`${id}-pattern`}>{t('rules.pattern')}</label>
+                <SegmentedControl size="sm" options={types} value={rule?.type} ariaLabel={`${t('rules.kind')} · ${ruleName}`}
+                  onchange={type => update(index, { type })} />
+              </div>
+              <div class="match-input min-w-0">
+                {@render editField(`${id}-pattern`, pattern, multiline, t(rule?.type === 'regex' ? 'rules.patternRegex' : 'rules.patternLiteral'), !!matchError, true,
+                  event => update(index, { pattern: (event.target as HTMLInputElement | HTMLTextAreaElement).value }))}
+              </div>
+              <p id={`${id}-pattern-help`} class="match-help text-sm {matchError ? 'text-red-300' : 'text-zinc-400'}">
+                {matchError || t(rule?.type === 'regex' ? 'rules.regexHint' : 'rules.literalHint')}
+              </p>
+              <div class="rule-arrow self-center justify-self-center text-nexus-400" aria-hidden="true"><ArrowRight class="h-4 w-4" /></div>
+              <div class="replace-header flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <span class="nx-field-label">{t('rules.replacement')}</span>
+                <SegmentedControl size="sm" options={replacements} value={mode}
+                  ariaLabel={`${t('rules.replacement')} · ${ruleName}`} onchange={next => setMode(index, next)} />
+              </div>
+              <div class="replace-input min-w-0">
+                {#if mode === 'custom'}
+                  <label class="sr-only" for={`${id}-replacement`}>{t('rules.replacementValue')}</label>
+                  {@render editField(`${id}-replacement`, replacement, multiline, t('rules.replacementPlaceholder'), !!replaceError, false,
+                    event => update(index, { replacement: (event.target as HTMLInputElement | HTMLTextAreaElement).value }))}
+                {:else}
+                  <p class="flex min-h-[34px] items-center border border-carbon-600 bg-carbon-950 px-3 text-sm text-zinc-300">
+                    {#if mode === 'default'}<code>{DEFAULT_REDACTION_REPLACEMENT}</code>{:else}{t('rules.deleteHelp')}{/if}
+                  </p>
+                {/if}
+              </div>
+              {#if mode === 'custom'}
+                <p id={`${id}-replacement-help`} class="replace-help text-sm {replaceError ? 'text-red-300' : 'text-zinc-400'}">{replaceError || t('rules.customHelp')}</p>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </PanelCard>
+    {/each}
     {#if rules.length >= MAX_REDACTION_RULES}
-      <p class="text-xs {rules.length > MAX_REDACTION_RULES ? 'text-red-300' : 'text-zinc-400'}">
-        {rules.length > MAX_REDACTION_RULES ? copy.overLimit : copy.limit}
+      <p class="text-sm {rules.length > MAX_REDACTION_RULES ? 'text-red-300' : 'text-zinc-400'}">
+        {t(rules.length > MAX_REDACTION_RULES ? 'rules.overLimit' : 'rules.limit', { max: MAX_REDACTION_RULES })}
       </p>
-    {:else if rules.length >= 2}
-      <button
-        type="button"
-        class="flex w-full items-center justify-center gap-2 border border-dashed border-carbon-500 bg-carbon-900/40 px-3 py-2.5 font-mono text-[11px] font-semibold uppercase tracking-command text-zinc-400 transition-colors hover:border-nexus-500 hover:bg-nexus-500/5 hover:text-nexus-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
-        onclick={add}
-      >
-        <Plus class="h-3.5 w-3.5" aria-hidden="true" />
-        {copy.add} ({rules.length} / {MAX_REDACTION_RULES})
-      </button>
     {/if}
   {/if}
 </section>
 
 <style>
-  .rule-flow {
-    display: grid;
-    min-width: 0;
-    gap: 10px;
-  }
-
-  .rule-arrow {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .rule-arrow-badge {
-    transform: rotate(90deg);
-  }
+  .rule-flow { display: grid; }
+  .rule-arrow { transform: rotate(90deg); }
 
   @media (min-width: 768px) {
+    .match-input, .replace-input { align-self: center; }
     .rule-flow {
-      grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
-      gap: 12px;
-      align-items: start;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      grid-template-areas: 'match-header . replace-header' 'match-input arrow replace-input' 'match-help . replace-help';
     }
-
-    .rule-arrow {
-      padding-top: 60px;
-    }
-
-    .rule-arrow-badge {
-      transform: none;
-    }
+    .match-header { grid-area: match-header; }
+    .replace-header { grid-area: replace-header; }
+    .match-input { grid-area: match-input; }
+    .replace-input { grid-area: replace-input; }
+    .match-help { grid-area: match-help; }
+    .replace-help { grid-area: replace-help; }
+    .rule-arrow { grid-area: arrow; transform: none; }
   }
 </style>

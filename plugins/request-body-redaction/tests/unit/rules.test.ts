@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'bun:test';
 import { DataAdmissionError, type PluginHooks, type PluginInitContext } from '@jeffusion/bungee-core/plugin';
 import RequestBodyRedactionPlugin from '../../server/index';
-import { compileRedactionRules, MAX_REDACTION_FIELD_LENGTH, MAX_REDACTION_RULES, validateRedactionRule } from '../../rules';
+import { compileRedactionRules, MAX_REDACTION_FIELD_LENGTH, MAX_REDACTION_RULES, previewRedactionJson, validateRedactionRule } from '../../rules';
 import { createStatsRecorder } from '../../server/stats';
 import redactionControl, { createObservationAdapter } from '../../server/control';
 
@@ -100,6 +100,21 @@ describe('request-body-redaction rules & plugin', () => {
     } catch (error) {
       expect(error).toMatchObject({ status: 422, code: 'redaction_output_too_large' });
     }
+  });
+
+  test('previews cascading rules on parsed JSON and reports failures without output', () => {
+    const rules = [
+      { type: 'literal', pattern: 'secret' },
+      { type: 'regex', pattern: '(acct)-[0-9]+', replacement: '$1' },
+      { type: 'literal', pattern: '[REDACTED] ', replacement: '' },
+    ];
+    expect(previewRedactionJson('{"secret":["secret acct-123",true]}', rules)).toEqual({
+      ok: true, output: JSON.stringify({ secret: ['$1', true] }, null, 2), replacements: 3,
+    });
+    expect(previewRedactionJson('{', rules)).toEqual({ ok: false, error: 'invalid_json' });
+    expect(previewRedactionJson('null', [{ type: 'regex', pattern: '(' }])).toEqual({ ok: false, error: 'invalid_rules' });
+    expect(previewRedactionJson(JSON.stringify('a'.repeat(600)), [{ type: 'literal', pattern: 'a', replacement: 'x'.repeat(2048) }]))
+      .toEqual({ ok: false, error: 'redaction_output_too_large' });
   });
 
   test('stats recorder marks incomplete on failed observation write and control returns 503 when unavailable', async () => {
