@@ -21,7 +21,7 @@ export interface ProtocolSessionCapabilities extends ResponsesCodecCapabilities 
 export interface ProtocolSessionContext {
   /** Request-scoped opt-in; absence preserves strict collaboration handling. */
   agentMessageDelivery?: ResponsesCodecCapabilities['agentMessageDelivery'];
-  /** Allows partial replay of opaque Responses history into Chat Completions. */
+  /** Allows partial replay of provider-bound Responses and Gemini history into Chat Completions. */
   allowLossyContinuation?: boolean;
   sourceProtocol: LLMProtocol;
   targetProtocol: LLMProtocol;

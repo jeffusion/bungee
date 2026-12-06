@@ -881,6 +881,8 @@ async function executeHttpRequestInternal(
       if (settledOutcome) return settledOutcome;
       settledOutcome = (async () => {
         attemptLogger.recordRequestAbort(req.signal);
+        if (response.ok && outcome.status === 'failed' && outcome.code === 'response_plugin_failed')
+          attemptLogger.recordExecutionCause({ kind: 'rejected', code: outcome.code });
         const persistedSuccess = outcome.status === 'completed' && response.status < 400;
         success = persistedSuccess;
         if (result.streamCompletionState) {
@@ -1099,7 +1101,9 @@ async function executeHttpRequestInternal(
     // 创建请求快照（在任何 plugin 执行之前）
     // This ensures each upstream retry gets a clean copy of the original request
     const snapshotStart = requestLogNow();
-    const processingDeadline = AbortSignal.timeout(route.timeouts?.request_ms ?? 30_000);
+    const processingTimeoutMs = route.timeouts?.request_ms ?? 30_000;
+    const requestDeadlineMonotonicMs = performance.now() + processingTimeoutMs;
+    const processingDeadline = AbortSignal.timeout(processingTimeoutMs);
     const processingSignal = AbortSignal.any([req.signal,processingDeadline]);
     requestProcessingSignal = processingSignal;
     const originalBody = runtimeContext?.operationLog ? req.body : reqLogger.observeBody(req.body, 'original-request', req.headers, config.logging?.body, req.signal, undefined,
@@ -1476,7 +1480,7 @@ async function executeHttpRequestInternal(
                 dispatch.entryRouteId ?? entryRoute.id ?? entryRoute.path, route.id ?? currentRouteId,
                 serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,
               ]) : undefined,
-              attemptId,requestOverride,
+              attemptId,requestOverride,requestDeadlineMonotonicMs,
               requestLogApplicationFactory: attemptApplicationFactory,
               beforeReuse: runtimeContext?.auxiliary ? async (identity,target) => {
                 await dataAdmission?.inspect({...target,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},processingSignal);
@@ -1712,9 +1716,11 @@ async function executeHttpRequestInternal(
       try{
         await finishAttemptObservation(result,outcome.status==='completed'?'completed':outcome.status==='cancelled'?'cancelled':'failed');
         const statusMatcher=layer.failover?.retry_on ? createStatusCodeMatcher(layer.failover.retry_on):undefined;
-        if(!result.shortCircuitedByPlugin && !isNeutralClientError(result.response.status,outcome,!!statusMatcher?.(result.response.status))
+        const localHookFailure = outcome.status === 'failed' && outcome.code === 'response_plugin_failed';
+        const retryableUpstreamFailure = finalBranch.ownRetryable || outcome.status === 'failed' && outcome.code === 'upstream_http_error';
+        if((!localHookFailure || retryableUpstreamFailure) && !result.shortCircuitedByPlugin && !isNeutralClientError(result.response.status,outcome,!!statusMatcher?.(result.response.status))
           && (outcome.status!=='cancelled' || !req.signal.aborted && !result.streamCompletionState?.clientCancelled)){
-          if(finalBranch.ownRetryable || outcome.status==='failed' && outcome.code==='upstream_http_error')settleUpstreamFailure(endpoint,'upstream_http_error',layer);
+          if(retryableUpstreamFailure)settleUpstreamFailure(endpoint,'upstream_http_error',layer);
           else settleStreamHealth(endpoint,outcome.status==='completed',result.response.status,layer);
         }
         await completeAttempt(attemptLogger,result.response.status,{routePath,upstream:endpoint.target,protocolOutcome:outcome.status,

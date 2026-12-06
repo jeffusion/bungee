@@ -96,7 +96,9 @@ export function conversionService(catalog: ModelsDevCapabilitiesService, worker:
             let disposed = false;
             const session: AdapterSession = {
                 convertRequest(raw) {
-                    const effort = wireEffort(raw, context.sourceProtocol);
+                    const sourceEffort = wireEffort(raw, context.sourceProtocol);
+                    const effort = context.sourceProtocol === 'gemini_generate_content' && context.targetProtocol === 'responses' && typeof sourceEffort === 'string'
+                        ? sourceEffort.toLowerCase() : sourceEffort;
                     if (effort !== undefined) {
                         if (typeof effort !== 'string' || !passthrough && !lossyChat && !profile?.supportedEfforts.includes(effort) || selected !== undefined && selected !== effort)
                             fail('reasoning.effort');

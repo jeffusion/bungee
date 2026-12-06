@@ -24,15 +24,17 @@
 | `responses` | 透传 | 转换 | 转换 | 转换 |
 | `chat_completions` | 转换 | 透传 | 转换 | 转换 |
 | `anthropic_messages` | 转换 | 转换 | 透传 | 转换 |
-| `gemini_generate_content` | 不支持 | 转换 | 转换 | 透传 |
+| `gemini_generate_content` | 转换 | 转换 | 转换 | 透传 |
 
-矩阵中的转换表示已实现协议路径，具体输入仍需满足严格语义约束。Gemini→Responses 在表单保存、配置编译/发布和插件初始化拒绝。Responses→Gemini 包含请求转换及 JSON/SSE 回包，不表示反向入口也已支持。配置不接受方向合并字段或旧名称、旧字段；同协议保持原生透传。
+矩阵中的转换包含请求转换及 JSON/SSE 回包，具体输入仍需满足协议语义约束。配置使用独立的源协议和目标协议，同协议保持原生透传。
 
 `runtimeScope: global-and-scoped` 同时支持 provider 服务和显式转换绑定。激活依赖或消费转换服务时，宿主自动初始化 global provider；`initializationKind: automatic-provider` 不要求协议对，也不注册请求变换 hook。显式绑定则需要必选协议对并执行声明的转换。这一区分防止 Codex Router 的依赖激活自动改写所有路由。
 
 转换绑定匹配 POST 的 `/responses`、`/chat/completions`、`/messages` 和 `/models/{model}:generateContent|streamGenerateContent`。实际入口协议必须与 sourceProtocol 一致；入口模型缺失、重复转换以及不支持的模型目录/count_tokens端点明确拒绝。插件改写协议路径，路由/service 继续拥有上游选择、认证、重试和转发。
 
 转换目标为 Gemini 时，插件生成 `/v1beta/models/{model}:generateContent`，流式使用 `streamGenerateContent?alt=sse`；入口已有的协议版本段会被替换，网关挂载前缀保留给路由规则处理。Responses 客户端可以使用 `/responses` 或 `/v1/responses`，不需要发送 Gemini 的版本路径。此转换的上游基址不应重复包含 `/v1beta`。
+
+Gemini→Responses 根据 Gemini URL 选择 JSON 或 SSE，出站路径改为 `responses`，入口版本段 `/v1beta` 或 `/v1alpha` 改为 `/v1`，并移除 Gemini 的 `alt=sse` 查询参数。
 
 ## 公共服务和进程职责
 
@@ -83,6 +85,10 @@ Chat Completions 出站历史将同一段相邻 assistant 内容与工具调用�
 Responses→Chat Completions 在同一批工具调用尚未收齐结果时暂存插入的 system/developer 指令，全部结果到齐后、工具图片投影和下一次模型发言之前，按原相对顺序输出指令。工具调用与结果通过原 call_id 配对，允许并行结果逆序到达；不丢弃指令，不将指令降级为 user 或工具输出。此规则适用于所有 Chat 目标，不依赖 Agent 角色名称、hook 内容或模型型号。它改变了指令相对于工具结果的位置，属于记录诊断 `chat_instruction_deferred_until_tool_results` 的有损映射；指令不能撤销历史中已执行的工具操作。规范历史保持原内容、角色和顺序，重放时重新转换。暂存指令后到结果收齐前，只接受后续指令、工具结果及工具声明；出现 user/agent_message、assistant、reasoning 或新增工具调用时明确拒绝，避免跨指令边界合并或猜测新一轮调用。输入结束仍有无法释放的指令时返回原始指令字段错误。此规则不应用于原生 Responses 透传、目标 Responses 的历史校验、Gemini 的保序中间表示或 Anthropic 的中途指令限制。
 
 会话按请求隔离，响应结束、失败、取消及 plugin dispose 都释放。终止状态、工具参数片段和 usage 由状态机统一管理，不能仅看到任一文本片段便宣告 completed。诊断通过宿主既有请求步骤记录，保留逻辑 requestId、字段路径和原因码，不回显正文、工具参数或凭据。
+
+Gemini→Responses 保留系统指令、对话和工具历史的顺序。`functionCall.id` 和 `functionResponse.id` 对应同一个 Responses `call_id`。缺少结果 ID 时，通过唯一待配对的同名调用确定身份。模型历史中的 `thoughtSignature` 经过格式和长度校验后省略，保留同一 Part 的文本或工具调用，并记录原字段位置。Gemini 明文 thought 历史缺少 Responses 推理项 ID，出站省略，规范历史保留摘要。显式推理档位按目标策略映射，`includeThoughts: true` 请求推理摘要。出站设置 `store: false`，普通函数工具设置 `strict: false`。[CLIProxyAPI 的 Gemini→Codex 实现](https://github.com/router-for-me/CLIProxyAPI/tree/4a2c81864f31f39308e946c4c65e72147855da6e/internal/translator/codex/gemini) · [OpenAI 函数工具契约](https://developers.openai.com/api/docs/guides/function-calling)。
+
+Gemini→Responses 的回包保留文本、工具调用 ID 和终止结果。SSE 等待 `response.output_item.done` 确认函数参数与调用身份后输出工具，截断工具项不作为可执行调用。`response.incomplete` 映射为相应 Gemini finishReason，`response.failed` 与 SSE `error` 输出脱敏错误。响应允许已知的外壳元数据、消息阶段、空 `logprobs` 和流混淆填充，这些字段不进入 Gemini 回包。`response.function_call_arguments.done` 上的可选 `name` 必须与流中登记的工具名称一致。事件仍受字节上限及现有顺序、身份和完成快照校验。字段依据 [OpenAI Responses SDK 类型](https://github.com/openai/openai-node/blob/main/src/resources/responses/responses.ts)。
 
 Responses→Gemini 的工具调用将 thoughtSignature 编入公开 call_id 的 `__thought__` 后缀；回传完整工具历史或 previous_response_id 续聊时，恢复原始 functionCall/functionResponse.id 和调用签名。未携带签名的调用不伪造签名，namespace/custom 与明文协作标记沿用现有工具映射。parallel_tool_calls=true 校验后省略并记录诊断；false 转成“每次响应至多调用一个工具”的 systemInstruction 提示并记录 gemini_serial_tool_calls_prompt_only，不能保证提供商严格串行。
 

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
   import { getPluginText } from '$utils/plugin-i18n';
-  import { AGY_MODEL_PREFIX, AGY_TARGET_PROTOCOLS } from '$components/domain/agy-router/model-bindings';
+  import { AGY_TARGET_PROTOCOLS } from '$components/domain/agy-router/model-bindings';
+  import { agyBindingId } from '@plugins/agy-router/server/config';
   import { createFormatter, isVirtualField } from '$utils/field-transform';
   import { loadCodexGatewayTargets, type CodexGatewayTarget } from '$components/domain/codex-router/gateway-targets';
   import {
@@ -139,10 +140,10 @@
   function formatFieldValue(field: any, value: any): string {
     if (pluginName === 'agy-router' && field.name === 'models' && Array.isArray(value)) {
       return value.map(binding => {
-        if (!binding || typeof binding.alias !== 'string' || !binding.target || !['route', 'service'].includes(binding.target.type)) {
+        if (!binding || (typeof binding.alias !== 'string' && typeof binding.source !== 'string') || !binding.target || !['route', 'service'].includes(binding.target.type)) {
           return displayConfigValue(binding);
         }
-        const id = `${AGY_MODEL_PREFIX}${binding.alias}`;
+        const id = agyBindingId(binding);
         const source = binding.label ? `${binding.label} (${id})` : id;
         const protocol = AGY_TARGET_PROTOCOLS[binding.target.protocol as keyof typeof AGY_TARGET_PROTOCOLS] ?? binding.target.protocol;
         return `${source} → ${binding.model} · ${protocol} · ${displayTarget(binding.target)} · ${binding.contextWindow} tokens`;

@@ -18,6 +18,7 @@ export interface StreamCompletionState {
   interrupted: boolean;
   cancelled: boolean;
   clientCancelled?: boolean;
+  responseHookFailed?: boolean;
   completion?: Promise<RawResponseCompletion>;
   complete?: (completion: RawResponseCompletion) => void;
   teardown?: Promise<void>;
@@ -51,8 +52,13 @@ export function completionStream(source: ReadableStream<Uint8Array>, state?: Str
     async pull(controller) {
       try { const part = await readBodyChunk(reader, signal);
         if (part.done) { settle({status:'completed'}); controller.close(); return; } controller.enqueue(part.value);
-      } catch (error) { if (state) state.interrupted = !signal?.aborted; settle(signal?.aborted ? {status:'cancelled'} : {status:'failed',code:'stream_read_failed'});
-        void reader.cancel(error).catch(() => undefined); controller.error(error); }
+      } catch (error) {
+        if (state) state.interrupted = !signal?.aborted;
+        const code = state?.responseHookFailed ? 'response_plugin_failed' : 'stream_read_failed';
+        settle(signal?.aborted ? {status:'cancelled'} : {status:'failed',code});
+        void reader.cancel(error).catch(() => undefined);
+        controller.error(error);
+      }
     },
     async cancel(reason) { if (state) { state.cancelled = true; state.clientCancelled = true; } await cancel(reason); },
   }, {highWaterMark:0});
@@ -106,7 +112,11 @@ export async function executeResponseRules(
       if(!bodyOwners?.includes(source))bodyOwners?.push(source);
       const wire=existing?res.body:source.take() as ReadableStream<Uint8Array>;
       body=sharedSSEResponse(wire,source.handle(),bodyRules && formats.includes('sse-json')?rules.body:undefined,responseContext,
-        hasInboundStreamCallbacks?inboundChain:undefined,streamRequestContext,signal);
+        hasInboundStreamCallbacks?inboundChain:undefined,streamRequestContext,signal,
+        state && (error => {
+          state.responseHookFailed = true;
+          reqLogger?.addStep('response_plugin_failed', { code: error.code, event: error.details?.event, type: error.details?.type });
+        }));
       modified=true;
       stageRewritten=true;
     } catch(error) {if(error instanceof BodyProcessingError && error.status===503)throw error;throw new BodyProcessingError(502,'invalid_response_body');}

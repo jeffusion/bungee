@@ -328,7 +328,13 @@ class ModelsDevControl implements PluginControl {
         const query = parseModelQuery(context.request);
         if (query === null) return jsonResponse({ error: 'invalid_query' }, 400);
         await this.manager.start();
-        return jsonResponse(this.manager.view.modelOptions(query), 200, MAX_PAGE_RESPONSE_BYTES);
+        const view = this.manager.view;
+        const page = view.modelOptions(query);
+        const models = page.models.map(model => {
+          const contextWindow = view.capabilities(model)?.contextWindow;
+          return contextWindow == null ? model : { ...model, contextWindow };
+        });
+        return jsonResponse({ ...page, models }, 200, MAX_PAGE_RESPONSE_BYTES);
       }),
     }, {
       path: '/catalog/settings', methods: ['PUT'], handler: 'configureCatalog',

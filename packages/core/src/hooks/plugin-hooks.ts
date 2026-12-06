@@ -100,6 +100,8 @@ export interface RawResponseContext extends RequestContext {
   readonly bodyHandle?: BodyHandle;
   readonly signal: AbortSignal;
   readonly attemptId: string;
+  /** Deadline for this attempt on the performance.now() clock. */
+  readonly deadlineMonotonicMs?: number;
   /** Redacts credentials acquired by the host without exposing them to plugins. */
   readonly redactDiagnostic?: (message: string) => string;
 }

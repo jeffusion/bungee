@@ -245,19 +245,21 @@ describe('models-dev authoritative snapshot', () => {
   test('real control and worker publish the same capability contract with no request-time fetch', async () => {
     const store = snapshotStore();
     const catalog = structuredClone(smallCatalog);
-    Object.assign(catalog.openai.models['gpt-4o'], { reasoning: true, reasoning_options: [
+    Object.assign(catalog.openai.models['gpt-4o'], { limit: { context: 128000 }, reasoning: true, reasoning_options: [
       { type: 'effort', values: [null, 'default', 'high'] }, { type: 'toggle' }, { type: 'budget_tokens', min: -1, max: 4096 },
     ] });
+    Object.assign(catalog.openai.models, { unlistedContext: { id: 'unlistedContext', name: 'No context limit' } });
     store.publish(1, { version: 1, fetchedAt: 50, catalog });
     const controlServices = new Map<string, unknown>(), workerServices = new Map<string, unknown>();
     let fetchCount = 0, current: PluginChannelSnapshotRead | null = null;
     let applied: (snapshot: PluginChannelSnapshotRead | null) => void = () => {};
     let subscriberStopped = false, timerStopped = false;
-    const control = createControl({ storage: new MemoryStorage(), signal: new AbortController().signal,
+    const host = { storage: new MemoryStorage(), signal: new AbortController().signal,
       services: { publish: (id: string, _version: number, value: unknown) => controlServices.set(id, value),
         snapshot: { store: () => ({ current: async () => store.current(), version: async (version: number) => store.version(version), publish: async (version: number, body: unknown) => store.publish(version, body) }), provide: () => {} },
       },
-    } as unknown as ControlHostContext, {
+    } as unknown as ControlHostContext;
+    const control = createControl(host, {
       fetch: Object.assign(async () => { fetchCount++; throw new Error('fixture forbids network'); }, { preconnect: () => {} }),
       schedule: () => 0 as unknown as ReturnType<typeof setTimeout>, cancel: () => {},
     });
@@ -288,6 +290,15 @@ describe('models-dev authoritative snapshot', () => {
             { type: 'budget_tokens', min: -1, max: 4096 }],
         });
       }
+      const request = new Request('http://localhost/catalog/models?provider=openai');
+      const response = await control.api.find(route => route.path === '/catalog/models')!.invoke({
+        ...host, request, requestSignal: request.signal,
+      });
+      expect(response.status).toBe(200);
+      const page = await response.json() as { models: { model: string; contextWindow?: number }[] };
+      expect(page.models.find(model => model.model === 'gpt-4o')).toMatchObject({ contextWindow: 128000 });
+      expect(page.models.find(model => model.model === 'unlistedContext')).toBeDefined();
+      expect(page.models.find(model => model.model === 'unlistedContext')?.contextWindow).toBeUndefined();
       expect(fetchCount).toBe(0);
     } finally { await worker.onDestroy!(); await control.dispose!(); }
     expect(subscriberStopped).toBe(true); expect(timerStopped).toBe(true);

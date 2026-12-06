@@ -357,13 +357,18 @@ test('Gemini rejects malformed, oversized and ambiguous signed call ids', () => 
   ], 'STOP'))).toThrow();
 });
 
-test('Gemini opaque history and reverse conversion remain rejected', () => {
+test('Gemini signatures stay provider-bound while visible history can cross to Responses', () => {
   for (const encrypted_content of ['native-private', 'bungee_gemini:!!', 'bungee_gemini:e30'])
     expect(() => createProtocolSession(context).convertRequest({ input: [{ type: 'reasoning', id: 'opaque', summary: [], encrypted_content }] })).toThrow();
   const other = createProtocolSession({ ...context, sourceProtocol: 'chat_completions' });
   other.convertRequest({ messages: [{ role: 'user', content: 'hello' }] });
   expect(() => other.convertResponse(chunk([{ text: 'answer', thoughtSignature: signature }], 'STOP'))).toThrow();
-  expect(() => createProtocolSession({ ...context, sourceProtocol: 'gemini_generate_content', targetProtocol: 'responses' })).toThrow();
+  const reverse = createProtocolSession({ ...context, sourceProtocol: 'gemini_generate_content', targetProtocol: 'responses' });
+  const contents = [{ role: 'model', parts: [{ text: 'answer', thoughtSignature: signature }] }];
+  const converted = reverse.convertRequest({ contents });
+  expect(converted.body.input).toEqual([{ role: 'assistant', type: 'message', content: [{ type: 'output_text', text: 'answer', annotations: [] }] }]);
+  expect(converted.diagnostics).toContainEqual({ param: 'contents[0].parts[0].thoughtSignature', action: 'omitted', reason: 'responses_gemini_signature_unavailable' });
+  expect(() => createProtocolSession({ ...context, sourceProtocol: 'gemini_generate_content', targetProtocol: 'chat_completions' }).convertRequest({ contents })).toThrow();
 });
 
 test('Gemini consolidates Codex instructions and expresses serial calls as a prompt preference', () => {

@@ -1,6 +1,6 @@
 import { argumentObject, fail, record, string, serialized, limits, type JsonRecord } from '../responses-codec/common';
 import { fields, integer } from './validation';
-import { safeProtocolError, validateCanonicalResponse, wireUsage } from './response';
+import { safeProtocolError, validateCanonicalResponse, validateEmptyLogprobs, wireUsage } from './response';
 import type { LLMProtocol, ProtocolSessionContext } from './types';
 interface ItemState {
   item: JsonRecord;
@@ -34,13 +34,24 @@ export class CanonicalStreamValidator {
       fail('invalid_stream', 'Event arrived after terminal');
     const e = record(raw, 'event');
     serialized(e, limits(this.context.capabilities?.limits).maxOutputBytes, 'event');
-    const type = string(e.type, 'event type', true);
-    const common = ['type', 'sequence_number'];
+    const geminiToResponses = this.context.sourceProtocol === 'gemini_generate_content' && this.context.targetProtocol === 'responses';
+    const type = geminiToResponses && e.type === undefined && e.error !== undefined ? 'error' : string(e.type, 'event type', true);
+    const common = geminiToResponses ? ['type', 'sequence_number', 'safety_buffering'] : ['type', 'sequence_number'];
+    if (geminiToResponses && e.safety_buffering != null && typeof e.safety_buffering !== 'boolean')
+      record(e.safety_buffering, 'safety_buffering');
     if (e.sequence_number !== undefined) {
       const n = integer(e.sequence_number, 'sequence_number');
       if (n <= this.sequence)
         fail('invalid_stream', 'Event sequence is not increasing', 'sequence_number');
       this.sequence = n;
+    }
+    if (geminiToResponses && type === 'error') {
+      fields(e, [...common, 'code', 'message', 'param', 'error'], '', 'unsupported_response');
+      if (e.error !== undefined) record(e.error, 'error');
+      else string(e.message, 'message');
+      for (const key of ['code', 'param']) if (e[key] != null) string(e[key], key);
+      this.ended = true;
+      return [{ type: 'error' }];
     }
     if (['response.created', 'response.in_progress', 'response.completed', 'response.incomplete', 'response.failed'].includes(type)) {
       fields(e, [...common, 'response'], '', 'unsupported_response');
@@ -60,12 +71,16 @@ export class CanonicalStreamValidator {
         fail('invalid_stream', 'Event arrived before response.created');
       if (type === 'response.in_progress')
         return [e];
-      validateCanonicalResponse(r, this.context);
+      const response = validateCanonicalResponse(r, this.context);
       if (type !== `response.${r.status}`)
         fail('invalid_stream', 'Terminal event and status disagree', 'response.status');
+      if (geminiToResponses && type === 'response.failed') {
+        this.ended = true;
+        return [e];
+      }
       if ([...this.items.values()].some(s => !s.done))
         fail('invalid_stream', 'Terminal arrived before output_item.done');
-      const output = r.output as JsonRecord[];
+      const output = response.output as JsonRecord[];
       if (output.length !== this.items.size)
         fail('invalid_stream', 'Terminal output does not match streamed items', 'response.output');
       for (const [index, state] of this.items) {
@@ -73,17 +88,32 @@ export class CanonicalStreamValidator {
           fail('invalid_stream', 'Terminal output changed completed item', 'response.output');
       }
       this.ended = true;
-      return [e];
+      return [response === r ? e : { ...e, response }];
     }
     if (!this.started)
       fail('invalid_stream', 'Event arrived before response.created');
+    if (geminiToResponses && type === 'response.metadata') {
+      fields(e, [...common, 'response_id', 'metadata'], '', 'unsupported_response');
+      if (e.response_id !== this.responseId)
+        fail('invalid_stream', 'Metadata response id changed', 'response_id');
+      record(e.metadata, 'metadata');
+      return [];
+    }
     const itemEvent = type === 'response.output_item.added' || type === 'response.output_item.done';
     const delta = type.endsWith('.delta'), done = type.endsWith('.done'), part = type.includes('_part.');
+    const rawReasoning = geminiToResponses && (type === 'response.reasoning_text.delta' || type === 'response.reasoning_text.done');
     const known = ['response.output_item.added', 'response.output_item.done', 'response.content_part.added', 'response.content_part.done', 'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done',
       'response.output_text.delta', 'response.output_text.done', 'response.refusal.delta', 'response.refusal.done', 'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done', 'response.function_call_arguments.delta', 'response.function_call_arguments.done', 'response.custom_tool_call_input.delta', 'response.custom_tool_call_input.done'];
-    if (!known.includes(type))
+    if (!rawReasoning && !known.includes(type))
       fail('unsupported_response', 'Unknown Responses stream event', 'type');
-    fields(e, [...common, 'response_id', 'output_index', ...(itemEvent ? ['item'] : ['item_id', ...(type.includes('reasoning_summary') ? ['summary_index'] : type.includes('function_call') || type.includes('custom_tool') ? [] : ['content_index']), part ? 'part' : delta ? 'delta' : type.includes('function_call') ? 'arguments' : type.includes('custom_tool') ? 'input' : type.includes('refusal') ? 'refusal' : 'text'])], '', 'unsupported_response');
+    const wireMetadata = geminiToResponses ? [
+      ...(delta ? ['obfuscation'] : []),
+      ...(type === 'response.output_text.delta' || type === 'response.output_text.done' ? ['logprobs'] : []),
+      ...(type === 'response.function_call_arguments.done' ? ['name'] : []),
+    ] : [];
+    fields(e, [...common, 'response_id', 'output_index', ...(itemEvent ? ['item'] : ['item_id', ...(type.includes('reasoning_summary') ? ['summary_index'] : type.includes('function_call') || type.includes('custom_tool') ? [] : ['content_index']), part ? 'part' : delta ? 'delta' : type.includes('function_call') ? 'arguments' : type.includes('custom_tool') ? 'input' : type.includes('refusal') ? 'refusal' : 'text']), ...wireMetadata], '', 'unsupported_response');
+    if (e.obfuscation !== undefined) string(e.obfuscation, 'obfuscation');
+    validateEmptyLogprobs(e.logprobs, 'logprobs');
     if (e.response_id !== undefined && e.response_id !== this.responseId)
       fail('invalid_stream', 'Event response id changed', 'response_id');
     const index = integer(e.output_index, 'output_index');
@@ -100,27 +130,37 @@ export class CanonicalStreamValidator {
         string(item.call_id, 'call_id', true);
         string(item.name, 'name', true);
       }
-      validateCanonicalResponse({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [item], usage: null }, this.context, true);
+      const projectedItem = this.validateItem(item);
       if ([...this.items.values()].some(s => s.item.id === item.id)) fail('invalid_stream', 'Duplicate output item id', 'item.id');
       if ((item.type === 'function_call' || item.type === 'custom_tool_call') && [...this.items.values()].some(s => s.item.call_id === item.call_id))
         fail('invalid_tool_arguments', 'Duplicate tool call id', 'item.call_id');
-      this.retain(serialized(item, limits(this.context.capabilities?.limits).maxOutputBytes, 'item'));
+      this.retain(serialized(projectedItem, limits(this.context.capabilities?.limits).maxOutputBytes, 'item'));
       if (item.type === 'function_call' || item.type === 'custom_tool_call') { if (item[item.type === 'function_call' ? 'arguments' : 'input'] !== '') fail('invalid_stream', 'Initial tool arguments must be empty', 'item'); }
-      this.items.set(index, { item: structuredClone(item), done: false, parts: new Map(), args: '', argsDone: false });
-      return [e];
+      this.items.set(index, { item: structuredClone(projectedItem), done: false, parts: new Map(), args: '', argsDone: false });
+      return [projectedItem === item ? e : { ...e, item: projectedItem }];
     }
     const state = this.items.get(index);
     if (!state || state.done)
       fail('invalid_stream', 'Event has no open output item', 'output_index');
     if (e.item_id !== undefined && e.item_id !== state.item.id)
       fail('invalid_stream', 'Event item id changed', 'item_id');
+    if (rawReasoning) {
+      if (state.item.type !== 'reasoning')
+        fail('invalid_stream', 'Raw reasoning event requires a reasoning item', 'output_index');
+      string(e.item_id, 'item_id', true);
+      integer(e.content_index, 'content_index');
+      string(delta ? e.delta : e.text, delta ? 'delta' : 'text');
+      return [];
+    }
     if (type === 'response.output_item.done') {
-      const item = record(e.item, 'item');
-      validateCanonicalResponse({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [item], usage: null }, this.context, true);
+      const item = this.validateItem(e.item);
       if (item.id !== state.item.id || item.type !== state.item.type)
         fail('invalid_stream', 'Completed item identity changed', 'item');
+      if (geminiToResponses && item.status === 'in_progress')
+        fail('invalid_stream', 'Finished output item is still in progress', 'item.status');
       if (state.item.type === 'function_call' || state.item.type === 'custom_tool_call') {
-        if (!state.argsDone) fail('invalid_stream', 'Tool item done before arguments done', 'item');
+        if (!state.argsDone && !(geminiToResponses && item.status === 'incomplete'))
+          fail('invalid_stream', 'Tool item done before arguments done', 'item');
         const key = state.item.type === 'function_call' ? 'arguments' : 'input';
         if (item[key] !== state.args || item.call_id !== state.item.call_id || item.name !== state.item.name || item.namespace !== state.item.namespace)
           fail('invalid_stream', 'Completed tool differs from deltas', 'item');
@@ -139,7 +179,7 @@ export class CanonicalStreamValidator {
       }
       state.item = structuredClone(item);
       state.done = true;
-      return [e];
+      return [item === e.item ? e : { ...e, item }];
     }
     if (type.includes('function_call') || type.includes('custom_tool')) {
       if (state.argsDone) fail('invalid_stream', 'Tool event arrived after arguments done');
@@ -154,6 +194,8 @@ export class CanonicalStreamValidator {
           fail('resource_limit', 'Tool arguments exceed limit');
       }
       else {
+        if (e.name !== undefined && e.name !== state.item.name)
+          fail('invalid_stream', 'Tool done changed name', 'name');
         if (e[type.includes('custom_tool') ? 'input' : 'arguments'] !== state.args)
           fail('invalid_stream', 'Tool done changed arguments');
         state.argsDone = true;
@@ -171,7 +213,8 @@ export class CanonicalStreamValidator {
       if (!['output_text', 'refusal', 'summary_text'].includes(String(p.type)))
         fail('unsupported_content', 'Unknown content part type', 'part.type');
       if (summary ? (p.type !== 'summary_text') : (p.type === 'summary_text')) fail('invalid_stream', 'Part kind differs from its output item', 'part.type');
-      fields(p, p.type === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations'], 'part', 'unsupported_content');
+      fields(p, p.type === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations', ...(geminiToResponses && p.type === 'output_text' ? ['logprobs'] : [])], 'part', 'unsupported_content');
+      validateEmptyLogprobs(p.logprobs, 'part.logprobs');
       if (p.annotations !== undefined && Array.isArray(p.annotations) && p.annotations.length)
         fail('unsupported_content', 'Annotations cannot cross protocols', 'part.annotations');
       const initial = string(p[p.type === 'refusal' ? 'refusal' : 'text'], 'part text');
@@ -195,7 +238,8 @@ export class CanonicalStreamValidator {
     else if (part) {
       if (!p.textDone) fail('invalid_stream', 'Part done before text done');
       const v = record(e.part, 'part');
-      fields(v, p.kind === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations'], 'part', 'unsupported_content');
+      fields(v, p.kind === 'refusal' ? ['type', 'refusal'] : ['type', 'text', 'annotations', ...(geminiToResponses && p.kind === 'output_text' ? ['logprobs'] : [])], 'part', 'unsupported_content');
+      validateEmptyLogprobs(v.logprobs, 'part.logprobs');
       if (v.annotations !== undefined && (!Array.isArray(v.annotations) || v.annotations.length)) fail('unsupported_content', 'Annotations cannot cross protocols', 'part.annotations');
       if (v.type !== p.kind || v[p.kind === 'refusal' ? 'refusal' : 'text'] !== p.text)
         fail('invalid_stream', 'Part done changed deltas');
@@ -208,6 +252,12 @@ export class CanonicalStreamValidator {
       p.textDone = true;
     }
     return [e];
+  }
+  private validateItem(item: unknown): JsonRecord {
+    const reply = validateCanonicalResponse({
+      status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [item], usage: null,
+    }, this.context, true);
+    return (reply.output as JsonRecord[])[0]!;
   }
   private retain(value: string): void {
     this.retained += new TextEncoder().encode(value).byteLength; if (this.retained > limits(this.context.capabilities?.limits).maxOutputBytes)
@@ -239,6 +289,8 @@ export class CanonicalStreamRenderer {
     if (this.protocol === 'responses')
       return [e];
     const type = e.type as string;
+    if (type === 'error' || type === 'response.failed')
+      return this.protocol === 'anthropic_messages' ? [{ type: 'error', error: safeProtocolError() }] : [{ error: safeProtocolError() }];
     if (type === 'response.created') {
       const r = record(e.response, 'response');
       this.id = string(r.id, 'id');
@@ -270,6 +322,11 @@ export class CanonicalStreamRenderer {
         }
       }
       return [];
+    }
+    if (this.protocol === 'gemini_generate_content' && this.context.targetProtocol === 'responses' && type === 'response.output_item.done') {
+      const item = record(e.item, 'item');
+      if (item.type === 'function_call' && item.status !== 'incomplete')
+        return [this.gemini([{ functionCall: { id: item.call_id, name: item.name, args: argumentObject(string(item.arguments, 'arguments')) } }])];
     }
     if (type === 'response.content_part.added' || type === 'response.reasoning_summary_part.added') {
       const p = record(e.part, 'part');
@@ -306,16 +363,14 @@ export class CanonicalStreamRenderer {
           fail('invalid_stream', 'Canonical done has no source block');
         return [{ type: 'content_block_stop', index }];
       }
-      if (this.protocol === 'gemini_generate_content' && type === 'response.function_call_arguments.done') {
+      if (this.protocol === 'gemini_generate_content' && this.context.targetProtocol !== 'responses' && type === 'response.function_call_arguments.done') {
         const item = this.items.get(e.output_index as number)!;
         return [this.gemini([{ functionCall: { id: item.call_id, name: item.name, args: argumentObject(string(e.arguments, 'arguments')) } }])];
       }
       return [];
     }
-    if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+    if (type === 'response.completed' || type === 'response.incomplete') {
       const r = record(e.response, 'response');
-      if (type === 'response.failed')
-        return this.protocol === 'anthropic_messages' ? [{ type: 'error', error: safeProtocolError() }] : [{ error: safeProtocolError() }];
       // JSON rendering additionally validates all terminal content and usage semantics.
       // Chat can stream interleaving that its single JSON message cannot represent.
       const usage = wireUsage(r.usage, this.protocol);

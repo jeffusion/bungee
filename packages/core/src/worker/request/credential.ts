@@ -225,10 +225,15 @@ export function sanitizeError(error: unknown, secrets: readonly string[] = []): 
     text,
   );
   const admission = normalizeAdmissionError(error);
-  if (admission) return new DataAdmissionError(admission.status, redact(admission.code) === admission.code ? admission.code : 'data_admission_rejected', admission.retryAfter, {
-    message: admission.details?.message === undefined ? undefined : redact(admission.details.message),
-    param: admission.details?.param === undefined ? undefined : redact(admission.details.param),
-  });
+  if (admission) {
+    const redactName = (name: string | undefined) => name !== undefined && redact(name) !== name ? '[REDACTED]' : name;
+    return new DataAdmissionError(admission.status, redact(admission.code) === admission.code ? admission.code : 'data_admission_rejected', admission.retryAfter, {
+      message: admission.details?.message === undefined ? undefined : redact(admission.details.message),
+      param: admission.details?.param === undefined ? undefined : redact(admission.details.param),
+      event: redactName(admission.details?.event),
+      type: redactName(admission.details?.type),
+    }, admission.source);
+  }
   const result = new Error(redact(message));
   if (error instanceof Error) {
     result.name = error.name;

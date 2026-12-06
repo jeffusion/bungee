@@ -2,6 +2,7 @@ import type { BodyHandle, BodyEvent, SSEEnvelope, RequestContext } from '@jeffus
 import type { ModificationRules } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../expression-engine';
 import type { InboundChain } from '../scoped-plugin-registry';
+import { normalizeAdmissionError, type DataAdmissionError } from '../data-admission/errors';
 import { applyBodyRules } from '../worker/rules/modifier';
 import { hasBodyModification } from '../utils/expression-dependencies';
 import { BodyProcessingError, isObjectBody, readBodyChunk, cancelBodyReader } from '../worker/request/body-source';
@@ -9,11 +10,22 @@ import { BodyProcessingError, isObjectBody, readBodyChunk, cancelBodyReader } fr
 /** A required consumer drives the one wire owner up to the next shared event. */
 export function sharedSSEResponse(input:ReadableStream<Uint8Array>,handle:BodyHandle,
   rules:ModificationRules['body'],context:ExpressionContext,chain?:InboundChain,
-  request?:RequestContext,signal?:AbortSignal):ReadableStream<Uint8Array> {
+  request?:RequestContext,signal?:AbortSignal,onHookFailure?:(error:DataAdmissionError)=>void):ReadableStream<Uint8Array> {
   const events=handle.events({id:'gateway-response-rules',mandatory:true,signal})[Symbol.asyncIterator]();
   const reader=input.getReader();const encoder=new TextEncoder();const streamState=new Map<string,any>();
   let pendingRead:Promise<Awaited<ReturnType<typeof reader.read>>>|undefined;let eof=false;let index=0;let closed=false;
   const metadata=()=>({...request,chunkIndex:index,isFirstChunk:index===0,isLastChunk:false,streamState,request,strict:true});
+  const runHook = async <T>(run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      if (onHookFailure && !signal?.aborted) {
+        const rejection = normalizeAdmissionError(error);
+        if (rejection?.source === 'response_plugin') onHookFailure(rejection);
+      }
+      throw error;
+    }
+  };
   const serialize=(envelope:SSEEnvelope)=>{
     if(envelope.raw !== undefined && envelope.json === undefined)return envelope.raw;
     const fields=(envelope.comments??[]).map(comment=>`:${comment}`);
@@ -51,7 +63,7 @@ export function sharedSSEResponse(input:ReadableStream<Uint8Array>,handle:BodyHa
         while(!closed){
         const part=await nextEvent();
         if(part.done){
-          if(chain)for(const envelope of await chain.onFlushStream([],{...metadata(),isLastChunk:true}))controller.enqueue(encoder.encode(serialize(envelope)));
+          if(chain)for(const envelope of await runHook(() => chain.onFlushStream([],{...metadata(),isLastChunk:true})))controller.enqueue(encoder.encode(serialize(envelope)));
           closed=true;streamState.clear();reader.releaseLock();controller.close();return;
         }
         const frame=part.value;
@@ -62,8 +74,8 @@ export function sharedSSEResponse(input:ReadableStream<Uint8Array>,handle:BodyHa
         if(frame.truncated) throw new BodyProcessingError(502,'invalid_sse_plugin_envelope');
         // Canonical frame/JSON is immutable and shared with accounting; modification gets one local copy.
         const envelope:SSEEnvelope={...frame,json:structuredClone(frame.json),comments:frame.comments?[...frame.comments]:undefined};
-        const outputs=protocolFrame ? await chain!.onProtocolFrame!(envelope,metadata())
-          : chain ? await chain.onStreamChunk(envelope,metadata()) : [envelope];
+        const outputs=protocolFrame ? await runHook(() => chain!.onProtocolFrame!(envelope,metadata()))
+          : chain ? await runHook(() => chain.onStreamChunk(envelope,metadata())) : [envelope];
         index++;
         if(!outputs.length)continue;
         for(const output of outputs){
