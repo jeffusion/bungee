@@ -44,7 +44,7 @@ function prepareBody(set: AdmissionSet, handoffTimeoutMs = 300_000) {
   return { admission: set, handoff_timeout_ms: handoffTimeoutMs };
 }
 
-function serverAt(clock: () => number = () => Date.now()): IngressSupervisionHttpServer {
+function serverAt(clock: () => number = () => 100): IngressSupervisionHttpServer {
   return new IngressSupervisionHttpServer({
     credential, registry: new IngressAdmissionRegistry(),
     challenges: new PendingChallengeStore({ clock, ttlMs: 10 }), clock,
@@ -231,7 +231,7 @@ describe('ingress supervision HTTP', () => {
     const controller = client(server);
     try {
       await controller.attach(await controller.challenge(authority), authority, 1);
-      await controller.lease(authority, Date.now() + 5_000, 2);
+      await controller.lease(authority, 200, 2);
       for (let sequence = 3; sequence < 303; sequence += 1) {
         await controller.status(authority, sequence);
       }
@@ -361,7 +361,7 @@ describe('ingress supervision HTTP', () => {
 
     try {
       await controller.attach(await controller.challenge(authority), authority, 1);
-      await controller.lease(authority, Date.now() + 5_000, 2);
+      await controller.lease(authority, 200, 2);
       ignoreNext = true;
       const oldFence = controller.fence(authority, 3, undefined, signalController.signal);
       await started;
@@ -558,7 +558,7 @@ describe('ingress supervision HTTP', () => {
       },
     });
     await capturing.attach(await capturing.challenge(authority), authority, 1);
-    await capturing.lease(authority, Date.now() + 5_000, 2);
+    await capturing.lease(authority, 200, 2);
     await capturing.status(authority);
     const sameEpochReplay = new IngressControllerClient({
       baseUrl: 'http://127.0.0.1', credential,
