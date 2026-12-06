@@ -65,6 +65,7 @@ export interface RequestLogHttpObservationOptions {
   readonly responseOrigin: 'upstream' | 'gateway';
   readonly executionCause?: () => LogExecutionCause | undefined;
   readonly finalUpstreamResponse?: { readonly attemptId: string; readonly httpStatus: number };
+  readonly outboundRequestJson?: unknown;
 }
 
 interface OperationObservation {
@@ -197,7 +198,7 @@ export class RequestLogSession {
     }
   }
 
-  static observeAttempt(response: Response, observer: RequestLogObserver, logger: RequestLogger, maxBytes: number): { completion: Promise<void>; finish: () => void } {
+  static observeAttempt(response: Response, observer: RequestLogObserver, logger: RequestLogger, maxBytes: number, outboundRequestJson?: unknown): { completion: Promise<void>; finish: () => void } {
     let finish!: () => void;
     const completion = new Promise<void>(resolve => { finish = resolve; });
     let finishLease = () => {};
@@ -250,7 +251,7 @@ export class RequestLogSession {
       },
     };
     observeRequestLogHttp(response, session, id, new AbortController().signal, maxBytes, {
-      responseOrigin: 'upstream', stage: 'upstream-response', finishLease: finish => { finishLease = finish; },
+      responseOrigin: 'upstream', stage: 'upstream-response', outboundRequestJson, finishLease: finish => { finishLease = finish; },
     });
     return { completion, finish: () => finishLease() };
   }
@@ -801,7 +802,8 @@ export function observeRequestLogHttp(
   else observationSignal.addEventListener('abort', onAbort, { once: true });
   let observing: Promise<void>;
   try {
-    observing = Promise.resolve(session.observe({ kind: 'http', responseOrigin: options.responseOrigin, status: response.status, contentType, body, signal: observationSignal },
+    observing = Promise.resolve(session.observe({ kind: 'http', responseOrigin: options.responseOrigin, status: response.status,
+      contentType, body, signal: observationSignal, outboundRequestJson: options.outboundRequestJson },
       () => !observationSignal.aborted));
   } catch (error) { observing = Promise.reject(error); }
   const finished = observing.catch(() => { stop('lost'); }).finally(() => {

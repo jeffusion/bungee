@@ -16,6 +16,6 @@ export interface HttpProtocol {
 
 export interface LogProtocol {
   readonly name: string;
-  http(context: RequestLogContext, streaming: boolean): HttpProtocol;
+  http(context: RequestLogContext, streaming: boolean, outboundRequestJson?: unknown): HttpProtocol;
   websocket(context: RequestLogContext): RequestLogObserver | undefined;
 }

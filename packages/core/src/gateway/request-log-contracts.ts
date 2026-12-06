@@ -261,7 +261,9 @@ export interface RequestLogBodyStreamParser {
 export type RequestLogBodyHandler = RequestLogBodyParser | RequestLogBodyStreamParser;
 
 export type RequestLogEvent =
-  | { readonly kind: 'http'; readonly responseOrigin: 'upstream' | 'gateway'; readonly status: number; readonly contentType: string; readonly body: BodyHandle; readonly signal: AbortSignal }
+  | { readonly kind: 'http'; readonly responseOrigin: 'upstream' | 'gateway'; readonly status: number; readonly contentType: string; readonly body: BodyHandle; readonly signal: AbortSignal;
+      /** Final outbound JSON when already parsed by the request path. */
+      readonly outboundRequestJson?: unknown }
   | RequestLogWebSocketEvent;
 
 export interface RequestLogWebSocketEvent {

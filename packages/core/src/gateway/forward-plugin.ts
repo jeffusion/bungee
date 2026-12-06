@@ -62,6 +62,7 @@ export interface ProxyRequestResult {
   completion: Promise<RawResponseCompletion>;
   protocolCompletion?: Promise<RawResponseCompletion>;
   observationCompletion?: Promise<void>;
+  outboundRequestJson?: unknown;
   observationEndedAtMonotonicMs?: () => number | undefined;
   drainRetryObservation?: () => Promise<void>;
   cleanup?: () => Promise<void>;
@@ -1336,6 +1337,9 @@ export async function executeForward(
     }
 
     const applicationContentType = proxyRes.headers.get('content-type') ?? '';
+    const outboundRequestJson = attemptOptions?.requestLogApplicationFactory && /^text\/event-stream(?:\s*;|$)/i.test(applicationContentType.trim())
+      ? requestWrite ? validation.body : requestSnapshot.bodySource?.parsedJson ?? (requestSnapshot.is_json_body ? requestSnapshot.body : undefined)
+      : undefined;
     if (!attemptOptions?.nativeWebSocket && attemptOptions?.requestLogApplicationFactory && reqLogger && proxyRes.body
       && (/^text\/event-stream(?:\s*;|$)/i.test(applicationContentType.trim()) || isJsonMediaType(applicationContentType))) {
       let applicationObserver;
@@ -1356,7 +1360,7 @@ export async function executeForward(
         attemptLogOwner = owner;
         void owner.completion.then(() => { attemptLogEOF = true; }, () => {});
         attemptLogObservation = RequestLogSession.observeAttempt(proxyRes, applicationObserver, reqLogger,
-          requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024);
+          requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024, outboundRequestJson);
         const releaseFileLog = reqLogger.deferFileLog();
         void attemptLogObservation.completion.then(releaseFileLog, releaseFileLog);
         observationCompletions.push(attemptLogObservation.completion);
@@ -1728,6 +1732,7 @@ export async function executeForward(
     const result: ProxyRequestResult = {
       responseOrigin,
       repairRetry,
+      outboundRequestJson,
       upstreamConnected:attemptOptions?.nativeWebSocket === true && upstreamResponse?.ok === true,
       response: new Response(responseBody, {
         status: proxyRes.status,

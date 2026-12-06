@@ -552,7 +552,7 @@ async function executeHttpRequestInternal(
   let rootFailure:unknown;
   let rootProtocolCode: string | undefined;
   let requestProcessingSignal = req.signal;
-  const observeApplicationResponse = (response: Response): Response => {
+  const observeApplicationResponse = (response: Response, outboundRequestJson?: unknown): Response => {
     const session = transport.requestLogApplication;
     if (!session) return response;
     transport.requestLogApplication = undefined;
@@ -561,6 +561,7 @@ async function executeHttpRequestInternal(
         responseOrigin: transport.responseOrigin ?? 'gateway',
         executionCause: transport.executionCause,
         finalUpstreamResponse: transport.finalUpstreamResponse,
+        outboundRequestJson,
       });
   };
   let rootPersisted = false;
@@ -849,7 +850,7 @@ async function executeHttpRequestInternal(
     attemptLogger.setResponseHeaders(responseHeaders);
     const observed = attemptLogger.observeBody(response.body, 'response', response.headers, config.logging?.body, req.signal, response.status);
     if (observed !== response.body) response = cloneResponseWithBody(response, observed as ReadableStream<Uint8Array>);
-    response = observeApplicationResponse(response);
+    response = observeApplicationResponse(response, result.outboundRequestJson);
     if (!isStreamingResponse(response) || !response.body) {
       runtimeContext?.onCompletion?.(result.completion.then(async outcome=>{await finalizeRequest();return outcome;}));
       return response;

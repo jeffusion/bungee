@@ -16,8 +16,8 @@ function isJson(type: string): boolean {
   return type === 'application/json' || type.endsWith('+json');
 }
 
-function httpCandidates(context: RequestLogContext, streaming: boolean) {
-  return protocols.map(protocol => ({ name: protocol.name, decoder: protocol.http(context, streaming) }));
+function httpCandidates(context: RequestLogContext, streaming: boolean, outboundRequestJson?: unknown) {
+  return protocols.map(protocol => ({ name: protocol.name, decoder: protocol.http(context, streaming, outboundRequestJson) }));
 }
 
 export function streamBodyParser(context: RequestLogBodyContext): RequestLogBodyStreamParser | undefined {
@@ -84,7 +84,7 @@ async function observeHttp(
   const type = mediaType(event.contentType);
   const streaming = type === 'text/event-stream';
   if (!streaming && !isJson(type)) return;
-  const candidates = httpCandidates(context, streaming);
+  const candidates = httpCandidates(context, streaming, event.outboundRequestJson);
   const consumer = { id: 'request-log-protocol', mandatory: false, signal: event.signal };
   if (!streaming) {
     const bodyHandle: BodyHandle = event.body;

@@ -13,6 +13,15 @@ function finishReason(value: unknown): Result | undefined {
   return { state: value === 'MAX_TOKENS' ? 'incomplete' : 'failed', code: value };
 }
 
+function requestsSingleCandidate(body: JsonObject | undefined): boolean {
+  if (!Array.isArray(body?.contents)) return false;
+  return [body.generationConfig, body.generation_config].every(value => {
+    if (value === undefined) return true;
+    const config = object(value);
+    return !!config && [config.candidateCount, config.candidate_count].every(count => count === undefined || count === 1);
+  });
+}
+
 function live(): RequestLogObserver {
   const operation = { protocol: 'gemini', operation: 'bidiGenerateContent', requireTerminal: true };
   let setup = false;
@@ -87,14 +96,20 @@ function live(): RequestLogObserver {
 
 export const gemini: LogProtocol = {
   name: 'gemini',
-  http(context, streaming) {
+  http(context, streaming, outboundRequestJson) {
     const endpoint = /:(?:streamGenerateContent|generateContent)\/?$/.test(context.path);
+    const cloudCode = /(?:^|\/)v1internal:(?:streamGenerateContent|generateContent)\/?$/.test(context.path);
+    const unwrap = (body: JsonObject): JsonObject => cloudCode ? object(body.response) ?? body : body;
+    const request = object(outboundRequestJson);
+    let singleCandidate = streaming && requestsSingleCandidate(cloudCode ? object(request?.request) : request);
+    let singleCandidateResult: Result | undefined;
     const outcomes = new Map<number, Result | undefined>();
     let unattributed = false;
     let unattributedResult: Result | undefined;
     return {
       operation: streaming ? 'streamGenerateContent' : 'generateContent',
       matches(body, _event, confirmed) {
+        body = unwrap(body);
         const metadata = typeof body.modelVersion === 'string' || typeof body.responseId === 'string';
         const feedback = object(body.promptFeedback);
         const error = object(body.error);
@@ -105,11 +120,16 @@ export const gemini: LogProtocol = {
         return matched ? 'accepted' : 'invalid';
       },
       observe(body) {
+        body = unwrap(body);
         if (object(body.error)) return { state: 'failed', code: 'upstream_protocol_error' };
         const block = object(body.promptFeedback)?.blockReason;
         if (typeof block === 'string' && block !== 'BLOCK_REASON_UNSPECIFIED') return { state: 'failed', code: block };
-        for (const [position, candidate] of candidates(body).entries()) {
+        const frame = candidates(body);
+        if (frame.length > 1) singleCandidate = false;
+        for (const [position, candidate] of frame.entries()) {
           const result = finishReason(candidate.finishReason);
+          if (candidate.index !== undefined && candidate.index !== 0) singleCandidate = false;
+          if (singleCandidate && result) singleCandidateResult = result;
           const index = candidate.index ?? (streaming ? undefined : position);
           if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= 64) {
             unattributed = true;
@@ -123,6 +143,7 @@ export const gemini: LogProtocol = {
         const results = [...outcomes.values(), unattributedResult];
         return results.find(result => result?.state === 'failed')
           ?? results.find(result => result?.state === 'incomplete')
+          ?? (singleCandidate ? singleCandidateResult : undefined)
           ?? (unattributed || [...outcomes.values()].some(result => !result) ? undefined : outcomes.values().next().value);
       },
     };
