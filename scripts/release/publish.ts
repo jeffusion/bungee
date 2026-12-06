@@ -158,10 +158,11 @@ async function publish() {
     await verifyTrustedPublishingPrerequisites();
   }
 
-  // 1. 确保已完整构建（包括二进制文件）
-  console.log('📦 Building all packages and binaries...\n');
+  // 1. 确保已构建待发布产物（CI 模式下二进制由独立发布任务在 release tag 上构建上传）
+  const buildScript = ciMode ? 'build' : 'build:full';
+  console.log(`📦 Building packages (${buildScript})...\n`);
   const npmCommand = getNpmCommand();
-  await $`${npmCommand} run build:full`;
+  await $`${npmCommand} run ${buildScript}`;
 
   // 2. 发布每个包
   const backups: Array<{ path: string; content: string }> = [];

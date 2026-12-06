@@ -134,12 +134,15 @@ jobs:
        (needs.verify-pr.outputs.full == 'false' && needs.full-tests.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: release
+    outputs:
+      published: ${{ steps.release-state.outputs.published }}
+      version: ${{ steps.release-state.outputs.version }}
+      release-sha: ${{ steps.release-state.outputs.release-sha }}
     permissions:
       actions: read
       contents: write
       pull-requests: read
       id-token: write
-      packages: write
     steps:
       - name: Checkout verified release commit
         uses: actions/checkout@v4
@@ -193,9 +196,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Build full pipeline
-        run: bun run build
 
       - name: Create release App token
         id: release-app-token
@@ -260,19 +260,58 @@ jobs:
       - name: Detect whether a new release was published
         id: release-state
         run: |
-          POST_VERSION=$(node -p "require('./package.json').version")
+          set -euo pipefail
+          POST_VERSION=$(jq -r '.version' package.json)
           PRE_VERSION="${{ steps.pre-version.outputs.version }}"
           if [ "$POST_VERSION" != "$PRE_VERSION" ]; then
-            echo "published=true" >> $GITHUB_OUTPUT
-            echo "version=$POST_VERSION" >> $GITHUB_OUTPUT
-            echo "Release published: $PRE_VERSION -> $POST_VERSION"
+            RELEASE_TAG="v$POST_VERSION"
+            RELEASE_SHA=$(git rev-parse HEAD)
+            TAG_VERSION=$(git show "${RELEASE_SHA}:package.json" | jq -r '.version')
+            if [ "$TAG_VERSION" != "$POST_VERSION" ]; then
+              echo "HEAD ($RELEASE_SHA) package.json version ($TAG_VERSION) does not match $POST_VERSION"
+              exit 1
+            fi
+            REMOTE_TAG_SHA=$(git ls-remote origin "refs/tags/${RELEASE_TAG}^{}" | cut -f1)
+            if [ -z "$REMOTE_TAG_SHA" ]; then
+              REMOTE_TAG_SHA=$(git ls-remote origin "refs/tags/${RELEASE_TAG}" | cut -f1)
+            fi
+            if [ "$REMOTE_TAG_SHA" != "$RELEASE_SHA" ]; then
+              echo "Remote tag $RELEASE_TAG ($REMOTE_TAG_SHA) does not match HEAD ($RELEASE_SHA)"
+              exit 1
+            fi
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "version=$POST_VERSION" >> "$GITHUB_OUTPUT"
+            echo "release-sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+            echo "Release published: $PRE_VERSION -> $POST_VERSION ($RELEASE_SHA)"
           else
-            echo "published=false" >> $GITHUB_OUTPUT
-            echo "version=$POST_VERSION" >> $GITHUB_OUTPUT
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "version=$POST_VERSION" >> "$GITHUB_OUTPUT"
+            echo "release-sha=" >> "$GITHUB_OUTPUT"
             echo "No new release published"
           fi
 
-      # Docker build and push steps
+  publish-docker:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout published release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.release-sha }}
+          persist-credentials: false
+
+      - name: Verify release version
+        env:
+          EXPECTED_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          jq -er --arg v "$EXPECTED_VERSION" '.version == $v' package.json > /dev/null
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -283,33 +322,50 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract version from package.json
-        id: package-version
-        if: steps.release-state.outputs.published == 'true'
-        run: |
-          VERSION="${{ steps.release-state.outputs.version }}"
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Detected version: $VERSION"
-
       - name: Build and push Docker image
-        if: steps.release-state.outputs.published == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/bungee:latest
-            ghcr.io/${{ github.repository_owner }}/bungee:${{ steps.package-version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/bungee:${{ needs.release.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Build and upload binaries to GitHub Release
-      - name: Build binaries
-        if: steps.release-state.outputs.published == 'true'
-        run: bun run build:binaries
+  publish-binaries:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout published release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.release-sha }}
+          persist-credentials: false
+
+      - name: Verify release version
+        env:
+          EXPECTED_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          jq -er --arg v "$EXPECTED_VERSION" '.version == $v' package.json > /dev/null
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build release binaries
+        run: bun run build:full
 
       - name: Upload binaries to GitHub Release
-        if: steps.release-state.outputs.published == 'true'
-        run: bun scripts/release/upload-binaries.ts ${{ steps.package-version.outputs.version }}
+        run: bun scripts/release/upload-binaries.ts ${{ needs.release.outputs.version }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
