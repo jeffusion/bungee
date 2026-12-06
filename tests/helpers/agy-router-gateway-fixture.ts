@@ -1,11 +1,5 @@
-import { expect, test } from 'bun:test';
+import { expect } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import {
-  cleanupGatewayFixture, createGatewayFixture, recordOwnedWorkers, releasePortBlock,
-  requestJson, reservePortBlock, startTrackedGatewayMaster, stopOwnedMaster, waitForHealth, waitUntil,
-  type GatewayMasterStartupState,
-} from '../helpers/gateway-runtime';
-
 const nativeId = 'gemini-4-neon-low';
 const replacedId = 'gemini-4-neon-high';
 const unavailableId = 'gemini-fixture-removed';
@@ -35,7 +29,7 @@ const eventStream = (events: unknown[], done = false) => new Response(
   { headers: { 'content-type': 'text/event-stream' } },
 );
 
-test('agy-router adds and replaces models while preserving unbound Cloud Code traffic and isolating credentials', async () => {
+export function createAgyRouterGatewayFixture() {
   const nativeCalls: Array<{ path: string; body: string }> = [];
   const externalPaths: string[] = [];
   const native = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
@@ -77,70 +71,41 @@ test('agy-router adds and replaces models while preserving unbound Cloud Code tr
     return new Response('unexpected external request', { status: 422 });
   } });
 
-  const startup: GatewayMasterStartupState = { attempted: false, errors: [] };
-  let fixture: Awaited<ReturnType<typeof createGatewayFixture>> | undefined;
-  let lease: Awaited<ReturnType<typeof reservePortBlock>> | undefined;
-  try {
-    fixture = await createGatewayFixture({ prefix: 'agy-router', plugins: ['agy-router', 'llm-protocol-adapter', 'models-dev'] });
-    lease = await reservePortBlock();
-    const master = await startTrackedGatewayMaster(startup, fixture, lease);
-    await waitForHealth(master, lease.base, fixture);
-    const management = 'http://127.0.0.1:' + lease.base;
-    const proxy = 'http://127.0.0.1:' + lease.block.ports[1];
-    const initial = (await requestJson(management + '/api/config', {}, fixture)).body as { revision: number };
-    const serviceId = randomUUID();
-    const routeId = randomUUID();
-    const unavailableRouteId = randomUUID();
-    const endpoint = (target: string) => ({ id: randomUUID(), position: 0, target, weight: 100, priority: 1, is_disabled: false, plugins: [] });
-    const model = (identity: { alias: string } | { source: string }, label: string, name: string,
-      protocol: 'chat_completions' | 'gemini_generate_content') =>
-      ({ ...identity, label, model: name, contextWindow: 131072, target: protocol === 'chat_completions'
-        ? { type: 'service', id: serviceId, protocol } : { type: 'route', id: routeId, protocol } });
-    const externalEndpoint = { ...endpoint(external.url.origin), request: { headers: { add: { authorization: upstreamBearer } } } };
-    const mutation = randomUUID();
-    const result = await requestJson(management + '/api/config', {
-      method: 'PUT', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ expected_revision: initial.revision, mutation_id: mutation, aggregate: {
-        plugin_activations: [{ plugin_name: 'agy-router' }],
-        logical_configuration: {
-          plugins: [],
-          services: [{ id: serviceId, position: 0, name: 'External fixture', plugins: [],
-            failover: { enabled: true, retry_on_response: ['External model request failed'] }, endpoints: [
-            { ...externalEndpoint, id: randomUUID(), target: external.url.origin + '/first', priority: 1 },
-            { ...externalEndpoint, position: 1, priority: 2 },
-          ] }],
-          routes: [{ id: routeId, position: 0, path: '/gemini-target/', endpoints: [{ ...externalEndpoint, id: randomUUID() }],
-            path_rewrite: { '^/gemini-target': '' }, plugins: [],
-            rate_limit: { enabled: true, burst: 1, requests_per_second: 0.01, key_expression: '{{ "gemini" + url.search }}' } },
-          { id: unavailableRouteId, position: 1, path: '/unavailable/', endpoints: [], plugins: [],
-            direct_response: { enabled: true, status: 200 } },
-          { id: randomUUID(), position: 2, path: '/', endpoints: [endpoint(native.url.origin)],
-            rate_limit: { enabled: true, burst: 100, requests_per_second: 100, key_expression: '{{ headers.authorization }}' },
-            plugins: [{ id: randomUUID(), position: 0, name: 'agy-router', enabled: true, options: { models: [
-              model({ alias: 'chat-fixture' }, 'Bungee Chat Fixture', 'fixture-chat', 'chat_completions'),
-              model({ alias: 'gemini-fixture' }, 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'),
-              { ...model({ source: replacedId }, 'Bungee Replacement Fixture', 'fixture-replacement', 'chat_completions'), provider: 'fixture',
-                target: { type: 'route', id: routeId, protocol: 'chat_completions' } },
-              { ...model({ source: unavailableId }, 'Unavailable Fixture', 'fixture-unavailable', 'chat_completions'),
-                target: { type: 'route', id: unavailableRouteId, protocol: 'chat_completions' } },
-            ] } }],
-          }],
-        },
-      } }),
-    }, fixture);
-    expect(result.response.status).toBe(202);
-    const readyFixture = fixture;
-    await waitUntil(async () => {
-      const value = (await requestJson(management + '/api/config/operations/' + mutation, {}, readyFixture)).body as { operation?: { state: string } };
-      if (['failed', 'degraded'].includes(value.operation?.state ?? '')) throw new Error(JSON.stringify(value));
-      return value.operation?.state === 'converged';
-    }, 'AGY configuration did not converge', 30_000);
-    const runtime = (await requestJson(management + '/api/config/runtime', {}, fixture)).body as {
-      workers: Parameters<typeof recordOwnedWorkers>[1];
-    };
-    await recordOwnedWorkers(master, runtime.workers);
-
-    const post = (path: string, body: string, extra = {}) => fetch(proxy + path, { method: 'POST',
+  const serviceId = randomUUID();
+  const routeId = randomUUID();
+  const unavailableRouteId = randomUUID();
+  const endpoint = (target: string) => ({ id: randomUUID(), position: 0, target, weight: 100, priority: 1, is_disabled: false, plugins: [] });
+  const model = (identity: { alias: string } | { source: string }, label: string, name: string,
+    protocol: 'chat_completions' | 'gemini_generate_content') =>
+    ({ ...identity, label, model: name, contextWindow: 131072, target: protocol === 'chat_completions'
+      ? { type: 'service', id: serviceId, protocol } : { type: 'route', id: routeId, protocol } });
+  const externalEndpoint = { ...endpoint(external.url.origin), request: { headers: { add: { authorization: upstreamBearer } } } };
+  const services = [{ id: serviceId, position: 3, name: 'AGY external fixture', plugins: [],
+    failover: { enabled: true, retry_on_response: ['External model request failed'] }, endpoints: [
+      { ...externalEndpoint, id: randomUUID(), target: external.url.origin + '/first', priority: 1 },
+      { ...externalEndpoint, position: 1, priority: 2 },
+    ] }];
+  const routes = [
+    { id: routeId, position: 9, path: '/agy-gemini-target/', endpoints: [{ ...externalEndpoint, id: randomUUID() }],
+      path_rewrite: { '^/agy-gemini-target': '' }, plugins: [],
+      rate_limit: { enabled: true, burst: 1, requests_per_second: 0.01, key_expression: '{{ "gemini" + url.search }}' } },
+    { id: unavailableRouteId, position: 10, path: '/agy-unavailable/', endpoints: [], plugins: [],
+      direct_response: { enabled: true, status: 200 } },
+    { id: randomUUID(), position: 11, path: '/agy/', endpoints: [endpoint(native.url.origin)],
+      path_rewrite: { '^/agy': '' },
+      rate_limit: { enabled: true, burst: 100, requests_per_second: 100, key_expression: '{{ headers.authorization }}' },
+      plugins: [{ id: randomUUID(), position: 0, name: 'agy-router', enabled: true, options: { models: [
+        model({ alias: 'chat-fixture' }, 'Bungee Chat Fixture', 'fixture-chat', 'chat_completions'),
+        model({ alias: 'gemini-fixture' }, 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'),
+        { ...model({ source: replacedId }, 'Bungee Replacement Fixture', 'fixture-replacement', 'chat_completions'), provider: 'fixture',
+          target: { type: 'route', id: routeId, protocol: 'chat_completions' } },
+        { ...model({ source: unavailableId }, 'Unavailable Fixture', 'fixture-unavailable', 'chat_completions'),
+          target: { type: 'route', id: unavailableRouteId, protocol: 'chat_completions' } },
+      ] } }],
+    },
+  ];
+  async function verify(proxy: string) {
+    const post = (path: string, body: string, extra = {}) => fetch(proxy + '/agy' + path, { method: 'POST',
       headers: { 'content-type': 'application/json', authorization: googleBearer, ...extra }, body,
       signal: AbortSignal.timeout(10_000) });
     const directory = await post('/v1internal:fetchAvailableModels', '{"project":"fake-project"}');
@@ -206,15 +171,10 @@ test('agy-router adds and replaces models while preserving unbound Cloud Code tr
     expect(await unavailable.json()).toEqual({ error: 'dispatch_target_unavailable' });
     expect(nativeCalls).toHaveLength(4);
     expect(externalPaths).toHaveLength(4);
-  } finally {
-    try {
-      if (startup.master) await stopOwnedMaster(startup.master);
-      if (lease) await releasePortBlock(lease);
-      if (fixture) await cleanupGatewayFixture(fixture, {
-        startupAttempted: startup.attempted, master: startup.master, shutdownVerified: true, portsVerifiedClosed: true,
-      });
-    } finally {
-      await Promise.all([native.stop(true), external.stop(true)]);
-    }
   }
-}, 90_000);
+
+  return {
+    services, routes, verify,
+    async stop() { await Promise.all([native.stop(true), external.stop(true)]); },
+  };
+}
