@@ -314,10 +314,26 @@ describe('规范内容贡献', () => {
     expect(finished.at(-1)).toEqual(['turn', { state: 'cancelled' }]);
   });
 
-  test('Gemini 流式候选不猜测索引，明确失败与 incomplete 不被未知候选覆盖', () => {
+  test('Gemini 单候选流可省略索引，归属不明时保留明确失败与部分完成', () => {
     const context = { transportType: 'http' as const, method: 'POST', path: '/models/test:streamGenerateContent' };
+    const cloudCode = { ...context, path: '/agy/v1internal:streamGenerateContent' };
+    const content = { candidates: [{ content: { role: 'model' } }] };
+    const stop = { candidates: [{ finishReason: 'STOP' }] };
+    for (const [generationConfig, conflictingFrame, expected] of [
+      [undefined, undefined, { state: 'succeeded' }],
+      [{ candidateCount: 1 }, undefined, { state: 'succeeded' }],
+      [{ candidateCount: 2 }, undefined, undefined],
+      [{ candidateCount: 1 }, { candidates: [{ index: 1, finishReason: 'STOP' }] }, undefined],
+    ] as const) {
+      const observer = gemini.http(cloudCode, true, { request: { contents: [], generationConfig } });
+      observer.observe({ response: content }, undefined);
+      expect(observer.end?.()).toBeUndefined();
+      observer.observe({ response: stop }, undefined);
+      if (conflictingFrame) observer.observe({ response: conflictingFrame }, undefined);
+      expect(observer.end?.()).toEqual(expected);
+    }
     const unknown = gemini.http(context, true);
-    unknown.observe({ candidates: [{ finishReason: 'STOP' }] }, undefined);
+    unknown.observe(stop, undefined);
     expect(unknown.end?.()).toBeUndefined();
     const incomplete = gemini.http(context, true);
     incomplete.observe({ candidates: [{ index: 0, content: { role: 'model' } }, { index: 1, finishReason: 'MAX_TOKENS' }] }, undefined);

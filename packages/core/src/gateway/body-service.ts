@@ -81,6 +81,7 @@ export class BodySource {
   private output?: ReadableStream<Uint8Array>;
   private bufferPromise?: Promise<Uint8Array>;
   private jsonPromise?: Promise<unknown>;
+  private jsonValue?: unknown;
   private mutableJSON?: Promise<unknown>;
   private decodedPromise?: Promise<Uint8Array>;
   private eventsPromise?: Promise<readonly BodyEvent[]>;
@@ -163,7 +164,7 @@ export class BodySource {
     });
   }
   private hold(bytes: number): void { this.lease.add(bytes); }
-  private clear(): void {this.eventDecodedLease.dispose();this.eventDecoded=[];this.eventDecodedSize=0;this.lease.dispose();this.optionalCache=false;this.collectedSize=0;this.chunks=[];this.bytes=undefined;this.jsonPromise=undefined;this.mutableJSON=undefined;this.decodedPromise=undefined;this.eventsPromise=undefined; }
+  private clear(): void {this.eventDecodedLease.dispose();this.eventDecoded=[];this.eventDecodedSize=0;this.lease.dispose();this.optionalCache=false;this.collectedSize=0;this.chunks=[];this.bytes=undefined;this.jsonPromise=undefined;this.jsonValue=undefined;this.mutableJSON=undefined;this.decodedPromise=undefined;this.eventsPromise=undefined; }
   dispose(): void { this.disposed=true;if(!this.captures.size)this.clear(); }
   /** Optional retention follows actual pulls. Releasing a consumer never cancels the wire. */
   retain(max: number, stop: (error: BodyProcessingError) => void,logging=false): () => void {
@@ -342,9 +343,14 @@ export class BodySource {
       if(!bytes.byteLength && emptyObject)return freezeBodyValue({});
       try{bodyMetrics.jsonParses++;const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));this.hold(bytes.byteLength*2);return freezeBodyValue(value);}
       catch(error){if(error instanceof BodyProcessingError)throw error;throw BodyProcessingError.wrap(400,'invalid_json_body',error);}
-    })();this.jsonOptional=optional;this.jsonPromise=work;void work.catch(()=>{if(this.jsonPromise===work)this.jsonPromise=undefined;});}
+    })();this.jsonOptional=optional;this.jsonPromise=work;void work.then(
+      value=>{if(this.jsonPromise===work)this.jsonValue=value;},
+      ()=>{if(this.jsonPromise===work)this.jsonPromise=undefined;},
+    );}
     return this.jsonPromise;
   }
+  /** An observation can reuse completed parsing without consuming or retaining the wire. */
+  get parsedJson(): unknown { return this.jsonValue; }
   async json(reason: string, emptyObject=false): Promise<any> {
     if(!this.reasons.includes(reason))this.reasons.push(reason);
     this.mutableJSON ??= this.canonicalJSON(emptyObject).then(async value=>{this.hold((await this.cachedDecoded()).byteLength*2);return structuredClone(value);});
