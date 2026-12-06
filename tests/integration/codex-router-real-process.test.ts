@@ -11,6 +11,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createCodexRouterGatewayFixture, seedCodexRouterCatalog, registerCodexProbeTargets, CODEX_PROCESS_PROBE, CODEX_MODELS, CODEX_CHAT_MODEL, CODEX_ANTHROPIC_MODEL, CODEX_DEEPSEEK_MODEL} from '../helpers/codex-router-gateway-fixture';
+import {createAgyRouterGatewayFixture} from '../helpers/agy-router-gateway-fixture';
 import {
   cleanupGatewayFixture, quarantinePortBlock, recordOwnedWorkers, releasePortBlock, requestJson,
   reservePortBlock, safeGatewayError, startTrackedGatewayMaster, stopOwnedMaster, waitForHealth, waitUntil,
@@ -91,6 +92,7 @@ function anthropicEvents() {return [
 
 describe('CodexRouter actual master + two workers (local catalog/protocol fixtures)', () => {
   let fixture: GatewayFixture | undefined, lease: PortLease | undefined, master: OwnedMaster | undefined;
+  let agy: ReturnType<typeof createAgyRouterGatewayFixture> | undefined;
   let upstream: ReturnType<typeof Bun.serve<{headers: Headers}>> | undefined;
   const startup: GatewayMasterStartupState = {attempted: false, errors: []};
   const calls: Call[] = [], sockets = new Set<Socket>();
@@ -112,6 +114,7 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
   }
   beforeAll(async () => {
     fixture = await createCodexRouterGatewayFixture(); lease = await reservePortBlock();
+    agy = createAgyRouterGatewayFixture();
     if (process.env.BUNGEE_CODEX_CLI_PROBE === '1') nativeCatalogModel = await bundledCodexCatalogModel(fixture.root);
     upstream = Bun.serve<{headers: Headers}>({hostname: '127.0.0.1', port: 0,
       async fetch(request, server) {
@@ -363,12 +366,13 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       {provider: 'deepseek', source: CODEX_MODELS[4], model: CODEX_DEEPSEEK_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
     ];
     aggregate = {
-      plugin_activations: ['models-dev', 'llm-protocol-adapter', 'codex-router', 'key-access', 'token-metering', 'token-stats', 'request-logs', CODEX_PROCESS_PROBE].map(plugin_name => ({plugin_name})),
+      plugin_activations: ['models-dev', 'llm-protocol-adapter', 'agy-router', 'codex-router', 'key-access', 'token-metering', 'token-stats', 'request-logs', CODEX_PROCESS_PROBE].map(plugin_name => ({plugin_name})),
       logical_configuration: {
         plugins: [binding(CODEX_PROCESS_PROBE, 22)],
         services: [
           {id: CHAT, position: 1, name: 'Chat fixture', plugins: [], endpoints: [endpoint(13)]},
           {id: NATIVE_RELAY_SVC, position: 2, name: 'Native relay fixture', plugins: [], endpoints: [endpoint(60, '/v1/')]},
+          ...agy.services,
         ],
         routes: [
           {id: ENTRY, position: 1, path: '/codex/', websocket: {enabled: true}, endpoints: [endpoint(11)],
@@ -378,6 +382,7 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
           {id: NATIVE_WS, position: 4, path: '/native-ws-target/', websocket: {enabled: true}, endpoints: [endpoint(15)], path_rewrite: {'^/native-ws-target': ''}, plugins: []},
           {id: uuid(56), position: 7, path: '/codex-relay-service/v1/', endpoints: [endpoint(66, '/v1/')], path_rewrite: {'^/codex-relay-service/v1': ''}, plugins: []},
           entry(ENTRY_RELAY_SERVICE, 8, '/codex-relay-service', 73, structuredClone(models), {type: 'service', id: NATIVE_RELAY_SVC}),
+          ...agy.routes,
         ],
       },
     };
@@ -1027,6 +1032,11 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     } finally {await socket.close();}
   }, 60000);
 
+  test('agy-router adds and replaces models while preserving unbound Cloud Code traffic and isolating credentials', async () => {
+    if (!agy) throw new Error('AGY fixture unavailable');
+    await agy.verify(proxy);
+  }, 30_000);
+
   afterAll(async () => {
     const errors: unknown[] = [...startup.errors]; const evidence = fixture;
     let shutdownVerified = false, portsVerifiedClosed = !startup.attempted;
@@ -1034,6 +1044,7 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     if (master) try {await stopOwnedMaster(master); shutdownVerified = true;} catch (error) {errors.push(error);}
     let upstreamClosed = true;
     if (upstream) try {await upstream.stop(true);} catch (error) {upstreamClosed = false; errors.push(error);}
+    if (agy) try {await agy.stop();} catch (error) {upstreamClosed = false; errors.push(error);}
     if (lease) try {await releasePortBlock(lease); portsVerifiedClosed = upstreamClosed;} catch (error) {quarantinePortBlock(lease); errors.push(error);}
     if (fixture) try {
       if (preserveFixture) console.error(`codex_router_metering_failure: preserving private fixture ${fixture.root}`);
