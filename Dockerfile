@@ -26,26 +26,26 @@ RUN bun install --frozen-lockfile
 # ---- Build Stage ----
 FROM deps AS build
 # Copy all source code
+COPY tsconfig.json ./
 COPY packages/ui ./packages/ui
 COPY packages/types ./packages/types
 COPY packages/core ./packages/core
 COPY packages/llms ./packages/llms
 COPY plugins ./plugins
-COPY scripts/build/bundle-ui.ts ./scripts/build/
-COPY scripts/build/build-external-plugins.ts ./scripts/build/
-COPY scripts/build/build-binaries.ts ./scripts/build/
-COPY scripts/checks/check-gateway-architecture.ts ./scripts/checks/
-COPY scripts/tests/unit/checks/check-gateway-architecture.test.ts ./scripts/tests/unit/checks/
+COPY scripts/build ./scripts/build
 
-# Run complete build pipeline
+# Run complete build pipeline (aligned with root package.json build order)
 # 1. Build Types (typescript) → packages/types/dist/
-# 2. Build UI (vite) → packages/ui/dist/
-# 3. Bundle UI assets into TypeScript → packages/core/src/ui/assets.ts
-RUN bun run check:architecture && \
-    bun run build:types && \
+# 2. Build LLMs → packages/llms/dist/
+# 3. Generate native widget registry → packages/ui/src/components/native-widgets/generated.ts
+# 4. Build UI (vite) → packages/ui/dist/
+# 5. Bundle UI assets into TypeScript → packages/core/src/ui/assets.ts
+# 6. Build target binary archive and populate /usr/app/runtime
+RUN bun run build:types && \
+    bun run build:llms && \
+    bun run generate:widgets && \
     bun run build:ui && \
     bun run bundle:ui && \
-    bun run build:llms && \
     binary_name="$(bun -e 'import { getBinaryName } from "./packages/core/src/updates/names.ts"; console.log(getBinaryName())')" && \
     bun run build:binaries --target "$binary_name" && \
     version="$(bun -e 'console.log(require("./package.json").version)')" && \

@@ -42,8 +42,8 @@ jobs:
         with:
           bun-version: '1.4.2'
       - run: bun install --frozen-lockfile
-      - name: Check test hygiene
-        run: bun scripts/checks/check-test-hygiene.ts
+      - name: Check architecture and test hygiene
+        run: bun run check:architecture
       - name: Select the cumulative test scope
         id: plan
         env:
@@ -195,11 +195,50 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  docker:
+    needs: plan
+    if: needs.plan.outputs.mode != 'none'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build production Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: bungee:ci-check
+          cache-from: type=gha
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max' || '' }}
+      - name: Verify production container runtime layout
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh bungee:ci-check -ec '
+            version="$(cat /usr/app/runtime/version.txt)"
+            printf "%s\n" "$version" | grep -Eq "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+            case "$(uname -m)" in
+              x86_64) binary_name=bungee-linux ;;
+              aarch64|arm64) binary_name=bungee-linux-arm64 ;;
+              *) echo "unsupported container architecture: $(uname -m)" >&2; exit 1 ;;
+            esac
+            test -x "/usr/app/runtime/bin/$version/$binary_name"
+            test -d "/usr/app/runtime/bin/$version/plugins"
+          '
+
   proof:
-    needs: [plan, test]
-    if: ${{ always() && needs.plan.result == 'success' && needs.test.result == 'success' }}
+    needs: [plan, test, docker]
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Require all planned validation jobs to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -e '.plan.result == "success" and .test.result == "success" and (if .plan.outputs.mode == "none" then .docker.result == "skipped" else .docker.result == "success" end)' <<< "$NEEDS"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
