@@ -8,12 +8,12 @@
 
   let { id, provider, catalogVersion, value, disabled = false, label, placeholder, searchLabel, emptyLabel,
     loadingLabel, errorLabel, retryLabel, loadedLabel, completeLabel, loadMoreLabel, onchange,
-    catalogPlugin = 'token-stats', catalogPath = '/pricing/models' }: {
+    catalogPlugin = 'token-stats', catalogPath = '/pricing/models', status }: {
     id?: string; provider: string; catalogVersion: number | null; value: string; disabled?: boolean;
     label: string; placeholder: string; searchLabel: string; emptyLabel: string;
     loadingLabel: string; errorLabel: string; retryLabel: string;
     loadedLabel: string; completeLabel: string; loadMoreLabel: string; onchange: (model: string, option?: ModelOption) => void;
-    catalogPlugin?: string; catalogPath?: string;
+    catalogPlugin?: string; catalogPath?: string; status?: 'error' | 'warning';
   } = $props();
   let results = $state<PricingModelSearchState>({ models: [], total: 0, page: 1, pageSize: 50, loading: false, error: false });
   const optionsById = new Map<string, ModelOption>();
@@ -29,7 +29,7 @@
   onMount(() => () => modelSearch.destroy());
 </script>
 
-<BSelect {id} {value} {options} disabled={disabled || !provider} ariaLabel={label} {placeholder}
+<BSelect {id} {value} {options} {status} disabled={disabled || !provider} ariaLabel={label} {placeholder}
   rootTestId="price-model-picker"
   searchLabels={{ search: searchLabel, loading: loadingLabel, error: errorLabel, empty: emptyLabel,
     retry: retryLabel, loaded: loadedLabel, complete: completeLabel, loadMore: loadMoreLabel }}

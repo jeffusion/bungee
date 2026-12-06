@@ -209,8 +209,8 @@
   {#each schema as field (field.name)}
     {#if typeof field?.name === 'string' ? visibleFieldNames.has(field.name) : true}
       <div class="space-y-1.5">
-        {#if pluginName === 'agy-router' && field.name === 'models'}
-          <p class="nx-field-label">{$_(field.label)}</p>
+        {#if (pluginName === 'agy-router' || pluginName === 'codex-router') && field.name === 'models'}
+          <div class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_(field.label)}</div>
         {:else if field.type !== 'boolean' && !(pluginName === 'codex-router' && field.name === 'collaborationRelay')}
           <label class="font-mono text-[11px] uppercase tracking-command text-zinc-400 block" for={field.name}>
             // {$_(field.label)}

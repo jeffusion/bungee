@@ -1,13 +1,15 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
   import { getPluginText } from '$utils/plugin-i18n';
-  import { BSelect } from '$components/industrial';
+  import { BSelect, SegmentedControl } from '$components/industrial';
   import { Label } from '$components/ui/label';
   import type { CodexGatewayTarget } from './gateway-targets';
 
-  let { id, label, pluginName = 'codex-router', value, targets, loading = false, error = false, onchange }:
+  let { id, label, pluginName = 'codex-router', value, targets, loading = false, error = false, status, typeStatus, compact = false, errorMessage, errorId, onchange }:
     { id: string; label: string; pluginName?: string; value?: { type: 'route' | 'service'; id: string }; targets: CodexGatewayTarget[];
-      loading?: boolean; error?: boolean; onchange: (target: { type: 'route' | 'service'; id: string }) => void } = $props();
+      loading?: boolean; error?: boolean; status?: 'error' | 'warning'; typeStatus?: 'error' | 'warning'; compact?: boolean;
+      errorMessage?: string; errorId?: string;
+      onchange: (target: { type: 'route' | 'service'; id: string }) => void } = $props();
   const t = (key: string) => $isLoading ? '' : getPluginText(`editor.${key}`, pluginName, (key, options) => $_(key, options));
   const typeOptions = $derived((['route', 'service'] as const).map(type => ({ value: type, label: t(type) })));
   const targetType = $derived(value?.type === 'route' || value?.type === 'service' ? value.type : '');
@@ -18,20 +20,40 @@
     }
     return result;
   });
+
+  function changeType(type: string | string[]) {
+    if ((type === 'route' || type === 'service') && type !== targetType) onchange({ type, id: '' });
+  }
 </script>
 
-<div class="grid min-w-0 gap-3 sm:grid-cols-2">
+{#snippet targetField()}
   <div class="min-w-0 space-y-1.5">
-    <Label class="block" for={`${id}-type`}>{t('targetType')}</Label>
-    <BSelect id={`${id}-type`} searchable searchLabels={{ empty: t('noOptions') }} value={targetType}
-      options={typeOptions} ariaLabel={t('targetType')} placeholder={t('targetTypePlaceholder')}
-      onchange={type => { if ((type === 'route' || type === 'service') && type !== targetType) onchange({ type, id: '' }); }} />
-  </div>
-  <div class="min-w-0 space-y-1.5">
-    <Label class="block" for={id}>{label}</Label>
+    {#if compact}
+      <div class="flex min-h-8 flex-wrap items-center justify-between gap-2">
+        <Label class="block" for={id}>{label}</Label>
+        <SegmentedControl size="sm" options={typeOptions} value={targetType} ariaLabel={t('targetType')} onchange={changeType} />
+      </div>
+    {:else}
+      <Label class="block" for={id}>{label}</Label>
+    {/if}
     <BSelect {id} searchable searchLabels={{ empty: t('noOptions') }} value={targetType ? value?.id ?? '' : ''}
       {options} ariaLabel={label} placeholder={t(targetType === 'route' ? 'routePlaceholder' : targetType === 'service' ? 'servicePlaceholder' : 'targetTypePlaceholder')}
-      {loading} disabled={loading || error || !targetType}
+      {loading} {status} disabled={loading || error || !targetType}
       onchange={id => { if (targetType) onchange({ type: targetType, id: String(id) }); }} />
+    {#if errorMessage}<p id={errorId} class="text-xs text-red-400">{errorMessage}</p>{/if}
   </div>
-</div>
+{/snippet}
+
+{#if compact}
+  {@render targetField()}
+{:else}
+  <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+    <div class="min-w-0 space-y-1.5">
+      <Label class="block" for={`${id}-type`}>{t('targetType')}</Label>
+      <BSelect id={`${id}-type`} searchable searchLabels={{ empty: t('noOptions') }} value={targetType}
+        options={typeOptions} status={typeStatus} ariaLabel={t('targetType')} placeholder={t('targetTypePlaceholder')}
+        onchange={changeType} />
+    </div>
+    {@render targetField()}
+  </div>
+{/if}

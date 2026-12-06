@@ -33,7 +33,6 @@
   let editingPluginIndex = $state<number | null>(null);
   let pluginConfig = $state<Record<string, any>>({});
   let configErrors = $state<Record<string, string>>({});
-  let agyEditorSession = $state(0);
   let dialogOpener = $state<HTMLElement | null>(null);
   onMount(async () => {
     try {
@@ -87,7 +86,6 @@
       selectedPluginName = plugin.name;
       pluginConfig = JSON.parse(JSON.stringify(plugin.options || {}));
     }
-    if (selectedPluginName === 'agy-router') agyEditorSession++;
 
     configErrors = {};
   }
@@ -329,24 +327,25 @@
             </div>
           {:else if selectedPluginName}
             {@const plugin = availablePlugins.find(p => p.name === selectedPluginName)}
-            {#if plugin?.description}
-              <p class="text-xs text-zinc-500">{getPluginText(plugin.description, plugin.name, $_)}</p>
+            {@const description = plugin?.description || plugin?.metadata?.description}
+            {#if plugin && description}
+              <p class="text-sm text-zinc-400">{getPluginText(description, plugin.name, $_)}</p>
             {/if}
           {/if}
 
           {#if selectedPluginName && selectedPluginSchema.length > 0}
             <div class="border-t border-carbon-600 pt-3">
-              <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
-              {#key selectedPluginName === 'agy-router' ? agyEditorSession : null}
-                <DynamicPluginForm
-                  pluginName={selectedPluginName || ''}
-                  schema={selectedPluginSchema}
-                  bind:value={pluginConfig}
-                  bind:errors={configErrors}
-                  onchange={handleConfigChange}
-                  onvalidate={handleConfigValidate}
-                />
-              {/key}
+              {#if selectedPluginName !== 'agy-router'}
+                <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
+              {/if}
+              <DynamicPluginForm
+                pluginName={selectedPluginName}
+                schema={selectedPluginSchema}
+                bind:value={pluginConfig}
+                bind:errors={configErrors}
+                onchange={handleConfigChange}
+                onvalidate={handleConfigValidate}
+              />
             </div>
           {:else if selectedPluginName}
             <div class="border-l-2 border-l-sky-500 bg-sky-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-sky-200">
