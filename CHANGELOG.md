@@ -1,3 +1,10 @@
+# [6.20.0](https://github.com/jeffusion/bungee/compare/v6.19.5...v6.20.0) (2026-12-06)
+
+
+### Features
+
+* **logs:** 优化请求详情时间线展示并修复共享弹窗关闭按钮居中 ([fdc68e0](https://github.com/jeffusion/bungee/commit/fdc68e064ffa2a0153e8fb0efb0aec4e4e85e3c9))
+
 ## [6.19.5](https://github.com/jeffusion/bungee/compare/v6.19.4...v6.19.5) (2026-12-06)
 
 
