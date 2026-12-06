@@ -59,7 +59,7 @@ describe('dashboard request results and native attempt facts',()=>{
       expect(dto.history.responseTime.slice(-3)).toEqual([2,10,0]);
     }finally{clock.mockRestore();}
   });
-  test('connection upstream attempts count real handshakes separately and include pending attempts in rate denominators',async()=>{
+  test('connection upstream attempts count real handshakes separately and exclude pending attempts from rate denominators',async()=>{
     const {writer,query}=service();await insert(writer,'request');
     for(const [id,status,transportOutcome] of [
       ['handshake',101,'completed'],['rejected',403,'failed'],['pending',null,'pending'],
@@ -72,7 +72,7 @@ describe('dashboard request results and native attempt facts',()=>{
     expect(snapshot.upstreams).toMatchObject([{scope:'request',totalRequests:1,successRequests:1,failedRequests:0,successRate:100,failureRate:0}]);
     expect(snapshot.connectionUpstreams).toMatchObject([{
       scope:'connection',totalRequests:3,successRequests:1,failedRequests:1,
-      successRate:1/3*100,failureRate:1/3*100,transportCounts:{completed:1,failed:1,pending:1},
+      successRate:50,failureRate:50,cancelledRequests:0,transportCounts:{completed:1,failed:1,pending:1},
     }]);
     expect(snapshot.totalRequests).toBe(1);expect(snapshot.totalConnections).toBe(0);
     for(const [id,status] of [['handshake',101],['rejected',403],['pending',null]] as const)
@@ -93,7 +93,7 @@ describe('dashboard request results and native attempt facts',()=>{
       status2xx:1,status3xx:0,status4xx:0,status5xx:1,statusOther:0,failed2xx:0,
       httpStatusCounts:{status2xx:1,status3xx:0,status4xx:0,status5xx:1,statusOther:0},
       transportCounts:{pending:1,completed:4,failed:1,cancelled:3,unknown:2},
-       successRate:3/11*100,failureRate:3/11*100})]);
+       successRate:37.5,failureRate:37.5,cancelledRequests:2})]);
     expect(snapshot.totalRequests).toBe(2);
   });
   test('protocol, transport and HTTP failures use the primary reducer; cancelled and incomplete remain independent',async()=>{
@@ -101,35 +101,66 @@ describe('dashboard request results and native attempt facts',()=>{
     await insert(writer,'timeout',{transport:'failed'});await insert(writer,'cancelled',{transport:'cancelled'});await insert(writer,'http-error',{status:503});
     const snapshot=await query.getDashboardStats(base,base+60000,'minute');
     expect(snapshot.timeSeries).toEqual([expect.objectContaining({totalRequests:6,successRequests:1,failedRequests:3,requestCounts:{running:0,succeeded:1,failed:3,cancelled:1,incomplete:1,unconfirmed:0}})]);
-    expect(snapshot.upstreams).toEqual([expect.objectContaining({unit:'attempt',totalRequests:6,successRequests:3,failedRequests:2,status2xx:5,status5xx:1,failed2xx:1,successRate:50,failureRate:33.33333333333333})]);
+    expect(snapshot.upstreams).toEqual([expect.objectContaining({unit:'attempt',totalRequests:6,successRequests:3,failedRequests:2,status2xx:5,status5xx:1,failed2xx:1,successRate:60,failureRate:40,cancelledRequests:1})]);
     expect(await query.getStats(base,base+60000)).toMatchObject({totalRequests:6,successRequests:1,failedRequests:3});
     expect(await query.getUpstreamFailureStats(base,base+60000)).toMatchObject([{failedRequests:2}]);
     expect(await query.getUpstreamStatusCodeStats(base,base+60000)).toMatchObject([{status2xx:5,failed2xx:1}]);
     const clock=spyOn(Date,'now').mockReturnValue(base+60000);try{
-      const handler=new StatsHandler(query);expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:1/6*100});
+      const handler=new StatsHandler(query);expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:20,failureRate:60});
       const dto=await(await handler.getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'))).json();
-      expect(dto.history.successRate.at(-1)).toBe(1/6*100);expect(dto.history.failureRate.at(-1)).toBe(50);
+      expect(dto.history.successRate.at(-1)).toBe(20);expect(dto.history.failureRate.at(-1)).toBe(60);
     }finally{clock.mockRestore();}
   });
-  test('request rates count every ended state and preserve null positions only without ended requests',async()=>{
+  test('request rates exclude cancelled and running while retaining incomplete and unconfirmed',async()=>{
     const {writer,query}=service();const handler=new StatsHandler(query);const clock=spyOn(Date,'now').mockReturnValue(base+60000);
     try{
       expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:null});
       const empty=await(await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();
       expect(empty.successRate).toHaveLength(60);expect(empty.successRate.every((value:unknown)=>value===null)).toBeTrue();expect(empty.failureRate).toEqual(empty.successRate);
-      await insert(writer,'cancel',{state:'cancelled'});await insert(writer,'partial',{state:'incomplete'});
-      writer.beginRequest(logInit('running'));writer.beginRequest(logInit('unknown'));writer.patchTransport(httpTransport('unknown'));writer.writeSemantic(closedObservation('unknown',undefined,'lost'));await writer.flush();
+      await insert(writer,'cancel',{state:'cancelled'});
+      writer.beginRequest(logInit('running'));await writer.flush();
+      expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:null,failureRate:null,totalRequests:2});
+      const excluded=await(await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();
+      expect(excluded.successRate.at(-1)).toBeNull();expect(excluded.failureRate.at(-1)).toBeNull();
+      await insert(writer,'partial',{state:'incomplete'});writer.beginRequest(logInit('unknown'));writer.patchTransport(httpTransport('unknown'));writer.writeSemantic(closedObservation('unknown',undefined,'lost'));await writer.flush();
       expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:0});
       const other=await(await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();expect(other.requests.at(-1)).toBe(4);expect(other.successRate.at(-1)).toBe(0);expect(other.failureRate.at(-1)).toBe(0);
-      await insert(writer,'success');expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:25});
-      const history=await(await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();expect(history.successRate.at(-1)).toBe(25);expect(history.failureRate.at(-1)).toBe(0);
+      await insert(writer,'success');expect(await(await handler.getSnapshot()).json()).toMatchObject({successRate:33.33333333333333});
+      const history=await(await handler.getHistoryV2(new Request('http://localhost/api/stats/history/v2?range=1h'))).json();expect(history.successRate.at(-1)).toBeCloseTo(33.3333,4);expect(history.failureRate.at(-1)).toBe(0);
       expect(history.successRate.slice(0,-1).every((value:unknown)=>value===null)).toBeTrue();expect(history.failureRate.slice(0,-1).every((value:unknown)=>value===null)).toBeTrue();
     }finally{clock.mockRestore();}
   });
   test('distribution filters preserve full native attempt totals without treating cancellation as failure',async()=>{
     const {writer,query}=service();await insert(writer,'ok');await insert(writer,'failed',{transport:'failed'});await insert(writer,'cancel',{transport:'cancelled'});
     for(const [type,count] of [['all',3],['success',1],['failure',1]] as const)expect(await query.getUnifiedUpstreamStats(base,base+60000,type)).toEqual([
-      expect.objectContaining({count,totalRequests:3,successRequests:1,failedRequests:1,failureRate:33.33333333333333,transportCounts:{pending:0,completed:1,failed:1,cancelled:1,unknown:0}})]);
+      expect.objectContaining({count,totalRequests:3,successRequests:1,failedRequests:1,successRate:50,failureRate:50,cancelledRequests:1,transportCounts:{pending:0,completed:1,failed:1,cancelled:1,unknown:0}})]);
+  });
+  test('excludes pending and cancelled attempts without losing traffic or double-counting a cancellation',async()=>{
+    const {writer,query}=service();
+    attempt(writer,'cancelled-http','request',200,'cancelled');
+    for(const [id,protocolOutcome] of [['pending',undefined],['cancelled-pending','cancelled']] as const){
+      writer.writeAttempt({scope:'request',revision:1,requestId:id,accessId:'request',recordKind:'attempt',timestamp:base,
+        method:'GET',path:'/test',duration:10,status:null,transportType:'http',transportOutcome:'pending',protocolOutcome,upstream:target});
+    }
+    await writer.flush();
+    expect((await query.getDashboardStats(base,base+60000,'minute')).upstreams).toMatchObject([{
+      totalRequests:3,percentage:100,successRequests:0,failedRequests:0,cancelledRequests:2,successRate:null,failureRate:null,
+    }]);
+    attempt(writer,'success','request',200);await writer.flush();
+    expect((await query.getDashboardStats(base,base+60000,'minute')).upstreams).toMatchObject([{
+      totalRequests:4,successRequests:1,cancelledRequests:2,successRate:100,failureRate:0,
+    }]);
+  });
+  test('uses HTTP protocol completion with cancelled but not unknown transport',async()=>{
+    const {writer,query}=service();
+    for(const transportOutcome of ['cancelled','unknown'] as const){
+      writer.writeAttempt({scope:'request',revision:1,requestId:transportOutcome,accessId:'request',recordKind:'attempt',timestamp:base,
+        method:'GET',path:'/test',duration:10,status:200,transportType:'http',transportOutcome,protocolOutcome:'completed',upstream:target});
+      await writer.flush();
+      const {upstreams}=await query.getDashboardStats(base,base+60000,'minute');
+      expect(upstreams).toMatchObject([{successRequests:1,failedRequests:0,cancelledRequests:0,
+        successRate:transportOutcome==='cancelled'?100:50,failureRate:0,transportCounts:{cancelled:1}}]);
+    }
   });
   test('a retried request counts once while its distinct native attempts retain their original statuses',async()=>{
     const {writer,query,db}=service();writer.beginRequest(logInit('chain',{startedAt:base}));
@@ -166,7 +197,8 @@ describe('dashboard request results and native attempt facts',()=>{
     expect(response.status).toBe(200);expect(dto.endTime-dto.startTime).toBe(3600000);expect(dto.units).toEqual({history:'request',upstreams:'upstream_attempt'});
     expect(dto.history.requests.reduce((sum:number,n:number)=>sum+n,0)).toBe(2);expect(dto.history.errors.reduce((sum:number,n:number)=>sum+n,0)).toBe(0);
     expect(dto.history.requestCounts.cancelled.reduce((sum:number,n:number)=>sum+n,0)).toBe(1);
-    const active=dto.history.requests.findIndex((count:number)=>count>0);expect(dto.history.successRate[active]).toBe(50);expect(dto.history.failureRate[active]).toBe(0);
-    expect(dto.upstreams[0]).toMatchObject({successRate:50,failureRate:0,transportCounts:{cancelled:1}});
+    expect(dto).toMatchObject({successRate:100,failureRate:0,requestCounts:{cancelled:1}});
+    const active=dto.history.requests.findIndex((count:number)=>count>0);expect(dto.history.successRate[active]).toBe(100);expect(dto.history.failureRate[active]).toBe(0);
+    expect(dto.upstreams[0]).toMatchObject({successRate:100,failureRate:0,cancelledRequests:1,transportCounts:{cancelled:1}});
   });
 });

@@ -45,6 +45,7 @@ export const BUILTIN_CARDS: CardDefinition[] = definitions.map(([id, title, grou
 }));
 export interface KpiMetric {
   value: string | number | null;
+  valueTitle?: string;
   unit: string;
   tone?: 'auto' | 'ok' | 'warn' | 'danger' | 'accent';
   trend?: number | null;
