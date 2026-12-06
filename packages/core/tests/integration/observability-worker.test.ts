@@ -96,7 +96,7 @@ test('a locked access database leaves heartbeat and management health responsive
     const adapter=join(root,'locked-write.ts');
     await writeFile(adapter,'export function createObservationAdapter(observation){return { write:()=>observation.withDatabase(db=>db.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at,record_kind,main_request) VALUES (\'lock-control\',1000,\'GET\',\'/locked\',200,1,1,\'attempt\',0)").run().changes) };}');
     await stats.registerObservationAdapter!('fixture-lock',adapter);
-    lock=new Database(path);lock.run('BEGIN IMMEDIATE');
+    lock=new Database(path);lock.run('PRAGMA busy_timeout = 5000');lock.run('BEGIN IMMEDIATE');
     let beats=0;const timer=setInterval(()=>beats++,10);
     const started=performance.now();const query=stats.observationAdapter!('fixture-lock')!.write();
     let settled=false;void query.finally(()=>{settled=true;});
@@ -134,15 +134,9 @@ test('cleanup waits on its own SQLite connection while observation registration 
   }));
   try {
     await copyFile(templateDb,path);
-    stats = await createAsyncMasterStats(path);
-    const cleanupRequest = (method = 'POST') => new Request('http://localhost/api/logs/cleanup', { method });
-    const statusRequest = () => new Request('http://localhost/api/logs/cleanup/config');
-    stats.configureLogging!({ body: { retention_days: 7 } });
-    expect(await (await stats.handle(statusRequest())).json()).toMatchObject({ retentionDays: 7, isActive: false });
-    expect((await stats.handle(cleanupRequest('GET'))).status).toBe(405);
-    expect((await stats.handle(new Request(statusRequest(), { method: 'POST' }))).status).toBe(405);
-
+    // The observation leaf flushes on its own schedule; raw helper connections wait for its lock like production code.
     database = new Database(path);
+    database.run('PRAGMA busy_timeout = 5000');
     const insert = database.query("INSERT INTO access_logs(request_id,timestamp,method,path,status,duration,created_at) VALUES(? ,? ,'GET','/cleanup',200,1,1)");
     insert.run('expired', 1);
     insert.run('retained', Date.now());
@@ -152,6 +146,14 @@ test('cleanup waits on its own SQLite connection while observation registration 
     }
     const adapter = join(root, 'read-count.ts');
     await writeFile(adapter, 'export function createObservationAdapter(observation){return {count:()=>observation.withDatabase(db=>db.query("SELECT COUNT(*) AS count FROM access_logs").get().count)};}');
+
+    stats = await createAsyncMasterStats(path);
+    const cleanupRequest = (method = 'POST') => new Request('http://localhost/api/logs/cleanup', { method });
+    const statusRequest = () => new Request('http://localhost/api/logs/cleanup/config');
+    stats.configureLogging!({ body: { retention_days: 7 } });
+    expect(await (await stats.handle(statusRequest())).json()).toMatchObject({ retentionDays: 7, isActive: false });
+    expect((await stats.handle(cleanupRequest('GET'))).status).toBe(405);
+    expect((await stats.handle(new Request(statusRequest(), { method: 'POST' }))).status).toBe(405);
 
     database.run('BEGIN IMMEDIATE');
     let settled = false;
