@@ -1,3 +1,10 @@
+## [6.19.4](https://github.com/jeffusion/bungee/compare/v6.19.3...v6.19.4) (2026-12-06)
+
+
+### Bug Fixes
+
+* **release:** 解耦容器构建与测试卫生检查并重构 CI 发布流水线 ([28683b6](https://github.com/jeffusion/bungee/commit/28683b610e01279869ffb324b0f85aaaa118f9ec))
+
 ## [6.19.3](https://github.com/jeffusion/bungee/compare/v6.19.2...v6.19.3) (2026-12-05)
 
 
