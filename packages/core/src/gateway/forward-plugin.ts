@@ -710,9 +710,19 @@ export async function executeForward(
       upstreamId: upstream_id,
     };
 
-    const beforeRequestStartTime = requestLogNow();
-    const result = await upstreamPhase.hooks.onBeforeRequest.promise(ctx);
-    const beforeRequestEndedAt = requestLogNow();
+    const beforeRequestPhase = upstreamPhase.metadata.pluginCount > 0 ? reqLogger?.startPhase('plugin_before_request') : undefined;
+    let result: HookMutableRequestContext;
+    let beforeRequestEndedAt: number;
+    try {
+      result = await upstreamPhase.hooks.onBeforeRequest.promise(ctx);
+    } finally {
+      beforeRequestEndedAt = requestLogNow();
+      if (beforeRequestPhase) reqLogger?.endPhase(beforeRequestPhase, beforeRequestEndedAt, {
+        count: upstreamPhase.metadata.pluginCount,
+        plugins: upstreamPhase.metadata.pluginNames,
+      });
+    }
+    if (beforeRequestPhase) reqLogger?.startPhase('forward_preparation', beforeRequestEndedAt);
 
     // Apply modifications from plugins
     targetUrlForRequest.href = result.url.href;
@@ -729,14 +739,6 @@ export async function executeForward(
     attemptContext.headers = { ...result.headers };
     attemptContext.body = finalBody;
     attemptContext.annotations = result.annotations;
-
-    // 记录 plugin onBeforeRequest 执行（带耗时）
-    if (reqLogger && upstreamPhase.metadata.pluginCount > 0) {
-      reqLogger.addStepWithDuration('plugin_before_request', beforeRequestStartTime, beforeRequestEndedAt, {
-        count: upstreamPhase.metadata.pluginCount,
-        plugins: upstreamPhase.metadata.pluginNames
-      });
-    }
   }
 
   // 记录插件转换后的最终路径（仍不包含 base path）
@@ -772,7 +774,7 @@ export async function executeForward(
     attemptContext.annotations = ctx.annotations;
 
     if (interceptResult?.action === 'respond') {
-      reqLogger?.endPhase(undefined, interceptEndedAt);
+      reqLogger?.endPhase(undefined, interceptStartTime);
       // 记录 plugin 拦截（带耗时）
       if (reqLogger) {
         reqLogger.addStepWithDuration('plugin_intercepted', interceptStartTime, interceptEndedAt, {
@@ -1563,8 +1565,10 @@ export async function executeForward(
       }
       const views=new ResponseViews(proxyRes,pluginView,requestSnapshot.bodySource?.maxBytes ?? 50*1024*1024,attemptSignal,responseBodyOwners,false,pluginBodyOwner);
       const ctx:ResponseContext=views.context({responseOrigin,response:views.input(),method:requestSnapshot.method,originalUrl,latencyMs:Date.now()-requestStartTime,clientIP,requestId,routeId,upstreamId:upstream_id});
-      const responseStartTime=requestLogNow();
-      let transformed:Response;
+      const pluginMetadata = upstreamPhase?.metadata;
+      const pluginResponsePhase = pluginMetadata && pluginMetadata.pluginCount > 0 ? reqLogger?.startPhase('plugin_response') : undefined;
+      let transformed: Response;
+      let responseEndedAt: number;
       try {
         transformed=await abortable(Promise.resolve().then(()=>phaseAwareHooks.inbound.onResponse(views.input(),ctx)),attemptSignal,
           lateResponse=>{if(lateResponse.body)void lateResponse.body.cancel('request aborted').catch(()=>undefined);});
@@ -1575,13 +1579,17 @@ export async function executeForward(
         if(managedCredential)for(const name of managedCredential.policy.allowedHeaderNames)delete headers[name.toLowerCase()];
         repairRetry={action:error,request:{url:finalTargetUrl.href,headers,body:error.body,annotations:validation.annotations !== undefined ? structuredClone(validation.annotations) : undefined}};
         transformed=views.input();
+      } finally {
+        responseEndedAt = requestLogNow();
+        if (pluginResponsePhase && pluginMetadata) reqLogger?.endPhase(pluginResponsePhase, responseEndedAt, {
+          count: pluginMetadata.pluginCount,
+          plugins: pluginMetadata.pluginNames,
+        });
       }
-      const responseEndedAt=requestLogNow();
+      if (pluginResponsePhase && !attemptOptions?.nativeWebSocket) responsePhase = reqLogger?.startPhase('response_processing', responseEndedAt);
       proxyRes=views.materialize(views.accept(transformed));pluginBodyOwner=views.source();restoredPluginWire=true;pluginRepresentationChanged=views.changed;
       finalResponseVersion=views.versionNumber();
       responseOrigin=ctx.responseOrigin;
-      if(reqLogger && upstreamPhase && upstreamPhase.metadata.pluginCount>0)
-        reqLogger.addStepWithDuration('plugin_response',responseStartTime,responseEndedAt,{count:upstreamPhase.metadata.pluginCount,plugins:upstreamPhase.metadata.pluginNames});
     }
     // ===== 10. Prepare the response =====
     const finalResponseRules = responseRules;
