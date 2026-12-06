@@ -146,7 +146,13 @@
         const id = agyBindingId(binding);
         const source = binding.label ? `${binding.label} (${id})` : id;
         const protocol = AGY_TARGET_PROTOCOLS[binding.target.protocol as keyof typeof AGY_TARGET_PROTOCOLS] ?? binding.target.protocol;
-        return `${source} → ${binding.model} · ${protocol} · ${displayTarget(binding.target)} · ${binding.contextWindow} tokens`;
+        const mode = translate(typeof binding.source === 'string' ? 'editor.modeReplaceTag' : 'editor.modeAddTag');
+        const roles = [
+          ...(binding.orchestratorPlanner ? [translate('editor.rolePlannerShort')] : []),
+          ...(binding.orchestratorExecutor ? [translate('editor.roleExecutorShort')] : []),
+        ];
+        const roleSummary = roles.length ? ` · ${roles.join(' / ')}` : '';
+        return `${mode}: ${source} → ${binding.model} · ${protocol} · ${displayTarget(binding.target)} · ${binding.contextWindow} tokens${roleSummary}`;
       }).join('\n');
     }
 
