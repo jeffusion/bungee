@@ -482,7 +482,6 @@
 </Sheet.Root>
 
 <style>
-  :global(.dashboard-range button + button), :global(.dashboard-mobile-heights button + button) { border-left: 1px solid var(--nx-edge); }
   :global(.dashboard-grid) { margin: -6px; }
   :global(.dashboard-grid > .grid-stack-item > .grid-stack-item-content) { overflow: visible; }
   .editing :global(.dashboard-grid) { min-height: calc(var(--dashboard-row-height) * 4); outline: 1px dashed var(--nx-edge); outline-offset: 4px;
