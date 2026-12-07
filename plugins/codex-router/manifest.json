@@ -5,6 +5,7 @@
   "builtin": true,
   "schemaVersion": 3,
   "artifactKind": "runtime-plugin",
+  "bindingScopes": ["route"],
   "main": "server/index.ts",
   "control": {
     "entry": "server/control.ts",

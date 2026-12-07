@@ -7,6 +7,11 @@ import {
 } from '@jeffusion/bungee-types';
 import { type ConfigurationCompileOptions } from '../../../src/config-storage/plugin-schema';
 import { parseNormalizeCompile } from '../../../src/config-storage/compiler';
+import {
+  assertCompatibleScopedPluginBindings, findInvalidScopedPluginBindings, formatInvalidScopedPluginBindings,
+} from '../../../src/config-storage/plugin-binding-preflight';
+import { createRuntimeEligibleConfig } from '../../../src/plugin-runtime-config';
+import type { AppConfig } from '@jeffusion/bungee-types';
 
 declare global {
   var __configCompilerProbe: number;
@@ -38,7 +43,89 @@ function errorSummary(
   return result.ok ? [] : result.errors.map(({ code, path }) => ({ code, path }));
 }
 
+describe('scoped plugin binding preflight', () => {
+  test('locates incompatible bindings without leaking credentials or mutating the config', () => {
+    const redaction = { id: IDS.binding, position: 0, name: 'request-body-redaction', enabled: false };
+    const input = {
+      services: [{
+        id: IDS.service, name: 'billing\nops', plugins: [redaction],
+        endpoints: [{
+          id: IDS.upstream, target: 'https://fixture-user:fixture-password@example.test/v1?token=fixture-query#fixture-hash',
+          plugins: [{ ...redaction, id: '50000000-0000-4000-8000-000000000003', name: 'agy-router', enabled: true, options: { token: 'fixture-option' } }],
+        }],
+      }],
+      routes: [{ id: IDS.route, path: '/api', direct_response: { enabled: true, status: 200 },
+        plugins: [
+          { ...redaction, id: '50000000-0000-4000-8000-000000000001', name: 'chatgpt-oauth', enabled: true },
+          { ...redaction, id: '50000000-0000-4000-8000-000000000002', position: 1, name: 'global-provider' },
+        ] }],
+    };
+    const compiled = parseNormalizeCompile(input);
+    if (!compiled.ok) throw new Error(JSON.stringify(compiled.errors));
+    const config = compiled.value;
+    const original = structuredClone(config);
+    const options = {
+      globalPlugins: new Set(['global-provider']),
+      pluginBindingScopes: new Map<string, readonly ('route' | 'upstream')[]>([
+        ['request-body-redaction', ['route']], ['chatgpt-oauth', ['upstream']], ['agy-router', ['route']],
+      ]),
+    };
+    const issues = findInvalidScopedPluginBindings(config, options);
+    expect(issues.map(({ path, reason }) => [path, reason])).toEqual([
+      ['services[0].plugins[0]', 'disallowed_scope'],
+      ['services[0].endpoints[0].plugins[0]', 'disallowed_scope'],
+      ['routes[0].plugins[0]', 'disallowed_scope'],
+      ['routes[0].plugins[1]', 'global_plugin'],
+    ]);
+    const message = formatInvalidScopedPluginBindings(issues);
+    expect(message).toContain('service "billing\\nops"');
+    expect(message).toContain('plugin "request-body-redaction" (disabled) cannot be bound to service scope (allowed: route)');
+    expect(message).toContain('endpoint "https://example.test/v1"');
+    expect(message).toContain('plugin "agy-router" (enabled) cannot be bound to upstream scope (allowed: route)');
+    expect(message).toContain('plugin "chatgpt-oauth" (enabled) cannot be bound to route scope (allowed: upstream)');
+    expect(message).toContain('global provider plugin; allowed: global');
+    expect(message).toContain('Disabling a binding is not enough');
+    expect(message).not.toContain('fixture-');
+    expect(() => assertCompatibleScopedPluginBindings(config, options)).toThrow(message);
+    expect(config).toEqual(original);
+    expect(findInvalidScopedPluginBindings(config)).toEqual([]);
+    expect(() => assertCompatibleScopedPluginBindings({
+      services: [], routes: [{ ...config.routes[0]!, plugins: [redaction] }],
+    }, options)).not.toThrow();
+  });
+});
+
 describe('parseNormalizeCompile', () => {
+  test('validates direct binding scope and retains an inactive route placeholder', () => {
+    const name = 'dedicated-settings';
+    const endpointPlugin = { id: '50000000-0000-4000-8000-000000000001', position: 0, name: 'endpoint-plugin', enabled: true };
+    const pending = { id: IDS.binding, position: 0, name, enabled: false };
+    const route = { id: IDS.route, path: '/test', direct_response: { enabled: true, status: 200 }, plugins: [pending] };
+    const endpoint = { id: IDS.upstream, target: 'https://example.com', plugins: [endpointPlugin] };
+    const service = { id: IDS.service, name: 'primary', endpoints: [endpoint] };
+    const catalog: ConfigurationCompileOptions = {
+      pluginSchemas: new Map([...PLUGINS.pluginSchemas, [name, [{ name: 'rules', type: 'json', label: 'Rules' }]]]),
+      pluginBindingScopes: new Map([[name, ['route']], ['endpoint-plugin', ['upstream']]]),
+    };
+    const compiled = parseNormalizeCompile({ routes: [route], services: [service] }, catalog);
+    expect(compiled.ok).toBe(true);
+    if (!compiled.ok) return;
+    expect(compiled.value.routes[0]?.plugins).toEqual([pending]);
+    const runtime = createRuntimeEligibleConfig({ routes: compiled.value.routes } as AppConfig, {
+      getPluginStateSnapshot: () => undefined,
+      getAllPluginManifests: () => new Map([[name, { name, version: '1.0.0' }]]),
+    }, new Set([name]));
+    expect(runtime.routes?.[0]?.plugins).toEqual([]);
+    expect(errorSummary({ routes: [{ ...route, plugins: [endpointPlugin] }] }, catalog))
+      .toContainEqual({ code: 'invalid_value', path: 'routes[0].plugins[0].name' });
+    expect(errorSummary({ services: [{ ...service, plugins: [pending] }] }, catalog))
+      .toContainEqual({ code: 'invalid_value', path: 'services[0].plugins[0].name' });
+    expect(errorSummary({ services: [{ ...service, endpoints: [{ ...endpoint, plugins: [pending] }] }] }, catalog))
+      .toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].plugins[0].name' });
+    expect(errorSummary({ routes: [{ ...route, plugins: [{ ...pending, name: 'audit' }] }] }, catalog))
+      .toContainEqual({ code: 'invalid_plugin_option', path: 'routes[0].plugins[0].options.level' });
+  });
+
   test('rejects model protocol fields on routes and services', () => {
     const service = { id: IDS.service, name: 'primary', endpoints: [{ id: IDS.upstream, target: 'https://example.com' }] };
     const route = { id: IDS.route, path: '/v1', service_references: [{ id: '50000000-0000-4000-8000-000000000001', position: 0, service_id: IDS.service, weight: 100, priority: 1, is_disabled: false }] };

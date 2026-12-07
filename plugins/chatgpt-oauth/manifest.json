@@ -4,6 +4,7 @@
   "builtin": true,
   "schemaVersion": 3,
   "artifactKind": "runtime-plugin",
+  "bindingScopes": ["upstream"],
   "main": "server/index.ts",
   "services": {"provides": [{"id": "chatgpt-oauth.credentials.v1", "version": 1, "process": "control", "kind": "rpc"}], "consumes": [{"plugin": "chatgpt-oauth", "id": "chatgpt-oauth.credentials.v1", "version": 1, "process": "worker", "kind": "rpc"}]},
   "control": {

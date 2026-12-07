@@ -8,6 +8,7 @@ import {
 } from './domain-validation';
 import { validateGlobalPolicies } from './global-validation';
 import { preflightJsonGraph } from './json-preflight';
+import { findInvalidScopedPluginBindings } from './plugin-binding-preflight';
 import { isPluginName } from './plugin-name';
 import {
   type ConfigurationCompileOptions,
@@ -337,24 +338,11 @@ export function parseNormalizeCompile(
       if ('endpoints' in route) route.endpoints?.forEach((endpoint, i) => validate(endpoint.plugins, `routes[${index}].endpoints[${i}].plugins`));
     });
   }
-  if (options?.globalPlugins) {
-    const validateScopedBindings = (bindings: readonly PluginBinding[], path: string): void => {
-      bindings.forEach((binding, index) => {
-        if (options.globalPlugins!.has(binding.name)) {
-          context.add('invalid_value', `${path}[${index}].name`, 'Global provider plugins cannot be bound to route, service, or upstream scopes');
-        }
-      });
-    };
-    services.forEach((service, index) => {
-      validateScopedBindings(service.plugins, `services[${index}].plugins`);
-      service.endpoints.forEach((endpoint, upstreamIndex) =>
-        validateScopedBindings(endpoint.plugins, `services[${index}].endpoints[${upstreamIndex}].plugins`));
-    });
-    value.routes.forEach((route, index) => {
-      validateScopedBindings(route.plugins, `routes[${index}].plugins`);
-      if ('endpoints' in route) route.endpoints?.forEach((endpoint, upstreamIndex) =>
-        validateScopedBindings(endpoint.plugins, `routes[${index}].endpoints[${upstreamIndex}].plugins`));
-    });
+  for (const issue of findInvalidScopedPluginBindings(value, options)) {
+    const message = issue.reason === 'global_plugin'
+      ? 'Global provider plugins cannot be bound to route, service, or upstream scopes'
+      : `Plugin ${issue.plugin} cannot be bound to ${issue.scope} scope`;
+    context.add('invalid_value', `${issue.path}.name`, message);
   }
   return context.errors.length ? { ok: false, errors: context.errors } : { ok: true, value };
 }

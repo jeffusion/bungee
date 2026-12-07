@@ -1,5 +1,7 @@
 /** Runtime instance placement declared by a plugin manifest. */
 export type PluginRuntimeScope = 'global' | 'scoped' | 'global-and-scoped';
+export type PluginBindingScope = 'route' | 'service' | 'upstream';
+export type PluginBindingConfigMode = 'inline' | 'settings-page';
 
 /** Whitelist of scalar tuples across independent, top-level config fields.
  * Omitted fields do not match a tuple; an entirely omitted optional group is ignored.

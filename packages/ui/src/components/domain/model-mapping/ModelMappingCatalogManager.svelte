@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { onMount } from 'svelte';
   import { PluginsAPI, type ModelMappingCatalogStatus } from '$api/plugins';
   import { _ } from '$i18n';
@@ -175,12 +176,12 @@
       <p class="text-sm text-zinc-400 mt-1">{$_('plugins.modelMappingCatalog.description')}</p>
     </div>
 
-    <button class="nx-btn-primary nx-btn-sm" data-testid="model-mapping-catalog-refresh" onclick={refreshCatalog} disabled={refreshing}>
+    <Button variant="default" size="sm" class="gap-1.5" data-testid="model-mapping-catalog-refresh" onclick={refreshCatalog} disabled={refreshing}>
       {#if refreshing}
-        <LoadingIndicator label="" size="xs" centered={false} />
+        <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
       {/if}
       {$_('plugins.modelMappingCatalog.refreshAction')}
-    </button>
+    </Button>
   </div>
 
   {#if loading && !status}

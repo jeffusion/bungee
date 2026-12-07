@@ -120,7 +120,7 @@
     if (isVirtualField(field)) {
       if (field.required && field.fieldTransform?.fields) {
         const missingFields = field.fieldTransform.fields.filter(
-          (realField: string) => !value[realField]
+          (realField: string) => value[realField] === undefined || value[realField] === null || value[realField] === ''
         );
         if (missingFields.length > 0) {
           return $_('plugin.fieldRequired', { values: { field: $_(field.label) } });

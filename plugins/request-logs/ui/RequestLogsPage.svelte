@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   let { pluginName = "request-logs" }: { pluginName?: string; apiBase?: string } = $props();
   import { defaultLogFilters, countLogFilters } from '$components/domain/log/filter-state';
   import { onMount, onDestroy, tick, untrack } from 'svelte';
@@ -1159,12 +1160,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   {/if}
                 </td>
                 <td class="py-2.5 px-4 text-right">
-                  <button
-                    class="nx-btn-ghost nx-btn-sm"
-                    onclick={(event) => viewDetail(log, event.currentTarget)}
+                  <Button
+                    variant="ghost" size="sm"
+                    onclick={(event) => viewDetail(log, event.currentTarget as HTMLElement)}
                   >
                     {$_('logs.viewDetail')}
-                  </button>
+                  </Button>
                 </td>
               </tr>
             {/each}

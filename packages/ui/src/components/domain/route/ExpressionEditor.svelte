@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { createEventDispatcher } from 'svelte';
 
   export let expression = '';
@@ -112,13 +113,12 @@
     <label class="block">
       <span class="nx-label-sm font-semibold">{label}</span>
     </label>
-    <button
-      type="button"
-      class="nx-btn-outline nx-btn-sm"
-      on:click={() => showTemplates = !showTemplates}
+    <Button
+      variant="outline" size="sm"
+      onclick={() => showTemplates = !showTemplates}
     >
       {showTemplates ? 'Hide' : 'Show'} Templates
-    </button>
+    </Button>
   </div>
 
   {#if showTemplates}
@@ -148,25 +148,23 @@
 
   {#if testData}
     <div class="flex gap-2">
-      <button
-        type="button"
-        class="nx-btn-outline nx-btn-sm"
-        on:click={testExpression}
+      <Button
+        variant="outline" size="sm" class="gap-1.5"
+        onclick={testExpression}
       >
         <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
         </svg>
         Test Expression
-      </button>
+      </Button>
       {#if testResult || testError}
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-sm"
-          on:click={clearTest}
+        <Button
+          variant="ghost" size="sm"
+          onclick={clearTest}
         >
           Clear
-        </button>
+        </Button>
       {/if}
     </div>
 

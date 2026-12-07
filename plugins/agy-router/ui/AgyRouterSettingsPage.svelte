@@ -13,7 +13,7 @@
   import { getPluginText } from '$utils/plugin-i18n';
   import AgyModelsEditor from './AgyModelsEditor.svelte';
   import type { AgyModelBinding } from './model-bindings';
-  import { AGY_ROUTER_PLUGIN, AgyRouteConflictError, selectInitialAgyRouteId, type AgyRouteBinding } from './route-binding-model';
+  import { AGY_ROUTER_PLUGIN, AgyRouteConflictError, agyRouteBindingStatus, selectInitialAgyRouteId, type AgyRouteBinding } from './route-binding-model';
   import { agyConfigurationWrite, loadAgyRoutes, saveAgyRouteBinding } from './route-bindings';
 
   const t = (key: string, values?: Record<string, string | number>) => $isLoading ? '' :
@@ -35,15 +35,15 @@
 
   const route = $derived(routes.find(item => item.id === selected));
   const dirty = $derived(!!route && !isEqual(draft, route.binding?.models ?? []));
-  const isRemoving = $derived(!!route?.binding && draft.length === 0);
-  const canCommit = $derived(!loadFailed && !validationError && (isRemoving || (dirty && draft.length > 0)));
+  const canCommit = $derived(!loadFailed && !validationError && dirty && draft.length > 0);
+  const canRemove = $derived(!loadFailed && !!route?.binding);
   const writeBlocked = $derived($agyConfigurationWrite.corrupt || !!($agyConfigurationWrite.pending && !$agyConfigurationWrite.pending.accepted));
   const busy = $derived(loading || saving);
-  const configured = $derived(routes.filter(item => item.binding).length);
+  const configured = $derived(routes.filter(isConfigured).length);
   const routeCount = $derived(t('configuredTotal', { configured, total: routes.length }));
   const scopeItems = $derived<PluginScopeItem[]>(routes.map(item => ({
     key: scopeItemKey('route', item.id), id: item.id, kind: 'route', label: item.path,
-    configured: !!item.binding, meta: item.binding ? String(item.binding.models.length) : undefined,
+    configured: isConfigured(item), meta: item.binding ? String(item.binding.models.length) : undefined,
     dirty: item.id === selected && dirty,
   })));
   const scopeLabels = $derived({
@@ -52,7 +52,13 @@
   });
   const routeHref = $derived(route ? `/#/routes/edit/${encodeURIComponent(route.path)}?section=plugins` : '');
 
-  function status(item: AgyRouteBinding) { return item.binding ? 'configured' : 'unconfigured'; }
+  function isConfigured(item: AgyRouteBinding) {
+    const status = agyRouteBindingStatus(item);
+    return status === 'configured' || status === 'disabled';
+  }
+
+  const status = $derived(route ? agyRouteBindingStatus(route) : 'unconfigured');
+  const statusTone = $derived(status === 'configured' ? 'active' : status === 'pending' ? 'standby' : 'muted');
 
   onMount(() => {
     mounted = true;
@@ -115,15 +121,14 @@
     return error instanceof Error ? error.message : '';
   }
 
-  async function commit() {
+  async function commit(removing: boolean) {
     const baseline = route;
-    if (!baseline || conflict || busy || writeBlocked || !canCommit) return;
-    const removing = isRemoving;
+    if (!baseline || conflict || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
     if (removing && !await confirmAction({
       title: t('removeTitle'), message: t('removeMessage', { path: baseline.path }),
       confirmText: t('removeConfirm'), cancelText: t('cancel'),
     })) return;
-    if (!mounted || route !== baseline || busy || writeBlocked || !canCommit || removing !== isRemoving) return;
+    if (!mounted || route !== baseline || conflict || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
 
     saving = true;
     saveFailed = false;
@@ -155,7 +160,7 @@
   {#if writeBlocked}
     <SystemAlertBar tone="warn" title={t('writeBlockedTitle')} class="flex-wrap gap-3">
       <p class="text-sm text-zinc-400">{t('writeBlocked')}</p>
-      <a slot="action" href="/#/config" class="nx-btn-ghost nx-btn-sm">{t('openConfiguration')}</a>
+      <span slot="action"><Button href="/#/config" variant="ghost" size="sm">{t('openConfiguration')}</Button></span>
     </SystemAlertBar>
   {/if}
 
@@ -184,20 +189,20 @@
         <code slot="title-extra" class="min-w-0 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-xs font-medium normal-case tracking-normal text-zinc-100" title={route.path}>{route.path}</code>
         <div slot="actions" class="hidden items-center gap-1.5 lg:flex">
           {#if dirty}<StatusBadge variant="online">{t('unsaved')}</StatusBadge>{/if}
-          <StatusBadge variant={route.binding ? 'active' : 'muted'}>{t(status(route))}</StatusBadge>
-          <a href={routeHref} class="nx-btn-ghost nx-btn-sm">{t('editRoute')}</a>
+          <StatusBadge variant={statusTone}>{t(status)}</StatusBadge>
+          <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button>
         </div>
 
         <div class="space-y-3">
           <div class="flex flex-wrap items-center gap-2 lg:hidden">
             {#if dirty}<StatusBadge variant="online">{t('unsaved')}</StatusBadge>{/if}
-            <StatusBadge variant={route.binding ? 'active' : 'muted'}>{t(status(route))}</StatusBadge>
-            <a href={routeHref} class="nx-btn-ghost nx-btn-sm">{t('editRoute')}</a>
+            <StatusBadge variant={statusTone}>{t(status)}</StatusBadge>
+            <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button>
           </div>
           {#if !route.cloudCodeOrigin && !route.usesServiceReference}
             <SystemAlertBar tone="info" title={t('originTitle')} class="flex-wrap gap-3">
               <p class="text-sm text-zinc-400">{t('originHint')}</p>
-              <a slot="action" href={routeHref} class="nx-btn-ghost nx-btn-sm">{t('editRoute')}</a>
+              <span slot="action"><Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button></span>
             </SystemAlertBar>
           {/if}
           {#if conflict || saveFailed}
@@ -220,9 +225,9 @@
             {#if !conflict && !busy}
               {#if validationError && draft.length}
                 <p class="text-sm text-red-300">{validationError}</p>
-              {:else if isRemoving}
+              {:else if dirty && !draft.length && route.binding}
                 <p class="text-sm text-zinc-400">{t('removeHint')}</p>
-              {:else if !dirty && route.binding}
+              {:else if !dirty && status === 'configured'}
                 <p class="text-sm text-zinc-400">{t('savedConfig')}</p>
               {/if}
             {/if}
@@ -232,8 +237,11 @@
               <Button variant="outline" disabled={busy} onclick={reload}>{t('reload')}</Button>
             {:else}
               {#if dirty}<Button variant="ghost" disabled={busy} onclick={() => openRoute(selected)}>{t('discard')}</Button>{/if}
-              <Button variant={isRemoving ? 'destructive' : 'default'} disabled={!canCommit || busy || writeBlocked}
-                aria-busy={saving} onclick={commit}>{t(saving ? 'saving' : isRemoving ? 'clearAndRemove' : 'save')}</Button>
+              {#if route.binding}
+                <Button variant="destructive" disabled={!canRemove || busy || writeBlocked} onclick={() => commit(true)}>{t('removeBinding')}</Button>
+              {/if}
+              <Button variant="default" disabled={!canCommit || busy || writeBlocked}
+                aria-busy={saving} onclick={() => commit(false)}>{t(saving ? 'saving' : 'save')}</Button>
             {/if}
           </div>
         </div>

@@ -58,6 +58,10 @@ bun run build
 
 ## 添加配置和业务能力
 
+如果功能只适用于部分资源，用 `bindingScopes` 声明实际支持的作用域（`route`、`service` 或 `upstream`）。插件面板据此筛选候选，配置编译时也会拒绝越界绑定。
+
+配置需要独立页面时，声明 `bindingConfigMode: "settings-page"` 和明确的静态设置入口。设置页按作用域查询参数和稳定资源 ID 定位绑定；应能处理已保存但未启用、没有参数的待配置绑定。校验通过后在同一绑定写入参数并启用，移除时只删除当前资源的绑定。字段约束见[插件 API](../reference/plugin-api.md)。
+
 构造器接收 binding options；字段定义放 manifest 的 configSchema，静态 configSchema 与其保持一致。验证输入类型和范围，不将 UI 表单校验当成服务端校验。
 
 需要正文时根据 method、路径和功能声明 json-read/json-write；响应读取使用 bodyHandle，流转换使用 SSEEnvelope。完整边界见[正文契约](../reference/plugin-api.md#正文与-sse)。

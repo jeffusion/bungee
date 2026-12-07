@@ -55,7 +55,7 @@ import {
   type MasterIngressRecoveryResult,
   type MasterIngressStartupFailureDisposition,
 } from '../ingress/master-controller';
-import { ConfigRepositoryError, compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate, type CommitConfigurationCommandV1,
+import { assertCompatibleScopedPluginBindings, ConfigRepositoryError, compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate, type CommitConfigurationCommandV1,
   type ActiveConfigurationPublication,
   type CommitConfigurationResult, type ConfigurationOperationState,
   type ConfigRepositoryOptions, type RepositorySnapshot, type ServingSnapshotKey, type UnsettledWorkerLaunch, type WorkerLaunch as DurableWorkerLaunch,
@@ -693,6 +693,9 @@ export async function startMasterComposition(
       onWorkerFailure: configurationStorageFailed,
     });
     if (dependencies.createIngressController === undefined) await dependencies.runtimeRecovery?.startup(resources.repository);
+    if (compileOptions.globalPlugins?.size || compileOptions.pluginBindingScopes?.size) {
+      assertCompatibleScopedPluginBindings(resources.repository.getSnapshot().aggregate.logical_configuration, compileOptions);
+    }
     try {
       resources.stats = await dependencies.createMasterStats?.(dependencies.context.accessLogDbPath) ?? null;
     } catch (error) {

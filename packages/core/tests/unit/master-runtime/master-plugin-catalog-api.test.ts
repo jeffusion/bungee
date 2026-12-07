@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test';
 import { createMasterPluginCatalogApi } from '../../../src/master-runtime/master-plugin-catalog-api';
 import type { PluginManifestRecord } from '../../../src/plugin-manifest-catalog/types';
+import oauthManifest from '../../../../../plugins/chatgpt-oauth/manifest.json';
+import agyManifest from '../../../../../plugins/agy-router/manifest.json';
 import codexRouterManifest from '../../../../../plugins/codex-router/manifest.json';
 
 test('Codex Router schema translation keys match the published language dictionaries', async () => {
@@ -92,20 +94,29 @@ test('management setup reads the named provider while inactive and distinguishes
   expect(calls).toHaveLength(5);
 });
 
-test('scope filtering excludes global plugins from route, service and upstream editors', async () => {
+test('scope filtering uses binding declarations without changing the global or unscoped schema views', async () => {
   const global = { ...record, name: 'global-plugin', manifest: { ...record.manifest, name: 'global-plugin', runtimeScope: 'global' } } as PluginManifestRecord;
-  const catalog = createMasterPluginCatalogApi({ catalog: { records: () => [record, global] } });
-  const state = snapshot(['sandbox-plugin', 'global-plugin']);
-  for (const scope of ['route', 'service', 'upstream']) {
+  const builtin = (manifest: typeof oauthManifest | typeof agyManifest) => ({
+    name: manifest.name, manifest, configSchema: manifest.configSchema,
+  }) as unknown as PluginManifestRecord;
+  const catalog = createMasterPluginCatalogApi({ catalog: { records: () => [record, global, builtin(oauthManifest), builtin(agyManifest)] } });
+  const state = snapshot(['sandbox-plugin', 'global-plugin', 'chatgpt-oauth', 'agy-router']);
+  for (const [scope, expected] of [['route', ['agy-router']], ['service', []], ['upstream', ['chatgpt-oauth']]] as const) {
     const response = await catalog.handle(new Request(`http://test/api/plugins/schemas?enabledOnly=true&scope=${scope}`), state);
     const schemas = await response.json();
-    expect(Object.keys(schemas)).toEqual(['sandbox-plugin']);
-    expect(schemas['sandbox-plugin'].runtimeScope).toBe('scoped');
+    expect(Object.keys(schemas).sort()).toEqual([...expected, 'sandbox-plugin'].sort());
+    expect(schemas['sandbox-plugin']).toMatchObject({ runtimeScope: 'scoped', bindingScopes: ['route', 'service', 'upstream'], bindingConfigMode: 'inline' });
+    if (scope === 'route') expect(schemas['agy-router']).toMatchObject({ bindingScopes: ['route'], bindingConfigMode: 'settings-page' });
   }
   const all = await catalog.handle(new Request('http://test/api/plugins'), state);
-  expect(await all.json()).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'global-plugin', runtimeScope: 'global', enabled: true })]));
-  const settings = await catalog.handle(new Request('http://test/api/plugins/schemas?scope=global'), state);
-  expect(Object.keys(await settings.json())).toEqual(['sandbox-plugin', 'global-plugin']);
+  expect(await all.json()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'global-plugin', runtimeScope: 'global', enabled: true, bindingScopes: [] }),
+    expect.objectContaining({ name: 'agy-router', bindingScopes: ['route'], bindingConfigMode: 'settings-page' }),
+  ]));
+  for (const query of ['', '?scope=global']) {
+    const settings = await catalog.handle(new Request(`http://test/api/plugins/schemas${query}`), state);
+    expect(Object.keys(await settings.json()).sort()).toEqual(['agy-router', 'chatgpt-oauth', 'global-plugin', 'sandbox-plugin']);
+  }
   for (const query of ['scope=wrong', 'scope=route&scope=global']) {
     const invalid = await catalog.handle(new Request(`http://test/api/plugins/schemas?${query}`), state);
     expect(invalid.status).toBe(400);

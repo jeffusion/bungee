@@ -7,6 +7,7 @@ const buttonVariants = tv({
 	variants: {
 		variant: {
 			default: "border-nexus-400 bg-nexus-500 text-black hover:border-nexus-300 hover:bg-nexus-400",
+			warn: "border-amber-500 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 hover:text-amber-200",
 			destructive: "border-red-500 bg-red-500/10 text-red-300 hover:bg-red-500/20",
 			outline: "border-zinc-300 bg-transparent text-zinc-100 hover:bg-zinc-100/10",
 			secondary: "border-carbon-600 bg-carbon-800 text-zinc-100 hover:border-carbon-500 hover:bg-carbon-700",

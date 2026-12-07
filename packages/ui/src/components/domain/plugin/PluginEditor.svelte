@@ -1,431 +1,262 @@
 <script lang="ts">
+  import type { PluginBindingScope } from '@jeffusion/bungee-types';
   import { pluginConfigConstraintSatisfied } from '@jeffusion/bungee-types';
-  import { createEventDispatcher, onMount, tick } from 'svelte';
+  import { createEventDispatcher, onMount } from 'svelte';
+  import { isLoading } from 'svelte-i18n';
+  import { v4 as uuidv4 } from 'uuid';
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
-  import { PluginsAPI, type Plugin, type PluginSchema } from '$api/plugins';
-  import { buildSeparatePluginEntries, isSeparatelyManagedPlugin, type SeparatePluginEntry } from './separate-management';
+  import Plus from 'lucide-svelte/icons/plus';
+  import type { EditorPluginBinding } from '$api/config-adapters';
+  import { loadPluginBindingCatalog, type Plugin, type PluginBindingCatalog } from '$api/plugins';
+  import PluginIcon from '$components/shell/PluginIcon.svelte';
+  import { IndustrialDialog, PanelCard, StatusBadge } from '$components/industrial';
+  import { Button } from '$components/ui/button';
+  import { Checkbox } from '$components/ui/checkbox';
+  import { Input } from '$components/ui/input';
+  import { _ } from '$i18n';
+  import { getPluginText } from '$utils/plugin-i18n';
   import DynamicPluginForm from './DynamicPluginForm.svelte';
   import PluginConfigDisplay from './PluginConfigDisplay.svelte';
-  import { _ } from '$i18n';
-  import type { EditorPluginBinding } from '$api/config-adapters';
-  import { isVirtualField } from '$utils/field-transform';
-  import { getPluginText } from '$utils/plugin-i18n';
-  import { Button } from '$components/ui/button';
-  import { BSelect, IndustrialDialog, StatusBadge } from '$components/industrial';
+  import {
+    filterSelectablePlugins, getPluginBindingDefaults, getPluginBindingName, getPluginConfigMode,
+    isInlineBindingIncomplete, isSettingsPageBindingPending,
+    missingPluginConfigFields, resolvePluginSettingsHref,
+  } from './plugin-binding-model';
 
-  let { plugins = $bindable(), protectedBindingIds = [], label = 'Plugins', scope = '', scopeName = '', scopeId = '' }:
-    { plugins?: Array<EditorPluginBinding | string>; protectedBindingIds?: readonly string[]; label?: string;
-      scope?: 'global' | 'route' | 'service' | 'upstream' | ''; scopeName?: string; scopeId?: string } = $props();
-  function isProtected(index: number): boolean {
-    const binding = plugins?.[index];
-    return typeof binding !== 'string' && !!binding?._uid && protectedBindingIds.includes(binding._uid);
-  }
+  let {
+    plugins = $bindable(), scope, scopeId = '', canNavigateToSettings = false,
+    settingsBlockedReason = '', title, catalog, loadCatalog = false, protectedBindingIds = [],
+  }: {
+    plugins?: Array<EditorPluginBinding | string>; scope: PluginBindingScope; scopeId?: string;
+    canNavigateToSettings?: boolean; settingsBlockedReason?: string; title?: string;
+    catalog?: PluginBindingCatalog | null; loadCatalog?: boolean; protectedBindingIds?: readonly string[];
+  } = $props();
 
-  const dispatch = createEventDispatcher();
-
-  let allSchemas = $state<PluginSchema[]>([]);
-  let catalogPlugins = $state<Plugin[]>([]);
-  let catalogReady = $state(false);
-  const availablePlugins = $derived(allSchemas.filter(plugin => !isSeparatelyManagedPlugin(plugin.name)));
-  const globalPluginNames = $derived(new Set(catalogPlugins.filter(plugin => plugin.runtimeScope === 'global').map(plugin => plugin.name)));
-  const separatePlugins = $derived(buildSeparatePluginEntries({ scope, scopeId, plugins, catalog: catalogPlugins, schemas: allSchemas }));
-  const configuredSeparatePlugins = $derived(separatePlugins.filter(entry => entry.configured));
-  const availableSeparatePlugins = $derived(separatePlugins.filter(entry => !entry.configured));
-  let visiblePlugins = $derived((plugins ?? []).map((plugin, index) => ({ plugin, index }))
-    .filter(({ plugin }) => {
-      const name = typeof plugin === 'string' ? plugin : plugin.name;
-      return !isSeparatelyManagedPlugin(name) && (scope === 'global' || !globalPluginNames.has(name));
-    }));
-  const hasConfiguredPlugins = $derived(visiblePlugins.length > 0 || configuredSeparatePlugins.length > 0);
-  let showAddDialog = $state(false);
-  let selectedPluginName = $state<string | null>(null);
-  let editingPluginIndex = $state<number | null>(null);
-  let pluginConfig = $state<Record<string, any>>({});
-  let configErrors = $state<Record<string, string>>({});
-  let dialogOpener = $state<HTMLElement | null>(null);
-  onMount(async () => {
-    try {
-      const [schemas, catalog] = await Promise.all([
-        PluginsAPI.getEnabledSchemas(scope || 'route'), PluginsAPI.list(),
-      ]);
-      allSchemas = Object.values(schemas);
-      catalogPlugins = catalog;
-      catalogReady = true;
-
-      if (allSchemas.length === 0) {
-        console.warn('No enabled plugins available. Please enable plugins in Plugin Management first.');
-      }
-    } catch (error) {
-      console.error('Failed to load plugin schemas:', error);
-    }
+  const dispatch = createEventDispatcher<{ change: Array<EditorPluginBinding | string> }>();
+  let localCatalog = $state.raw<PluginBindingCatalog | null>();
+  const directory = $derived(loadCatalog ? localCatalog : catalog);
+  const selectable = $derived(filterSelectablePlugins({ scope, catalog: directory, existingBindings: plugins }));
+  const byName = $derived(new Map(directory?.plugins.map(plugin => [plugin.name, plugin])));
+  onMount(() => {
+    if (!loadCatalog) return;
+    let active = true;
+    void loadPluginBindingCatalog().then(result => { if (active) localCatalog = result; })
+      .catch(() => { if (active) localCatalog = null; });
+    return () => { active = false; };
   });
 
-  let pluginOptions = $derived(availablePlugins.map(p => ({
-    value: p.name,
-    metaName: p.metadata?.name ?? p.name,
-    name: p.name,
-    version: p.version,
-  })));
+  const pickerId = uuidv4();
+  let adding = $state(false);
+  let editing = $state(false);
+  let query = $state('');
+  let selected = $state<string[]>([]);
+  let editIndex = $state<number | null>(null);
+  let pluginConfig = $state<Record<string, any>>({});
+  let configErrors = $state<Record<string, string>>({});
+  let submitAttempted = $state(false);
+  const editBinding = $derived(editIndex === null ? undefined : plugins?.[editIndex]);
+  const editName = $derived(editBinding ? getPluginBindingName(editBinding) : '');
+  const editSchema = $derived(directory?.schemas[editName]);
+  const filtered = $derived.by(() => {
+    const term = query.trim().toLocaleLowerCase();
+    return !term ? selectable : selectable.filter(plugin =>
+      [plugin.name, nameOf(plugin), descriptionOf(plugin)].some(text => text.toLocaleLowerCase().includes(term)));
+  });
+  const selection = $derived(selectable.filter(plugin => selected.includes(plugin.name)));
 
-  function captureOpener() {
-    dialogOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  function nameOf(plugin: Plugin | undefined, fallback = '') {
+    return ($isLoading || !plugin ? '' : getPluginText(plugin.metadata?.name, plugin.name, $_)) || plugin?.name || fallback;
   }
-
-  function handleAddPlugin() {
-    captureOpener();
-    showAddDialog = true;
-    selectedPluginName = null;
-    pluginConfig = {};
+  function descriptionOf(plugin: Plugin) {
+    return $isLoading ? '' : getPluginText(plugin.metadata?.description ?? plugin.description, plugin.name, $_);
+  }
+  function safeIcon(plugin?: Plugin) {
+    const icon = plugin?.metadata?.icon;
+    return icon && /^[a-z][a-z_]*$/.test(icon) ? icon : undefined;
+  }
+  function isProtected(binding: EditorPluginBinding | string) {
+    return typeof binding !== 'string' && !!binding._uid && protectedBindingIds.includes(binding._uid);
+  }
+  function change(next: Array<EditorPluginBinding | string>) {
+    plugins = next;
+    dispatch('change', next);
+  }
+  function openAdd() {
+    query = '';
+    selected = [];
+    adding = true;
+  }
+  function setSelected(name: string, next: boolean) {
+    selected = next
+      ? (selected.includes(name) ? selected : [...selected, name])
+      : selected.filter(item => item !== name);
+  }
+  function confirmAdd() {
+    if (!selection.length) return;
+    const additions = selection.map(plugin => {
+      const schema = directory?.schemas[plugin.name];
+      const mode = getPluginConfigMode(plugin, schema);
+      const binding: EditorPluginBinding = { _uid: uuidv4(), name: plugin.name, enabled: mode !== 'settings-page' };
+      if (mode === 'inline') binding.options = getPluginBindingDefaults(schema);
+      return binding;
+    });
+    change([...(plugins ?? []), ...additions]);
+    adding = false;
+  }
+  function openEdit(index: number, binding: EditorPluginBinding | string) {
+    if (isProtected(binding)) return;
+    editIndex = index;
+    pluginConfig = typeof binding === 'string' ? {} : JSON.parse(JSON.stringify(binding.options ?? {}));
     configErrors = {};
-    editingPluginIndex = null;
+    submitAttempted = false;
+    editing = true;
   }
-
-  function handleEditPlugin(index: number) {
-    if (isProtected(index)) return;
-    captureOpener();
-    showAddDialog = true;
-    editingPluginIndex = index;
-    const plugin = plugins?.[index];
-    if (!plugin) return;
-
-    if (typeof plugin === 'string') {
-      selectedPluginName = plugin;
-      pluginConfig = {};
-    } else {
-      selectedPluginName = plugin.name;
-      pluginConfig = JSON.parse(JSON.stringify(plugin.options || {}));
-    }
-
-    configErrors = {};
-  }
-
-  function handleRemovePlugin(index: number) {
-    if (isProtected(index)) return;
-    plugins = (plugins ?? []).filter((_, i) => i !== index);
-    dispatch('change', plugins);
-  }
-
-  function handlePluginSelect(value: string | string[]) {
-    selectedPluginName = (Array.isArray(value) ? value[0] : value) || null;
-    pluginConfig = {};
-    configErrors = {};
-  }
-
-  function handleConfigChange(next: Record<string, any>) {
-    pluginConfig = next;
-    const plugin = availablePlugins.find(p => p.name === selectedPluginName);
-    for (const constraint of plugin?.configConstraints ?? []) {
-      const key = constraint.fields[0]!;
-      const message = constraint.message ? getPluginText(constraint.message, plugin.name, $_) : $_('plugin.invalidOptionTuple');
-      if (configErrors[key] === message) {
-        const { [key]: ignored, ...rest } = configErrors;
-        configErrors = rest;
-      }
-    }
-  }
-
-  function handleConfigValidate(next: Record<string, string>) {
-    configErrors = next;
-  }
-
-  function handleSavePlugin() {
-    if (!selectedPluginName) return;
-    if (editingPluginIndex !== null && isProtected(editingPluginIndex)) return;
-
-    const plugin = availablePlugins.find(p => p.name === selectedPluginName);
-    if (plugin && plugin.configSchema.length > 0) {
-      const requiredFields = plugin.configSchema.filter((f: any) => f.required);
-      for (const field of requiredFields) {
-        if (isVirtualField(field)) {
-          if (field.fieldTransform?.fields) {
-            const missingFields = field.fieldTransform.fields.filter(
-              (realField: string) => !pluginConfig[realField]
-            );
-            if (missingFields.length > 0) {
-              configErrors = {
-                ...configErrors,
-                [field.name]: $_('plugin.fieldRequired', { values: { field: getPluginText(field.label, plugin.name, $_) } })
-              };
-              return;
-            }
-          }
-        }
-        else if (!pluginConfig[field.name]) {
-          configErrors = {
-            ...configErrors,
-            [field.name]: $_('plugin.fieldRequired', { values: { field: getPluginText(field.label, plugin.name, $_) } })
-          };
-          return;
-        }
-      }
-    }
-
-    for (const constraint of plugin?.configConstraints ?? []) {
-      if (!pluginConfigConstraintSatisfied(pluginConfig, constraint)) {
-        configErrors = { ...configErrors, [constraint.fields[0]!]: constraint.message ? getPluginText(constraint.message, plugin!.name, $_) : $_('plugin.invalidOptionTuple') };
-        return;
-      }
-    }
-
-    if (Object.keys(configErrors).length > 0) {
-      return;
-    }
-
-    const existing = editingPluginIndex === null ? undefined : plugins?.[editingPluginIndex];
-    const newPlugin: EditorPluginBinding = {
-      ...(typeof existing === 'object' ? existing : {}),
-      name: selectedPluginName,
+  function saveEdit() {
+    if (editIndex === null || !editBinding || isProtected(editBinding) || !editSchema) return;
+    submitAttempted = true;
+    const binding: EditorPluginBinding = {
+      ...(typeof editBinding === 'string' ? { name: editBinding } : editBinding),
+      options: $state.snapshot(pluginConfig),
     };
-    if (Object.keys(pluginConfig).length > 0) {
-      newPlugin.options = { ...pluginConfig };
-    } else {
-      delete newPlugin.options;
-    }
-    if (editingPluginIndex !== null) {
-      plugins = (plugins ?? []).map((p, i) => i === editingPluginIndex ? newPlugin : p);
-    } else {
-      plugins = [...(plugins ?? []), newPlugin];
-    }
-
-    dispatch('change', plugins);
-    showAddDialog = false;
-    // Saving closes programmatically, so restore focus after the modal releases it.
-    void tick().then(() => dialogOpener?.focus({ preventScroll: true }));
+    if (Object.keys(configErrors).length || isInlineBindingIncomplete(binding, editSchema)) return;
+    change((plugins ?? []).map((item, index) => index === editIndex ? binding : item));
+    editing = false;
   }
-
-  function handleCancelDialog() {
-    showAddDialog = false;
-    selectedPluginName = null;
-    pluginConfig = {};
-    configErrors = {};
-    editingPluginIndex = null;
-    const opener = dialogOpener;
-    void tick().then(() => { if (!showAddDialog) opener?.focus({ preventScroll: true }); });
+  function remove(index: number, binding: EditorPluginBinding | string) {
+    if (!isProtected(binding)) change((plugins ?? []).filter((_, itemIndex) => itemIndex !== index));
   }
-
-  let selectedPluginSchema = $derived(selectedPluginName
-    ? availablePlugins.find(p => p.name === selectedPluginName)?.configSchema || []
-    : []);
 </script>
 
-{#snippet pluginSettingsAction(entry: SeparatePluginEntry)}
-  {#if entry.href}
-    <a href={entry.href} class="nx-btn-outline nx-btn-sm inline-flex items-center gap-1.5">
-      {$_('plugin.openPluginSettings')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" />
-    </a>
-  {:else if catalogReady && !entry.pluginEnabled}
-    <a href="/#/plugins" class="nx-btn-ghost nx-btn-sm">{$_('nav.plugins')}</a>
-  {:else if entry.pluginEnabled && !scopeId}
-    <p class="text-xs text-zinc-400">{$_('plugin.saveRouteBeforeConfigure')}</p>
-  {/if}
+{#snippet addAction()}
+  <Button variant="default" size="sm" class="gap-1.5" onclick={openAdd} disabled={!directory} data-testid="plugin-add-button">
+    <Plus class="h-4 w-4 shrink-0" aria-hidden="true" />{$_('plugin.addPlugin')}
+  </Button>
 {/snippet}
 
-<div class="space-y-3">
-  <div class="flex items-center justify-between gap-2">
-    <div class="min-w-0">
-      {#if scope === 'route'}
-        {#if hasConfiguredPlugins}<h3 class="nx-label">// {$_('plugin.configuredPlugins')}</h3>{/if}
-      {:else}
-        {#if label}
-          <div class="flex items-center gap-2">
-            <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {label}</span>
-            {#if scope}
-              <span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-command text-nexus-300">
-                {scope} scope
-              </span>
+{#snippet bindingList()}
+  <div class="space-y-3" data-testid={title ? 'section-plugins' : undefined}>
+    {#if title}<p class="text-sm text-zinc-400">{$_('plugin.bindingHelp')}</p>{/if}
+    {#if directory === null}<p role="status" class="text-sm text-amber-300">{$_('plugin.catalogUnavailable')}</p>{/if}
+    {#if plugins?.length}
+      <ul class="space-y-2">
+        {#each plugins as binding, index (typeof binding !== 'string' && binding._uid ? binding._uid : index)}
+          {@const name = getPluginBindingName(binding)}
+          {@const plugin = byName.get(name)}
+          {@const schema = directory?.schemas[name]}
+          {@const mode = getPluginConfigMode(plugin, schema)}
+          {@const options = typeof binding === 'string' ? undefined : binding.options}
+          {@const protectedBinding = isProtected(binding)}
+          {@const pending = isSettingsPageBindingPending(binding, mode)}
+          {@const incomplete = mode === 'inline' && isInlineBindingIncomplete(binding, schema)}
+          {@const disabled = typeof binding !== 'string' && binding.enabled === false}
+          {@const href = resolvePluginSettingsHref({ plugin, scope, scopeId, canNavigate: canNavigateToSettings })}
+          {@const settingsHint = !href && (settingsBlockedReason || $_('plugin.settingsUnavailable'))}
+          <li class="space-y-2 border border-carbon-600 bg-carbon-950/50 p-3" data-plugin={name}>
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="flex min-w-0 items-start gap-2.5">
+                <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-carbon-600 bg-carbon-900 text-nexus-300"><PluginIcon icon={safeIcon(plugin)} fallback={name} sizeClass="h-4 w-4" /></div>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h3 class="break-words text-sm font-semibold text-zinc-100">{nameOf(plugin, name)}</h3>
+                    {#if directory && !plugin?.enabled}<StatusBadge variant="muted">{$_('plugin.bindingUnavailable')}</StatusBadge>
+                    {:else if pending}<StatusBadge variant="standby">{$_('plugin.bindingPending')}</StatusBadge>
+                    {:else if incomplete}<StatusBadge variant="standby">{$_('plugin.bindingIncomplete')}</StatusBadge>
+                    {:else if disabled}<StatusBadge variant="muted">{$_('plugin.bindingDisabled')}</StatusBadge>{/if}
+                  </div>
+                  <p class="break-all font-mono text-xs text-zinc-400">{name}</p>
+                  {#if protectedBinding}<p class="mt-1 text-xs text-nexus-300">{$_('upstream.managedProtected')}</p>{/if}
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-1">
+                {#if mode === 'inline' && plugin?.enabled}
+                  <Button variant="ghost" size="sm" onclick={() => openEdit(index, binding)} disabled={protectedBinding}>{$_('common.edit')}</Button>
+                {:else if mode === 'settings-page'}
+                  {#if href && !protectedBinding}
+                    <Button variant="ghost" size="sm" class="gap-1.5" {href}>{$_('plugin.openPluginSettings')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
+                  {:else}
+                    <Button variant="ghost" size="sm" disabled>{$_('plugin.openPluginSettings')}</Button>
+                  {/if}
+                {/if}
+                <Button variant="destructive" size="sm" onclick={() => remove(index, binding)} disabled={protectedBinding}>{$_('plugin.removePlugin')}</Button>
+              </div>
+            </div>
+            {#if mode === 'settings-page' && settingsHint}<p class="text-xs text-zinc-400">{settingsHint}</p>{/if}
+            {#if options && Object.keys(options).length && schema}
+              <PluginConfigDisplay schema={schema.configSchema} pluginName={name} config={options} />
             {/if}
-          </div>
-        {/if}
-        {#if scope && scopeName}
-          <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500 truncate">
-            Applies at {scope} boundary: <span class="text-zinc-300">{scopeName}</span>
-          </p>
-        {:else if scope}
-          <p class="mt-1 font-mono text-[10px] uppercase tracking-command text-zinc-500">
-            Applies at {scope} boundary
-          </p>
-        {/if}
-      {/if}
-    </div>
-    <div class="flex-shrink-0">
-      <Button
-        variant="outline"
-        size="sm"
-        onclick={handleAddPlugin}
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
-        </svg>
-        {$_('plugin.addPlugin')}
-      </Button>
-    </div>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="border border-dashed border-carbon-600 p-4 text-sm text-zinc-400">{$_('plugin.noPluginsConfigured')}</p>
+    {/if}
   </div>
+{/snippet}
 
-  {#if scope && scope !== 'route'}
-    <div class="border border-carbon-600 bg-carbon-950/50 px-3 py-2">
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
-        <div>
-          <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500 block mb-1">Scope</span>
-          <p class="font-mono text-[11px] uppercase tracking-command text-nexus-300">{scope}</p>
-        </div>
-        <div class="sm:col-span-2 min-w-0">
-          <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500 block mb-1">Execution Boundary</span>
-          <p class="font-mono text-[11px] uppercase tracking-command text-zinc-300 truncate">{scopeName || 'CURRENT CONFIGURATION'}</p>
-        </div>
-      </div>
-    </div>
-  {/if}
+{#if title}
+  <PanelCard {title} tag={`N=${plugins?.length ?? 0}`}>
+    <div slot="actions">{@render addAction()}</div>
+    {@render bindingList()}
+  </PanelCard>
+{:else}
+  <div class="space-y-2">
+    <div class="flex justify-end">{@render addAction()}</div>
+    {@render bindingList()}
+  </div>
+{/if}
 
-  {#if hasConfiguredPlugins}
-    <div class="space-y-2">
-      {#each visiblePlugins as { plugin, index }}
-        {@const pluginName = typeof plugin === 'string' ? plugin : plugin.name}
-        {@const pluginOptions = typeof plugin === 'string' ? null : plugin.options}
-        {@const pluginMeta = availablePlugins.find(p => p.name === pluginName)}
-        <div class="border border-carbon-600 bg-carbon-950/60 p-3 shadow-industrial">
-            <div class="flex items-start justify-between gap-3">
-              <div class="flex-1 min-w-0">
-                <h4 class="font-semibold text-sm mb-1">{pluginMeta?.metadata?.name ? getPluginText(pluginMeta.metadata.name, pluginName, $_) : pluginName}</h4>
-                {#if isProtected(index)}
-                  <p class="text-xs text-nexus-300">{$_('upstream.managedProtected')}</p>
-                {/if}
-                {#if !pluginMeta || (typeof plugin !== 'string' && plugin.enabled === false)}
-                  <p class="text-xs text-amber-300">{$_('upstream.managedUnavailable')}</p>
-                {/if}
-                {#if pluginOptions && Object.keys(pluginOptions).length > 0 && pluginMeta}
-                  <PluginConfigDisplay
-                    schema={pluginMeta.configSchema || []}
-                    {pluginName}
-                    config={pluginOptions}
-                  />
-                {/if}
-              </div>
-              <div class="flex gap-1 flex-shrink-0">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onclick={() => handleEditPlugin(index)}
-                  disabled={isProtected(index)}
-                >
-                  {$_('common.edit')}
-                </Button>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  onclick={() => handleRemovePlugin(index)}
-                  disabled={isProtected(index)}
-                >
-                  {$_('plugin.removePlugin')}
-                </Button>
-              </div>
-            </div>
-        </div>
-      {/each}
-      {#each configuredSeparatePlugins as entry (entry.name)}
-        {@const title = entry.plugin?.metadata?.name ?? entry.name}
-        <div class="min-w-0 space-y-3 border border-carbon-600 bg-carbon-950/60 p-3 shadow-industrial"
-          data-testid="separate-managed-plugin" data-plugin={entry.name} data-configured="true">
-          <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
-            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <h4 class="break-words text-sm font-semibold">{getPluginText(title, entry.name, $_)}</h4>
-              {#if catalogReady && !entry.pluginEnabled}<StatusBadge variant="muted">{$_('plugin.pluginDisabled')}</StatusBadge>{/if}
-              {#if !entry.bindingEnabled}<StatusBadge variant="muted">{$_('plugin.bindingDisabled')}</StatusBadge>{/if}
-            </div>
-            {@render pluginSettingsAction(entry)}
-          </div>
-          {#if entry.options && Object.keys(entry.options).length > 0}
-            <PluginConfigDisplay schema={entry.schema?.configSchema || []} pluginName={entry.name} config={entry.options} />
-          {/if}
-        </div>
+{#snippet addBody()}
+  <Input type="search" bind:value={query} aria-label={$_('plugin.searchPlugins')} placeholder={$_('plugin.searchPlugins')} />
+  {#if filtered.length}
+    <div class="grid gap-2 sm:grid-cols-2">
+      {#each filtered as plugin (plugin.name)}
+        {@const checked = selected.includes(plugin.name)}
+        {@const mode = getPluginConfigMode(plugin, directory?.schemas[plugin.name])}
+        {@const checkboxId = `${pickerId}-${plugin.name}`}
+        <label for={checkboxId} class="flex min-w-0 cursor-pointer items-start gap-3 border bg-carbon-950/60 p-3 text-left transition-colors hover:border-nexus-500 has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-nexus-400"
+          class:border-nexus-500={checked} class:border-carbon-600={!checked} data-plugin={plugin.name}>
+          <span class="flex h-8 w-8 shrink-0 items-center justify-center border border-carbon-600 bg-carbon-900 text-nexus-300"><PluginIcon icon={safeIcon(plugin)} fallback={plugin.name} sizeClass="h-4 w-4" /></span>
+          <span class="flex min-w-0 flex-1 flex-col gap-1">
+            <span class="break-words text-sm font-semibold text-zinc-100">{nameOf(plugin)}</span>
+            <span class="break-all font-mono text-xs text-zinc-400">{plugin.name}</span>
+            <span class="break-words text-xs text-zinc-400">{descriptionOf(plugin)}</span>
+            <span class="mt-1 text-xs text-nexus-300">{$_(mode === 'inline' ? 'plugin.modeInline' : mode === 'settings-page' ? 'plugin.modeSettings' : 'plugin.noConfigurationRequired')}</span>
+          </span>
+          <Checkbox id={checkboxId} class="mt-0.5 cursor-pointer"
+            bind:checked={() => selected.includes(plugin.name), (next) => setSelected(plugin.name, next === true)} />
+        </label>
       {/each}
     </div>
   {:else}
-    <div class="border-l-2 border-l-sky-500 bg-sky-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-sky-200">
-      <span>{$_('plugin.noPluginsConfigured')}</span>
-    </div>
+    <p role="status" class="text-sm text-zinc-400">{$_(selectable.length ? 'plugin.noSearchResults' : 'plugin.noSelectablePlugins')}</p>
   {/if}
+{/snippet}
+{#snippet addFooter()}
+  <span class="mr-auto self-center text-sm text-zinc-400" aria-live="polite">{$_('plugin.selectionCount', { values: { count: selection.length } })}</span>
+  <Button variant="ghost" onclick={() => { adding = false; }}>{$_('common.cancel')}</Button>
+  <Button variant="default" disabled={!selection.length} onclick={confirmAdd} data-testid="plugin-add-confirm-button">{$_('common.add')}</Button>
+{/snippet}
+<IndustrialDialog bind:open={adding} width="46rem" scrollBody title={$_('plugin.addPlugin')} description={$_('plugin.selectionHelp')}
+  closeLabel={$_('common.close')} body={addBody} footer={addFooter} />
 
-  {#if availableSeparatePlugins.length}
-    <section class="space-y-2 border-t border-carbon-600 pt-3" aria-label={$_('plugin.availableDedicatedPlugins')} data-testid="available-separate-plugins">
-      <h3 class="nx-label">// {$_('plugin.availableDedicatedPlugins')}</h3>
-      {#each availableSeparatePlugins as entry (entry.name)}
-        {@const title = entry.plugin?.metadata?.name ?? entry.name}
-        {@const description = entry.plugin?.metadata?.description}
-        <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border border-carbon-600 bg-carbon-950/40 px-3 py-2.5"
-          data-testid="separate-managed-plugin" data-plugin={entry.name} data-configured="false">
-          <div class="min-w-0 space-y-1">
-            <h4 class="break-words text-sm font-semibold">{getPluginText(title, entry.name, $_)}</h4>
-            {#if description}<p class="break-words text-xs text-zinc-400">{getPluginText(description, entry.name, $_)}</p>{/if}
-          </div>
-          {@render pluginSettingsAction(entry)}
-        </div>
+{#snippet editBody()}
+  {#if editSchema}
+    <DynamicPluginForm pluginName={editName} schema={editSchema.configSchema} bind:value={pluginConfig} bind:errors={configErrors} />
+    {#if submitAttempted}
+      {#each missingPluginConfigFields(pluginConfig, editSchema) as field (field.name)}
+        <p role="alert" class="text-sm text-red-300">{$_('plugin.fieldRequired', { values: { field: getPluginText(field.label, editName, $_) } })}</p>
       {/each}
-    </section>
+      {#each editSchema.configConstraints ?? [] as constraint}
+        {#if !pluginConfigConstraintSatisfied(pluginConfig, constraint)}
+          <p role="alert" class="text-sm text-red-300">{constraint.message ? getPluginText(constraint.message, editName, $_) : $_('plugin.invalidOptionTuple')}</p>
+        {/if}
+      {/each}
+    {/if}
   {/if}
-</div>
-
-{#snippet editorBody()}
-        <div class="space-y-4">
-          <div class="space-y-1.5">
-            <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('plugin.selectPlugin')}</span>
-            <BSelect
-              options={pluginOptions.map(o => ({
-                value: o.value,
-                label: `${getPluginText(o.metaName, o.name, $_)} ${o.version ? `(v${o.version})` : ''}`
-              }))}
-              value={selectedPluginName || ''}
-              ariaLabel={$_('plugin.selectPlugin')}
-              placeholder={availablePlugins.length === 0 ? $_('plugin.noEnabledPlugins') + '...' : $_('plugin.selectPluginPrompt')}
-              onchange={handlePluginSelect}
-              disabled={editingPluginIndex !== null || availablePlugins.length === 0}
-            />
-          </div>
-
-          {#if availablePlugins.length === 0}
-            <div class="border-l-2 border-l-amber-500 bg-amber-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-amber-200">
-              <span>{$_('plugin.noEnabledPlugins')} <a href="#/plugins" class="text-nexus-300 underline decoration-nexus-500/60 underline-offset-2">{$_('nav.plugins')}</a></span>
-            </div>
-          {:else if selectedPluginName}
-            {@const plugin = availablePlugins.find(p => p.name === selectedPluginName)}
-            {@const description = plugin?.description || plugin?.metadata?.description}
-            {#if plugin && description}
-              <p class="text-sm text-zinc-400">{getPluginText(description, plugin.name, $_)}</p>
-            {/if}
-          {/if}
-
-          {#if selectedPluginName && selectedPluginSchema.length > 0}
-            <div class="border-t border-carbon-600 pt-3">
-              <div class="text-sm font-semibold text-zinc-200 mb-3">{$_('plugin.pluginConfiguration')}</div>
-              <DynamicPluginForm
-                pluginName={selectedPluginName}
-                schema={selectedPluginSchema}
-                bind:value={pluginConfig}
-                bind:errors={configErrors}
-                onchange={handleConfigChange}
-                onvalidate={handleConfigValidate}
-              />
-            </div>
-          {:else if selectedPluginName}
-            <div class="border-l-2 border-l-sky-500 bg-sky-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-sky-200">
-              <span>{$_('plugin.noConfigurationRequired')}</span>
-            </div>
-          {/if}
-
-        </div>
 {/snippet}
-{#snippet editorFooter()}
-            <Button variant="ghost" onclick={handleCancelDialog}>{$_('common.cancel')}</Button>
-            <Button
-              variant="default"
-              disabled={!selectedPluginName || Object.keys(configErrors).length > 0}
-              onclick={handleSavePlugin}
-              data-testid="plugin-config-save-button"
-            >
-              {editingPluginIndex !== null ? $_('plugin.update') : $_('common.add')}
-            </Button>
+{#snippet editFooter()}
+  <Button variant="ghost" onclick={() => { editing = false; }}>{$_('common.cancel')}</Button>
+  <Button variant="default" disabled={!editSchema || !!Object.keys(configErrors).length} onclick={saveEdit} data-testid="plugin-config-save-button">{$_('plugin.update')}</Button>
 {/snippet}
-<IndustrialDialog bind:open={showAddDialog} width="42rem" scrollBody={selectedPluginName === 'codex-router' || selectedPluginSchema.some(field => field.type === 'model_mapping')}
-  title={editingPluginIndex !== null ? $_('plugin.editPlugin') : $_('plugin.addPlugin')}
-  description={$_('plugin.pluginConfiguration')} closeLabel={$_('common.close')}
-  returnFocus={dialogOpener} body={editorBody} footer={editorFooter}
-  onOpenChange={open => { if (!open) handleCancelDialog(); }} />
+<IndustrialDialog bind:open={editing} width="42rem" scrollBody={editName === 'codex-router' || !!editSchema?.configSchema.some(field => field.type === 'model_mapping')}
+  title={$_('plugin.editPlugin')} description={nameOf(byName.get(editName), editName)} closeLabel={$_('common.close')} body={editBody} footer={editFooter} />

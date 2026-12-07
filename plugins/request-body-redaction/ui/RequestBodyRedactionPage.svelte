@@ -19,7 +19,7 @@
   import RedactionPreviewPanel from './RedactionPreviewPanel.svelte';
   import RedactionRulesEditor from './RedactionRulesEditor.svelte';
   import RequestBodyRedactionStats from './RequestBodyRedactionStats.svelte';
-  import { loadRedactionRoutes, RedactionRouteConflictError, redactionConfigurationWrite, saveRedactionRouteBinding, type RedactionRouteBinding } from './route-bindings';
+  import { loadRedactionRoutes, RedactionRouteConflictError, redactionConfigurationWrite, redactionRouteBindingStatus, redactionRouteRulesDraft, saveRedactionRouteBinding, type RedactionRouteBinding } from './route-bindings';
 
   let { pluginName = 'request-body-redaction' }: { pluginName?: string } = $props();
   const uid = $props.id();
@@ -49,11 +49,10 @@
   let notice = $state<'saved' | 'removed' | null>(null);
 
   const route = $derived(routes.find(item => item.id === selected));
-  const isRemoving = $derived(!!route?.binding && Array.isArray(draft) && draft.length === 0);
-  const dirty = $derived(!!route && (route.binding
-    ? JSON.stringify(draft) !== JSON.stringify(route.binding.rules)
-    : Array.isArray(draft) ? draft.length > 0 : draft !== undefined));
-  const canCommit = $derived(dirty && !invalid && (isRemoving || (Array.isArray(draft) && draft.length > 0)));
+  const dirty = $derived(!!route && JSON.stringify(draft) !== JSON.stringify(redactionRouteRulesDraft(route)));
+  const canCommit = $derived(!loadFailed && dirty && !invalid && Array.isArray(draft) && draft.length > 0);
+  const canRemove = $derived(!loadFailed && !!route?.binding);
+  const routeHref = $derived(route ? `/#/routes/edit/${encodeURIComponent(route.path)}?section=plugins` : '');
   const writeBlocked = $derived($redactionConfigurationWrite.corrupt || !!($redactionConfigurationWrite.pending && !$redactionConfigurationWrite.pending.accepted));
 
   const configuredTotalCount = $derived(routes.filter(item => item.binding).length);
@@ -78,15 +77,12 @@
   const copySources = $derived(routes.flatMap(item => item.id !== selected && Array.isArray(item.binding?.rules)
     && compileRedactionRules(item.binding.rules) ? [{ id: item.id, path: item.path, ruleCount: item.binding.rules.length }] : []));
   const mobileRouteOptions = $derived(routes.map(item => ({
-    value: item.id, label: `${item.path} · ${t(`ui.${routeStatus(item)}`)}`,
+    value: item.id, label: `${item.path} · ${t(`ui.${redactionRouteBindingStatus(item)}`)}`,
   })));
 
-  function routeStatus(item: RedactionRouteBinding) {
-    return item.binding ? 'configured' : 'unconfigured';
-  }
-
   function routeTone(item: RedactionRouteBinding) {
-    return item.binding ? 'active' : 'muted';
+    const status = redactionRouteBindingStatus(item);
+    return status === 'configured' ? 'active' : status === 'pending' ? 'standby' : 'muted';
   }
 
   async function resetFilters() {
@@ -112,8 +108,7 @@
   function openRoute(id: string) {
     selected = id;
     pickerValue = id;
-    const binding = routes.find(item => item.id === id)?.binding;
-    draft = binding ? binding.rules : [];
+    draft = $state.snapshot(redactionRouteRulesDraft(routes.find(item => item.id === id)));
     previewOpen = false;
     invalid = false;
     problem = null;
@@ -182,17 +177,16 @@
     revision++;
   }
 
-  async function commit() {
+  async function commit(removing: boolean) {
     const baseline = route;
-    if (!baseline || problem === 'conflict' || loading || saving || writeBlocked || !canCommit) return;
-    const removing = isRemoving;
+    if (!baseline || problem === 'conflict' || loading || saving || writeBlocked || !(removing ? canRemove : canCommit)) return;
     if (removing && !await confirmAction({
       title: t('ui.removeTitle'),
       message: t('ui.removeMessage', { path: baseline.path }),
       confirmText: t('ui.removeConfirm'),
       cancelText: t('ui.cancel'),
     })) return;
-    if (!mounted || route !== baseline || saving || loading || writeBlocked) return;
+    if (!mounted || route !== baseline || problem === 'conflict' || saving || loading || writeBlocked || !(removing ? canRemove : canCommit)) return;
 
     saving = true;
     problem = null;
@@ -244,7 +238,7 @@
   <section aria-label={t('rules.title')} class="space-y-3" data-testid="request-body-redaction-bindings">
     {#if writeBlocked}
       <SystemAlertBar tone="warn" title={t('ui.writeBlockedTitle')} subtitle={t('ui.writeBlocked')}>
-        <a slot="action" href="/#/config" class="nx-btn-ghost nx-btn-sm">{t('ui.openSettings')}</a>
+        {#snippet action()}<Button href="/#/config" variant="ghost" size="sm">{t('ui.openSettings')}</Button>{/snippet}
       </SystemAlertBar>
     {/if}
 
@@ -348,12 +342,12 @@
                   >
                     <div class="min-w-0 flex-1">
                       <div class="truncate font-mono text-sm font-medium {isSelected ? 'text-nexus-300' : 'text-zinc-100'}" title={item.path}>{item.path}</div>
-                      {#if item.binding}
+                      {#if item.binding && redactionRouteBindingStatus(item) !== 'pending'}
                         <div class="mt-0.5 text-xs text-zinc-400">{Array.isArray(item.binding.rules) && item.binding.rules.length
                           ? t('ui.ruleCount', { count: item.binding.rules.length }) : t('ui.invalidRuleCount')}</div>
                       {/if}
                     </div>
-                    <StatusBadge variant={routeTone(item)}>{t(`ui.${routeStatus(item)}`)}</StatusBadge>
+                    <StatusBadge variant={routeTone(item)}>{t(`ui.${redactionRouteBindingStatus(item)}`)}</StatusBadge>
                   </button>
                 {/each}
               </div>
@@ -370,12 +364,18 @@
                 class="ml-1 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-xs font-medium normal-case tracking-normal text-zinc-100"
                 title={route.path}
               >{route.path}</code>
-              <div slot="actions" class="flex items-center gap-1.5">
+              <div slot="actions" class="hidden items-center gap-1.5 lg:flex">
                 {#if dirty}<StatusBadge variant="online">{t('ui.unsaved')}</StatusBadge>{/if}
-                <StatusBadge variant={routeTone(route)}>{t(`ui.${routeStatus(route)}`)}</StatusBadge>
+                <StatusBadge variant={routeTone(route)}>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
+                <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}</Button>
               </div>
 
               <div class="space-y-3">
+                <div class="flex flex-wrap items-center gap-2 lg:hidden">
+                  {#if dirty}<StatusBadge variant="online">{t('ui.unsaved')}</StatusBadge>{/if}
+                  <StatusBadge variant={routeTone(route)}>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
+                  <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}</Button>
+                </div>
                 {#if problem}
                   <div role="alert" class="flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-200">
                     <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-red-400" aria-hidden="true" />
@@ -419,9 +419,9 @@
                   {#if problem !== 'conflict' && !saving && !loading}
                     {#if invalid && Array.isArray(draft) && draft.length > 0}
                       <span class="font-mono text-[11px] text-red-300">{t('ui.fixHint')}</span>
-                    {:else if isRemoving}
+                    {:else if dirty && route.binding && Array.isArray(draft) && draft.length === 0}
                       <span class="font-mono text-[11px] text-zinc-400">{t('ui.removeHint')}</span>
-                    {:else if !dirty && route.binding}
+                    {:else if !dirty && redactionRouteBindingStatus(route) === 'configured'}
                       <span class="text-sm text-zinc-400">{t('ui.savedConfig')}</span>
                     {/if}
                   {/if}
@@ -439,13 +439,12 @@
                         {t('ui.discard')}
                       </Button>
                     {/if}
-                    <Button
-                      variant={isRemoving ? 'destructive' : 'default'}
-                      disabled={!canCommit || saving || loading || writeBlocked}
-                      onclick={commit}
-                    >
+                    {#if route.binding}
+                      <Button variant="destructive" disabled={!canRemove || saving || loading || writeBlocked} onclick={() => commit(true)}>{t('ui.removeBinding')}</Button>
+                    {/if}
+                    <Button variant="default" disabled={!canCommit || saving || loading || writeBlocked} onclick={() => commit(false)}>
                       <Save class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                      {t(saving ? 'ui.saving' : isRemoving ? 'ui.clearAndSave' : 'ui.save')}
+                      {t(saving ? 'ui.saving' : 'ui.save')}
                     </Button>
                   {/if}
                 </div>

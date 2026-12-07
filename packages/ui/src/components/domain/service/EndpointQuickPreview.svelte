@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { createEventDispatcher } from 'svelte';
   import { _ } from '$i18n';
   import type { Upstream } from '$api/routes';
@@ -58,13 +59,12 @@
   {/each}
 
   {#if preview.overflowCount > 0}
-    <button
-      type="button"
-      class="nx-btn-outline nx-btn-sm w-full justify-center mt-1 text-xs border-carbon-500 hover:border-nexus-500 hover:bg-nexus-500/10 hover:text-nexus-300"
+    <Button
+      variant="outline" size="sm" class="w-full justify-center mt-1 text-xs border-carbon-500 hover:border-nexus-500 hover:bg-nexus-500/10 hover:text-nexus-300"
       onclick={handleOverflowClick}
       data-testid="endpoint-overflow"
     >
       {$_('endpointPreview.overflow', { values: { count: preview.overflowCount } })}
-    </button>
+    </Button>
   {/if}
 </div>

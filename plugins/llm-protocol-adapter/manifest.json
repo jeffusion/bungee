@@ -4,6 +4,7 @@
   "builtin": true,
   "schemaVersion": 3,
   "artifactKind": "runtime-plugin",
+  "bindingScopes": ["route", "service", "upstream"],
   "runtimeScope": "global-and-scoped",
   "main": "server/index.ts",
   "control": {

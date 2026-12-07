@@ -6,6 +6,7 @@ import type { PluginScanRoot } from '../plugin-path-resolver';
 import { hashConfigurationContent } from '../config-storage/content-hash';
 import type { ConfigurationCompileOptions } from '../config-storage/plugin-schema';
 import { finalizePluginManifestRecord, loadPluginManifestRecord } from './manifest-filesystem';
+import { pluginBindingCapabilities } from './manifest-values';
 import { PluginManifestCatalogError } from './parse-utils';
 import type { PluginManifestRecord, PluginManifestRecordBase, ReadonlyPluginConfigField } from './types';
 
@@ -129,6 +130,7 @@ export class PluginManifestCatalog {
       rejectLegacyAuth: true,
       managementProviders: new Set([...this.#records.values()].filter(record => record.manifest.management).map(record => record.name)),
       pluginSchemas: this.schemaEntries(),
+      pluginBindingScopes: new Map([...this.#records].map(([name, { manifest }]) => [name, pluginBindingCapabilities(manifest).bindingScopes])),
       pluginConstraints: new Map([...this.#records].map(([name, record]) => [name, record.manifest.configConstraints ?? []])),
       availablePlugins: new Set(this.#records.keys()),
       pluginCatalogHash: this.hash,

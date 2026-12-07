@@ -1,3 +1,5 @@
+import type { PluginBindingScope } from '@jeffusion/bungee-types';
+import { pluginBindingCapabilities } from '../plugin-manifest-catalog/manifest-values';
 import type { RepositorySnapshot } from '../config-storage';
 import { createPluginSandboxPolicy } from '../ui/plugin-sandbox-policy';
 import type { PluginManifestCatalog } from '../plugin-manifest-catalog/catalog';
@@ -80,6 +82,7 @@ function pluginResponse(record: PluginManifestRecord, enabled: boolean, options:
     name: record.name,
     version: manifest.version,
     runtimeScope: manifest.runtimeScope ?? 'scoped',
+    ...pluginBindingCapabilities(manifest),
     description: isTranslationKey(manifest.description ?? manifest.metadata?.description)
       ? `plugins.${record.name}.${manifest.description ?? manifest.metadata?.description}`
       : manifest.description ?? manifest.metadata?.description ?? '',
@@ -100,6 +103,7 @@ function schemaResponse(record: PluginManifestRecord): object {
     name: record.name,
     version: manifest.version,
     runtimeScope: manifest.runtimeScope ?? 'scoped',
+    ...pluginBindingCapabilities(manifest),
     description: isTranslationKey(manifest.description)
       ? `plugins.${record.name}.${manifest.description}` : manifest.description,
     metadata: metadata(record),
@@ -156,7 +160,8 @@ export function createMasterPluginCatalogApi(
         }
         const schemas = Object.fromEntries(catalogRecords
           .filter((record) => new URL(request.url).searchParams.get('enabledOnly') !== 'true' || enabled.has(record.name))
-          .filter((record) => scope === null || scope === 'global' || record.manifest.runtimeScope !== 'global')
+          .filter((record) => scope === null || scope === 'global'
+            || pluginBindingCapabilities(record.manifest).bindingScopes.includes(scope as PluginBindingScope))
           .map((record) => [record.name, schemaResponse(record)]));
         return json(schemas);
       }

@@ -225,15 +225,17 @@
             <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{item.label}</span>
             <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">{item.count}</span>
           </div>
-          <ul aria-label={item.label} class="divide-y divide-carbon-600/80 border border-carbon-600 bg-carbon-900/40">
+          <ul aria-label={item.label} class="divide-y divide-carbon-600/60 bg-carbon-900/30">
             {#each item.rows as row}
               <li class="min-w-0 space-y-1 px-2.5 py-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  {#if row.tag}<span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">{row.tag}</span>{/if}
+                  {#if row.tag}
+                    <span class={`shrink-0 px-1.5 py-0.5 font-mono text-[10px] ${row.tagTone === 'add' ? 'bg-emerald-500/10 text-emerald-300' : row.tagTone === 'replace' ? 'bg-nexus-500/10 text-nexus-300' : 'bg-carbon-800 text-zinc-300'}`}>{row.tag}</span>
+                  {/if}
                   <span class="min-w-0 break-words font-mono text-xs font-medium text-zinc-100 [overflow-wrap:anywhere]">{row.primary}</span>
                   {#if row.secondary}<span class="min-w-0 text-xs text-zinc-400 [overflow-wrap:anywhere]">{row.secondary}</span>{/if}
                   {#each row.badges ?? [] as badge}
-                    <span class="border border-carbon-500 px-1.5 py-0.5 text-[10px] text-zinc-300">{badge}</span>
+                    <span class="bg-carbon-800 px-1.5 py-0.5 text-[10px] text-zinc-300">{badge}</span>
                   {/each}
                 </div>
                 {#if row.detail}<p class="font-mono text-[11px] text-zinc-400 [overflow-wrap:anywhere]">{row.detail}</p>{/if}

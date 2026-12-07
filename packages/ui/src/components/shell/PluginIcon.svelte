@@ -46,6 +46,8 @@
     // Text + caret — text transform
     text_rotation_none:
       'M4 7h16M4 12h10M4 17h7|M16 14l3 3 3-3',
+    alt_route: 'M5 20v-5a7 7 0 0 1 7-7h7M15 4l4 4-4 4M5 3v4a7 7 0 0 0 7 7h2',
+    speed: 'M4.9 19a10 10 0 1 1 14.2 0M12 15l4-4M12 15h.01',
     // Common synonyms we may encounter in plugins
     bolt:
       'M13 2L3 14h7l-1 8 10-12h-7l1-8z',

@@ -80,6 +80,28 @@ describe('config worker catalog snapshot compiler', () => {
     await expectRejected(createCatalogSnapshotCompiler(async () => catalog)(command(invalid), command(invalid)), 'validation');
   });
 
+  test('identifies a disabled service binding rejected by the catalog but accepts it on a route', async () => {
+    const binding = {
+      id: '40000000-0000-4000-8000-000000000001', position: 0, name: 'request-body-redaction', enabled: false,
+    };
+    const service = { id: '10000000-0000-4000-8000-000000000001', name: 'billing',
+      endpoints: [{ id: '30000000-0000-4000-8000-000000000001', target: 'https://example.test' }], plugins: [binding] };
+    const compile = createCatalogSnapshotCompiler(async () => catalog);
+    const saved = parseNormalizeCompileAggregate({ logical_configuration: { services: [service] }, plugin_activations: [] });
+    if (!saved.ok) throw new Error(JSON.stringify(saved.errors));
+    const invalid = command(saved.value);
+    await expectRejected(compile(invalid, invalid),
+      'service "billing" at services[0].plugins[0]: plugin "request-body-redaction" (disabled) cannot be bound to service scope (allowed: route)');
+
+    const allowed = parseNormalizeCompileAggregate({
+      logical_configuration: { routes: [{ id: '20000000-0000-4000-8000-000000000001', path: '/billing',
+        direct_response: { enabled: true, status: 200 }, plugins: [binding] }] }, plugin_activations: [],
+    }, catalog.toCompileOptions());
+    if (!allowed.ok) throw new Error(JSON.stringify(allowed.errors));
+    const current = command(allowed.value);
+    expect((await compile(current, current)).config.routes).toHaveLength(1);
+  });
+
   test('rejects content hash mismatch after normalization', async () => {
     const input = aggregate();
     const normalized = parseNormalizeCompileAggregate(input, catalog.toCompileOptions());

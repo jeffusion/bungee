@@ -16,6 +16,16 @@ export interface RedactionRouteBinding {
   binding: { id: string; enabled: boolean; rules: unknown } | null;
 }
 
+export function redactionRouteBindingStatus({ binding }: RedactionRouteBinding) {
+  if (!binding) return 'unconfigured';
+  if (binding.enabled) return 'configured';
+  return binding.rules === undefined ? 'pending' : 'disabled';
+}
+
+export function redactionRouteRulesDraft(route?: RedactionRouteBinding): unknown {
+  return !route?.binding || redactionRouteBindingStatus(route) === 'pending' ? [] : route.binding.rules;
+}
+
 export class RedactionRouteConflictError extends Error {}
 
 function project(route: ConfigurationRoute): RedactionRouteBinding {

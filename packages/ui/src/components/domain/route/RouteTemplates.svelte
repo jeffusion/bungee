@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { createEventDispatcher } from 'svelte';
   import type { Route } from '$api/routes';
 
@@ -167,13 +168,12 @@
       </div>
 
       <div class="mt-5 flex justify-end">
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-sm"
-          on:click={() => showTemplates = false}
+        <Button
+          variant="ghost" size="sm"
+          onclick={() => showTemplates = false}
         >
           Close
-        </button>
+        </Button>
       </div>
     </div>
     <button

@@ -105,7 +105,7 @@
       <Button variant="ghost" size="sm" disabled={busy} onclick={refresh} aria-label={t('ui.refresh')} aria-busy={busy}>
         <RefreshCw class={`mr-1.5 h-3.5 w-3.5 ${busy ? 'motion-safe:animate-spin' : ''}`} />{t('ui.refresh')}
       </Button>
-      <a href={`/#/plugins/${pluginName}/pricing`} class="nx-btn nx-btn-ghost nx-btn-sm">{t('settings.title')}</a>
+      <Button href={`/#/plugins/${pluginName}/pricing`} variant="ghost" size="sm">{t('settings.title')}</Button>
     </div>
   </div>
   {#if keysFailed}<p role="status" class="text-xs text-amber-300">{t('page.key.loadFailed')}</p>{/if}

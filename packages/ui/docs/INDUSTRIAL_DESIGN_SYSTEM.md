@@ -602,8 +602,9 @@ ARIA & default props consistent.
 | `nx-btn-outline` | Zinc-100 outline (used for the "VIEW SCHEDULE" pattern)     |
 | `nx-btn-warn`    | Amber-edged                                                 |
 | `nx-btn-danger`  | Red-edged with tinted fill                                  |
-| `nx-btn-sm` | Modifier: smaller padding/font (compact, in-panel use) |
 | `nx-btn-md` | Modifier: h-9 matching `nx-input` height (toolbar/form-row use) |
+
+Use `<Button size="sm">` for compact actions and navigation links. This size has a fixed height of `28px`; pass `href` for navigation.
 
 ### 4.5 Decorative
 
@@ -890,6 +891,27 @@ and Reset in page actions. Preview and the page catalog open read-only dialogs;
 do not repeat the full tree and top-level order in permanent side panels.
 These controls preserve draft-only editing, conflict handling and the shared
 unsaved-changes guard. Keep all styles component-owned or existing utilities.
+
+### 5.10 Route and service plugin bindings
+
+Use the shared plugin panel for routes and services. Keep the binding count and
+Add Plugin action together in the header. The add dialog is a searchable card
+picker with multiple selection, two columns when space allows, and one column
+on narrow screens. Offer only enabled plugins that support the current binding
+scope and are not already bound. Do not configure a plugin or navigate out of
+this dialog.
+
+Edit inline options in a separate dialog from the binding row. For plugins
+with dedicated binding settings, show Open settings only for the declared
+entry. While the resource has no persisted ID, contains unsaved changes, or
+has a blocked or ongoing write, disable the action and explain why. After a
+successful save, enable the action without navigating automatically. Keep a
+pending dedicated binding inactive until valid settings are saved.
+
+Every direct route or service binding can be removed in the resource panel;
+apply that removal only when the resource draft is saved. Dedicated binding
+settings also offer confirmed removal of the same binding and a return link to
+the resource's plugin section. Neither action uninstalls the plugin.
 
 ---
 
