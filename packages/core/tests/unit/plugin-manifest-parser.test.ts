@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import corePackage from '../../package.json';
 import { CORE_HOST_VERSION } from '../../src/plugin-artifact-contract';
 import { parsePluginManifestText, PluginManifestCatalogError } from '../../src/plugin-manifest-catalog';
+import { pluginBindingCapabilities } from '../../src/plugin-manifest-catalog/manifest-values';
 import { validateEngineRange } from '../../src/plugin-manifest-catalog/manifest-semver';
 
 function manifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -46,6 +47,22 @@ describe('parsePluginManifestText', () => {
     rejects(manifest({ runtimeScope: 'route' }), 'runtimeScope');
     rejects(manifest({ runtimeScope: 'global', capabilities: ['api', 'dynamicRuntimeLoad'] }), 'requires a runtime entry capability');
   });
+  test('declares binding scopes separately from runtime placement', () => {
+    const parse = (overrides?: Record<string, unknown>) => pluginBindingCapabilities(parsePluginManifestText(JSON.stringify(manifest(overrides))));
+    expect(parse()).toEqual({ bindingScopes: ['route', 'service', 'upstream'], bindingConfigMode: 'inline' });
+    expect(parse({ runtimeScope: 'global' })).toEqual({ bindingScopes: [], bindingConfigMode: 'inline' });
+    expect(parse({ runtimeScope: 'global-and-scoped', bindingScopes: ['service'], bindingConfigMode: 'settings-page', contributes: { settings: '/configure' } }))
+      .toEqual({ bindingScopes: ['service'], bindingConfigMode: 'settings-page' });
+    expect(parse({ bindingConfigMode: 'settings-page', contributes: { navigation: [{ label: 'Configure', path: '/configure' }] } }).bindingConfigMode).toBe('settings-page');
+    for (const bindingScopes of [[], ['route', 'route'], ['endpoint'], null]) rejects(manifest({ bindingScopes }), 'bindingScopes');
+    rejects(manifest({ runtimeScope: 'global', bindingScopes: ['route'] }), 'bindingScopes');
+    rejects(manifest({ bindingConfigMode: 'dialog' }), 'bindingConfigMode');
+    rejects(manifest({ runtimeScope: 'global', bindingConfigMode: 'settings-page', contributes: { settings: '/configure' } }), 'bindingConfigMode');
+    for (const contributes of [undefined, { settings: '/configure/:id' }, { navigation: [{ label: 'One', path: '/one' }, { label: 'Two', path: '/two' }] }]) {
+      rejects(manifest({ bindingConfigMode: 'settings-page', contributes }), 'bindingConfigMode');
+    }
+  });
+
   test('derives the host version from the core package', () => {
     expect(CORE_HOST_VERSION).toBe(corePackage.version);
   });

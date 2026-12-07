@@ -63,6 +63,7 @@ export function displayConfigValue(value: unknown): string {
 
 export interface ConfigDisplayRow {
   tag?: string;
+  tagTone?: 'add' | 'replace' | 'neutral';
   primary: string;
   secondary?: string;
   detail?: string;
@@ -112,6 +113,7 @@ export function buildAgyModelDisplayRows(value: unknown, {
     if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) detail.push(`${contextWindow.toLocaleString()} tokens`);
     return {
       tag: modeLabel(typeof source === 'string' ? 'replace' : 'add'),
+      tagTone: typeof source === 'string' ? 'replace' : 'add',
       primary,
       secondary: secondary && secondary !== primary ? secondary : undefined,
       detail: detail.filter(Boolean).join(' · '),

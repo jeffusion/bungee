@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { onMount } from 'svelte';
   import { isLoading, _, locale } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
@@ -152,13 +153,13 @@
   {#if tab === 'keys'}
     <PanelCard title={t('ui.keys')} tag={t('ui.keyCount', { count: keys.length })}>
       <div class="flex flex-wrap justify-between items-center gap-3 mb-4"><p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p><button class="nx-btn-primary" disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</button></div>
-      {#if loading}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{:else if !keys.length}<p class="text-sm text-zinc-400">{t('ui.noKeys')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3">{key.name}</td><td class="px-2 py-3 font-mono">{key.prefix}…</td><td class="px-2 py-3">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3"><div class="flex gap-2"><button class="nx-btn-ghost nx-btn-sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</button><button class="nx-btn-ghost nx-btn-sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</button><button class="nx-btn-danger nx-btn-sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</button></div></td></tr>{/each}</tbody></table></div>{/if}
+      {#if loading}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{:else if !keys.length}<p class="text-sm text-zinc-400">{t('ui.noKeys')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3">{key.name}</td><td class="px-2 py-3 font-mono">{key.prefix}…</td><td class="px-2 py-3">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3"><div class="flex gap-2"><Button variant="ghost" size="sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</Button><Button variant="ghost" size="sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</Button><Button variant="destructive" size="sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
     </PanelCard>
   {:else}
     <PanelCard title={t('ui.routeAccess')} tag={t('ui.routeCount', { count: routes.length })}>
       <p class="text-sm text-zinc-400 mb-4">{t('ui.routeHelp')}</p>
       {#if loading}<LoadingIndicator label={t('ui.loadingRoutes')} height="sm" />{:else if !routes.length}<p class="text-sm text-zinc-400">{t('ui.noRoutes')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.route')}</th><th class="px-2 py-3">{t('ui.public')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 font-mono">{route.path}</td><td class="px-2 py-3"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
-      </td><td class="px-2 py-3"><button class="nx-btn-ghost nx-btn-sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</button></td></tr>{/each}</tbody></table></div>{/if}
+      </td><td class="px-2 py-3"><Button variant="ghost" size="sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</Button></td></tr>{/each}</tbody></table></div>{/if}
     </PanelCard>
   {/if}
 </div>
@@ -222,7 +223,7 @@
           {#each keys.filter(key => key.revokedAt === null) as key (key.id)}
             <div class="flex items-center justify-between gap-3 py-3">
               <div class="min-w-0"><p class="text-sm text-zinc-200 break-all">{key.name}</p><p class="font-mono text-xs text-zinc-400">{key.prefix}… · {keyStatusText(key)}</p></div>
-              <button class="nx-btn-ghost nx-btn-sm" disabled={busy || isKeyApplied(selectedRoute?.id ?? '',key.id)} onclick={() => void applyRouteKey(key)}>{isKeyApplied(selectedRoute?.id ?? '',key.id) ? t('ui.applied') : t('ui.apply')}</button>
+              <Button variant="ghost" size="sm" disabled={busy || isKeyApplied(selectedRoute?.id ?? '',key.id)} onclick={() => void applyRouteKey(key)}>{isKeyApplied(selectedRoute?.id ?? '',key.id) ? t('ui.applied') : t('ui.apply')}</Button>
             </div>
           {:else}<p class="py-3 text-sm text-zinc-400">{t('ui.noUsableKeys')}</p>{/each}
         </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { onDestroy } from 'svelte';
   import type { Route, Service } from '$api/routes';
   import type { ValidationError } from '$validation';
@@ -64,9 +65,9 @@
       <p class="text-sm text-zinc-400">{$_('routeEditor.saveAsServiceHelp')}</p>
       <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
       <Input placeholder={$_('routeEditor.saveAsServiceName')} aria-label={$_('routeEditor.saveAsServiceName')} bind:value={saveServiceName} class="sm:max-w-xs" />
-      <button type="button" class="nx-btn-ghost nx-btn-sm shrink-0 whitespace-nowrap" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
-        {#if savingService}<LoadingIndicator label="" size="xs" centered={false} />{/if}{$_('routeEditor.saveAsServiceButton')}
-      </button>
+      <Button variant="ghost" size="sm" class="shrink-0 whitespace-nowrap gap-1.5" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
+        {#if savingService}<LoadingIndicator label="" size="xs" tone="light" centered={false} />{/if}{$_('routeEditor.saveAsServiceButton')}
+      </Button>
       </div>
     </div>
 </div>

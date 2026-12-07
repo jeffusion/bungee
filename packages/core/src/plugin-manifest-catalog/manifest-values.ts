@@ -1,5 +1,49 @@
 import { extname } from 'node:path';
-import { PluginManifestCatalogError } from './parse-utils';
+import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigValue, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import { literal, PluginManifestCatalogError, uniqueStrings } from './parse-utils';
+
+const BINDING_SCOPES = Object.freeze(['route', 'service', 'upstream'] as const);
+const BINDING_CONFIG_MODES = ['inline', 'settings-page'] as const;
+
+type BindingManifest = {
+  runtimeScope?: PluginRuntimeScope;
+  bindingScopes?: readonly PluginBindingScope[];
+  bindingConfigMode?: PluginBindingConfigMode;
+};
+
+export function pluginBindingCapabilities(manifest: BindingManifest): Required<Omit<BindingManifest, 'runtimeScope'>> {
+  return {
+    bindingScopes: manifest.bindingScopes ?? (manifest.runtimeScope === 'global' ? [] : BINDING_SCOPES),
+    bindingConfigMode: manifest.bindingConfigMode ?? 'inline',
+  };
+}
+
+export function parseBindingCapabilities(
+  scopes: PluginConfigValue | undefined,
+  mode: PluginConfigValue | undefined,
+  runtimeScope: PluginRuntimeScope | undefined,
+  contributes: { settings?: string; navigation?: readonly { path: string }[] } | undefined,
+): Omit<BindingManifest, 'runtimeScope'> {
+  const bindingScopes = scopes === undefined ? undefined : uniqueStrings(scopes, 'bindingScopes', false)
+    .map((scope, index) => literal(scope, BINDING_SCOPES, `bindingScopes[${index}]`));
+  const bindingConfigMode = mode === undefined ? undefined : literal(mode, BINDING_CONFIG_MODES, 'bindingConfigMode');
+  if (runtimeScope === 'global' && bindingScopes !== undefined) {
+    throw new PluginManifestCatalogError('bindingScopes', 'global plugins cannot declare binding scopes');
+  }
+  if (bindingConfigMode === 'settings-page') {
+    if (runtimeScope === 'global') {
+      throw new PluginManifestCatalogError('bindingConfigMode', 'global plugins cannot declare a binding settings page');
+    }
+    const path = contributes?.settings ?? (contributes?.navigation?.length === 1 ? contributes.navigation[0]?.path : undefined);
+    if (!path || path.includes(':')) {
+      throw new PluginManifestCatalogError('bindingConfigMode', 'settings-page requires an explicit settings path or one static navigation page');
+    }
+  }
+  return {
+    ...(bindingScopes === undefined ? {} : { bindingScopes }),
+    ...(bindingConfigMode === undefined ? {} : { bindingConfigMode }),
+  };
+}
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const SLUG = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;

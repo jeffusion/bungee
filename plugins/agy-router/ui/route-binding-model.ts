@@ -38,6 +38,12 @@ export function projectAgyRoute(route: ConfigurationRoute): AgyRouteBinding {
   };
 }
 
+export function agyRouteBindingStatus({ binding }: AgyRouteBinding) {
+  if (!binding) return 'unconfigured';
+  if (binding.enabled) return 'configured';
+  return binding.models.length === 0 ? 'pending' : 'disabled';
+}
+
 export function selectInitialAgyRouteId(routes: readonly AgyRouteBinding[], currentId?: string): string {
   if (currentId && routes.some(route => route.id === currentId)) return currentId;
   return (routes.find(route => route.binding) ?? routes.find(route => route.cloudCodeOrigin) ?? routes[0])?.id ?? '';

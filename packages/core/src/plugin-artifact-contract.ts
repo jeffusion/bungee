@@ -7,6 +7,7 @@ import type { PluginConfigValue } from '@jeffusion/bungee-types';
 import type { PluginManifest } from './plugin.types';
 import { parseBoundedJson } from './plugin-manifest-catalog/manifest-json';
 import { parseContributions, parseControl } from './plugin-manifest-catalog/manifest-nested-parser';
+import { parseBindingCapabilities } from './plugin-manifest-catalog/manifest-values';
 import { validateEngineRange } from './plugin-manifest-catalog/manifest-semver';
 import {
   negotiateCapabilities,
@@ -104,7 +105,8 @@ export async function loadPluginArtifactManifest(
   try {
     if (manifest.configConstraints !== undefined) parseConfigConstraints(manifest.configConstraints as unknown as PluginConfigValue, parseConfigFields(manifest.configSchema as unknown as PluginConfigValue, 'configSchema'));
     if (manifest.control !== undefined) parseControl(manifest.control as PluginConfigValue, 'control');
-    if (manifest.contributes !== undefined) parseContributions(manifest.contributes as PluginConfigValue, 'contributes');
+    const contributes = parseContributions(manifest.contributes as PluginConfigValue | undefined, 'contributes');
+    parseBindingCapabilities(manifest.bindingScopes as PluginConfigValue | undefined, manifest.bindingConfigMode, manifest.runtimeScope, contributes);
   } catch (error) {
     throwManifestValidationError(error instanceof Error ? `artifact validation error: ${error.message}` : String(error), {
       ...toPluginManifestContractSnapshot(manifest), validationFailureCode: 'invalid-manifest',

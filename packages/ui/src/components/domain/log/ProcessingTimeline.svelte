@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { _, isLoading } from '$i18n';
   import type { ChainEntry, LogDiagnosticEntry } from '$api/logs';
   import { getStatusToneClass, httpStatusLabel } from './outcomes';
@@ -56,9 +57,9 @@
           {#if model.isRunning} · {t('logs.resultStates.running')}{/if}
         </p>
       </div>
-      <button type="button" class="nx-btn-ghost nx-btn-sm shrink-0" aria-expanded={showTimeline} onclick={() => (showTimeline = !showTimeline)}>
+      <Button variant="ghost" size="sm" class="shrink-0" aria-expanded={showTimeline} onclick={() => (showTimeline = !showTimeline)}>
         {t(showTimeline ? 'logs.detail.hideTimeline' : 'logs.detail.showTimeline')}
-      </button>
+      </Button>
     </div>
 
     {#if showTimeline}

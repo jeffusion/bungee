@@ -1,16 +1,14 @@
 <script lang="ts">
   import type { Route } from '$api/routes';
   import type { ValidationError } from '$validation';
-  import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import { _ } from '$i18n';
   import { Input } from '$components/ui/input';
   import { DEFAULT_REQUEST_MS, setFirstResponseMs, setRequestMs } from '$utils/route-timeouts';
 
   export let route: Route;
-  export let routeId = '';
   export let errors: ValidationError[] = [];
-  export let showOnly: 'path' | 'rewrite' | 'timeouts' | 'plugins' | undefined = undefined;
+  export let showOnly: 'path' | 'rewrite' | 'timeouts' | undefined = undefined;
 
   let pathRewriteEntries: Array<{ pattern: string; replacement: string }> = [];
   let rewriteInitialized = false;
@@ -169,9 +167,6 @@
     </div>
   {/if}
 
-  {#if showOnly === undefined || showOnly === 'plugins'}
-    <PluginEditor bind:plugins={route.plugins} label="" scope="route" scopeId={routeId} scopeName={route.path} />
-  {/if}
 </div>
 
 <ConfirmDialog

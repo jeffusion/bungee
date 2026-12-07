@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { onMount, onDestroy, tick } from 'svelte';
   import { pop, querystring } from 'svelte-spa-router';
   import { sortBy } from 'lodash-es';
@@ -11,6 +12,9 @@
   import { validateRoute, validateWeights, type ValidationError } from '$validation';
   import RouteTemplates from '$components/domain/route/RouteTemplates.svelte';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
+  import { loadPluginBindingCatalog, type PluginBindingCatalog } from '$api/plugins';
+  import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
+  import { getPluginBindingName, isInlineBindingIncomplete } from '$components/domain/plugin/plugin-binding-model';
   import EditorNavigation from '$components/shell/EditorNavigation.svelte';
   import BasicInfoSection from '$components/domain/route/sections/BasicInfoSection.svelte';
   import UpstreamTargetSection from '$components/domain/route/sections/UpstreamTargetSection.svelte';
@@ -58,10 +62,16 @@
   let originalPath = $state('');
   let loading = $state(true);
   let saving = $state(false);
+  let pluginCatalog = $state.raw<PluginBindingCatalog | null>();
+  function reviewPluginName(name: string) {
+    const label = pluginCatalog?.schemas[name]?.metadata?.name;
+    return $isLoading ? name : getPluginText(label, name, $_) || name;
+  }
   let savedSignature = $state('');
   let baselineReady = $state(false);
   const unresolvedWrite = $derived(!saving && !!$configurationWrite.pending && !$configurationWrite.pending.accepted);
   const saveBlocked = $derived(unresolvedWrite || $configurationWrite.corrupt);
+
   let showTemplates = $state(false);
   let breadcrumbHeight = $state(0);
   let actionsHeight = $state(0);
@@ -91,6 +101,10 @@
   }));
   let pendingRestore = $state.raw<{ draft: Route; initialRoute: string } | null>(null);
   const dirty = $derived(baselineReady && JSON.stringify(route) !== savedSignature);
+  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage && !saveBlocked);
+  const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
+    : saveBlocked || conflictMessage ? $_('plugin.settingsWriteBlocked')
+      : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
   $effect(() => {
     if (!loading && !baselineReady) { savedSignature = JSON.stringify(route); baselineReady = true; }
   });
@@ -208,6 +222,11 @@
       return;
     }
     // What the user saw when they submitted; later edits stay unsaved and dirty.
+    if (route.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
+      activeSection = 'plugins';
+      toast.show($_('plugin.completeBeforeSave'), 'error');
+      return;
+    }
     const beforeSave = JSON.stringify(route);
     try {
       saving = true;
@@ -322,6 +341,13 @@
     });
     toast.show($_('routeEditor.templateApplied'), 'success');
   }
+
+  onMount(() => {
+    let active = true;
+    void loadPluginBindingCatalog().then(result => { if (active) pluginCatalog = result; })
+      .catch(() => { if (active) pluginCatalog = null; });
+    return () => { active = false; };
+  });
 
   onMount(async () => {
     const hash = window.location.hash.slice(1), queryStart = hash.indexOf('?');
@@ -516,7 +542,7 @@
       <section class="flex-1 min-w-0 space-y-4">
         {#if handoffMessage}<div role="status" class="border-l-2 border-nexus-500 bg-carbon-800 px-3 py-2 text-sm text-zinc-200" data-testid="route-handoff-notice">{handoffMessage}</div>{/if}
         {#if handoffError && !$isLoading}<div role="alert" class="border-l-2 border-amber-500 bg-carbon-800 px-3 py-2 text-sm text-amber-300" data-testid="route-handoff-error">{handoffErrorText(handoffError)}</div>{/if}
-        {#if conflictMessage}<div role="alert" class="flex flex-wrap items-center gap-3 border-l-2 border-amber-500 bg-carbon-800 px-3 py-2 text-sm text-amber-300" data-testid="route-stale-warning"><span class="flex-1">{conflictMessage}</span><button type="button" class="nx-btn-ghost nx-btn-sm" disabled={reloading} onclick={requestReload}>{$_('routeEditor.reload')}</button></div>{/if}
+        {#if conflictMessage}<div role="alert" class="flex flex-wrap items-center gap-3 border-l-2 border-amber-500 bg-carbon-800 px-3 py-2 text-sm text-amber-300" data-testid="route-stale-warning"><span class="flex-1">{conflictMessage}</span><Button variant="ghost" size="sm" disabled={reloading} onclick={requestReload}>{$_('routeEditor.reload')}</Button></div>{/if}
         {#if activeSection === 'match'}
           <PanelCard title={$_('routeEditor.builder.match')} tag="MA-01">
             <div data-testid="section-match" class="space-y-5">
@@ -586,11 +612,9 @@
           </PanelCard>
 
         {:else if activeSection === 'plugins'}
-          <PanelCard title={$_('routeEditor.builder.plugins')} tag={`N=${route.plugins?.length ?? 0}`}>
-            <div data-testid="section-plugins">
-              <BasicInfoSection bind:route {errors} showOnly="plugins" routeId={baseline?.id ?? ''} />
-            </div>
-          </PanelCard>
+          <PluginEditor bind:plugins={route.plugins} scope="route" title={$_('routeEditor.builder.plugins')}
+            scopeId={baseline?.id ?? ''} canNavigateToSettings={canNavigateToPluginSettings}
+            settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog} />
 
         {:else if activeSection === 'review'}
           <div data-testid="section-review" class="space-y-4">
@@ -675,7 +699,7 @@
                     <div class="flex flex-wrap gap-1">
                       {#each route.plugins as plugin}
                         <StatusBadge variant="info">
-                          {typeof plugin === 'string' ? plugin : plugin.name}
+                          {reviewPluginName(getPluginBindingName(plugin))}
                         </StatusBadge>
                       {/each}
                     </div>

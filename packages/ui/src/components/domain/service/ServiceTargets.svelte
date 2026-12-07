@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { _ } from '$i18n';
   import type { Service } from '$api/services';
   import { findRuntimeUpstream } from '$api/runtime';
@@ -69,9 +70,9 @@
       </div>
     {/each}
     {#if targets.length > 3}
-      <button type="button" class={inline ? 'nx-btn-ghost nx-btn-sm whitespace-nowrap' : 'nx-btn-outline nx-btn-sm w-full justify-center'} onclick={onshowall}>
+      <Button variant={inline ? 'ghost' : 'outline'} size="sm" class={inline ? 'whitespace-nowrap' : 'w-full justify-center'} onclick={onshowall}>
         {$_('services.targetsOverflow', { values: { count: targets.length - 3 } })} →
-      </button>
+      </Button>
     {/if}
   </div>
 {:else}

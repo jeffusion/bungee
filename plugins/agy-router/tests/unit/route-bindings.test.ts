@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { ConfigurationRoute, PluginBinding } from '@jeffusion/bungee-types';
 import type { AgyModelBinding } from '../../ui/model-bindings';
-import { AgyRouteConflictError, applyAgyRouteBinding, isCloudCodeOriginUrl, projectAgyRoute, selectInitialAgyRouteId } from '../../ui/route-binding-model';
+import { AgyRouteConflictError, agyRouteBindingStatus, applyAgyRouteBinding, isCloudCodeOriginUrl, projectAgyRoute, selectInitialAgyRouteId } from '../../ui/route-binding-model';
 
 const manual = {
   alias: 'example', model: 'upstream-model', contextWindow: 4096,
@@ -51,6 +51,17 @@ describe('AGY entry-route workbench', () => {
     expect(updated).toEqual({ ...entry, plugins: [other, { ...binding, options: { models: [edited], unrelated: 'keep' } }] });
     expect(before.plugins).toEqual([other, binding]);
     expect(applyAgyRouteBinding(updated, null, 'unused')).toEqual(entry);
+  });
+
+  test('configures or removes the saved inactive placeholder without replacing its identity', () => {
+    const { id, name, position } = binding;
+    const pending = { ...entry, plugins: [other, { id, name, position, enabled: false }] };
+    expect(agyRouteBindingStatus(projectAgyRoute(pending))).toBe('pending');
+    const configured = applyAgyRouteBinding(pending, [manual], 'unused');
+    expect(configured.plugins).toEqual([other, { id, name, position, enabled: true, options: { models: [manual] } }]);
+    expect(agyRouteBindingStatus(projectAgyRoute(configured))).toBe('configured');
+    expect(agyRouteBindingStatus(projectAgyRoute({ ...entry, plugins: [{ ...binding, enabled: false }] }))).toBe('disabled');
+    expect(applyAgyRouteBinding(pending, null, 'unused')).toEqual(entry);
   });
 
   test('rejects ambiguous duplicate bindings without updating or removing either', () => {

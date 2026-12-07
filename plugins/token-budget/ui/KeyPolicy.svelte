@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { budgetUsed, formatBudget, formatBudgetPeriod, formatBudgetDate, periodLabels, statisticsLink, type BudgetPolicy as Policy, type BudgetUsage as Usage } from './budget-view';
   import { isLoading, _, locale } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
@@ -97,7 +98,7 @@
           <td class="px-2 py-3 whitespace-nowrap">{#if row.error}—{:else if policy(row)}<p>{number(policy(row)!.limit,policy(row)!.unit)} {unitLabel(policy(row)!.unit)}</p><p class="text-xs text-zinc-400">{periodLabel(policy(row)!.mode)} · {policy(row)!.mode === 'cumulative' ? t('ui.noReset') : periodDate(policy(row)!.mode as Exclude<Policy['mode'],'cumulative'>)}</p>{:else}{t('ui.unlimited')}{/if}</td>
           <td class="px-2 py-3 whitespace-nowrap">{#if !row.error && policy(row)}<p>{t('ui.usedValue',{value:number(used(row),policy(row)!.unit)})}</p><p class="text-xs text-zinc-400">{t('ui.remainingValue',{value:number(Math.max(0,policy(row)!.limit-used(row)),policy(row)!.unit)})}</p>{:else}—{/if}</td>
           <td class="px-2 py-3 whitespace-nowrap"><StatusBadge variant={budgetStatus(row) === 'status.active' ? 'active' : ['status.unknown','status.exhausted'].includes(budgetStatus(row)) ? 'standby' : 'muted'}>{t(budgetStatus(row))}</StatusBadge></td>
-          <td class="px-2 py-3"><div class="flex gap-2 whitespace-nowrap"><button class="nx-btn-ghost nx-btn-sm" disabled={!!row.error} onclick={() => edit(row)}>{t('ui.edit')}</button><button class="nx-btn-ghost nx-btn-sm" disabled={!!row.error} onclick={() => { selected = row; usageOpen = true; }}>{t('ui.viewUsage')}</button></div></td>
+          <td class="px-2 py-3"><div class="flex gap-2 whitespace-nowrap"><Button variant="ghost" size="sm" disabled={!!row.error} onclick={() => edit(row)}>{t('ui.edit')}</Button><Button variant="ghost" size="sm" disabled={!!row.error} onclick={() => { selected = row; usageOpen = true; }}>{t('ui.viewUsage')}</Button></div></td>
         </tr>
       {/each}
     </tbody></table></div>{/if}

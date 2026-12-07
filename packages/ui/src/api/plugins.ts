@@ -1,4 +1,4 @@
-import type { PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
 import { get } from 'svelte/store';
 import { api, requestPluginControl, type ApiRequestOptions } from './client';
 import {
@@ -74,6 +74,8 @@ export interface PluginMetadata {
 export interface Plugin {
   name: string;
   runtimeScope?: PluginRuntimeScope;
+  bindingScopes?: readonly PluginBindingScope[];
+  bindingConfigMode?: PluginBindingConfigMode;
   version?: string;
   description?: string;
   enabled: boolean;
@@ -89,6 +91,8 @@ export interface Plugin {
 export interface PluginSchema {
   name: string;
   runtimeScope?: PluginRuntimeScope;
+  bindingScopes?: readonly PluginBindingScope[];
+  bindingConfigMode?: PluginBindingConfigMode;
   version?: string;
   description?: string;
   metadata?: PluginMetadata;
@@ -242,4 +246,14 @@ export async function setPluginEnabled(
   configurationWrite.markAccepted(mutationId);
   await options.onAccepted?.(accepted);
   return 'committed';
+}
+
+export interface PluginBindingCatalog {
+  plugins: readonly Plugin[];
+  schemas: Readonly<Record<string, PluginSchema>>;
+}
+
+export async function loadPluginBindingCatalog(): Promise<PluginBindingCatalog> {
+  const [plugins, schemas] = await Promise.all([PluginsAPI.list(), PluginsAPI.getSchemas()]);
+  return { plugins, schemas };
 }

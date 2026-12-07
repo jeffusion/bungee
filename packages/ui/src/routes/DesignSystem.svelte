@@ -842,7 +842,7 @@ const bSelectOptions = [
       <PanelCard title="Alarm Panel" tag="P1" stripe="red">
         <p class="text-sm text-red-200/90">Red stripes for fault state. Reserve for outages and unhealthy endpoints.</p>
         <div class="mt-3">
-          <button class="nx-btn-danger nx-btn-sm">ACK</button>
+          <Button.Root variant="destructive" size="sm">ACK</Button.Root>
         </div>
       </PanelCard>
 
@@ -879,14 +879,14 @@ const bSelectOptions = [
             <span class="nx-label-sm text-zinc-500">// INLINE STATUS</span>
           </div>
           <div class="flex flex-col justify-center gap-3 border border-carbon-600 bg-carbon-950/60 p-4">
-            <button class="nx-btn-primary nx-btn-sm" disabled>
-              <LoadingIndicator label="" size="xs" centered={false} />
+            <Button.Root variant="default" size="sm" class="gap-1.5" disabled>
+              <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
               APPLYING
-            </button>
-            <button class="nx-btn-outline nx-btn-sm" disabled>
-              <LoadingIndicator label="" size="xs" centered={false} />
+            </Button.Root>
+            <Button.Root variant="outline" size="sm" class="gap-1.5" disabled>
+              <LoadingIndicator label="" size="xs" tone="light" centered={false} />
               RELOADING
-            </button>
+            </Button.Root>
             <span class="nx-label-sm">// BUTTON BUSY</span>
           </div>
         </div>
@@ -1164,10 +1164,10 @@ const bSelectOptions = [
       <PanelCard title="Toast Notifications" tag="ALERT">
         <p class="text-xs text-zinc-400 mb-3">Floating top-right notifications, 4 tones. Click to fire.</p>
         <div class="flex flex-wrap gap-2">
-        <button class="nx-btn-ghost nx-btn-sm" onclick={showSuccessToast}>+ SUCCESS</button>
-        <button class="nx-btn-warn nx-btn-sm" onclick={showWarnToast}>+ WARN</button>
-        <button class="nx-btn-danger nx-btn-sm" onclick={showErrorToast}>+ ERROR</button>
-        <button class="nx-btn-primary nx-btn-sm" onclick={showInfoToast}>+ INFO</button>
+        <Button.Root variant="ghost" size="sm" onclick={showSuccessToast}>+ SUCCESS</Button.Root>
+        <Button.Root variant="warn" size="sm" onclick={showWarnToast}>+ WARN</Button.Root>
+        <Button.Root variant="destructive" size="sm" onclick={showErrorToast}>+ ERROR</Button.Root>
+        <Button.Root variant="default" size="sm" onclick={showInfoToast}>+ INFO</Button.Root>
         </div>
       </PanelCard>
 

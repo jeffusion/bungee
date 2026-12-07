@@ -6,6 +6,10 @@ export { ConfigurationStorageResultUnknownError } from './storage-protocol';
 export { withConsistentRead } from './consistent-read';
 export { canonicalJson, ConfigurationHashError, hashConfigurationContent, hashConfigurationRequest } from './content-hash';
 export { parseNormalizeCompile } from './compiler';
+export {
+  assertCompatibleScopedPluginBindings, findInvalidScopedPluginBindings, formatInvalidScopedPluginBindings,
+  type InvalidScopedPluginBinding,
+} from './plugin-binding-preflight';
 export type { ConfigurationCompileOptions } from './plugin-schema';
 export type {
   ActiveConfigurationPublication,

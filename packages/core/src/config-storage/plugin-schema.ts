@@ -1,4 +1,4 @@
-import type { PluginConfigConstraint, PluginConfigValue, Sha256Digest } from '@jeffusion/bungee-types';
+import type { PluginBindingScope, PluginConfigConstraint, PluginConfigValue, Sha256Digest } from '@jeffusion/bungee-types';
 import { fieldValueSatisfies } from '../plugin-manifest-catalog/plugin-field-value';
 import type { ReadonlyPluginConfigField } from '../plugin-manifest-catalog/types';
 import { type JsonObject, type ValidationContext } from './validation';
@@ -11,6 +11,7 @@ export interface ConfigurationCompileOptions {
   readonly pluginSchemas: ReadonlyMap<string, readonly ReadonlyPluginConfigField[]>;
   readonly managementProviders?: ReadonlySet<string>;
   readonly globalPlugins?: ReadonlySet<string>;
+  readonly pluginBindingScopes?: ReadonlyMap<string, readonly PluginBindingScope[]>;
   readonly availablePlugins?: ReadonlySet<string>;
   readonly pluginCatalogHash?: Sha256Digest;
 }

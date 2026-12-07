@@ -29,7 +29,7 @@
 		buttonVariants({ variant, size, className }),
 		isPressed && "translate-y-px shadow-inner"
 	)}
-	type="button"
+	type={restProps.href ? undefined : (restProps.type ?? "button")}
 	{...restProps}
 	on:click={onclick}
 	on:keydown={onkeydown}

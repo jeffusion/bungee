@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import * as Tooltip from '$components/ui/tooltip';
   import PluginActivationDialog from '$components/domain/plugin/PluginActivationDialog.svelte';
   import { activationBlockedReason, activationDependencies, accountError } from '$components/domain/plugin/activation-state';
@@ -321,10 +322,10 @@
               </div>
 
               {#if settingsHref}
-                <a href={settingsHref} class="nx-btn-primary nx-btn-sm">
+                <Button href={settingsHref} variant="default" size="sm" class="gap-1.5">
                   <PluginIcon icon="settings" sizeClass="h-3 w-3" />
                   {$_('plugins.settings')}
-                </a>
+                </Button>
               {/if}
             </div>
           </div>

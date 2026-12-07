@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
-  import { pop } from 'svelte-spa-router';
+  import { pop, querystring } from 'svelte-spa-router';
   import { sortBy } from 'lodash-es';
   import { ServicesAPI, ServiceStaleError, type Service, type ServiceBaseline } from '$api/services';
   import { ConfigurationStaleError } from '$api/config';
@@ -32,7 +32,10 @@ import { LoadingIndicator, PanelCard, StatusBadge, StatusDot, SystemAlertBar } f
 import { Input } from '$components/ui/input';
 import { Textarea } from '$components/ui/textarea';
 import { Button } from '$components/ui/button';
-import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
+  import { loadPluginBindingCatalog, type PluginBindingCatalog } from '$api/plugins';
+  import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
+  import { getPluginBindingName, isInlineBindingIncomplete } from '$components/domain/plugin/plugin-binding-model';
+  import { getPluginText } from '$utils/plugin-i18n';
 
   let { params = {} }: { params?: { name?: string } } = $props();
 
@@ -49,6 +52,13 @@ import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
   let reloading = $state(false);
   type SectionId = 'identity' | 'transport' | 'endpoints' | 'availability' | 'consumers' | 'plugins' | 'review';
   let activeSection = $state<SectionId>('identity');
+  function isSection(value: string | null): value is SectionId {
+    return value !== null && ['identity', 'transport', 'endpoints', 'availability', 'consumers', 'plugins', 'review'].includes(value);
+  }
+  $effect(() => {
+    const section = new URLSearchParams($querystring).get('section');
+    if (isSection(section)) activeSection = section;
+  });
   let showValidationDetails = $state(false);
   let allRoutes = $state<Route[]>([]);
   let allServices = $state<Service[]>([]);
@@ -62,11 +72,21 @@ let service = $state<Service>({
   load_balancing: undefined,
   plugins: [],
 });
+  let pluginCatalog = $state.raw<PluginBindingCatalog | null>();
+  function reviewPluginName(name: string) {
+    const label = pluginCatalog?.schemas[name]?.metadata?.name;
+    return $isLoading ? name : getPluginText(label, name, $_) || name;
+  }
   let savedSignature = $state('');
   let baselineReady = $state(false);
   const dirty = $derived(baselineReady && JSON.stringify(service) !== savedSignature);
   const unresolvedWrite = $derived(!saving && !!$configurationWrite.pending && !$configurationWrite.pending.accepted);
   const saveBlocked = $derived(unresolvedWrite || $configurationWrite.corrupt);
+  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage && !saveBlocked);
+  const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
+    : saveBlocked || conflictMessage ? $_('plugin.settingsWriteBlocked')
+      : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
+
   $effect(() => {
     if (!loading && !baselineReady) { savedSignature = JSON.stringify(service); baselineReady = true; }
   });
@@ -200,6 +220,11 @@ let service = $state<Service>({
 
   async function handleSave() {
     if (!isValid || saving || loading || reloading || conflictMessage || saveBlocked) return;
+    if (service.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
+      activeSection = 'plugins';
+      toast.show($_('plugin.completeBeforeSave'), 'error');
+      return;
+    }
     const beforeSave = JSON.stringify(service);
     try {
       saving = true;
@@ -250,6 +275,13 @@ let service = $state<Service>({
       () => pop()
     );
   }
+
+  onMount(() => {
+    let active = true;
+    void loadPluginBindingCatalog().then(result => { if (active) pluginCatalog = result; })
+      .catch(() => { if (active) pluginCatalog = null; });
+    return () => { active = false; };
+  });
 
   onMount(async () => {
     const hash = window.location.hash.slice(1), queryStart = hash.indexOf('?');
@@ -523,16 +555,9 @@ let service = $state<Service>({
   </PanelCard>
 
 {:else if activeSection === 'plugins'}
-  <PanelCard title={$_('serviceEditor.builder.plugins')} tag={`N=${service.plugins?.length ?? 0}`}>
-    <div data-testid="section-plugins">
-      <PluginEditor
-        bind:plugins={service.plugins}
-        label={$_('serviceEditor.builder.plugins')}
-        scope="service"
-        scopeName={service.name || 'NEW SERVICE'}
-      />
-    </div>
-  </PanelCard>
+  <PluginEditor bind:plugins={service.plugins} scope="service" title={$_('serviceEditor.builder.plugins')}
+    scopeId={baseline?.id ?? ''} canNavigateToSettings={canNavigateToPluginSettings}
+    settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog} />
 
 {:else if activeSection === 'review'}
           <div class="space-y-4" data-testid="service-review-summary">
@@ -597,8 +622,7 @@ let service = $state<Service>({
             <PanelCard title={$_('serviceEditor.builder.plugins')} tag={`N=${service.plugins.length}`}>
               <div class="flex flex-wrap gap-2">
                 {#each service.plugins as plugin}
-                  {@const pluginName = typeof plugin === 'string' ? plugin : plugin.name}
-                  <StatusBadge variant="online">{pluginName}</StatusBadge>
+                  <StatusBadge variant="online">{reviewPluginName(getPluginBindingName(plugin))}</StatusBadge>
                 {/each}
               </div>
             </PanelCard>

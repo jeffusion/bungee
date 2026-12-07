@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { isLoading, _, locale } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
   import { onMount, untrack } from 'svelte';
@@ -106,7 +107,7 @@
           <td class="px-2 py-3 whitespace-nowrap">{row.error ? '—' : policy(row) ? formatRate(policy(row)!,t,$locale ?? undefined) : t('ui.unlimited')}</td>
           <td class="px-2 py-3 whitespace-nowrap">{!row.error && policy(row) ? t('ui.requests',{count:number(policy(row)!.burst)}) : '—'}</td>
           <td class="px-2 py-3 whitespace-nowrap"><StatusBadge variant={status(row) === 'status.active' ? 'active' : 'muted'}>{t(status(row))}</StatusBadge></td>
-          <td class="px-2 py-3 whitespace-nowrap"><button class="nx-btn-ghost nx-btn-sm" disabled={!!row.error} onclick={() => edit(row)}>{t('ui.edit')}</button></td>
+          <td class="px-2 py-3 whitespace-nowrap"><Button variant="ghost" size="sm" disabled={!!row.error} onclick={() => edit(row)}>{t('ui.edit')}</Button></td>
         </tr>
       {/each}
     </tbody></table></div>{/if}

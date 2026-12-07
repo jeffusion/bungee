@@ -13,6 +13,7 @@
    * Props:
    *   label     — uppercased status text (omit for pure decoration)
    *   size      — one of xs / sm / md / lg
+   *   tone      — xs dot contrast: accent, dark, or light
    *   centered  — true ⇒ vertical, motif above label; false ⇒ horizontal, motif then label
    *   height    — reserved vertical space when centered (none / sm / md / lg)
    *   class     — extra classes on the outermost wrapper
@@ -21,6 +22,7 @@
 
   export let size: 'xs' | 'sm' | 'md' | 'lg' = 'md';
 
+  export let tone: 'accent' | 'dark' | 'light' = 'accent';
   export let centered: boolean = true;
 
   export let height: 'none' | 'sm' | 'md' | 'lg' = 'md';
@@ -42,6 +44,11 @@
     lg: 'h-56',
   } as const;
 
+  $: xsToneStyle = size !== 'xs' ? undefined : tone === 'dark'
+    ? '--nx-load-xs-active: #0a0b0e; --nx-load-xs-idle: rgba(10, 11, 14, 0.28);'
+    : tone === 'light'
+      ? '--nx-load-xs-active: #f4f4f5; --nx-load-xs-idle: rgba(244, 244, 245, 0.28);'
+      : undefined;
   $: ariaText = label || 'LOADING';
   $: containerClass = centered
     ? `flex justify-center items-center ${heightClass[height]} ${extraClass}`
@@ -52,7 +59,7 @@
 {#if centered}
   <div class={containerClass} role="status" aria-label={ariaText}>
     <div class={contentClass}>
-      <span class="nx-load {sizeClass[size]}" aria-hidden="true"></span>
+      <span class="nx-load {sizeClass[size]}" aria-hidden="true" style={xsToneStyle}></span>
       {#if label}
         <span class="nx-load-label">{label}</span>
       {/if}
@@ -61,7 +68,7 @@
 {:else}
   <span class={containerClass} role="status" aria-label={ariaText}>
     <span class={contentClass}>
-      <span class="nx-load {sizeClass[size]}" aria-hidden="true"></span>
+      <span class="nx-load {sizeClass[size]}" aria-hidden="true" style={xsToneStyle}></span>
       {#if label}
         <span class="nx-load-label">{label}</span>
       {/if}

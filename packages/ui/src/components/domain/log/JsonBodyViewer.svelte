@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import { onDestroy } from 'svelte';
   import { JSONEditor, expandAll as expandAllNodes, getSelectionPaths, Mode } from 'svelte-jsoneditor';
   import type { Content, JSONEditorSelection, JSONSelection } from 'svelte-jsoneditor';
@@ -455,9 +456,9 @@
 {:else}
   <div class="space-y-2 viewer-shell relative" bind:this={viewerRoot}>
     <div class="flex flex-wrap items-center gap-2">
-      <button class="nx-btn-ghost nx-btn-sm" on:click={expandAll}>{expandAllText}</button>
-      <button class="nx-btn-ghost nx-btn-sm" on:click={collapseAll}>{collapseAllText}</button>
-      <button class="nx-btn-ghost nx-btn-sm" on:click={copyAll}>
+      <Button variant="ghost" size="sm" onclick={expandAll}>{expandAllText}</Button>
+      <Button variant="ghost" size="sm" onclick={collapseAll}>{collapseAllText}</Button>
+      <Button variant="ghost" size="sm" onclick={copyAll}>
         {#if copyFeedback}
           <span class="text-success">{copiedText}</span>
         {:else if copyFailed}
@@ -465,7 +466,7 @@
         {:else}
           {copyText}
         {/if}
-      </button>
+      </Button>
     </div>
     <div
       class="bg-carbon-900 border border-carbon-600 p-2 min-h-[360px] max-h-[640px] overflow-auto"

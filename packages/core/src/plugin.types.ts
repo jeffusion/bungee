@@ -1,4 +1,4 @@
-import type { PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
 export type { PluginConfigConstraint, PluginAllowedTuplesConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
 /**
  * Plugin 系统类型定义
@@ -121,6 +121,8 @@ export interface PluginManifest {
   capabilities?: string[];
   /** Global providers run once whenever activated; global-and-scoped also retains application bindings. Defaults to scoped. */
   runtimeScope?: PluginRuntimeScope;
+  bindingScopes?: readonly PluginBindingScope[];
+  bindingConfigMode?: PluginBindingConfigMode;
   services?: import('./plugin-services').PluginServiceDeclarations;
   /** Optional control-plane runtime capability. */
   ingress?: { entry: string };

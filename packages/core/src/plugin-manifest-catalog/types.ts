@@ -1,4 +1,4 @@
-import type { PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
 import type { PluginConfigValue, Sha256Digest } from '@jeffusion/bungee-types';
 import type {
   PluginArtifactKind,
@@ -119,6 +119,8 @@ export type StrictPluginManifest = Readonly<{
   main: string;
   capabilities: readonly PluginCapability[];
   runtimeScope?: PluginRuntimeScope;
+  bindingScopes?: readonly PluginBindingScope[];
+  bindingConfigMode?: PluginBindingConfigMode;
   uiExtensionMode: PluginUiExtensionMode;
   engines: Readonly<{ bungee: string; node?: string }>;
   ingress?: Readonly<{ entry: string }>;

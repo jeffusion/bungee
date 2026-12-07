@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$components/ui/button';
   import type { Route, Service } from '$api/routes';
   import { _ } from '$i18n';
   import { PanelCard, StatusBadge } from '$components/industrial';
@@ -66,12 +67,12 @@
 
   <PanelCard title={$_('routeEditor.jsonConfig')} tag="JSON">
     <div class="flex justify-end">
-      <button type="button" class="nx-btn-ghost nx-btn-sm" onclick={() => showJson = !showJson}>{showJson ? $_('common.hide') : $_('common.show')}</button>
+      <Button variant="ghost" size="sm" onclick={() => showJson = !showJson}>{showJson ? $_('common.hide') : $_('common.show')}</Button>
     </div>
     {#if showJson}
       <div class="mt-4 border border-carbon-600 bg-carbon-950 p-3 font-mono text-xs whitespace-pre overflow-auto">{jsonConfig}</div>
       <div class="mt-4 flex justify-end">
-        <button type="button" class="nx-btn-outline nx-btn-sm" onclick={() => { navigator.clipboard.writeText(jsonConfig); alert($_('common.copied')); }}>{$_('common.copy')}</button>
+        <Button variant="outline" size="sm" onclick={() => { navigator.clipboard.writeText(jsonConfig); alert($_('common.copied')); }}>{$_('common.copy')}</Button>
       </div>
     {/if}
   </PanelCard>

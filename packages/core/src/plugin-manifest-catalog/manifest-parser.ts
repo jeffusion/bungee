@@ -36,10 +36,10 @@ import {
 } from './parse-utils';
 import type { StrictPluginManifest } from './types';
 import { parseExactSemver, validateEngineRange } from './manifest-semver';
-import { PLUGIN_PERMISSIONS, relativeEntry } from './manifest-values';
+import { parseBindingCapabilities, PLUGIN_PERMISSIONS, relativeEntry } from './manifest-values';
 
 const TOP_FIELDS = new Set([
-  'name', 'version', 'builtin', 'schemaVersion', 'artifactKind', 'main', 'capabilities', 'runtimeScope', 'uiExtensionMode', 'engines', 'control',
+  'name', 'version', 'builtin', 'schemaVersion', 'artifactKind', 'main', 'capabilities', 'runtimeScope', 'bindingScopes', 'bindingConfigMode', 'uiExtensionMode', 'engines', 'control',
   'description', 'icon', 'author', 'license', 'homepage', 'repository', 'keywords', 'ui', 'permissions', 'dependencies',
   'contributes', 'metadata', 'configSchema', 'configConstraints', 'translations', 'ingress', 'management', 'services',
 ]);
@@ -235,6 +235,7 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
     artifactKind: literal(root.artifactKind, VALID_PLUGIN_ARTIFACT_KINDS, 'artifactKind'),
     main: main(root.main), capabilities: parsedCapabilities, uiExtensionMode, engines: engines(root.engines),
     ...optionalProperty('runtimeScope', runtimeScope),
+    ...parseBindingCapabilities(root.bindingScopes, root.bindingConfigMode, runtimeScope, contributes),
     ...optionalProperty('control', control), ...optionalProperty('ingress', ingress), ...optionalProperty('management', management),
     ...optionalProperty('builtin', root.builtin === undefined ? undefined : boolean(root.builtin, 'builtin')),
     ...optionalProperty('description', optionalString(root.description, 'description')),
