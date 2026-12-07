@@ -1,3 +1,20 @@
+# [6.23.0](https://github.com/jeffusion/bungee/compare/v6.22.0...v6.23.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* **agy-router:** 完善模型配置与流式协议转换 ([ead7c3b](https://github.com/jeffusion/bungee/commit/ead7c3baa2a427bc1bdc9a8b3647c200542f11c8))
+* **core:** 移除 macOS 日志启动子进程并支持取消 ([48c8c89](https://github.com/jeffusion/bungee/commit/48c8c89fb79a3139140077a77d44212168c8d679))
+* **gateway:** 保留仅选择目标时的请求体 ([e6ffd06](https://github.com/jeffusion/bungee/commit/e6ffd06751d430adf2ee34efbfd8112e8579c3e7))
+* **request-logs:** 确认省略索引的 Gemini 单候选终态 ([0bd7583](https://github.com/jeffusion/bungee/commit/0bd7583eb1c525be61fdd20fbea95366bd148e0c))
+* **test:** 为 ingress 监督 HTTP 单测默认使用受控时钟 ([7b59070](https://github.com/jeffusion/bungee/commit/7b5907098c340801eff5d3354b17fe4bd0874145))
+
+
+### Features
+
+* **agy-router:** 添加 Antigravity 模型路由插件 ([350d1f1](https://github.com/jeffusion/bungee/commit/350d1f15413b3281a40189d1045221264f19413d))
+* **agy-router:** 迁移至独立设置页并在路由页提供概览直达 ([d4dc4ae](https://github.com/jeffusion/bungee/commit/d4dc4ae5090bd54b7b33f7dbe7388e78b780017d))
+
 # [6.22.0](https://github.com/jeffusion/bungee/compare/v6.21.0...v6.22.0) (2026-12-06)
 
 
