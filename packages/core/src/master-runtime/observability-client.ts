@@ -323,6 +323,10 @@ export async function migrateAccessDatabaseAsync(path:string,workerUrl=resolveOb
   try {await transport.call('migrate',[path]);}finally{transport.terminate();}
 }
 
+function openAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('access_log_open_aborted');
+}
+
 /** Keep SQLite lock waits and file rotation off the public listener. */
 export async function createAsyncAccessLog(path: string, directory: string,
   options: {
@@ -332,13 +336,28 @@ export async function createAsyncAccessLog(path: string, directory: string,
     workerUrl?: string | URL;
     requestTimeoutMs?: number;
     reconnectDelayMs?: number;
+    signal?: AbortSignal;
   } = {}): Promise<AsyncAccessLog> {
+  const signal = options.signal;
+  if (signal?.aborted) throw openAbortError(signal);
   const workerUrl = options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url);
   let transport = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs);
   const label = options.role === 'worker' ? 'Worker' : 'Ingress';
   let available: { database: boolean; file: boolean };
-  try { available = await transport.call('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner]); }
-  catch (error) {
+  let onAbort: (() => void) | undefined;
+  try {
+    const openCall = transport.call<typeof available>('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner]);
+    void openCall.catch(() => undefined);
+    if (signal) {
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(openAbortError(signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+      available = await Promise.race([openCall, aborted]);
+      if (signal.aborted) throw openAbortError(signal);
+    } else available = await openCall;
+  } catch (error) {
     if (options.role === 'worker') {
       try { await transport.terminateAndWaitForExit(); }
       catch (cleanupError) {
@@ -346,6 +365,8 @@ export async function createAsyncAccessLog(path: string, directory: string,
       }
     } else transport.terminate();
     throw error;
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
   }
 
   const queue: { task: AccessLogTask; bytes: number }[] = [];

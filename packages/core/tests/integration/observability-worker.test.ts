@@ -595,6 +595,50 @@ for(const badFileSink of [false,true])test(`fact queues and cross-leaf owner fen
   }
 },20_000);
 
+test('cancels an in-flight access log open and releases its worker before rejecting', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-observe-access-abort-'));
+  const script = join(root, 'pending-access-worker.ts');
+  const controller = new AbortController();
+  const abortReason = new Error('worker startup cancelled');
+  const entered = Promise.withResolvers<void>();
+  const notify = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+    if (request.method !== 'POST' || new URL(request.url).pathname !== '/open-entered') {
+      return new Response(null, { status: 404 });
+    }
+    entered.resolve();
+    return new Response(null, { status: 204 });
+  } });
+  let opening: ReturnType<typeof createAsyncAccessLog> | undefined;
+  try {
+    await writeFile(script, `
+      const scope = globalThis as unknown as DedicatedWorkerGlobalScope;
+      scope.onmessage = ({ data }) => {
+        if (data?.method !== 'openAccessLog') throw new Error('unexpected worker request');
+        void fetch(${JSON.stringify(new URL('/open-entered', notify.url).href)}, { method: 'POST' });
+      };
+      scope.postMessage({ type: 'ready' });
+    `);
+    opening = createAsyncAccessLog(join(root, 'access.db'), root, {
+      role: 'worker', workerUrl: new URL(`file://${script}`), requestTimeoutMs: 30_000, signal: controller.signal,
+    });
+    await Promise.race([entered.promise, opening]);
+    const cancelledAt = performance.now();
+    controller.abort(abortReason);
+    // This exact error is only returned after the production worker exit wait succeeds.
+    await expect(opening).rejects.toBe(abortReason);
+    expect(performance.now() - cancelledAt).toBeLessThan(5_000);
+  } finally {
+    controller.abort(abortReason);
+    try {
+      const writer = await opening?.catch(() => undefined);
+      await writer?.close();
+    } finally {
+      await notify.stop(true);
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('createAsyncAccessLog recovers after a transport timeout once the old worker exits and persists later facts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bungee-observe-access-recover-'));
   const dbPath = join(root, 'access.db');

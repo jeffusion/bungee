@@ -47,7 +47,7 @@ export type ProductionResources = {
   initializeRuntimeState(config: AppConfig): void;
   cleanupRuntimeState(): void;
   readonly requestLogging?: RequestLoggerDependencies;
-  initializeRequestLogging?(): Promise<void>;
+  initializeRequestLogging?(signal?: AbortSignal): Promise<void>;
   initializePluginContext(): void;
   cleanupPluginContexts(): Promise<void>;
   initializePluginRuntime(config: AppConfig, activatedPluginNames: readonly string[], services?: PluginServiceHost, beforeBootstrap?: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<{
@@ -159,7 +159,7 @@ export function createConfigWorkerLifecycle(
           throw new ConfigWorkerLifecycleReadinessError(readiness.failed);
         }
         const loggingEnabled = hasRequestLogCollector(gatewayHooks());
-        if (loggingEnabled) await resources.initializeRequestLogging?.();
+        if (loggingEnabled) await resources.initializeRequestLogging?.(shutdownSignal);
         shutdownSignal.throwIfAborted();
         const requestLogging = loggingEnabled ? resources.requestLogging : undefined;
         const fetchHandler: WebSocketFetch = async (request, nativeServer) => {
@@ -297,13 +297,13 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
   const bodyStorage = new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(logDirectory, 'bodies'));
   const headerStorage = new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(logDirectory, 'headers'));
   return {
-    initializeRequestLogging() {
+    initializeRequestLogging(signal?: AbortSignal) {
       return openingLog ??= (async () => {
         const plugins = pluginRuntime.getPluginRegistry()?.getAllPluginStateSnapshots();
         if (!plugins || ![...plugins.values()].some(plugin => plugin.persistedEnabled === 'enabled'
           && plugin.manifest?.capabilities?.includes('requestLogging'))) return;
         accessLog = await createAsyncAccessLog(accessLogPath, process.env.BUNGEE_FILE_LOG_DIR ?? logDirectory,
-          { role: 'worker', optionalStorage: true });
+          { role: 'worker', optionalStorage: true, signal });
       })();
     },
     get requestLogging() {
