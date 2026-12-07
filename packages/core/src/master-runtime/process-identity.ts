@@ -1,3 +1,4 @@
+import { dlopen, ptr, type Pointer } from 'bun:ffi';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
@@ -12,6 +13,7 @@ const MARKER_PREFIX = '--bungee-process-identity=';
 const LOWERCASE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WINDOWS_MISSING_EXIT = 3;
 
+export type DarwinSysctlFn = (name: string) => Uint8Array;
 export type ExecFileFn = (file: string, args: readonly string[], options: object) => Promise<{ stdout: string | Buffer }>;
 export type ReadFileFn = (path: string, encoding?: BufferEncoding) => Promise<string | Buffer>;
 export type RealpathFn = (path: string) => Promise<string>;
@@ -30,6 +32,7 @@ export type ProcessIdentityProbe = 'exact' | 'dead' | 'mismatch' | 'unknown';
 export type ProcessIdentityDeps = Readonly<{
   readonly platform?: NodeJS.Platform;
   readonly execFile?: ExecFileFn;
+  readonly darwinSysctl?: DarwinSysctlFn;
   readonly readFile?: ReadFileFn;
   readonly realpath?: RealpathFn;
   readonly liveness?: LivenessFn;
@@ -170,6 +173,34 @@ export function resolveWindowsPowerShell(
 
 const defaultWindowsPowerShell = (): string => resolveWindowsPowerShell(process.env.ProgramFiles);
 
+let darwinSysctl: {
+  readonly library: unknown;
+  sysctlbyname(name: Pointer, output: Pointer, length: Pointer, input: null, inputLength: number): number;
+} | undefined;
+
+function defaultDarwinSysctl(name: string): Uint8Array {
+  if (process.platform !== 'darwin' || (process.arch !== 'x64' && process.arch !== 'arm64')) {
+    throw unavailable('sysctlbyname requires a supported Darwin ABI');
+  }
+  if (darwinSysctl === undefined) {
+    const library = dlopen('/usr/lib/libSystem.B.dylib', {
+      sysctlbyname: { args: ['ptr', 'ptr', 'ptr', 'ptr', 'u64'], returns: 'i32' },
+    });
+    darwinSysctl = { library, sysctlbyname: library.symbols.sysctlbyname };
+  }
+  const key = Buffer.from(`${name}\0`, 'utf8');
+  const output = new Uint8Array(64);
+  const size = new BigUint64Array([BigInt(output.byteLength)]);
+  if (darwinSysctl.sysctlbyname(ptr(key), ptr(output), ptr(size), null, 0) !== 0) {
+    throw unavailable(`sysctlbyname(${name}) failed`);
+  }
+  const actual = Number(size[0]);
+  if (!Number.isSafeInteger(actual) || actual <= 0 || actual > output.byteLength) {
+    throw unavailable(`sysctlbyname(${name}) returned invalid length`);
+  }
+  return output.subarray(0, actual);
+}
+
 /** Stable kernel boot identity shared by processes on the same host boot. */
 export async function readKernelBootId(deps: ProcessIdentityDeps = {}): Promise<string> {
   const platform = deps.platform ?? process.platform;
@@ -182,14 +213,16 @@ export async function readKernelBootId(deps: ProcessIdentityDeps = {}): Promise<
     return `linux:${value}`;
   }
   if (platform === 'darwin') {
-    const run = deps.execFile ?? defaultExecFile;
-    let output: string | Buffer;
-    try {
-      ({ stdout: output } = await run('/usr/sbin/sysctl', ['-n', 'kern.boottime'], PS_OPTIONS));
-    } catch (error) { throw unavailable('kernel boot identity could not be read', error); }
-    const match = /^\{\s*sec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)\s*\}/.exec(output.toString().trim());
-    if (match === null || match[1] === undefined || match[2] === undefined) throw unavailable('kernel boot identity was malformed');
-    return `darwin:${BigInt(match[1]).toString()}:${BigInt(match[2]).toString()}`;
+    let bytes: Uint8Array;
+    try { bytes = (deps.darwinSysctl ?? defaultDarwinSysctl)('kern.boottime'); }
+    catch (error) { throw unavailable('kernel boot identity could not be read', error); }
+    // Darwin's 64-bit timeval uses an int64 seconds field and an int32 microseconds field.
+    if (bytes.byteLength !== 16) throw unavailable('kernel boot identity was malformed');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const sec = view.getBigInt64(0, true);
+    const usec = view.getInt32(8, true);
+    if (sec < 0n || usec < 0 || usec >= 1_000_000) throw unavailable('kernel boot identity was malformed');
+    return `darwin:${sec}:${usec}`;
   }
   if (platform === 'win32') {
     const run = deps.execFile ?? defaultExecFile;
@@ -214,12 +247,14 @@ public static class BungeeBootNative { [DllImport("ntdll.dll", EntryPoint="NtQue
 /** Boot identity suitable for inferring process exit across host reboots. */
 export async function readKernelBootSessionId(deps: ProcessIdentityDeps = {}): Promise<string> {
   if ((deps.platform ?? process.platform) !== 'darwin') return await readKernelBootId(deps);
-  let output: string | Buffer;
+  let bytes: Uint8Array;
   try {
     // Darwin updates kern.boottime when setting the wall clock.
-    ({ stdout: output } = await (deps.execFile ?? defaultExecFile)('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], PS_OPTIONS));
+    bytes = (deps.darwinSysctl ?? defaultDarwinSysctl)('kern.bootsessionuuid');
   } catch (error) { throw unavailable('kernel boot session identity could not be read', error); }
-  const value = output.toString().trim().toLowerCase();
+  let end = bytes.byteLength;
+  while (end > 0 && bytes[end - 1] === 0) end--;
+  const value = Buffer.from(bytes.subarray(0, end)).toString('utf8').trim().toLowerCase();
   if (!LOWERCASE_UUID.test(value) || value === '00000000-0000-0000-0000-000000000000') {
     throw unavailable('kernel boot session identity was malformed');
   }

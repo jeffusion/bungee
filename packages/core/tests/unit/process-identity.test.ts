@@ -103,10 +103,23 @@ describe('process identity', () => {
     expect(await readKernelBootId({ platform: 'linux',
       readFile: async (path) => path === '/proc/sys/kernel/random/boot_id' ? '11111111-1111-4111-8111-111111111111\n' : '',
     })).toBe('linux:11111111-1111-4111-8111-111111111111');
-    expect(await readKernelBootId({ platform: 'darwin', execFile: async (file) => {
-      expect(file).toBe('/usr/sbin/sysctl');
-      return { stdout: '{ sec = 1234567890, usec = 123456 } Thu Sep 18 09:15:20 2026' };
+    const bootTime = new Uint8Array(16);
+    const view = new DataView(bootTime.buffer);
+    view.setBigInt64(0, 1234567890n, true);
+    view.setInt32(8, 123456, true);
+    expect(await readKernelBootId({ platform: 'darwin', darwinSysctl: (name) => {
+      expect(name).toBe('kern.boottime');
+      return bootTime;
     } })).toBe('darwin:1234567890:123456');
+    await expect(readKernelBootId({ platform: 'darwin', darwinSysctl: () => bootTime.subarray(0, 12) }))
+      .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
+    for (const usec of [-1, 1_000_000]) {
+      view.setInt32(8, usec, true);
+      await expect(readKernelBootId({ platform: 'darwin', darwinSysctl: () => bootTime }))
+        .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
+    }
+    await expect(readKernelBootId({ platform: 'darwin', darwinSysctl: () => { throw new Error('unavailable'); } }))
+      .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
     expect(await readKernelBootId({ platform: 'win32', windowsPowerShell: () => 'pwsh.exe', execFile: async (file, args) => {
       expect(file).toBe('pwsh.exe');
       expect(args).toContain('-Command');
@@ -118,18 +131,23 @@ describe('process identity', () => {
       return { stdout: '22222222-2222-4222-8222-222222222222' };
     } })).toBe('win32:22222222-2222-4222-8222-222222222222');
     if (process.platform === 'linux') expect(await readKernelBootId()).toMatch(/^linux:[0-9a-f-]{36}$/);
+    if (process.platform === 'darwin') expect(await readKernelBootId()).toMatch(/^darwin:[1-9]\d*:\d{1,6}$/);
   });
 
   test('reads the Darwin boot session UUID and rejects unavailable or malformed proof', async () => {
-    expect(await readKernelBootSessionId({platform:'darwin',execFile:async (file,args) => {
-      expect(file).toBe('/usr/sbin/sysctl');
-      expect(args).toEqual(['-n','kern.bootsessionuuid']);
-      return {stdout:`${INSTANCE.toUpperCase()}\n`};
-    }})).toBe(`darwin:${INSTANCE}`);
-    await expect(readKernelBootSessionId({platform:'darwin',execFile:async () => ({stdout:'00000000-0000-0000-0000-000000000000'})}))
+    expect(await readKernelBootSessionId({ platform: 'darwin', darwinSysctl: (name) => {
+      expect(name).toBe('kern.bootsessionuuid');
+      return Buffer.from(`${INSTANCE.toUpperCase()}\0`);
+    } })).toBe(`darwin:${INSTANCE}`);
+    for (const value of ['00000000-0000-0000-0000-000000000000', 'not-a-uuid']) {
+      await expect(readKernelBootSessionId({ platform: 'darwin', darwinSysctl: () => Buffer.from(`${value}\0`) }))
+        .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
+    }
+    await expect(readKernelBootSessionId({ platform: 'darwin', darwinSysctl: () => { throw new Error('unavailable'); } }))
       .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
-    await expect(readKernelBootSessionId({platform:'darwin',execFile:async () => { throw new Error('unavailable'); }}))
-      .rejects.toBeInstanceOf(ProcessIdentityUnavailableError);
+    if (process.platform === 'darwin') {
+      expect(await readKernelBootSessionId()).toMatch(/^darwin:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    }
   });
 
   test('descriptor instance probe distinguishes live workers, reused PIDs, missing processes and unavailable evidence', async () => {
