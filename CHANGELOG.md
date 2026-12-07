@@ -1,3 +1,10 @@
+# [6.24.0](https://github.com/jeffusion/bungee/compare/v6.23.0...v6.24.0) (2026-12-07)
+
+
+### Features
+
+* **plugins:** 移除四个内置插件并清理相关测试与文档 ([f996f25](https://github.com/jeffusion/bungee/commit/f996f25fd075aea1ee0912c6148dde0b9fc6b4d4))
+
 # [6.23.0](https://github.com/jeffusion/bungee/compare/v6.22.0...v6.23.0) (2026-12-07)
 
 
