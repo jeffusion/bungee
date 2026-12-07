@@ -52,11 +52,8 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
     const builtins = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] });
     expect(builtins.names()).toEqual([
       'agy-router',
-      'anthropic-request-sanitizer',
-      'anthropic-tool-name-transformer',
       'chatgpt-oauth',
       'codex-router',
-      'deepseek-reasoning-fix',
       'key-access',
       'key-rate-limit',
       'llm-protocol-adapter',
@@ -65,7 +62,6 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
       'models-dev',
       'request-body-redaction',
       'request-logs',
-      'signature-repair',
       'token-budget',
       'token-metering',
       'token-stats',
@@ -380,7 +376,7 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
     writeFileSync(join(directory, 'manifest.json'), JSON.stringify(manifest('malformed', { mystery: true })));
     await expectCatalogError([root], 'unknown field');
 
-    writeFileSync(join(directory, 'manifest.json'), readFileSync(join(BUILTINS, 'deepseek-reasoning-fix/manifest.json')));
+    writeFileSync(join(directory, 'manifest.json'), readFileSync(join(BUILTINS, 'model-mapping/manifest.json')));
     await expectCatalogError([root], 'must match directory name');
 
     const invalidEncoding = tempRoot();

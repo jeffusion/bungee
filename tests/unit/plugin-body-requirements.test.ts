@@ -1,20 +1,15 @@
 import { createTokenAccountingSession } from '@jeffusion/bungee-llms/plugin-api';
 import { classifyResponse } from '../../plugins/token-metering/server/classifier';
-import { describe, expect, test, spyOn } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { resolve } from 'node:path';
 import { readdir } from 'node:fs/promises';
-import type { PluginBodyRequirementContext, PluginStorage, SSEEnvelope } from '../../packages/core/src/plugin.types';
+import type { PluginBodyRequirementContext, PluginStorage } from '../../packages/core/src/plugin.types';
 import { createPluginHooks, type AttemptObservationEvent } from '../../packages/core/src/hooks';
 import { PluginServiceHost, type TokenMeteringService, type TokenMeteringResult } from '../../packages/core/src/plugin-services';
 import type { AdmissionTarget } from '../../packages/core/src/plugin-extensions';
-import Sanitizer from '../../plugins/anthropic-request-sanitizer/server';
 import Mapping from '../../plugins/model-mapping/server';
-import ToolNames from '../../plugins/anthropic-tool-name-transformer/server';
 import OAuth from '../../plugins/chatgpt-oauth/server';
 import Adapter from '../../plugins/llm-protocol-adapter/server';
-import Signature from '../../plugins/signature-repair/server';
-import { BodySource } from '../../packages/core/src/gateway/body-service';
-import { RequestRetryAction } from '@jeffusion/bungee-core/plugin';
 import Metering from '../../plugins/token-metering/server';
 import { createIngress as budgetIngress } from '../../plugins/token-budget/server/policy';
 import { createIngress as accessIngress } from '../../plugins/key-access/server/policy';
@@ -36,13 +31,8 @@ describe('SDK 3 plugin body demands', () => {
       expect(['none', 'json-read', 'json-write']).toContain(instance.bodyRequirements(context()).request);
     }
   });
-  test('header-only sanitizer and disabled transforms need no request contents', async () => {
-    expect(new Sanitizer({ betaMode: 'strip', removeBetaQuery: true }).bodyRequirements(context()).request).toBe('none');
-    expect(new Sanitizer({ stripCacheControl: true }).bodyRequirements(context()).request).toBe('json-write');
-    expect(new Sanitizer({ filterOrphanToolResults: true }).bodyRequirements(context()).request).toBe('json-write');
+  test('disabled or non-matching transforms need no request contents', async () => {
     expect(new Mapping().bodyRequirements(context()).request).toBe('none');
-    expect(new Signature({ enabled: false }).bodyRequirements(context())).toEqual({ request: 'none' });
-    expect(new ToolNames({ transformNames: false, fixSerializedArrays: false }).bodyRequirements(context())).toEqual({ request: 'none', response: [] });
     const transformer = new Adapter(); const hooks = createPluginHooks(); transformer.register(hooks);
     const ctx = { ...streamContext, method: 'GET', url: new URL('https://example.test/models'), headers: {}, body: undefined };
     expect(await hooks.onBeforeRequest.promise(ctx)).toBe(ctx);
@@ -70,28 +60,6 @@ describe('SDK 3 plugin body demands', () => {
     expect(result.url.pathname).toBe('/v1beta/models/new:generateContent');
     expect(body.model).toBe('conflicting');
   });
-  test('replay is explicit and independent from request mutation', () => {
-    expect(new Signature().bodyRequirements(context())).toEqual({ request: 'json-read', response: ['json'], replay: true });
-  });
-  test('signature repair requests one managed retry without privately fetching', async () => {
-    const plugin = new Signature(); const hooks = createPluginHooks(); plugin.register(hooks);
-    const before = { ...streamContext, url: context().url, headers: { 'Content-Encoding': 'gzip', authorization: 'Bearer upstream' }, body: { contents: [{ parts: [{ thought: true, text: 'private' }, { functionCall: { name: 'tool' }, thoughtSignature: 'bad' }] }] } };
-    await hooks.onBeforeRequest.promise(before);
-    const mock = spyOn(globalThis, 'fetch');
-    const response = Response.json({ error: { message: 'missing thought signature' } }, { status: 400 });
-    const source = new BodySource(response.body, 1024);
-    const responseContext = { ...streamContext, response, latencyMs: 0, bodyHandle: source.handle() };
-    try {
-      let action: unknown;
-      try { await hooks.onResponse.promise(response, responseContext); } catch (error) { action = error; }
-      expect(action).toBeInstanceOf(RequestRetryAction);
-      expect(action).toMatchObject({ body: { contents: [{ parts: [{ functionCall: { name: 'tool' }, thoughtSignature: 'skip_thought_signature_validator' }] }] } });
-      expect(await hooks.onResponse.promise(response, responseContext)).toBe(response);
-      expect(mock).not.toHaveBeenCalled();
-      expect(before.headers['Content-Encoding']).toBe('gzip');
-      expect(before.body.contents[0]!.parts).toHaveLength(2);
-    } finally { source.dispose(); mock.mockRestore(); }
-  });
   test('effective budget policy alone requires mandatory JSON; anonymous and no-policy remain opaque', () => {
     const ingress = budgetIngress();
     expect(ingress.bodyRequirements(target(), { byKey: {} }).request).toBe('none');
@@ -106,17 +74,6 @@ describe('SDK 3 plugin body demands', () => {
     expect(ingress.bodyRequirements(target('https://example.test/v1beta/models/model:generateContent'), policy).request).toBe('none');
     expect(ingress.bodyRequirements(target(), { ...policy, protectedRouteIds: [] }).request).toBe('none');
     expect(ingress.bodyRequirements(target(), { ...policy, byKey: { key: { routes: null, models: null } } }).request).toBe('none');
-  });
-  test('SSE JSON transforms retain independent event metadata and do not inject _event', async () => {
-    const plugin = new ToolNames({ nameMap: 'tool=Named', fixSerializedArrays: false });
-    const hooks = createPluginHooks(); plugin.register(hooks);
-    const json = { type: 'content_block_start', content_block: { type: 'tool_use', name: 'tool' } };
-    const envelope: SSEEnvelope = { data: JSON.stringify(json), json, event: 'custom-event', id: '17', retry: '200', comments: ['keep'], raw: 'original' };
-    const result = await hooks.onStreamChunk.promise(envelope, streamContext);
-    expect(result[0]).toMatchObject({ event: 'custom-event', id: '17', retry: '200', comments: ['keep'], json: { type: 'content_block_start', content_block: { name: 'Named' } } });
-    expect(result[0]!.raw).toBeUndefined();
-    expect(json.content_block.name).toBe('tool');
-    expect((result[0]!.json as Record<string, unknown>)._event).toBeUndefined();
   });
   test('event-only SSE metering uses independent metadata without touching JSON', () => {
     const body = { response: { usage: { input_tokens: 4, output_tokens: 5 }, output: [] } };

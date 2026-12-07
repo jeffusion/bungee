@@ -22,7 +22,7 @@ export default definePlugin(class {
       if(response.ok)return response;
       const body=await context.bodyHandle!.json({id:'repair-fixture'});
       if((body as any).error?.code==='signature'){
-        this.state.repairs++;throw new RequestRetryAction({...this.state.finalBody,repaired:true},'signature-repair');
+        this.state.repairs++;throw new RequestRetryAction({...this.state.finalBody,repaired:true},'repair-retry');
       }
       return response;
     });

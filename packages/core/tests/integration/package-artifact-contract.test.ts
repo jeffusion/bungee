@@ -59,16 +59,6 @@ test('published package artifacts satisfy the export and SDK contract', async ()
   expect(Reflect.get(sdk,'createBodyHandle')).toBeUndefined();
   expect(typeof sdk.createPluginHooks).toBe('function');
   expect(await exists(resolve(dist, 'gateway/body-contracts.d.ts'))).toBeTrue();
-  // Bundled plugins carry their own SDK classes; declarative actions must still
-  // be recognizable by the host without relying on Error.name or plain shape.
-  const repairModule=await import(resolve(dist,'plugins/signature-repair/index.js'));
-  const repair=new repairModule.default();const repairHooks=sdk.createPluginHooks();repair.register(repairHooks);
-  const repairContext={requestId:'artifact-repair',method:'POST',body:{messages:[{role:'assistant',content:[{type:'thinking',thinking:'synthetic'}]}]}};
-  await repairHooks.onBeforeRequest.promise(repairContext);
-  const action=await repairHooks.onResponse.promise(Response.json({error:{message:'missing thought signature'}},{status:400}), { ...repairContext,bodyHandle:{async json(){return {error:{message:'missing thought signature'}};}}, responseOrigin: 'upstream' }).catch((error:unknown)=>error);
-  expect(action instanceof RequestRetryAction).toBe(true);expect(action instanceof sdk.RequestRetryAction).toBe(true);
-  expect(new Error('RequestRetryAction') instanceof RequestRetryAction).toBe(false);
-  expect(action.body).toEqual({messages:[{role:'assistant',content:[]}]});
   // Docker publishes dist only. Resolve the package name in that exact layout,
   // without a repository tsconfig mapping or source directories to hide errors.
   const isolated=await mkdtemp(resolve(tmpdir(),'bungee-sdk-package-'));
@@ -76,6 +66,36 @@ test('published package artifacts satisfy the export and SDK contract', async ()
     const installed=resolve(isolated,'node_modules/@jeffusion/bungee-core');
     await mkdir(installed,{recursive:true});await cp(dist,resolve(installed,'dist'),{recursive:true});
     await writeFile(resolve(installed,'package.json'),JSON.stringify(packageManifest));
+
+    // Bundled plugins carry their own SDK classes; the host must still recognize their retry actions.
+    const bundledEntry = resolve(isolated, 'bundled-repair-plugin.ts');
+    const outdir = resolve(isolated, 'bundled-out');
+    await writeFile(bundledEntry, `
+      import { definePlugin, RequestRetryAction, type PluginHooks } from '@jeffusion/bungee-core/plugin';
+      export default definePlugin(class {
+        static readonly name = 'artifact-repair-fixture';
+        static readonly version = '1.0.0';
+        bodyRequirements() { return { request: 'none' as const }; }
+        register(hooks: PluginHooks) {
+          hooks.onResponse.tap('repair', () => {
+            throw new RequestRetryAction({ repaired: true }, 'repair-retry');
+          });
+        }
+      });
+    `);
+    const bundled = await Bun.build({ entrypoints: [bundledEntry], outdir, target: 'bun', format: 'esm', naming: 'index.js' });
+    expect(bundled.success).toBe(true);
+    const repairModule = await import(resolve(outdir, 'index.js'));
+    const repairHooks = sdk.createPluginHooks();
+    new repairModule.default().register(repairHooks);
+    const action = await repairHooks.onResponse.promise(new Response(null, { status: 400 }), {
+      responseOrigin: 'upstream',
+    }).catch((error: unknown) => error);
+    expect(action instanceof RequestRetryAction).toBe(true);
+    expect(action instanceof sdk.RequestRetryAction).toBe(true);
+    expect(new Error('RequestRetryAction') instanceof RequestRetryAction).toBe(false);
+    expect(action.body).toEqual({ repaired: true });
+
     await writeFile(resolve(isolated,'check.ts'),"import {definePlugin,createPluginHooks} from '@jeffusion/bungee-core/plugin'; if(typeof definePlugin!=='function'||typeof createPluginHooks!=='function')process.exit(1); console.log('sdk-package-ok');");
     const probe=Bun.spawnSync({cmd:[process.execPath,resolve(isolated,'check.ts')],cwd:isolated,stdout:'pipe',stderr:'pipe'});
     expect(new TextDecoder().decode(probe.stderr)).toBe('');expect(probe.exitCode).toBe(0);
