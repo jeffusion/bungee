@@ -28,7 +28,7 @@
     // Bi-directional arrows ↑↓ — format transformer
     transform:
       'M16 3v4M8 21v-4M4 7l4-4 4 4M20 17l-4 4-4-4',
-    // Shield outline — request sanitizer / security
+    // Shield outline — security / redaction
     shield:
       'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
     // Horizontal swap → ↔ — protocol adapter
@@ -37,13 +37,13 @@
     // Double arrows comparing — diff / compare
     compare_arrows:
       'M21 8l-4-4M21 8l-4 4M21 8H3|M3 16l4-4M3 16l4 4M3 16h18',
-    // Wrench — tool / signature repair
+    // Wrench — tool / repair
     wrench:
       'M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94z',
     // Bar chart — analytics / stats
     bar_chart:
       'M3 3v18h18|M7 16V8M11 16v-4M15 16V11',
-    // Text + caret — text rotation / tool name transformer
+    // Text + caret — text transform
     text_rotation_none:
       'M4 7h16M4 12h10M4 17h7|M16 14l3 3 3-3',
     // Common synonyms we may encounter in plugins

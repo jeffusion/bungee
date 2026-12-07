@@ -5,10 +5,9 @@ import { loadPluginArtifactManifest } from '../../../src/plugin-artifact-contrac
 const BUILTIN_PLUGINS_DIR = path.resolve(import.meta.dir, '../../../../../plugins');
 
 const BUILTIN_PLUGIN_NAMES = [
-  'anthropic-request-sanitizer', 'anthropic-tool-name-transformer',
-  'chatgpt-oauth', 'codex-router', 'deepseek-reasoning-fix',
+  'chatgpt-oauth', 'codex-router',
   'key-access', 'key-rate-limit', 'llm-protocol-adapter', 'llm-tps', 'model-mapping', 'models-dev',
-  'request-body-redaction', 'request-logs', 'signature-repair', 'token-budget', 'token-metering', 'token-stats', 'user-auth',
+  'request-body-redaction', 'request-logs', 'token-budget', 'token-metering', 'token-stats', 'user-auth',
 ];
 
 describe('builtin plugin manifests', () => {

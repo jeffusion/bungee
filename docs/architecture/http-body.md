@@ -37,7 +37,7 @@ BodySource 拥有唯一物理 reader，区分 empty、opaque-stream、replayable
 
 请求 body rules 要求 JSON object；空 POST 可由 add/default 建立 object，GET/HEAD 不产生正文。改写按 identity JSON 序列化，全部 Hook、header profile 与凭据注入之后删除旧 Content-Encoding、重算 Content-Length。只读操作恢复编码和长度，保留业务头修改。
 
-重试、任一可达层的 failover 或显式 replay 需求才独立保留可重放字节，受正文与 worker 资源约束，不落盘。只读解析保留的 wire 也可重放。未保留的 one-shot stream 消耗后不能再尝试，响应已输出后不再 failover。signature-repair 的一次修复重试经网关重试插件执行，不重跑已完成的请求转换，并保留原错误作为修复失败的回退。
+重试、任一可达层的 failover 或显式 replay 需求才独立保留可重放字节，受正文与 worker 资源约束，不落盘。只读解析保留的 wire 也可重放。未保留的 one-shot stream 消耗后不能再尝试，响应已输出后不再 failover。插件通过 `RequestRetryAction` 触发的一次修复重试经网关重试插件执行，不重跑已完成的请求转换，并保留原错误作为修复失败的回退。
 
 Service 引用保持选择层级；每层独立使用自己的优先级、权重和 failover 配置。进入子 Service 前，从父层已处理视图派生分支快照，复制 URL、headers、可变 JSON 和 annotations；未改写正文继续共用受控 BodySource，改写正文建立新的受控表示。失败子分支结束自身 Hook 帧后，父层才决定是否切换；祖先请求 Hook 不因后代切换而重跑。主动健康检查只探测各 Service 自有 Endpoint，引用仅汇总子图的全局可达性，不持有探测器或断路器。请求条件不修改全局健康状态。
 
