@@ -37,12 +37,31 @@ export interface UpstreamOutcomeStats extends Omit<TimeSeriesStatsPoint,'timesta
   upstream: string; count: number; percentage: number; cancelledRequests: number;
   status2xx: number; status3xx: number; status4xx: number; status5xx: number; statusOther: number; failed2xx: number;
 }
+export interface RouteUpstreamAttemptStats {
+  routePath: string;
+  upstream: string;
+  totalAttempts: number;
+  successAttempts: number;
+  failedAttempts: number;
+  cancelledAttempts: number;
+  pendingAttempts: number;
+  successRate: number | null;
+  failureRate: number | null;
+}
+export interface RouteUpstreamAttemptsSnapshot {
+  rows: RouteUpstreamAttemptStats[];
+  truncated: boolean;
+  limit: number;
+  unattributedAttempts: number;
+}
+
 export interface DashboardStats extends Omit<TimeSeriesStatsPoint,'timestamp'> {
   timeSeries: TimeSeriesStatsPoint[];
   upstreams: UpstreamOutcomeStats[];
   connectionCounts: RequestCounts;
   totalConnections: number;
   connectionUpstreams: UpstreamOutcomeStats[];
+  routeUpstreams: RouteUpstreamAttemptsSnapshot;
 }
 export type StatsHistoryInterval = '10s'|'1m'|'5m';
 const transportSql = "json_extract(record_json,'$.transport.outcome')";
@@ -249,8 +268,8 @@ export class LogQueryService {
     }
     return result;
   }
-  private upstreams(startTime: number,endTime: number,scope:RequestLogScope='request'): UpstreamOutcomeStats[] {
-    // This endpoint counts upstream executions, not logical request results.
+  private attemptOutcomeSql(scope: RequestLogScope): string {
+    // Classify upstream executions independently of logical request results.
     const failedSql = scope === 'connection'
       ? "transport_outcome='failed' OR status>=400"
       : "transport_outcome='failed' OR (transport_type='http' AND status>=400) OR protocol_outcome='failed'";
@@ -268,6 +287,15 @@ export class LogQueryService {
     const cancelledSql = scope === 'connection'
       ? "transport_outcome='cancelled'"
       : "transport_outcome='cancelled' OR protocol_outcome='cancelled'";
+    return `CASE
+      WHEN ${failedSql} THEN 'failed'
+      WHEN ${succeededSql} THEN 'succeeded'
+      WHEN ${cancelledSql} THEN 'cancelled'
+      WHEN transport_outcome='pending' THEN 'pending'
+      ELSE 'other'
+    END`;
+  }
+  private upstreams(startTime: number,endTime: number,scope:RequestLogScope='request'): UpstreamOutcomeStats[] {
     const rows=this.db.query(`SELECT target,COUNT(*) AS total,
        SUM(attempt_outcome='succeeded') AS succeeded,
        SUM(attempt_outcome='failed') AS failed,
@@ -279,13 +307,7 @@ export class LogQueryService {
       SUM(transport_type='http' AND status BETWEEN 200 AND 299 AND transport_outcome='failed') AS failed2xx
        FROM (
          SELECT COALESCE(attempt_upstream,upstream) AS target, transport_type, status, transport_outcome,
-           CASE
-             WHEN ${failedSql} THEN 'failed'
-             WHEN ${succeededSql} THEN 'succeeded'
-             WHEN ${cancelledSql} THEN 'cancelled'
-             WHEN transport_outcome='pending' THEN 'pending'
-             ELSE 'other'
-           END AS attempt_outcome
+           ${this.attemptOutcomeSql(scope)} AS attempt_outcome
          FROM access_logs WHERE main_request=0 AND record_kind='attempt' AND scope=? AND timestamp>=? AND timestamp<?
            AND COALESCE(attempt_upstream,upstream) IS NOT NULL
        ) GROUP BY target ORDER BY total DESC,target`).all(scope,startTime,endTime) as any[];
@@ -299,12 +321,47 @@ export class LogQueryService {
         failureRate:eligible ? stats.failedRequests/eligible*100 : null,...stats.httpStatusCounts,failed2xx:row.failed2xx ?? 0};
     });
   }
+  async getRouteUpstreamAttempts(startTime: number, endTime: number, limit = 500): Promise<RouteUpstreamAttemptsSnapshot> {
+    return this.db.transaction(() => this.queryRouteUpstreamAttempts(startTime, endTime, limit))();
+  }
+  private queryRouteUpstreamAttempts(startTime: number, endTime: number, limit: number): RouteUpstreamAttemptsSnapshot {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit === Number.MAX_SAFE_INTEGER) throw new Error('Invalid route upstream limit');
+    const condition = `main_request=0 AND record_kind='attempt' AND scope='request' AND timestamp>=? AND timestamp<?
+      AND COALESCE(attempt_upstream,upstream) IS NOT NULL`;
+    const source = this.db.query<{
+      route_path: string; target: string; total: number; succeeded: number; failed: number;
+      cancelled_attempts: number; pending_attempts: number;
+    }, [number, number, number]>(`
+      SELECT route_path, target, COUNT(*) AS total,
+        SUM(attempt_outcome='succeeded') AS succeeded, SUM(attempt_outcome='failed') AS failed,
+        SUM(attempt_outcome='cancelled') AS cancelled_attempts, SUM(attempt_outcome='pending') AS pending_attempts
+      FROM (
+        SELECT route_path, COALESCE(attempt_upstream,upstream) AS target, ${this.attemptOutcomeSql('request')} AS attempt_outcome
+        FROM access_logs WHERE ${condition} AND route_path IS NOT NULL AND route_path != ''
+      ) GROUP BY route_path, target ORDER BY total DESC, route_path, target LIMIT ?
+    `).all(startTime, endTime, limit + 1);
+    const { n: unattributedAttempts } = this.db.query<{ n: number }, [number, number]>(`
+      SELECT COUNT(*) AS n FROM access_logs WHERE ${condition} AND (route_path IS NULL OR route_path = '')
+    `).get(startTime, endTime)!;
+    const rows = source.slice(0, limit).map(row => {
+      const eligible = row.total - row.cancelled_attempts - row.pending_attempts;
+      return {
+        routePath: row.route_path, upstream: row.target, totalAttempts: row.total,
+        successAttempts: row.succeeded, failedAttempts: row.failed,
+        cancelledAttempts: row.cancelled_attempts, pendingAttempts: row.pending_attempts,
+        successRate: eligible ? row.succeeded / eligible * 100 : null,
+        failureRate: eligible ? row.failed / eligible * 100 : null,
+      };
+    });
+    return { rows, truncated: source.length > limit, limit, unattributedAttempts };
+  }
   async getDashboardStats(startTime:number,endTime:number,interval:'minute'|'30min'|'hour'|'day'):Promise<DashboardStats> {
     return this.db.transaction(()=>{
       const connections=this.queryStats(startTime,endTime,'connection');
       return {timeSeries:this.queryTimeSeriesStats(startTime,endTime,interval),upstreams:this.upstreams(startTime,endTime),
         ...this.queryStats(startTime,endTime),connectionCounts:connections.requestCounts,totalConnections:connections.totalRequests,
-        connectionUpstreams:this.upstreams(startTime,endTime,'connection')};
+        connectionUpstreams:this.upstreams(startTime,endTime,'connection'),
+         routeUpstreams:this.queryRouteUpstreamAttempts(startTime,endTime,500)};
     })();
   }
   async getUpstreamDistribution(startTime:number,endTime:number,limit=10) { return this.upstreams(startTime,endTime).slice(0,limit).map(({upstream,count,percentage})=>({upstream,count,percentage})); }
