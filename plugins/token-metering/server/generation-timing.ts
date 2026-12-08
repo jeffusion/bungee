@@ -33,14 +33,22 @@ export function generationSignals(provider: SupportedProvider, body: RecordValue
       completed: type === 'message_stop' || (type === 'message_delta' && !!delta && text(delta.stop_reason)),
     };
   }
-  const candidates = values(body.candidates).filter(record);
+  const candidates = geminiCandidates(body);
   return {
     output: candidates.some(candidate => record(candidate.content) && values(candidate.content.parts).some(part => record(part) && (
       text(part.text) || (record(part.functionCall) && parameters(part.functionCall.args))
     ))),
-    completed: candidates.some(candidate => text(candidate.finishReason)),
+    completed: candidates.some(candidate => geminiFinishReason(candidate.finishReason)),
   };
 }
+
+/** Relay envelopes keep Gemini candidates under `response` while the standard protocol puts them at the top level. */
+function geminiCandidates(body: RecordValue): RecordValue[] {
+  const candidates = values(body.candidates).length ? body.candidates : record(body.response) ? body.response.candidates : undefined;
+  return values(candidates).filter(record);
+}
+
+const geminiFinishReason = (value: unknown): boolean => text(value) && value !== 'FINISH_REASON_UNSPECIFIED';
 
 /** Only times from the producing Host are accepted; observer execution time is irrelevant. */
 export class GenerationTiming {
@@ -61,12 +69,12 @@ export class GenerationTiming {
       if (valid) this.firstOutput = at;
       else this.missingTime = true;
     }
-    const branches = provider === 'openai' ? values(body.choices) : provider === 'gemini' ? values(body.candidates) : [];
+    const branches = provider === 'openai' ? values(body.choices) : provider === 'gemini' ? geminiCandidates(body) : [];
     if (branches.length) {
       for (const [position, branch] of branches.entries()) {
         if (!record(branch)) continue;
         const id = Number.isSafeInteger(branch.index) && (branch.index as number) >= 0 ? branch.index as number : position;
-        const completed = provider === 'openai' ? text(branch.finish_reason) : text(branch.finishReason);
+        const completed = provider === 'openai' ? text(branch.finish_reason) : geminiFinishReason(branch.finishReason);
         if (completed && !valid) this.missingTime = true;
         const previous = this.branches.get(id);
         this.branches.set(id, completed ? { completed: true, at } : previous ?? { completed: false });

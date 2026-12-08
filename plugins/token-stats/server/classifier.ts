@@ -24,6 +24,19 @@ function contents(value: unknown): boolean {
     && value.every((content) => record(content) && Array.isArray(content.parts));
 }
 
+/** Gemini generateContent wrapped by a relay envelope keeps the standard fields under `request` / `response`. */
+function geminiRequestPayload(body: JsonRecord): JsonRecord | undefined {
+  if (contents(body.contents)) return body;
+  if (record(body.request) && contents(body.request.contents)) return body.request;
+  return undefined;
+}
+
+function geminiResponsePayload(body: JsonRecord): JsonRecord | undefined {
+  if (Array.isArray(body.candidates) || record(body.usageMetadata)) return body;
+  if (record(body.response) && (Array.isArray(body.response.candidates) || record(body.response.usageMetadata))) return body.response;
+  return undefined;
+}
+
 /** Endpoint names alone are insufficient: ordinary APIs can also expose /messages or /responses. */
 export function classifyRequest(url: URL, body: JsonRecord): { llm: boolean; provider?: SupportedProvider } {
   const path = url.pathname.toLowerCase().replace(/\/+$/, '');
@@ -32,8 +45,8 @@ export function classifyRequest(url: URL, body: JsonRecord): { llm: boolean; pro
   const hasInput = input(body.input);
   const hasPrompt = typeof body.prompt === 'string'
     || (Array.isArray(body.prompt) && body.prompt.length > 0 && body.prompt.every((item) => typeof item === 'string'));
-  const hasContents = contents(body.contents);
-  if (hasContents && (/\/models\/[^/]+:(?:stream)?generatecontent$/.test(path) || hasModel || record(body.generationConfig))) {
+  const geminiRequest = geminiRequestPayload(body);
+  if (geminiRequest && (/:(?:stream)?generatecontent$/.test(path) || hasModel || record(geminiRequest.generationConfig))) {
     return { llm: true, provider: 'gemini' };
   }
   if (hasModel && hasMessages && (path.endsWith('/messages') || typeof body.anthropic_version === 'string')) {
@@ -53,7 +66,8 @@ export function classifyRequest(url: URL, body: JsonRecord): { llm: boolean; pro
 /** Recognize generation envelopes, including custom relay paths and streaming responses. */
 export function classifyResponse(body: JsonRecord, knownLlmRequest: boolean, event?: string): SupportedProvider | undefined {
   const eventType = event ?? (typeof body.type === 'string' ? body.type : '');
-  if (Array.isArray(body.candidates) && body.candidates.some((candidate) =>
+  const geminiResponse = geminiResponsePayload(body);
+  if (geminiResponse && Array.isArray(geminiResponse.candidates) && geminiResponse.candidates.some((candidate) =>
     record(candidate) && record(candidate.content) && Array.isArray(candidate.content.parts))) return 'gemini';
   if (eventType === 'message' && body.role === 'assistant' && Array.isArray(body.content)) return 'anthropic';
   if (eventType === 'message_start' && record(body.message)
@@ -73,7 +87,7 @@ export function classifyResponse(body: JsonRecord, knownLlmRequest: boolean, eve
 
   // Usage-only chunks are valid after an LLM request has been identified, not proof on an ordinary API.
   if (!knownLlmRequest) return undefined;
-  if (record(body.usageMetadata)) return 'gemini';
+  if (geminiResponse && record(geminiResponse.usageMetadata)) return 'gemini';
   const usage = record(body.usage) ? body.usage : undefined;
   if (eventType.startsWith('message_') || eventType.startsWith('content_block_')
     || (usage && ('cache_creation_input_tokens' in usage || 'cache_read_input_tokens' in usage))) return 'anthropic';

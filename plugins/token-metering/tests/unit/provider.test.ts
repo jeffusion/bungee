@@ -218,3 +218,42 @@ describe('generation duration in shared results',()=>{
     await f.provider.onDestroy();
   });
 });
+
+describe('Gemini relay envelope attempts',()=>{
+  const wrapped={model:'gemini-4-neon-high',project:'p',request:{systemInstruction:{parts:[{text:'sys'}]},contents:[{role:'user',parts:[{text:'hello'}]}],generationConfig:{temperature:0.2}}};
+  const frame=(response:Record<string,unknown>,at:number)=>({phase:'response',protocol:'sse',status:200,observedAtMonotonicMs:at,body:{response}});
+  test('v1internal streamGenerateContent is classified, priced by host and metered from wrapped usage and timing',async()=>{
+    const f=await fixture();const results:TokenMeteringResult[]=[];
+    const service=f.consumer('stats');service.subscribe({onResult:result=>{results.push(result);}});
+    await f.send({phase:'selected'});
+    const support=service.prepareAttempt({requestId:'request',attemptId:'request:attempt',routeId:'route',upstreamId:'upstream',url:'https://cloudcode-pa.googleapis.com/agy/v1internal:streamGenerateContent',body:wrapped});
+    expect(support).toMatchObject({supported:true,provider:'gemini',model:'gemini-4-neon-high'});
+    await f.send({phase:'request',upstreamHost:'cloudcode-pa.googleapis.com:443',url:'https://cloudcode-pa.googleapis.com/agy/v1internal:streamGenerateContent',body:wrapped});
+    await f.send(frame({modelVersion:'gemini-4-neon-high',candidates:[{content:{role:'model',parts:[{text:'thinking',thought:true}]},finishReason:'FINISH_REASON_UNSPECIFIED'}]},100));
+    await f.send(frame({candidates:[{content:{role:'model',parts:[{text:'answer'}]},finishReason:'STOP'}]},300));
+    await f.send(frame({usageMetadata:{promptTokenCount:1000,candidatesTokenCount:20,thoughtsTokenCount:5,cachedContentTokenCount:300}},500));
+    await f.send({phase:'end',sent:true,outcome:'completed',observedAtMonotonicMs:900});
+    expect(results[0]).toMatchObject({provider:'gemini',model:'gemini-4-neon-high',outcome:'completed',inputTokens:1000,outputTokens:25,cacheReadTokens:300,inputSource:'official',outputSource:'official',generationDurationMs:200,generationOutput:{tokens:25,source:'official'},complete:true});
+    await f.provider.onDestroy();
+  });
+  test('response.modelVersion fills a missing model and a wrapped error fails the attempt without generation timing',async()=>{
+    const f=await fixture();const results:TokenMeteringResult[]=[];
+    f.consumer('stats').subscribe({onResult:result=>{results.push(result);}});
+    const {model:_model,...nameless}=wrapped;
+    await f.send({phase:'selected'});
+    await f.send({phase:'request',url:'https://relay.example/agy/v1internal:streamGenerateContent',body:nameless});
+    await f.send(frame({modelVersion:'gemini-4-neon-high',candidates:[{content:{parts:[{text:'answer'}]},finishReason:'STOP'}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:2}},100));
+    await f.send({phase:'end',sent:true,outcome:'completed',observedAtMonotonicMs:200});
+    expect(results[0]).toMatchObject({provider:'gemini',model:'gemini-4-neon-high',inputTokens:10,outputTokens:2});
+
+    await f.send({ phase: 'selected' }, 'failed');
+    await f.send({phase:'request',url:'https://relay.example/agy/v1internal:streamGenerateContent',body:wrapped},'failed');
+    await f.send(frame({candidates:[{content:{parts:[{text:'partial'}]}}]},100),'failed');
+    await f.send(frame({error:{code:500,message:'upstream failed'}},400),'failed');
+    await f.send({phase:'end',sent:true,outcome:'completed',observedAtMonotonicMs:500},'failed');
+    expect(results[1]).toMatchObject({provider:'gemini',outcome:'failed'});
+    expect(results[1]?.generationDurationMs).toBeUndefined();
+    expect(results[1]?.generationOutput).toBeUndefined();
+    await f.provider.onDestroy();
+  });
+});

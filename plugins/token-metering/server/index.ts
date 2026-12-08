@@ -50,6 +50,7 @@ function parseRequestBody(value: unknown): JsonRecord | undefined {
 
 function detectModel(body: JsonRecord, url?: URL): string | undefined {
   if (typeof body.model === 'string' && body.model.length > 0) return body.model;
+  if (typeof body.modelVersion === 'string' && body.modelVersion.length > 0) return body.modelVersion;
   const match = url?.pathname.match(/\/models\/([^/:]+):(?:stream)?generatecontent/i);
   if (!match) return undefined;
   try { return decodeURIComponent(match[1]!); } catch { return match[1]; }
@@ -412,11 +413,15 @@ export const TokenMeteringPlugin = definePlugin(
             attempt.session?.consumeRequest({ body: { model } });
           }
         }
-        attempt.responseFailed ||= event.status >= 400 || body.error != null;
+        const nestedResponse = isRecord(body.response) ? body.response : undefined;
+        attempt.responseFailed ||= event.status >= 400 || body.error != null || nestedResponse?.error != null;
         const provider = attempt.provider === 'unknown' ? classifyResponse(body, attempt.llm, event.envelope?.event) : attempt.provider;
         if (!provider) return;
         if (!attempt.llm) {
-          attempt.model = detectModel(body) ?? (isRecord(body.response) ? detectModel(body.response) : undefined);
+          attempt.model = detectModel(body) ?? (nestedResponse ? detectModel(nestedResponse) : undefined);
+        } else if (!attempt.model && provider === 'gemini') {
+          // Gemini modelVersion is the protocol's authoritative model identity, not a guess from arbitrary response text.
+          attempt.model = (nestedResponse ? detectModel(nestedResponse) : undefined) ?? detectModel(body);
         }
         attempt.llm = true;
         if (!attempt.session) {

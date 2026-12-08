@@ -4,7 +4,7 @@
 
 在插件管理中激活 Token 统计后，它自动作为全局插件观察所有代理路由。插件声明 `runtimeScope: "global"`，在插件管理中激活和配置，不出现在 route、service、upstream 的添加插件列表；这些作用域中的绑定会被忽略，不会产生多个实例或重复统计。停用插件即可停止采集。
 
-插件根据实际发往上游的请求地址与协议结构，识别 OpenAI Chat Completions / Completions / Responses、Anthropic Messages 和 Gemini GenerateContent / StreamGenerateContent。支持自定义代理域名与模型名称；自定义地址上的共享聊天结构先识别为 LLM 调用，再根据响应确定协议。无法从请求判断时，也可以通过 JSON 或 SSE 的生成响应结构识别。
+插件根据实际发往上游的请求地址与协议结构，识别 OpenAI Chat Completions / Completions / Responses、Anthropic Messages 和 Gemini GenerateContent / StreamGenerateContent，包括中继封装把 Gemini 请求包在 `request` 字段、响应包在 `response` 字段的 `v1internal` 封装格式。支持自定义代理域名与模型名称；自定义地址上的共享聊天结构先识别为 LLM 调用，再根据响应确定协议。无法从请求判断时，也可以通过 JSON 或 SSE 的生成响应结构识别。
 
 对于没有提供 `Content-Type` 的流式上游，采集层会根据实际请求的 SSE 标记识别响应，仍然在协议转换前读取官方用量。
 

@@ -1124,24 +1124,61 @@ function createAnthropicAdapter(): ProviderTokenAccountingAdapter {
   };
 }
 
+function isGeminiEnvelopeRequest(body: JsonRecord): boolean {
+  return isRecord(body.request) && (body.request.contents !== undefined || body.request.systemInstruction !== undefined);
+}
+
+function isGeminiEnvelopeResponse(body: JsonRecord): boolean {
+  return isRecord(body.response) && (Array.isArray(body.response.candidates) || body.response.usageMetadata !== undefined || body.response.error != null);
+}
+
+function resolveGeminiRequest(body: JsonRecord): JsonRecord {
+  if (body.contents !== undefined || body.systemInstruction !== undefined) return body;
+  if (isGeminiEnvelopeRequest(body)) return body.request as JsonRecord;
+  return body;
+}
+
+function resolveGeminiPayload(body: JsonRecord): JsonRecord {
+  if (Array.isArray(body.candidates) || body.usageMetadata !== undefined || body.error != null) return body;
+  if (isGeminiEnvelopeResponse(body)) return body.response as JsonRecord;
+  return body;
+}
+
+function resolveGeminiOutputTokens(usageMetadata: JsonRecord | undefined): { hasOutputUsage: boolean; output?: number } {
+  const rawCandidates = readNumber(usageMetadata, 'candidatesTokenCount');
+  const rawThoughts = readNumber(usageMetadata, 'thoughtsTokenCount');
+  const hasOutputUsage = rawCandidates !== undefined || (rawThoughts !== undefined && rawThoughts > 0);
+  return { hasOutputUsage, output: hasOutputUsage ? safeTokenSum(rawCandidates ?? 0, rawThoughts ?? 0) : undefined };
+}
+
+function isGeminiFinishReason(value: unknown): boolean {
+  return asString(value) !== undefined && value !== 'FINISH_REASON_UNSPECIFIED';
+}
+
 function createGeminiAdapter(): ProviderTokenAccountingAdapter {
   return {
     provider: 'gemini',
     capabilities: getProviderTokenAccountingCapabilities('gemini'),
     consumeRequest(state, body) {
-      storeRequestForEstimate(state, body, ['contents', 'systemInstruction']);
-      setSessionModel(state, body.model);
+      const request = resolveGeminiRequest(body);
+      storeRequestForEstimate(state, request, ['contents', 'systemInstruction']);
+      setSessionModel(state, body.model ?? request.model);
     },
     consumeResponse(state, body) {
-      const usageMetadata = readRecord(body, 'usageMetadata');
+      const payload = resolveGeminiPayload(body);
+      const usageMetadata = readRecord(payload, 'usageMetadata');
       const promptTokenCount = readNumber(usageMetadata, 'promptTokenCount');
-      const candidatesTokenCount = readNumber(usageMetadata, 'candidatesTokenCount');
-      const thoughtsTokenCount = readNumber(usageMetadata, 'thoughtsTokenCount') ?? 0;
+      const { hasOutputUsage, output: officialOutput } = resolveGeminiOutputTokens(usageMetadata);
       const toolUsePromptTokenCount = readNumber(usageMetadata, 'toolUsePromptTokenCount') ?? 0;
       const cachedContentTokenCount = readNumber(usageMetadata, 'cachedContentTokenCount');
+      const failed = isErrorResponse(body) || isErrorResponse(payload);
+      if ((!state.model || state.model === 'unknown') && asString(payload.modelVersion) !== undefined) {
+        setSessionModel(state, payload.modelVersion);
+      }
       if (isDeferred(state)) {
+        const deferredFailed = isDeferredFailure(body) || isDeferredFailure(payload);
         const input = promptTokenCount === undefined ? undefined : safeTokenSum(promptTokenCount, toolUsePromptTokenCount);
-        const output = candidatesTokenCount === undefined ? undefined : safeTokenSum(candidatesTokenCount, thoughtsTokenCount);
+        const output = hasOutputUsage ? officialOutput : undefined;
         if (input !== undefined) {
           state.estimatedInputTokens = input;
           state.estimatedInputAuthority = 'official';
@@ -1152,10 +1189,9 @@ function createGeminiAdapter(): ProviderTokenAccountingAdapter {
           clearObservedOutput(state);
         }
         if (cachedContentTokenCount !== undefined) state.cacheReadTokens = cachedContentTokenCount;
-        const failed = isDeferredFailure(body);
-        if (!failed) observeGeminiOutput(state, body);
+        if (!deferredFailed) observeGeminiOutput(state, payload);
         state.protocolTerminalSeen = true;
-        (state as StreamEstimateState).deferredOutcome = failed ? 'failed' : 'completed';
+        (state as StreamEstimateState).deferredOutcome = deferredFailed ? 'failed' : 'completed';
         return createPartialTokenAccountingEvent(state, {
           inputTokens: state.estimatedInputTokens,
           outputTokens: state.outputTokens,
@@ -1166,17 +1202,17 @@ function createGeminiAdapter(): ProviderTokenAccountingAdapter {
         });
       }
       if (promptTokenCount === undefined) estimateMissingInput(state);
-      const estimatedOutput = candidatesTokenCount === undefined && hasGeminiOutput(body) && !isErrorResponse(body) ? estimateGeminiOutputTokens(body) : undefined;
+      const estimatedOutput = (!hasOutputUsage || officialOutput === undefined) && hasGeminiOutput(payload) && !failed ? estimateGeminiOutputTokens(payload) : undefined;
 
-      if (promptTokenCount !== undefined || candidatesTokenCount !== undefined) {
+      if (promptTokenCount !== undefined || hasOutputUsage) {
         state.finalReceived = true;
         return finalizeTokenAccountingEvent(state, {
           inputTokens: promptTokenCount === undefined ? state.estimatedInputTokens : safeTokenSum(promptTokenCount, toolUsePromptTokenCount) ?? state.estimatedInputTokens,
-          outputTokens: candidatesTokenCount === undefined ? estimatedOutput : safeTokenSum(candidatesTokenCount, thoughtsTokenCount) ?? estimatedOutput,
+          outputTokens: hasOutputUsage ? (officialOutput ?? estimatedOutput) : estimatedOutput,
           cacheReadTokens: cachedContentTokenCount,
           cacheWriteTokens: undefined,
           inputAuthority: promptTokenCount !== undefined && safeTokenSum(promptTokenCount, toolUsePromptTokenCount) !== undefined ? 'official' : (state.estimatedInputAuthority ?? 'heuristic'),
-          outputAuthority: candidatesTokenCount !== undefined && safeTokenSum(candidatesTokenCount, thoughtsTokenCount) !== undefined ? 'official' : estimatedOutput === undefined ? 'none' : 'local'
+          outputAuthority: hasOutputUsage && officialOutput !== undefined ? 'official' : estimatedOutput === undefined ? 'none' : 'local'
         });
       }
 
@@ -1193,23 +1229,26 @@ function createGeminiAdapter(): ProviderTokenAccountingAdapter {
     },
     consumeStreamChunk(state, chunk, event) {
       if (state.finalReceived || isDoneSentinel(chunk)) return null;
-      observeGeminiOutput(state, chunk);
-      const usageMetadata = readRecord(chunk, 'usageMetadata');
+      const payload = resolveGeminiPayload(chunk);
+      observeGeminiOutput(state, payload);
+      const usageMetadata = readRecord(payload, 'usageMetadata');
       const promptTokenCount = readNumber(usageMetadata, 'promptTokenCount');
-      const candidatesTokenCount = readNumber(usageMetadata, 'candidatesTokenCount');
-      const thoughtsTokenCount = readNumber(usageMetadata, 'thoughtsTokenCount') ?? 0;
+      const { hasOutputUsage, output: officialOutput } = resolveGeminiOutputTokens(usageMetadata);
       const toolUsePromptTokenCount = readNumber(usageMetadata, 'toolUsePromptTokenCount') ?? 0;
       const reportedCacheRead = readNumber(usageMetadata, 'cachedContentTokenCount');
-      const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : [];
-      if (candidates.some((candidate) => isRecord(candidate) && asString(candidate.finishReason) !== undefined)) {
+      const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+      if ((!state.model || state.model === 'unknown') && asString(payload.modelVersion) !== undefined) {
+        setSessionModel(state, payload.modelVersion);
+      }
+      if (candidates.some((candidate) => isRecord(candidate) && isGeminiFinishReason(candidate.finishReason))) {
         state.protocolTerminalSeen = true;
         if (isDeferred(state)) (state as StreamEstimateState).deferredOutcome ??= 'completed';
       }
-      if (isDeferred(state) && isDeferredFailure(chunk)) {
+      if (isDeferred(state) && (isDeferredFailure(chunk) || isDeferredFailure(payload))) {
         state.protocolTerminalSeen = true;
         (state as StreamEstimateState).deferredOutcome = 'failed';
       }
-      if (isDeferred(state) && reportedCacheRead !== undefined && promptTokenCount === undefined && candidatesTokenCount === undefined) {
+      if (isDeferred(state) && reportedCacheRead !== undefined && promptTokenCount === undefined && !hasOutputUsage) {
         state.cacheReadTokens = reportedCacheRead;
         return createPartialTokenAccountingEvent(state, {
           inputTokens: state.estimatedInputTokens,
@@ -1220,9 +1259,9 @@ function createGeminiAdapter(): ProviderTokenAccountingAdapter {
           outputAuthority: state.outputAuthority ?? 'none'
         });
       }
-      if (promptTokenCount !== undefined || candidatesTokenCount !== undefined) {
+      if (promptTokenCount !== undefined || hasOutputUsage) {
         const input = promptTokenCount === undefined ? undefined : safeTokenSum(promptTokenCount, toolUsePromptTokenCount);
-        const output = candidatesTokenCount === undefined ? undefined : safeTokenSum(candidatesTokenCount, thoughtsTokenCount);
+        const output = hasOutputUsage ? officialOutput : undefined;
         state.estimatedInputTokens = input ?? state.estimatedInputTokens;
         if (input !== undefined) state.estimatedInputAuthority = 'official';
         state.outputTokens = output ?? state.outputTokens;

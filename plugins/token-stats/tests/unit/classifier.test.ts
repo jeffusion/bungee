@@ -14,9 +14,23 @@ describe('LLM request classification', () => {
       ['/relay', { ...chat, anthropic_version: '2023-06-01' }, 'anthropic'],
       ['/v1beta/models/custom-model:generateContent', { contents: [{ parts: [{ text: 'hello' }] }] }, 'gemini'],
       ['/v1beta/models/custom-model:streamGenerateContent', { contents: [{ parts: [{ text: 'hello' }] }] }, 'gemini'],
+      ['/agy/v1internal:streamGenerateContent', { model: 'gemini-4-neon-high', request: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] } }, 'gemini'],
+      ['/agy/v1internal:generateContent', { project: 'p', request: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }], generationConfig: { temperature: 0.5 } } }, 'gemini'],
+      ['/relay', { model: 'gemini-4-neon-high', request: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] } }, 'gemini'],
+      ['/relay', { request: { systemInstruction: { parts: [{ text: 'sys' }] }, contents: [{ parts: [{ text: 'hello' }] }], generationConfig: { topK: 1 } } }, 'gemini'],
     ] as const) {
       expect(classifyRequest(new URL(path, 'https://relay.example'), body)).toEqual({ llm: true, provider });
     }
+  });
+
+  test('rejects relay envelopes that do not carry a Gemini generateContent structure', () => {
+    for (const body of [
+      { request: { contents: ['document'] } },
+      { request: { contents: [] } },
+      { request: { text: 'hello' } },
+      { model: 'product', request: { contents: ['document'] } },
+      { request: { contents: [{ parts: [{ text: 'hello' }] }] } },
+    ]) expect(classifyRequest(new URL('https://app.example/api'), body).llm).toBe(false);
   });
 
   test('does not guess a wire protocol from shared chat messages or max_tokens', () => {
@@ -50,7 +64,18 @@ describe('LLM response classification', () => {
       { choices: ['A', 'B'] }, { candidates: [] }, { type: 'message', content: 'notification' },
       { choices: [{ message: { text: 'notification' } }] }, { choices: [{ delta: { price: 3 } }] },
       { type: 'response.updated', status: 'ok' }, { _event: 'message_stop' },
+      { response: { candidates: [] } },
+      { response: { usageMetadata: { promptTokenCount: 1 } } },
     ]) expect(classifyResponse(body, false)).toBeUndefined();
+  });
+
+  test('recognizes Gemini generation envelopes wrapped in a relay response field', () => {
+    expect(classifyResponse({ response: { candidates: [{ content: { role: 'model', parts: [{ text: 'hello' }] } }] } }, false)).toBe('gemini');
+    expect(classifyResponse({ response: { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: {} } }] } }] } }, false)).toBe('gemini');
+    expect(classifyResponse({ response: { usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 2 } } }, true)).toBe('gemini');
+    expect(classifyResponse({ response: { error: { message: 'failed' } } }, true)).toBeUndefined();
+    // OpenAI Responses API also nests under `response`; its envelope must stay OpenAI.
+    expect(classifyResponse({ type: 'response.completed', response: { object: 'response', output: [] } }, false)).toBe('openai');
   });
 
   test('recognizes JSON and SSE generation envelopes on custom relay paths', () => {
