@@ -52,22 +52,25 @@
   }
 </script>
 <div class="space-y-4">
-  <UpstreamsSection bind:route {errors} {weightErrors} {services} />
-    {#if targetCount > 1 || route.load_balancing || route.failover}
-      <PanelCard title={$_('serviceReferences.pool')}>
-        <div class="space-y-5">
-          <LoadBalancingSection bind:load_balancing={route.load_balancing} />
-          <FailoverEditor bind:failover={route.failover} endpointHealth={false} label={$_('routeEditor.failoverTitle')} />
+  <UpstreamsSection bind:route {errors} {weightErrors} {services}>
+    {#snippet foot()}
+      <div class="space-y-2 border-t border-carbon-600 pt-3">
+        <p class="text-sm text-zinc-400">{$_('routeEditor.saveAsServiceHelp')}</p>
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input placeholder={$_('routeEditor.saveAsServiceName')} aria-label={$_('routeEditor.saveAsServiceName')} bind:value={saveServiceName} class="sm:max-w-xs" />
+          <Button variant="ghost" class="shrink-0 whitespace-nowrap gap-1.5" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
+            {#if savingService}<LoadingIndicator label="" size="xs" tone="light" centered={false} />{/if}{$_('routeEditor.saveAsServiceButton')}
+          </Button>
         </div>
-      </PanelCard>
-    {/if}
-    <div class="space-y-2 border-t border-carbon-600 pt-3">
-      <p class="text-sm text-zinc-400">{$_('routeEditor.saveAsServiceHelp')}</p>
-      <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-      <Input placeholder={$_('routeEditor.saveAsServiceName')} aria-label={$_('routeEditor.saveAsServiceName')} bind:value={saveServiceName} class="sm:max-w-xs" />
-      <Button variant="ghost" class="shrink-0 whitespace-nowrap gap-1.5" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
-        {#if savingService}<LoadingIndicator label="" size="xs" tone="light" centered={false} />{/if}{$_('routeEditor.saveAsServiceButton')}
-      </Button>
       </div>
-    </div>
+    {/snippet}
+  </UpstreamsSection>
+  {#if targetCount > 1 || route.load_balancing || route.failover}
+    <PanelCard title={$_('serviceReferences.pool')}>
+      <div class="space-y-5">
+        <LoadBalancingSection bind:load_balancing={route.load_balancing} />
+        <FailoverEditor bind:failover={route.failover} endpointHealth={false} label={$_('routeEditor.failoverTitle')} />
+      </div>
+    </PanelCard>
+  {/if}
 </div>

@@ -24,17 +24,17 @@
     if (owner.service_references !== undefined) owner.service_references = next.service_references;
   }
 </script>
-{#snippet boundary(index: number)}
+{#snippet boundary(index: number, edge?: 'top' | 'bottom')}
   <div role="group" aria-label={$_('upstream.insertPriorityGroup')} data-testid="upstream-priority-boundary" data-insert-index={index}
-    class="-my-2 transition-all duration-200 flex items-center justify-center border-2 border-dashed z-10 {spacer === index ? 'h-12 bg-nexus-500/10 border-nexus-500' : 'h-4 border-transparent'}"
+    class="transition-all duration-200 flex items-center justify-center border-2 border-dashed z-10 {spacer === index ? 'h-12 my-1 bg-nexus-500/10 border-nexus-500' : edge === 'top' ? 'h-3 -mt-3 border-transparent' : edge === 'bottom' ? 'h-3 -mb-3 border-transparent' : 'h-3 border-transparent'}"
     ondragover={event => { event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'; spacer = index; }}
     ondragleave={() => spacer = null} ondrop={event => drop(event, { insertIndex: index })}>
     {#if spacer === index}<span class="font-mono text-label font-bold uppercase tracking-command text-nexus-300">{$_('upstream.insertNewPriority', { values: { priority: index + 1 } })}</span>{/if}
   </div>
 {/snippet}
-<div class="flex min-w-0 flex-col gap-4 min-h-[120px]" data-testid="service-mixed-targets">
-  {#if groups.length > 0}{@render boundary(groups[0].groupIndex)}{/if}
-  {#each groups as group (group.priority)}
+<div class="flex min-w-0 flex-col {groups.length === 0 ? 'min-h-[100px]' : ''}" data-testid="service-mixed-targets">
+  {#if groups.length > 0}{@render boundary(groups[0].groupIndex, 'top')}{/if}
+  {#each groups as group, index (group.priority)}
     <UpstreamPriorityGroup {group} ondrop={drop}>
       {#snippet row(target)}
         <UpstreamTargetRow {target} {services} {stateKey}
@@ -46,7 +46,7 @@
           onreferenceupdate={next => owner.service_references = owner.service_references?.map(reference => reference.id === next.id ? next : reference)} />
       {/snippet}
     </UpstreamPriorityGroup>
-    {@render boundary(group.groupIndex + 1)}
+    {@render boundary(group.groupIndex + 1, index === groups.length - 1 ? 'bottom' : undefined)}
   {/each}
   {#if groups.length === 0}
     <div class="flex-1 flex items-center justify-center border border-dashed border-carbon-500 p-4">

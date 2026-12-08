@@ -11,9 +11,10 @@
   import { Input } from '$components/ui/input';
   import { Button } from '$components/ui/button';
   import { IndustrialDialog, PanelCard, SegmentedControl } from '$components/industrial';
+  import type { Snippet } from 'svelte';
 
-  let { route = $bindable(), errors = [], weightErrors = [], isService = false, services = [], ownerId }: {
-    route: Pick<Route, 'endpoints' | 'service_references' | '_uid'>; errors?: ValidationError[]; weightErrors?: ValidationError[]; isService?: boolean; services?: Service[]; ownerId?: string;
+  let { route = $bindable(), errors = [], weightErrors = [], isService = false, services = [], ownerId, foot }: {
+    route: Pick<Route, 'endpoints' | 'service_references' | '_uid'>; errors?: ValidationError[]; weightErrors?: ValidationError[]; isService?: boolean; services?: Service[]; ownerId?: string; foot?: Snippet;
   } = $props();
 
   import ServiceReferencePicker from '$components/domain/service/ServiceReferencePicker.svelte';
@@ -147,29 +148,27 @@
 </script>
 
 {#snippet toolbar()}
-  <div class="flex w-full min-w-0 flex-wrap items-center gap-3">
-    <div class="ml-auto flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-      <Input
-        type="text"
-        placeholder={$_('common.search')}
-        aria-label={$_('routeEditor.targetSearch')}
-        bind:value={upstreamSearchTerm}
-        size="sm"
-        class="flex-1 min-w-0 sm:w-40"
-      />
-      <Button
-        variant="default"
-        size="sm"
-        class="shrink-0 whitespace-nowrap gap-1.5"
-        onclick={() => openUpstreamModal()}
-        data-testid="route-upstream-add-button"
-      >
-        <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
-        </svg>
-        {$_('routeEditor.addTarget')}
-      </Button>
-    </div>
+  <div class="flex w-full min-w-0 flex-wrap items-center justify-end gap-2 sm:w-auto">
+    <Input
+      type="text"
+      placeholder={$_('common.search')}
+      aria-label={$_('routeEditor.targetSearch')}
+      bind:value={upstreamSearchTerm}
+      size="sm"
+      class="flex-1 min-w-0 sm:w-40"
+    />
+    <Button
+      variant="default"
+      size="sm"
+      class="shrink-0 whitespace-nowrap gap-1.5"
+      onclick={() => openUpstreamModal()}
+      data-testid="route-upstream-add-button"
+    >
+      <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
+      </svg>
+      {$_('routeEditor.addTarget')}
+    </Button>
   </div>
 {/snippet}
 
@@ -197,15 +196,15 @@
   {/if}
 {/snippet}
 
-{#if isService}
-  <PanelCard title={$_('serviceEditor.builder.endpoints')} tag={`EP·${endpoints.length} SVC·${route.service_references?.length ?? 0}`}
-    class="[&>.nx-panel-head]:flex-wrap [&>.nx-panel-head]:gap-y-2 [&>.nx-panel-head>div:first-child]:basis-full sm:[&>.nx-panel-head>div:first-child]:basis-auto [&>.nx-panel-head>div:last-child]:w-full sm:[&>.nx-panel-head>div:last-child]:w-auto [&>.nx-panel-head>div:last-child]:min-w-0">
-    {#snippet actions()}{@render toolbar()}{/snippet}
+<PanelCard title={isService ? $_('serviceEditor.builder.endpoints') : $_('routeEditor.builder.target')}
+  class="[&>.nx-panel-head]:flex-wrap [&>.nx-panel-head]:gap-y-2 [&>.nx-panel-head>div:first-child]:basis-full sm:[&>.nx-panel-head>div:first-child]:basis-auto [&>.nx-panel-head>div:last-child]:w-full sm:[&>.nx-panel-head>div:last-child]:w-auto [&>.nx-panel-head>div:last-child]:min-w-0">
+  <span slot="title-extra" class="nx-panel-head-tag shrink-0">EP·{endpoints.length} SVC·{route.service_references?.length ?? 0}</span>
+  <div slot="actions" class="w-full min-w-0 sm:w-auto">{@render toolbar()}</div>
+  <div class="space-y-3">
     {@render contents()}
-  </PanelCard>
-{:else}
-  <div class="space-y-4">{@render toolbar()}{@render contents()}</div>
-{/if}
+    {#if foot}{@render foot()}{/if}
+  </div>
+</PanelCard>
 
 <IndustrialDialog bind:open={showUpstreamModal} title={dialogTitle} description="" closeLabel={$_('common.close')} width="48rem" scrollBody>
   {#snippet body()}

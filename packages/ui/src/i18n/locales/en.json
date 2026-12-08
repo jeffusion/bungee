@@ -217,7 +217,7 @@
     "activeRequests": "Active requests"
   },
   "common": {
-    "backToList": "Back to list",
+    "back": "Back",
     "error": "Error",
     "loading": "Loading...",
     "save": "Save",
