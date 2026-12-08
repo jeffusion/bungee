@@ -4,6 +4,7 @@
   import { defaultMenuGroup } from '@jeffusion/bungee-types';
   import { _, isLoading } from '$i18n';
   import { IndustrialToggle } from '$components/industrial';
+  import { Input } from '$components/ui/input';
   import * as DropdownMenu from '$components/ui/dropdown-menu';
   import GripVertical from 'lucide-svelte/icons/grip-vertical';
   import Ellipsis from 'lucide-svelte/icons/ellipsis';
@@ -23,10 +24,10 @@
   const t = (key: string) => $isLoading ? '' : $_('menus.' + key);
   const rowId = $derived(`menu-row-${encodeURIComponent(node.kind === 'page' ? node.pageId : node.id)}`);
   const actionId = $derived(`${rowId}-actions`);
-  const controlBaseClass = 'inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center text-zinc-400 hover:bg-carbon-700/60 hover:text-nexus-300 sm:h-[40px] sm:w-[40px]';
+  const controlBaseClass = 'inline-flex h-control-touch w-control-touch shrink-0 items-center justify-center text-zinc-400 hover:bg-carbon-700/60 hover:text-nexus-300 sm:h-control-lg sm:w-control-lg';
   const focusClass = 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500';
   const controlClass = `${controlBaseClass} ${focusClass}`;
-  const itemClass = 'min-h-[44px] gap-2 px-3';
+  const itemClass = 'min-h-control-touch gap-2 px-3';
   let actionOpen = $state(false), nameInput = $state<HTMLInputElement>();
   let originalTitle: string | null = null;
   let renamePending = false;
@@ -68,16 +69,16 @@
     </button>
     <div class="min-w-0 flex-1">
       {#if node.kind === 'group' && renaming}
-        <input bind:this={nameInput} class="nx-input h-[44px] w-full min-w-0 sm:h-[40px]" value={node.title ?? label} maxlength="80" aria-label={t('groupName')} aria-invalid={!!error} aria-describedby={error ? `${rowId}-error` : undefined}
+        <Input bind:ref={nameInput} class="h-control-touch min-w-0 sm:h-control-lg" value={node.title ?? label} maxlength="80" aria-label={t('groupName')} aria-invalid={!!error} aria-describedby={error ? `${rowId}-error` : undefined}
           oninput={event => onChange({ ...node, title: event.currentTarget.value })} onblur={() => finishRename()}
           onkeydown={event => { if (event.isComposing) return; if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finishRename(event.key === 'Enter', true); } }} />
       {:else if node.kind === 'group'}
-        <button type="button" class="flex min-h-[44px] w-full min-w-0 items-center gap-2 text-left font-mono text-sm text-zinc-200 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 sm:min-h-[40px]"
+        <button type="button" class="flex min-h-control-touch w-full min-w-0 items-center gap-2 text-left font-mono text-sm text-zinc-200 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 sm:min-h-control-lg"
           aria-label={`${t(collapsed ? 'expand' : 'collapse')} ${label}`} aria-expanded={!collapsed} aria-controls={`${rowId}-children`} onclick={onToggle}>
           <ChevronRight class={`h-3 w-3 shrink-0 transition-transform ${collapsed ? '' : 'rotate-90'}`} aria-hidden="true" /><span class="min-w-0 break-words [overflow-wrap:anywhere]">{label}</span><span class="shrink-0 font-mono text-xs text-zinc-500">{node.children.length}</span>
         </button>
       {:else}
-        <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5"><span class="break-words font-mono text-sm text-zinc-200 [overflow-wrap:anywhere]">{label}</span>{#if page?.source === 'plugin'}<span class="min-w-0 break-words text-[11px] text-zinc-500">{t('plugin')} · {page.pluginName}</span>{/if}</div>
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5"><span class="break-words font-mono text-sm text-zinc-200 [overflow-wrap:anywhere]">{label}</span>{#if page?.source === 'plugin'}<span class="min-w-0 break-words text-label text-zinc-500">{t('plugin')} · {page.pluginName}</span>{/if}</div>
       {/if}
       {#if error}<p id={`${rowId}-error`} role="alert" class="pb-1 text-xs text-amber-400">{t(error)}</p>{/if}
     </div>

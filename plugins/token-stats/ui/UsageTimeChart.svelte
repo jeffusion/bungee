@@ -200,7 +200,7 @@
           {/each}
         </div>
       {:else}
-        <div class="mt-1 flex shrink-0 items-start justify-between gap-1 font-mono text-[10px] leading-tight text-zinc-400" aria-hidden="true">
+        <div class="mt-1 flex shrink-0 items-start justify-between gap-1 font-mono text-2xs leading-tight text-zinc-400" aria-hidden="true">
           <span class="shrink-0 whitespace-nowrap">{axisTicks[0]}</span>
           <span class="min-w-0 whitespace-nowrap text-center {denseAxis ? 'hidden sm:inline' : ''}">{axisTicks[1]}</span>
           <span class="shrink-0 whitespace-nowrap text-right">{axisTicks[2]}</span>
@@ -210,7 +210,7 @@
   </div>
   <Tooltip.SharedContent anchor={tooltipAnchor} open={selectedBucket !== undefined} id={tooltipId}
     onclose={closeBucket} onpointerenter={cancelClose} onpointerleave={leaveBucket}
-    class="w-72 font-mono text-[11px]"
+    class="w-72 font-mono text-label"
     data-testid="token-stats-bucket-detail">
     {#if tooltipBucket}
       <div class="border-b border-carbon-600 pb-2 text-zinc-400">{bucketLabel(tooltipBucket.startMs)}</div>
@@ -232,7 +232,7 @@
       </div>
     {/if}
   </Tooltip.SharedContent>
-  <div class="mt-2 flex shrink-0 flex-wrap gap-x-3 gap-y-1 font-mono {pageChart ? 'text-xs' : 'text-[10px]'} text-zinc-300" data-testid="token-stats-chart-legend">
+  <div class="mt-2 flex shrink-0 flex-wrap gap-x-3 gap-y-1 font-mono {pageChart ? 'text-xs' : 'text-2xs'} text-zinc-300" data-testid="token-stats-chart-legend">
     {#each trend.models as id (id)}
       <span class="inline-flex min-w-0 items-center gap-1" title={modelLabel(id)}>
         <span class="h-2 w-2 shrink-0" style:background={seriesColor(id)} aria-hidden="true"></span>

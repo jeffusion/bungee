@@ -90,7 +90,7 @@
         oninput={(e) => { upstream.description = (e.target as HTMLInputElement).value; }}
         placeholder={$_('upstream.descriptionPlaceholder')}
       />
-      <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{$_('upstream.descriptionHelp')}</span>
+      <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.descriptionHelp')}</span>
     </label>
 
     <!-- Condition -->
@@ -109,7 +109,7 @@
           data-testid="upstream-condition-input"
         />
       </label>
-      <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{$_('upstream.conditionHelp')}</span>
+      <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.conditionHelp')}</span>
     </div>
 
     <!-- Disabled toggle -->
@@ -135,7 +135,7 @@
             data-testid={isService ? undefined : "route-upstream-weight-input"}
           />
         </label>
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{$_('upstream.weightHelp')}</span>
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.weightHelp')}</span>
       </div>
       <div class="space-y-1.5">
         <label class="block space-y-1.5">
@@ -148,14 +148,14 @@
             data-testid={isService ? undefined : "route-upstream-priority-input"}
           />
         </label>
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{$_('upstream.priorityHelp')}</span>
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.priorityHelp')}</span>
       </div>
     </div>
 
     <!-- Plugins -->
     <div class="space-y-2">
       <span class="nx-label">// {$_('upstream.upstreamPlugins')}</span>
-      <p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{$_('upstream.upstreamPluginsHelp')}</p>
+      <p class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.upstreamPluginsHelp')}</p>
       {#if !invalidManagedBinding}
         <PluginEditor bind:plugins={upstream.plugins} scope="upstream" loadCatalog scopeId={upstream._uid ?? ''} protectedBindingIds={upstream.managedBy ? [upstream.managedBy.bindingId] : []} />
       {/if}

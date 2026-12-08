@@ -1,4 +1,5 @@
-import { type VariantProps, tv } from "tailwind-variants";
+import type { VariantProps } from "tailwind-variants";
+import { tv } from "$utils";
 export { default as Badge } from "./badge.svelte";
 
 export const badgeVariants = tv({

@@ -29,7 +29,7 @@
     class="-my-2 transition-all duration-200 flex items-center justify-center border-2 border-dashed z-10 {spacer === index ? 'h-12 bg-nexus-500/10 border-nexus-500' : 'h-4 border-transparent'}"
     ondragover={event => { event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'; spacer = index; }}
     ondragleave={() => spacer = null} ondrop={event => drop(event, { insertIndex: index })}>
-    {#if spacer === index}<span class="font-mono text-[11px] font-bold uppercase tracking-command text-nexus-300">{$_('upstream.insertNewPriority', { values: { priority: index + 1 } })}</span>{/if}
+    {#if spacer === index}<span class="font-mono text-label font-bold uppercase tracking-command text-nexus-300">{$_('upstream.insertNewPriority', { values: { priority: index + 1 } })}</span>{/if}
   </div>
 {/snippet}
 <div class="flex min-w-0 flex-col gap-4 min-h-[120px]" data-testid="service-mixed-targets">
@@ -50,7 +50,7 @@
   {/each}
   {#if groups.length === 0}
     <div class="flex-1 flex items-center justify-center border border-dashed border-carbon-500 p-4">
-      <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_(searchTerm.trim() ? 'serviceReferences.noMatches' : 'serviceReferences.noTargets')}</span>
+      <span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_(searchTerm.trim() ? 'serviceReferences.noMatches' : 'serviceReferences.noTargets')}</span>
     </div>
   {/if}
 </div>

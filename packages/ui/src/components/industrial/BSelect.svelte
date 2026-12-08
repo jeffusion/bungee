@@ -149,7 +149,7 @@
 		((isMultiple && values.length > 0) || (!isMultiple && value))
 	);
 
-	let sizeClass = $derived(size === "large" ? "min-h-[38px]" : size === "small" ? "min-h-[30px]" : "min-h-[34px]");
+	let sizeClass = $derived(size === "large" ? "min-h-control-lg" : size === "small" ? "min-h-control-sm" : "min-h-control-md");
 	let statusClass = $derived(
 		status === "error"
 			? "border-red-500 focus-visible:ring-red-500"
@@ -259,14 +259,14 @@
 				hideIcon
 				aria-invalid={status === "error" ? "true" : undefined}
 				class={cn(
-					"h-auto min-h-[34px] items-center justify-between gap-1 px-2 py-1",
+					"h-auto min-h-control-md items-center justify-between gap-1 px-2 py-1",
 					sizeClass,
 					statusClass
 				)}
 			>
 				<div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
 					{#each visibleTags as tag (tag)}
-						<span class="inline-flex max-w-[120px] items-center gap-0.5 border border-carbon-500 bg-carbon-950 px-1.5 py-1 font-mono text-[10px] font-normal uppercase tracking-command text-zinc-200 leading-tight">
+						<span class="inline-flex max-w-[120px] items-center gap-0.5 border border-carbon-500 bg-carbon-950 px-1.5 py-1 font-mono text-2xs font-normal uppercase tracking-command text-zinc-200 leading-tight">
 							<span class="truncate">{optionLabel(tag)}</span>
 							<span role="button" tabindex="0" aria-label="Remove {optionLabel(tag)}" class="text-zinc-500 transition-colors hover:text-red-300" onclick={(event) => handleRemovePointer(event, tag)} onkeydown={(event) => handleRemoveKey(event, tag)}>
 								<X class="h-2.5 w-2.5" />
@@ -274,14 +274,14 @@
 						</span>
 					{/each}
 					{#if omittedCount > 0}
-						<span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-1 font-mono text-[10px] uppercase tracking-command text-nexus-300 leading-tight">+{omittedCount}</span>
+						<span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-1 font-mono text-2xs uppercase tracking-command text-nexus-300 leading-tight">+{omittedCount}</span>
 					{/if}
 					<input
 						type="text"
 						value={searchText}
 						placeholder={values.length === 0 ? placeholder : ""}
 						{disabled}
-						class="min-w-[60px] flex-1 border-0 bg-transparent p-0 font-mono text-[11px] font-normal text-zinc-200 placeholder:text-zinc-400 placeholder:font-normal outline-none focus:ring-0 focus:outline-none"
+						class="min-w-[60px] flex-1 border-0 bg-transparent p-0 font-mono text-label font-normal text-zinc-200 placeholder:text-zinc-400 placeholder:font-normal outline-none focus:ring-0 focus:outline-none"
 						oninput={handleSearchInputChange}
 						onkeydown={handleTagsInputKeydown}
 						onfocus={() => { open = true; }}
@@ -323,7 +323,7 @@
 				hideIcon
 				aria-invalid={status === "error" ? "true" : undefined}
 				class={cn(
-					"h-auto min-h-[34px] items-center justify-between gap-1 px-2 py-1",
+					"h-auto min-h-control-md items-center justify-between gap-1 px-2 py-1",
 					sizeClass,
 					statusClass
 				)}
@@ -331,7 +331,7 @@
 				<div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
 					{#if values.length > 0}
 						{#each visibleTags as tag (tag)}
-							<span class="inline-flex max-w-[120px] items-center gap-0.5 border border-carbon-500 bg-carbon-950 px-1.5 py-1 font-mono text-[10px] font-normal uppercase tracking-command text-zinc-200 leading-tight">
+							<span class="inline-flex max-w-[120px] items-center gap-0.5 border border-carbon-500 bg-carbon-950 px-1.5 py-1 font-mono text-2xs font-normal uppercase tracking-command text-zinc-200 leading-tight">
 								<span class="truncate">{optionLabel(tag)}</span>
 								<span role="button" tabindex="0" aria-label="Remove {optionLabel(tag)}" class="text-zinc-500 transition-colors hover:text-red-300" onclick={(event) => handleRemovePointer(event, tag)} onkeydown={(event) => handleRemoveKey(event, tag)}>
 									<X class="h-2.5 w-2.5" />
@@ -339,7 +339,7 @@
 							</span>
 						{/each}
 						{#if omittedCount > 0}
-							<span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-1 font-mono text-[10px] uppercase tracking-command text-nexus-300 leading-tight">+{omittedCount}</span>
+							<span class="border border-nexus-500/40 bg-nexus-500/10 px-1.5 py-1 font-mono text-2xs uppercase tracking-command text-nexus-300 leading-tight">+{omittedCount}</span>
 						{/if}
 					{:else}
 						<span class="text-zinc-400 font-normal">{placeholder}</span>
@@ -418,7 +418,7 @@
 				<span
 					bind:this={ghostEl}
 					aria-hidden="true"
-					class="pointer-events-none invisible absolute left-0 top-0 -z-10 inline-flex items-center gap-1 whitespace-nowrap border border-carbon-500 px-2 py-1 font-mono text-[11px] uppercase tracking-command text-zinc-200"
+					class="pointer-events-none invisible absolute left-0 top-0 -z-10 inline-flex items-center gap-1 whitespace-nowrap border border-carbon-500 px-2 py-1 font-mono text-label uppercase tracking-command text-zinc-200"
 				>
 					{#if loading}
 						<span class="inline-block h-3.5 w-3.5"></span>

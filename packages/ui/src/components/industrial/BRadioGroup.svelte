@@ -38,12 +38,12 @@
 		<div class="flex items-center justify-between gap-3">
 			<Label.Root>{label}</Label.Root>
 			{#if value}
-				<span class="font-mono text-[10px] uppercase tracking-command text-nexus-300">{value}</span>
+				<span class="font-mono text-2xs uppercase tracking-command text-nexus-300">{value}</span>
 			{/if}
 		</div>
 	{/if}
 	{#if description}
-		<p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{description}</p>
+		<p class="font-mono text-2xs uppercase tracking-command text-zinc-500">{description}</p>
 	{/if}
 	<RadioGroup.Root bind:value {disabled} onValueChange={handleChange} class="gap-2" aria-label={ariaLabel || label || undefined}>
 		{#each options as opt, index (opt.value)}
@@ -54,7 +54,7 @@
 				<span class="block space-y-0.5">
 					<span id={`${groupId}-${index}-label`} class="text-zinc-200 text-sm leading-tight">{opt.label}</span>
 					{#if opt.description}
-						<span id={`${groupId}-${index}-description`} class="block font-mono text-[10px] uppercase tracking-command text-zinc-500">{opt.description}</span>
+						<span id={`${groupId}-${index}-description`} class="block font-mono text-2xs uppercase tracking-command text-zinc-500">{opt.description}</span>
 					{/if}
 				</span>
 				<RadioGroup.Item id={`${groupId}-${index}`} aria-labelledby={`${groupId}-${index}-label`} aria-describedby={opt.description ? `${groupId}-${index}-description` : undefined} value={opt.value} disabled={opt.disabled || disabled} />

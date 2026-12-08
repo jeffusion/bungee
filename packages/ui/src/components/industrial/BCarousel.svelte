@@ -255,7 +255,7 @@
   }
   .carousel-control:disabled { opacity: 0; pointer-events: none; }
   .carousel-previous, .carousel-next {
-    @apply h-[32px] w-[32px] bg-carbon-950/90;
+    @apply h-8 w-8 bg-carbon-950/90;
     top: calc(50% - 12px);
     transform: translateY(-50%);
   }

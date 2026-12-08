@@ -44,7 +44,7 @@
 {#if isBroken}
   <!-- Broken: red mono text with warning icon, dotted underline. -->
   <span
-    class="inline-flex items-center gap-1 font-mono text-[12px] text-red-300 {className}"
+    class="inline-flex items-center gap-1 font-mono text-sm text-red-300 {className}"
     title={getTitle()}
     data-testid="relationship-link-broken"
   >
@@ -57,7 +57,7 @@
   <!-- Active: orange mono-link with the small caret + sector glyph. -->
   <button
     type="button"
-    class="inline-flex items-center gap-1 font-mono text-[12px] text-nexus-300 hover:text-nexus-200 hover:underline transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {className}"
+    class="inline-flex items-center gap-1 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {className}"
     title={getTitle()}
     on:click={handleClick}
     data-testid="relationship-link"

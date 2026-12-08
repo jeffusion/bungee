@@ -99,7 +99,7 @@ Apply via Tailwind utilities or convenience classes:
 
 ```html
 <p class="font-sans text-sm text-zinc-300">Body copy uses Inter.</p>
-<p class="font-mono text-[11px] uppercase tracking-command">LABEL TEXT</p>
+<p class="font-mono text-label uppercase tracking-command">LABEL TEXT</p>
 <p class="nx-display text-3xl text-zinc-50">99.9</p>
 <p class="nx-metric">128</p>           <!-- shorthand: Orbitron 3xl -->
 <p class="nx-label">// SECTION</p>     <!-- shorthand: DM Mono 10px, uppercase, chiseled tracking, zinc-500 -->
@@ -129,10 +129,12 @@ or its title span. Both share one CSS definition in `app.css`.
 | Metadata / decorative caption | Existing `nx-label` / `nx-label-sm`, `zinc-500` | Section overlines, IDs and supplementary telemetry; not input titles |
 | Disabled | Explicit disabled state, existing cursor and opacity treatment | Independent of empty, readonly and unfiltered states; avoid stacking dimming |
 
-The root is **14px**: `text-sm` is **12.25px**, `text-xs` is **10.5px**,
-not 14px and 12px. Check Chinese glyphs as well as English; an AA contrast
-ratio alone does not establish comfortable reading at small sizes.
-Preserve input sizes, panel geometry and the orange accent when migrating text.
+The root is **14px**, set once in `app.css` as `html { font-size: 14px }`
+(**1rem = 14px**). `text-sm` is **12.25px**, `text-xs` is **10.5px**,
+`text-label` is 11px and `text-2xs` is 10px. Check Chinese
+glyphs as well as English; an AA contrast ratio alone does not establish
+comfortable reading at small sizes. Preserve input sizes, panel geometry and
+the orange accent when migrating text.
 
 **BSelect single-value reset:** `value=""` selects the explicitly declared
 empty-string option when one exists (for example “全部类型 / All types”).
@@ -147,10 +149,17 @@ The interactive “选择与重置 / Select reset” reference demonstrates both
 
 | Property              | Value           | Notes                                |
 |-----------------------|-----------------|--------------------------------------|
-| Base font-size        | `14px`          | `html { font-size: 14px }`           |
+| Base font-size        | `14px` (`html { font-size: 14px }` in `app.css`, `1rem = 14px`) | Declared once in `app.css`; never set `font-size` on `html` anywhere else — `check:architecture` rejects it |
+| Control size ladder   | `control-sm` 1.8571rem (26px) · `control-md` 2.25rem (31.5px) · `control-lg` 2.8571rem (40px) · `control-touch` 3.1429rem (44px) | `h-*`, `min-h-*`, `w-*`, `min-w-*` tokens in `tailwind.theme.js` |
 | Border radius default | `2px`           | Hard edges; never `rounded-lg+`      |
 | Panel border          | `1px carbon-600`| Default; orange on hover when `nx-bracketed` |
-| Button border         | `2px`           | Hardware-key feel                    |
+| Button border         | `2px`           | Hardware-key feel; borders, radii and shadows stay px |
+
+**Units rule:** sizes that follow the text scale (font sizes, control heights,
+spacing) are rem — Tailwind's scale or the `control-*` tokens; absolute
+decoration (borders, radii, shadows) stays px. Never mix `rem`-scaled
+controls with `px` heights: a control sized `h-[34px]` next to an `h-9`
+control misaligns as soon as the root font size changes.
 | Spacing scale         | `6 / 12 / 18 / 24 px` (i.e. `gap-1.5/3/4.5/6`) |  |
 | Grid gap              | `12 / 20 / 24 px` typical             |  |
 | Animation             | `120–200ms ease-out`                  | Never bouncy / spring |
@@ -572,8 +581,8 @@ mandatory isolation rules in §3.4.7 to every new or changed UI implementation.
 | Class           | Effect                                                       |
 |-----------------|--------------------------------------------------------------|
 | `nx-field-label` | Field title · DM Mono · text-sm (12.25px) · semibold · uppercase · tracking-command · zinc-400 |
-| `nx-label`      | Metadata only · DM Mono · 10px · uppercase · `tracking-chiseled` · zinc-500  |
-| `nx-label-sm`   | Same, 9px                                                    |
+| `nx-label`      | Metadata only · DM Mono · `text-2xs` · uppercase · `tracking-chiseled` · zinc-500  |
+| `nx-label-sm`   | Same, `text-2xs` and a tighter scale                            |
 | `nx-display`    | Orbitron · bold · `letter-spacing: -0.01em` · `line-height: 1` |
 | `nx-metric`     | `nx-display` · `text-3xl` · `text-zinc-50`                   |
 | `nx-metric-lg`  | `nx-display` · `text-4xl` · `text-zinc-50`                   |
@@ -594,17 +603,35 @@ ARIA & default props consistent.
 
 ### 4.4 Buttons
 
-| Class            | Effect                                                      |
-|------------------|-------------------------------------------------------------|
-| `nx-btn`         | Base: border-2, uppercase, mono, tracking-command           |
-| `nx-btn-primary` | Orange solid, hardware-key                                  |
-| `nx-btn-ghost`   | Carbon-edged, becomes orange on hover                       |
-| `nx-btn-outline` | Zinc-100 outline (used for the "VIEW SCHEDULE" pattern)     |
-| `nx-btn-warn`    | Amber-edged                                                 |
-| `nx-btn-danger`  | Red-edged with tinted fill                                  |
-| `nx-btn-md` | Modifier: h-9 matching `nx-input` height (toolbar/form-row use) |
+Buttons are the `ui/button` component; there are no `nx-btn*` utility
+classes. `<Button variant size>` owns the border, type and height:
 
-Use `<Button size="sm">` for compact actions and navigation links. This size has a fixed height of `28px`; pass `href` for navigation.
+| `variant`      | Effect                                                      |
+|----------------|-------------------------------------------------------------|
+| `default`      | Orange solid, hardware-key                                  |
+| `warn`         | Amber-edged                                                 |
+| `destructive`  | Red-edged with tinted fill                                  |
+| `outline`      | Zinc-100 outline (used for the "VIEW SCHEDULE" pattern)     |
+| `secondary`    | Carbon raised                                               |
+| `ghost`        | Carbon-edged, becomes orange on hover                       |
+| `link`         | Underlined text link                                        |
+
+| `size`         | Height                                                      |
+|----------------|-------------------------------------------------------------|
+| `sm`           | `control-sm` (26px), `text-2xs`                             |
+| `default`      | `control-md` (31.5px), `text-label`                         |
+| `lg`           | `control-lg` (40px), `text-sm`                              |
+| `icon`         | `control-md` square                                         |
+| `icon-sm`      | `control-sm` square                                         |
+
+Pass `href` for navigation. Buttons with `form="…"` or inside a `<form>`
+need `type="submit"` explicitly; everything else defaults to `button`.
+Primitives that render their own trigger (`Dialog.Close`, `Sheet.Close`,
+`Sheet.Trigger`, `DropdownMenu.Trigger`) take `buttonVariants({ variant, size })`
+so they share the same shell. A busy `<Button>` uses `<LoadingIndicator size="xs">`
+with `tone="dark"` on the orange `default` variant and `tone="light"` on the
+dark variants. Never override a control height with `h-[Npx]` or `h-7…h-10`;
+use the `size` prop, or `h-control-touch sm:h-control-sm` for touch targets.
 
 ### 4.5 Decorative
 
@@ -614,7 +641,11 @@ Use `<Button size="sm">` for compact actions and navigation links. This size has
 | `nx-grid-bg`, `nx-grid-bg-dense`      | Subtle grid backgrounds (20px / 12px)        |
 | `nx-caret-left`                       | Small orange triangle (active-tab indicator) |
 | `nx-row`, `nx-row-active`             | Row item with hover + active variant         |
-| `nx-input`                            | Flat industrial form input                   |
+
+Form inputs are components, not utility classes: `<Input size="sm|default|lg">`,
+`<NumberInput size>` (bounded numbers, see §11), `<Textarea>` and
+`<BSelect size="small|middle|large">` for selects. All of them map to the
+`control-*` ladder, so a `size="sm"` input lines up with a `size="sm"` button.
 
 ### 4.6 Toggle switch
 
@@ -662,7 +693,7 @@ when offline. Add new icon mappings inside `PluginIcon.svelte`'s
 
 ### 4.8 Page width
 
-Page width uses a single semantic standard. The root font-size is `14px`.
+Page width uses a single semantic standard. The root font size is `14px` (`1rem = 14px`).
 Tailwind `max-w-screen-xl` is a fixed `1280px`.
 
 | Utility | Contract | Use |
@@ -746,7 +777,7 @@ The page title, KPI strip, controls, and body must share one content axis.
   title="..."
   subtitle="..."
 >
-  <a slot="action" href="..." class="nx-btn-outline">DETAILS</a>
+  <Button slot="action" variant="outline" href="...">DETAILS</Button>
 </SystemAlertBar>
 ```
 
@@ -758,7 +789,7 @@ The page title, KPI strip, controls, and body must share one content axis.
     <div class="nx-row nx-row-active">
       <div class="flex items-center gap-3">
         <StatusDot status="accent" />
-        <span class="font-mono text-[11px] uppercase tracking-command text-nexus-300">/api/chat</span>
+        <span class="font-mono text-label uppercase tracking-command text-nexus-300">/api/chat</span>
       </div>
       <StatusBadge variant="online">ROUTING</StatusBadge>
     </div>
@@ -952,6 +983,10 @@ the resource's plugin section. Neither action uninstalls the plugin.
 - **Don't paint over the dark base with a light card.** No
   `bg-white` or light-mode panel fills. The theme is dark-only.
 - **Don't add bouncy / spring animations.** `120–200ms ease-out` only.
+- **Don't set `font-size` on `html` outside `app.css`, write `text-[Npx]`,
+  or override a control's height with `h-[Npx]` / `h-7…h-10`.** Use the font
+  scale (`text-2xs`, `text-label`, `text-xs` …), the `control-*` tokens and
+  the component `size` prop. `bun run check:architecture` rejects all three.
 - **Don't change `index.html`'s `data-theme="industrial"`.** There is
   no light theme.
 - **Don't hand-edit `packages/core/src/ui/assets.ts`** — it's
@@ -1037,7 +1072,7 @@ CI builds the UI and runs unit and integration tests for business rules, service
 
 | File                                              | Purpose                                |
 |---------------------------------------------------|----------------------------------------|
-| `packages/ui/tailwind.theme.js`                   | Colour / font / radius / shadow tokens |
+| `packages/ui/tailwind.theme.js`                   | Colour / font / control size / radius / shadow tokens |
 | `packages/ui/tailwind.config.js`                  | Tailwind content scan and token wiring |
 | `packages/ui/src/app.css`                         | `nx-*` utility classes                 |
 | `packages/ui/index.html`                          | Theme attribute + font preload         |

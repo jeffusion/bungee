@@ -249,7 +249,7 @@ Run commands from the repository root unless a tool specifies otherwise. Permane
 | Location | Entry | Inputs, outputs and side effects |
 | --- | --- | --- |
 | `scripts/build/` | Root build commands | Sources/manifests → dist, generated widgets, bundled UI and binary archives; overwrites generated artifacts |
-| `scripts/checks/` | `bun run check:architecture` | Source AST → diagnostics and nonzero exit on violations; no product writes |
+| `scripts/checks/` | `bun run check:architecture` | Source AST and UI source scan → diagnostics and nonzero exit on violations; no product writes |
 | `scripts/runtime/` | Docker entrypoint and health check | Container environment → process launch or management-readiness exit status |
 | `scripts/release/` | `version:sync`, `publish:dry`, `publish`, `release:binaries` | Version, registry/GitHub credentials and artifacts → version changes or external publication; publishing needs authorization |
 | `tests/benchmarks/` | Body resource measurement | Synthetic payloads → resource/latency metrics; no production data |

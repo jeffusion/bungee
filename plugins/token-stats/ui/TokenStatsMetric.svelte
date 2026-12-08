@@ -42,7 +42,7 @@
   {#if state.error}
     <p role="alert" class="text-xs text-red-300">{t('ui.loadFailed')}</p>
   {:else if usage?.state === 'empty'}
-    <p class="text-[10px] text-zinc-400" data-testid="token-stats-empty">{t('ui.noData')}</p>
+    <p class="text-2xs text-zinc-400" data-testid="token-stats-empty">{t('ui.noData')}</p>
   {:else}
   <div class="overview-trends w-full" data-testid="token-stats-overview-trends">
     {#each trends as item}

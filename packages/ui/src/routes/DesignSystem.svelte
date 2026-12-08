@@ -212,7 +212,7 @@ const bSelectOptions = [
 <div id="page-design" data-testid="page-design" class="nx-page py-6 space-y-8">
   <!-- ===== 1. Overview ================================================= -->
   <header class="space-y-4 pt-2 pb-4 border-b border-carbon-600">
-    <div class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-500">
+    <div class="font-mono text-2xs uppercase tracking-chiseled text-zinc-500">
       DOC // BUNGEE INDUSTRIAL UI
     </div>
     <h1 class="nx-display text-3xl text-zinc-50 tracking-tight">
@@ -227,24 +227,24 @@ const bSelectOptions = [
     <!-- Layer Legend / How to read this page -->
     <div class="grid grid-cols-1 md:grid-cols-4 gap-3 mt-4 pt-2">
       <div class="border border-carbon-600 bg-carbon-900/40 p-3 space-y-1">
-        <div class="font-mono text-[10px] text-nexus-500 uppercase tracking-command">01 // FOUNDATION</div>
+        <div class="font-mono text-2xs text-nexus-500 uppercase tracking-command">01 // FOUNDATION</div>
         <div class="text-xs text-zinc-200 font-bold">Color & Typography</div>
-        <div class="text-[11px] text-zinc-400">Core design tokens, color palettes, and typography scales.</div>
+        <div class="text-label text-zinc-400">Core design tokens, color palettes, and typography scales.</div>
       </div>
       <div class="border border-carbon-600 bg-carbon-900/40 p-3 space-y-1">
-        <div class="font-mono text-[10px] text-nexus-500 uppercase tracking-command">02 // BASIC</div>
+        <div class="font-mono text-2xs text-nexus-500 uppercase tracking-command">02 // BASIC</div>
         <div class="text-xs text-zinc-200 font-bold">Basic Components</div>
-        <div class="text-[11px] text-zinc-400">Low-level primitives (shadcn/Bits UI) and utility classes.</div>
+        <div class="text-label text-zinc-400">Low-level primitives (shadcn/Bits UI) and utility classes.</div>
       </div>
       <div class="border border-carbon-600 bg-carbon-900/40 p-3 space-y-1">
-        <div class="font-mono text-[10px] text-nexus-500 uppercase tracking-command">03 // INDUSTRIAL</div>
+        <div class="font-mono text-2xs text-nexus-500 uppercase tracking-command">03 // INDUSTRIAL</div>
         <div class="text-xs text-zinc-200 font-bold">Industrial Components</div>
-        <div class="text-[11px] text-zinc-400">Bungee industrial semantic wrappers and telemetry widgets.</div>
+        <div class="text-label text-zinc-400">Bungee industrial semantic wrappers and telemetry widgets.</div>
       </div>
       <div class="border border-carbon-600 bg-carbon-900/40 p-3 space-y-1">
-        <div class="font-mono text-[10px] text-nexus-500 uppercase tracking-command">04 // DOMAIN</div>
+        <div class="font-mono text-2xs text-nexus-500 uppercase tracking-command">04 // DOMAIN</div>
         <div class="text-xs text-zinc-200 font-bold">Domain Patterns</div>
-        <div class="text-[11px] text-zinc-400">Complex domain-specific components and composite patterns.</div>
+        <div class="text-label text-zinc-400">Complex domain-specific components and composite patterns.</div>
       </div>
     </div>
   </header>
@@ -261,9 +261,9 @@ const bSelectOptions = [
               <span class="h-10 w-12 border-r border-carbon-600" style:background-color={swatch.value}></span>
               <div class="flex-1 px-2">
                 <div class="font-mono text-xs text-zinc-200">{swatch.name}</div>
-                <div class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{swatch.note}</div>
+                <div class="font-mono text-2xs uppercase tracking-command text-zinc-500">{swatch.note}</div>
               </div>
-              <span class="px-3 font-mono text-[10px] text-zinc-500">{swatch.value}</span>
+              <span class="px-3 font-mono text-2xs text-zinc-500">{swatch.value}</span>
             </div>
           {/each}
         </div>
@@ -276,9 +276,9 @@ const bSelectOptions = [
               <span class="h-10 w-12 border-r border-carbon-600" style:background-color={swatch.value}></span>
               <div class="flex-1 px-2">
                 <div class="font-mono text-xs text-zinc-200">{swatch.name}</div>
-                <div class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{swatch.note}</div>
+                <div class="font-mono text-2xs uppercase tracking-command text-zinc-500">{swatch.note}</div>
               </div>
-              <span class="px-3 font-mono text-[10px] text-zinc-500">{swatch.value}</span>
+              <span class="px-3 font-mono text-2xs text-zinc-500">{swatch.value}</span>
             </div>
           {/each}
         </div>
@@ -291,9 +291,9 @@ const bSelectOptions = [
               <span class="h-10 w-12 border-r border-carbon-600" style:background-color={swatch.value}></span>
               <div class="flex-1 px-2">
                 <div class="font-mono text-xs text-zinc-200">{swatch.name}</div>
-                <div class="font-mono text-[10px] uppercase tracking-command text-zinc-500">{swatch.note}</div>
+                <div class="font-mono text-2xs uppercase tracking-command text-zinc-500">{swatch.note}</div>
               </div>
-              <span class="px-3 font-mono text-[10px] text-zinc-500">{swatch.value}</span>
+              <span class="px-3 font-mono text-2xs text-zinc-500">{swatch.value}</span>
             </div>
           {/each}
         </div>
@@ -307,9 +307,9 @@ const bSelectOptions = [
             <span class="h-10 w-12 border-r border-carbon-600" style:background-color={value}></span>
             <div class="flex-1 px-2">
               <div class="font-mono text-xs text-zinc-200">series-{String(index + 1).padStart(2, '0')}</div>
-              <div class="font-mono text-[10px] uppercase tracking-command text-zinc-500">DATASET ORDER</div>
+              <div class="font-mono text-2xs uppercase tracking-command text-zinc-500">DATASET ORDER</div>
             </div>
-            <span class="px-3 font-mono text-[10px] text-zinc-500">{value}</span>
+            <span class="px-3 font-mono text-2xs text-zinc-500">{value}</span>
           </div>
         {/each}
       </div>
@@ -344,7 +344,7 @@ const bSelectOptions = [
             </div>
             <div>
               <span class="nx-label">CAPTION</span>
-              <p class="font-mono text-[11px] uppercase tracking-command text-zinc-500">2026.05.21 17:24:18</p>
+              <p class="font-mono text-label uppercase tracking-command text-zinc-500">2026.05.21 17:24:18</p>
             </div>
             <div>
               <span class="nx-label">MONO ID</span>
@@ -357,34 +357,34 @@ const bSelectOptions = [
       <PanelCard title="Spacing Scale" tag="GEOMETRY">
         <div class="space-y-2.5">
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">4px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">4px</span>
             <div class="h-2 bg-nexus-500" style="width: 4px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-1</span>
+            <span class="font-mono text-2xs text-zinc-400">space-1</span>
           </div>
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">8px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">8px</span>
             <div class="h-2 bg-nexus-500" style="width: 8px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-2</span>
+            <span class="font-mono text-2xs text-zinc-400">space-2</span>
           </div>
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">12px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">12px</span>
             <div class="h-2 bg-nexus-500" style="width: 12px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-3</span>
+            <span class="font-mono text-2xs text-zinc-400">space-3</span>
           </div>
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">16px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">16px</span>
             <div class="h-2 bg-nexus-500" style="width: 16px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-4</span>
+            <span class="font-mono text-2xs text-zinc-400">space-4</span>
           </div>
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">24px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">24px</span>
             <div class="h-2 bg-nexus-500" style="width: 24px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-6</span>
+            <span class="font-mono text-2xs text-zinc-400">space-6</span>
           </div>
           <div class="flex items-center gap-3">
-            <span class="w-10 font-mono text-[10px] text-zinc-500">32px</span>
+            <span class="w-10 font-mono text-2xs text-zinc-500">32px</span>
             <div class="h-2 bg-nexus-500" style="width: 32px;"></div>
-            <span class="font-mono text-[10px] text-zinc-400">space-8</span>
+            <span class="font-mono text-2xs text-zinc-400">space-8</span>
           </div>
         </div>
       </PanelCard>
@@ -403,7 +403,7 @@ const bSelectOptions = [
             <div class="border border-carbon-600 bg-carbon-950/40 p-2.5">
               <div class="mb-2 flex items-center justify-between gap-3">
                 <span class="nx-label">// COMMAND ACTIONS</span>
-                <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">32PX · 2PX BORDER</span>
+                <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">32PX · 2PX BORDER</span>
               </div>
               <div class="flex flex-wrap gap-2">
                 <Button.Root id="design-button-primary" data-testid="design-button-primary">Save Config</Button.Root>
@@ -417,7 +417,7 @@ const bSelectOptions = [
             <div class="border border-carbon-600 bg-carbon-950/40 p-2.5">
               <div class="mb-2 flex items-center justify-between gap-3">
                 <span class="nx-label">// SIZE / STATE MATRIX</span>
-                <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">PRESS · FOCUS · DISABLED</span>
+                <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">PRESS · FOCUS · DISABLED</span>
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <Button.Root size="sm">SM</Button.Root>
@@ -453,7 +453,7 @@ const bSelectOptions = [
             <div class="border border-carbon-600 bg-carbon-950/40 p-2.5">
               <div class="mb-2 flex items-center justify-between gap-3">
                 <Label.Root for="design-input-basic">// ENDPOINT URL</Label.Root>
-                <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">32PX · MONO · 1PX BORDER</span>
+                <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">32PX · MONO · 1PX BORDER</span>
               </div>
               <Input.Root id="design-input-basic" data-testid="design-input-basic" bind:value={shadcnInputUrl} placeholder="https://upstream.example.com" />
             </div>
@@ -472,7 +472,7 @@ const bSelectOptions = [
                   />
                   <button
                     type="button"
-                    class="absolute right-px top-px inline-flex h-[30px] w-[30px] items-center justify-center border-l border-carbon-500 bg-carbon-900 text-zinc-500 transition-colors hover:text-nexus-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-nexus-500"
+                    class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center border-l border-carbon-500 bg-carbon-900 text-zinc-500 transition-colors hover:text-nexus-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-nexus-500"
                     aria-label={showShadcnInputToken ? 'Hide secret token' : 'Show secret token'}
                     title={showShadcnInputToken ? 'Hide token' : 'Show token'}
                     data-testid="design-input-secret-toggle"
@@ -515,7 +515,7 @@ const bSelectOptions = [
           <div class="space-y-1.5 border-t border-carbon-600 pt-3">
             <div class="flex items-center justify-between gap-3">
               <Label.Root for="design-textarea-basic">// EXPRESSION TEXTAREA</Label.Root>
-              <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">MULTILINE · CONFIG LOGIC</span>
+              <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">MULTILINE · CONFIG LOGIC</span>
             </div>
             <Textarea.Root id="design-textarea-basic" data-testid="design-textarea-basic" bind:value={shadcnTextareaValue} />
           </div>
@@ -557,7 +557,7 @@ const bSelectOptions = [
         {/each}
       </Select.Content>
     </Select.Root>
-    <p class="font-mono text-[11px] text-zinc-500">Selected: {multiSelectValue.join(', ')}</p>
+    <p class="font-mono text-label text-zinc-500">Selected: {multiSelectValue.join(', ')}</p>
   </div>
     </div>
   </PanelCard>
@@ -567,27 +567,27 @@ const bSelectOptions = [
           <div class="border border-carbon-600 bg-carbon-950/60 p-3 space-y-3">
             <div class="flex items-center justify-between gap-3">
               <Label.Root>// SHADCN RADIO GROUP</Label.Root>
-              <span class="font-mono text-[10px] uppercase tracking-command text-nexus-300">{shadcnRadioValue}</span>
+              <span class="font-mono text-2xs uppercase tracking-command text-nexus-300">{shadcnRadioValue}</span>
             </div>
             <RadioGroup.Root bind:value={shadcnRadioValue} class="gap-2" aria-label="routing strategy" data-testid="design-radio-group">
               <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/40 px-3 py-2">
                 <div class="space-y-0.5">
                   <Label.Root for="design-radio-weighted" class="text-zinc-200">Weighted routing</Label.Root>
-                  <p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">BALANCE // ACTIVE POOL</p>
+                  <p class="font-mono text-2xs uppercase tracking-command text-zinc-500">BALANCE // ACTIVE POOL</p>
                 </div>
                 <RadioGroup.Item id="design-radio-weighted" value="weighted" data-testid="design-radio-weighted" />
               </div>
               <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/40 px-3 py-2">
                 <div class="space-y-0.5">
                   <Label.Root for="design-radio-failover" class="text-zinc-200">Failover routing</Label.Root>
-                  <p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">STANDBY // CIRCUIT GUARD</p>
+                  <p class="font-mono text-2xs uppercase tracking-command text-zinc-500">STANDBY // CIRCUIT GUARD</p>
                 </div>
                 <RadioGroup.Item id="design-radio-failover" value="failover" data-testid="design-radio-failover" />
               </div>
               <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-950/60 px-3 py-2 opacity-60">
                 <div class="space-y-0.5">
                   <Label.Root for="design-radio-disabled" class="text-zinc-400">Latency routing</Label.Root>
-                  <p class="font-mono text-[10px] uppercase tracking-command text-zinc-600">DISABLED // NO HEALTH DATA</p>
+                  <p class="font-mono text-2xs uppercase tracking-command text-zinc-600">DISABLED // NO HEALTH DATA</p>
                 </div>
                 <RadioGroup.Item id="design-radio-disabled" value="latency" disabled data-testid="design-radio-disabled" />
               </div>
@@ -599,21 +599,21 @@ const bSelectOptions = [
   <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/40 px-3 py-2">
     <div class="space-y-0.5">
       <Label.Root for="design-checkbox-basic" class="text-zinc-200">Enable request logging</Label.Root>
-      <p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">CAPTURE // ACCESS LOG</p>
+      <p class="font-mono text-2xs uppercase tracking-command text-zinc-500">CAPTURE // ACCESS LOG</p>
     </div>
     <Checkbox.Root id="design-checkbox-basic" data-testid="design-checkbox-basic" bind:checked={shadcnCheckboxChecked} aria-label="enable request logging" />
   </div>
   <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/40 px-3 py-2">
     <div class="space-y-0.5">
       <Label.Root for="design-checkbox-indeterminate" class="text-zinc-200">Partial route selection</Label.Root>
-      <p class="font-mono text-[10px] uppercase tracking-command text-zinc-500">MIXED // 3 OF 7 ROUTES</p>
+      <p class="font-mono text-2xs uppercase tracking-command text-zinc-500">MIXED // 3 OF 7 ROUTES</p>
     </div>
     <Checkbox.Root id="design-checkbox-indeterminate" data-testid="design-checkbox-indeterminate" bind:checked={shadcnCheckboxIndeterminate} aria-label="partial route selection" />
   </div>
   <div class="flex items-center justify-between gap-3 border border-carbon-600 bg-carbon-950/60 px-3 py-2 opacity-60">
     <div class="space-y-0.5">
       <Label.Root for="design-checkbox-disabled" class="text-zinc-400">Cache responses</Label.Root>
-      <p class="font-mono text-[10px] uppercase tracking-command text-zinc-600">DISABLED // NO STORAGE</p>
+      <p class="font-mono text-2xs uppercase tracking-command text-zinc-600">DISABLED // NO STORAGE</p>
     </div>
     <Checkbox.Root id="design-checkbox-disabled" disabled checked aria-label="disabled checked" />
   </div>
@@ -820,11 +820,11 @@ const bSelectOptions = [
             <StatusBadge variant="muted">IDLE</StatusBadge>
           </div>
           <div class="flex flex-wrap items-center gap-4 border-t border-carbon-600 pt-3">
-            <span class="flex items-center gap-2 font-mono text-[10px] uppercase tracking-command text-emerald-300"><StatusDot status="ok" /> OK</span>
-            <span class="flex items-center gap-2 font-mono text-[10px] uppercase tracking-command text-amber-300"><StatusDot status="warn" /> WARN</span>
-            <span class="flex items-center gap-2 font-mono text-[10px] uppercase tracking-command text-red-300"><StatusDot status="danger" /> DANGER</span>
-            <span class="flex items-center gap-2 font-mono text-[10px] uppercase tracking-command text-nexus-300"><StatusDot status="accent" /> ACCENT</span>
-            <span class="flex items-center gap-2 font-mono text-[10px] uppercase tracking-command text-zinc-500"><StatusDot status="idle" /> IDLE</span>
+            <span class="flex items-center gap-2 font-mono text-2xs uppercase tracking-command text-emerald-300"><StatusDot status="ok" /> OK</span>
+            <span class="flex items-center gap-2 font-mono text-2xs uppercase tracking-command text-amber-300"><StatusDot status="warn" /> WARN</span>
+            <span class="flex items-center gap-2 font-mono text-2xs uppercase tracking-command text-red-300"><StatusDot status="danger" /> DANGER</span>
+            <span class="flex items-center gap-2 font-mono text-2xs uppercase tracking-command text-nexus-300"><StatusDot status="accent" /> ACCENT</span>
+            <span class="flex items-center gap-2 font-mono text-2xs uppercase tracking-command text-zinc-500"><StatusDot status="idle" /> IDLE</span>
           </div>
         </div>
       </PanelCard>
@@ -855,7 +855,7 @@ const bSelectOptions = [
           <MetricBar label="GPU Util" value={91} valueLabel="91%" tone="danger" />
           <MetricBar label="Network" value={64} valueLabel="64%" tone="accent" />
         </div>
-        <p class="mt-4 font-mono text-[10px] uppercase tracking-command text-zinc-500">// flat normal tones · low-contrast hazard stripes only for warn/danger · auto-threshold available</p>
+        <p class="mt-4 font-mono text-2xs uppercase tracking-command text-zinc-500">// flat normal tones · low-contrast hazard stripes only for warn/danger · auto-threshold available</p>
       </PanelCard>
 
       <!-- Loading Indicators -->
@@ -890,14 +890,14 @@ const bSelectOptions = [
             <span class="nx-label-sm">// BUTTON BUSY</span>
           </div>
         </div>
-        <p class="mt-4 font-mono text-[10px] uppercase tracking-command text-zinc-500">// one loading language: breathing dots for buttons | scaled hardware equalizer for status, panels, pages</p>
+        <p class="mt-4 font-mono text-2xs uppercase tracking-command text-zinc-500">// one loading language: breathing dots for buttons | scaled hardware equalizer for status, panels, pages</p>
       </PanelCard>
 
       <!-- Industrial Controls -->
       <PanelCard title="BSegmentedControl" tag="B-WRAPPER">
         <div class="space-y-3">
           <BSegmentedControl options={segOptions} bind:value={bSegValue} ariaLabel="b-segmented control" />
-          <p class="font-mono text-[11px] uppercase tracking-command text-zinc-300">Selected: {bSegValue}</p>
+          <p class="font-mono text-label uppercase tracking-command text-zinc-300">Selected: {bSegValue}</p>
 
           <div class="space-y-1.5 border-t border-carbon-600 pt-3">
             <span class="nx-label">// COMPACT FILTER WITH COUNTS</span>
@@ -907,7 +907,7 @@ const bSelectOptions = [
           <div class="border-t border-carbon-600 pt-3 space-y-1.5">
             <span class="nx-label">// STANDARD SEGMENTED CONTROL</span>
             <SegmentedControl options={segOptions} bind:value={segValue} ariaLabel="time range" />
-            <p class="font-mono text-[11px] uppercase tracking-command text-zinc-300">Selected: {segValue}</p>
+            <p class="font-mono text-label uppercase tracking-command text-zinc-300">Selected: {segValue}</p>
           </div>
         </div>
       </PanelCard>
@@ -920,13 +920,13 @@ const bSelectOptions = [
               { label: 'ACTION BRAVO', value: 'bravo' },
             ]}
             onselect={(val) => { bDropdownSelected = val; toast.show(`Selected: ${val}`, 'success'); }}
-            triggerClass="nx-btn-outline nx-btn-md"
+            triggerVariant="outline"
           >
             {#snippet trigger()}
               Trigger Action
             {/snippet}
           </BDropdownAction>
-          <p class="font-mono text-[11px] uppercase tracking-command text-zinc-300">Selected: {bDropdownSelected || '(none)'}</p>
+          <p class="font-mono text-label uppercase tracking-command text-zinc-300">Selected: {bDropdownSelected || '(none)'}</p>
         </div>
 </PanelCard>
 
@@ -1027,19 +1027,19 @@ const bSelectOptions = [
 	<div class="flex flex-col gap-3">
 		<div class="flex items-center gap-3">
 			<BSwitch bind:checked={toggleA} showChildren={true} size="large" />
-			<span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">LARGE · WITH GLYPH ({toggleA ? 'ON' : 'OFF'})</span>
+			<span class="font-mono text-label uppercase tracking-command text-zinc-300">LARGE · WITH GLYPH ({toggleA ? 'ON' : 'OFF'})</span>
 		</div>
 		<div class="flex items-center gap-3">
 			<BSwitch bind:checked={toggleB} showChildren={true} />
-			<span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">DEFAULT · WITH GLYPH ({toggleB ? 'ON' : 'OFF'})</span>
+			<span class="font-mono text-label uppercase tracking-command text-zinc-300">DEFAULT · WITH GLYPH ({toggleB ? 'ON' : 'OFF'})</span>
 		</div>
 		<div class="flex items-center gap-3">
 			<BSwitch bind:checked={toggleC} showChildren={false} />
-			<span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">DEFAULT · NO GLYPH ({toggleC ? 'ON' : 'OFF'})</span>
+			<span class="font-mono text-label uppercase tracking-command text-zinc-300">DEFAULT · NO GLYPH ({toggleC ? 'ON' : 'OFF'})</span>
 		</div>
 		<div class="flex items-center gap-3">
 			<BSwitch bind:checked={bSwitchDisabled} disabled showChildren={true} size="small" />
-			<span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">SMALL · WITH GLYPH · DISABLED</span>
+			<span class="font-mono text-label uppercase tracking-command text-zinc-500">SMALL · WITH GLYPH · DISABLED</span>
 		</div>
 	</div>
 </PanelCard>
@@ -1051,7 +1051,7 @@ const bSelectOptions = [
           <div class="nx-row nx-row-active">
             <div class="flex items-center gap-3">
               <StatusDot status="accent" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-nexus-300">/api/chat</span>
+              <span class="font-mono text-label uppercase tracking-command text-nexus-300">/api/chat</span>
               <span class="text-zinc-500 text-xs">→ openai · gemini</span>
             </div>
             <StatusBadge variant="online">ROUTING</StatusBadge>
@@ -1059,7 +1059,7 @@ const bSelectOptions = [
           <div class="nx-row">
             <div class="flex items-center gap-3">
               <StatusDot status="ok" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">/healthz</span>
+              <span class="font-mono text-label uppercase tracking-command text-zinc-300">/healthz</span>
               <span class="text-zinc-500 text-xs">→ origin</span>
             </div>
             <StatusBadge variant="active">200</StatusBadge>
@@ -1067,7 +1067,7 @@ const bSelectOptions = [
           <div class="nx-row">
             <div class="flex items-center gap-3">
               <StatusDot status="warn" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">/v1/embeddings</span>
+              <span class="font-mono text-label uppercase tracking-command text-zinc-300">/v1/embeddings</span>
               <span class="text-zinc-500 text-xs">→ pool-b</span>
             </div>
             <StatusBadge variant="standby">DEGRADED</StatusBadge>
@@ -1075,7 +1075,7 @@ const bSelectOptions = [
           <div class="nx-row">
             <div class="flex items-center gap-3">
               <StatusDot status="danger" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-zinc-300">/legacy/proxy</span>
+              <span class="font-mono text-label uppercase tracking-command text-zinc-300">/legacy/proxy</span>
               <span class="text-zinc-500 text-xs">→ archive</span>
             </div>
             <StatusBadge variant="fault">5xx</StatusBadge>
@@ -1090,7 +1090,7 @@ const bSelectOptions = [
           subtitle="All services nominal · sync 30s"
           tone="success"
         >
-          {#snippet action()}<button class="nx-btn-outline">DETAILS</button>{/snippet}
+          {#snippet action()}<Button.Root variant="outline">DETAILS</Button.Root>{/snippet}
         </SystemAlertBar>
 
         <SystemAlertBar
@@ -1098,7 +1098,7 @@ const bSelectOptions = [
           subtitle="Scheduled for: 2026.05.21 · 02:00 UTC"
           tone="info"
         >
-          {#snippet action()}<button class="nx-btn-outline">VIEW SCHEDULE</button>{/snippet}
+          {#snippet action()}<Button.Root variant="outline">VIEW SCHEDULE</Button.Root>{/snippet}
         </SystemAlertBar>
 
         <SystemAlertBar
@@ -1106,7 +1106,7 @@ const bSelectOptions = [
           subtitle="api.openai.com · circuit half-open · retries 3"
           tone="warn"
         >
-          {#snippet action()}<button class="nx-btn-warn">INSPECT</button>{/snippet}
+          {#snippet action()}<Button.Root variant="warn">INSPECT</Button.Root>{/snippet}
         </SystemAlertBar>
       </div>
 
@@ -1180,7 +1180,7 @@ const bSelectOptions = [
               <span class="flex h-10 w-10 items-center justify-center border border-carbon-500 bg-carbon-950 text-nexus-400">
                 <PluginIcon icon={iconName} fallback={iconName} />
               </span>
-              <span class="font-mono text-[9px] uppercase tracking-chiseled text-zinc-500 text-center break-all">{iconName}</span>
+              <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-500 text-center break-all">{iconName}</span>
             </div>
           {/each}
         </div>
@@ -1203,7 +1203,7 @@ const bSelectOptions = [
       <PanelCard title="Confirm Dialog" tag="MODAL" class="md:col-span-2">
         <p class="text-xs text-zinc-400 mb-3">Industrial modal — Esc / backdrop / cancel all dismiss; confirm class auto-maps to industrial buttons.</p>
         <div class="flex gap-2">
-          <button class="nx-btn-danger" onclick={showConfirm}>OPEN DESTRUCTIVE</button>
+          <Button.Root variant="destructive" onclick={showConfirm}>OPEN DESTRUCTIVE</Button.Root>
         </div>
       </PanelCard>
     </div>
@@ -1216,5 +1216,5 @@ const bSelectOptions = [
   message="This action is irreversible. The route and any references will be removed."
   confirmText="DELETE"
   cancelText="CANCEL"
-  confirmClass="nx-btn-danger"
+  confirmVariant="destructive"
 />

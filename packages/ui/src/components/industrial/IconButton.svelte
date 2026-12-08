@@ -1,7 +1,7 @@
 <!--
   IconButton — Square hardware-key button for icon-only actions (header
   controls, toolbars). Keeps the bordered industrial look at a smaller
-  footprint than the regular nx-btn.
+  footprint than the regular Button.
 -->
 <script lang="ts">
   export let variant: 'ghost' | 'primary' | 'danger' = 'ghost';
@@ -25,8 +25,8 @@
   } as const;
 
   const sizeCls = {
-    sm: 'h-7 w-7',
-    md: 'h-9 w-9',
+    sm: 'h-control-sm w-control-sm',
+    md: 'h-control-md w-control-md',
   } as const;
 
   $: cls = `inline-flex items-center justify-center border-2 transition-colors ${variantCls[variant]} ${sizeCls[size]} ${isPressed ? 'translate-y-px shadow-inner' : ''} ${extraClass}`;

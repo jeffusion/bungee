@@ -311,10 +311,10 @@
 <div class="sr-only" aria-live="polite">{announcement}</div>
 <div class="dashboard-heading mb-[18px] flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
   <div class="flex min-w-0 items-center gap-3"><span class="nx-stripe !h-8 shrink-0" aria-hidden="true"></span>
-    <div><div class="nx-label">// {$_('dashboardLayout.operations')}</div><h1 class="mt-1 font-display text-[20px] font-bold leading-[1.1] tracking-tight text-zinc-100">{$_('dashboard.title')}</h1></div>
+    <div><div class="nx-label">// {$_('dashboardLayout.operations')}</div><h1 class="mt-1 font-display text-xl font-bold leading-[1.1] tracking-tight text-zinc-100">{$_('dashboard.title')}</h1></div>
   </div>
   <div class="dashboard-heading-actions flex flex-wrap items-center gap-3">
-    <div class="dashboard-live flex h-[34px] items-center gap-2 border border-carbon-600 bg-carbon-900 pl-2.5 pr-1 font-mono text-[10px] tracking-industrial text-zinc-400" role="status">
+    <div class="dashboard-live flex h-control-md items-center gap-2 border border-carbon-600 bg-carbon-900 pl-2.5 pr-1 font-mono text-2xs tracking-industrial text-zinc-400" role="status">
       <StatusDot status={editing ? 'idle' : refreshError ? 'warn' : lastUpdated ? 'ok' : 'idle'} />
       {#if editing}{$_('dashboardLayout.paused')}
       {:else}<span>{$_(refreshError ? 'dashboardLayout.refreshFailed' : 'dashboardLayout.live')} · {$_('dashboardLayout.every30s')} · {$_('dashboardLayout.updatedAt')}
@@ -322,8 +322,8 @@
         <Button variant="link" size="icon" class="!h-6 !w-6 !p-0 !text-zinc-400 hover:!text-nexus-300" aria-label={$_('dashboardLayout.refresh')} disabled={refreshing} onclick={onrefresh}><RefreshCw class={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} /></Button>
       {/if}
     </div>
-    <BSegmentedControl options={rangeOptions} bind:value={selectedRange} ariaLabel={$_('dashboard.dataRange')} class="dashboard-range h-[34px]" />
-    {#if !editing}<div bind:this={customizeButton} class="dashboard-customize"><Button variant="ghost" class="!h-[34px]" onclick={beginEdit} data-testid="dashboard-customize"><LayoutGrid class="mr-2 h-4 w-4" />{$_('dashboardLayout.customize')}</Button></div>{/if}
+    <BSegmentedControl options={rangeOptions} bind:value={selectedRange} ariaLabel={$_('dashboard.dataRange')} class="dashboard-range" />
+    {#if !editing}<div bind:this={customizeButton} class="dashboard-customize"><Button variant="ghost" onclick={beginEdit} data-testid="dashboard-customize"><LayoutGrid class="h-4 w-4" />{$_('dashboardLayout.customize')}</Button></div>{/if}
   </div>
 </div>
 {#if alerts}<div class="space-y-4">{@render alerts()}</div>{/if}
@@ -334,13 +334,13 @@
       <p class="dashboard-edit-hint mt-1 text-xs text-zinc-400">{$_('dashboardLayout.editHint')} <kbd>← → ↑ ↓</kbd> · <kbd>Shift</kbd> · <kbd>Ctrl Z</kbd></p>
     </div>
     <div class="dashboard-edit-actions flex flex-wrap items-center gap-2">
-      <Button variant="ghost" onclick={openLibrary} aria-expanded={libraryOpen} data-testid="dashboard-add-card"><Plus class="h-4 w-4" /><span class="dashboard-action-label ml-2">{$_('dashboardLayout.addCard')}</span></Button>
+      <Button variant="ghost" onclick={openLibrary} aria-expanded={libraryOpen} data-testid="dashboard-add-card"><Plus class="h-4 w-4" /><span class="dashboard-action-label">{$_('dashboardLayout.addCard')}</span></Button>
       <span class="dashboard-action-divider mx-0.5 h-6 w-px bg-carbon-600"></span>
-      <Button variant="ghost" onclick={undo} disabled={!undoStack.length} aria-label={$_('dashboardLayout.undo')} title={$_('dashboardLayout.undo')}><Undo2 class="h-4 w-4" /><span class="dashboard-action-label ml-2">{$_('dashboardLayout.undo')}</span></Button>
-      <Button variant="ghost" onclick={openTemplates} aria-expanded={templatesOpen} aria-controls="dashboard-templates" aria-label={$_('dashboardLayout.templates')} title={$_('dashboardLayout.templates')} data-testid="dashboard-templates"><RotateCcw class="h-4 w-4" /><span class="dashboard-action-label ml-2">{$_('dashboardLayout.templates')}</span></Button>
+      <Button variant="ghost" onclick={undo} disabled={!undoStack.length} aria-label={$_('dashboardLayout.undo')} title={$_('dashboardLayout.undo')}><Undo2 class="h-4 w-4" /><span class="dashboard-action-label">{$_('dashboardLayout.undo')}</span></Button>
+      <Button variant="ghost" onclick={openTemplates} aria-expanded={templatesOpen} aria-controls="dashboard-templates" aria-label={$_('dashboardLayout.templates')} title={$_('dashboardLayout.templates')} data-testid="dashboard-templates"><RotateCcw class="h-4 w-4" /><span class="dashboard-action-label">{$_('dashboardLayout.templates')}</span></Button>
       <span class="dashboard-action-divider mx-0.5 h-6 w-px bg-carbon-600"></span>
-      <Button variant="ghost" onclick={cancel} data-testid="dashboard-cancel-layout"><X class="mr-2 h-4 w-4" />{$_('common.cancel')}</Button>
-      <Button onclick={save} disabled={!dirty} data-testid="dashboard-save-layout"><Check class="mr-2 h-4 w-4" />{$_('dashboardLayout.save')}</Button>
+      <Button variant="ghost" onclick={cancel} data-testid="dashboard-cancel-layout"><X class="h-4 w-4" />{$_('common.cancel')}</Button>
+      <Button onclick={save} disabled={!dirty} data-testid="dashboard-save-layout"><Check class="h-4 w-4" />{$_('dashboardLayout.save')}</Button>
     </div>
   </section>
   {#if templatesOpen}
@@ -381,7 +381,7 @@
         {@const definition = registry[entry.id]}
         <li class="dashboard-manage-row grid min-w-0 grid-cols-[22px_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2.5 border border-carbon-600 bg-carbon-800 p-2.5" class:is-new={newCardIds.includes(entry.id)} data-card-id={entry.id}>
           <span class="font-display text-xs font-bold text-zinc-500">{String(index + 1).padStart(2, '0')}</span>
-          <div class="min-w-0"><strong class="block truncate text-[13px] text-zinc-100">{$_(definition.title)}</strong><span class="font-mono text-[10px] tracking-command text-zinc-500">{$_(`dashboardLayout.groups.${definition.group}`)} · {definition.tag}</span></div>
+          <div class="min-w-0"><strong class="block truncate text-sm text-zinc-100">{$_(definition.title)}</strong><span class="font-mono text-2xs tracking-command text-zinc-500">{$_(`dashboardLayout.groups.${definition.group}`)} · {definition.tag}</span></div>
           <div class="flex justify-end gap-1">
             <Button variant="ghost" size="icon" class="!h-11 !w-11 bg-carbon-900" aria-label={$_('dashboardLayout.moveUp')} disabled={index === 0} onclick={() => reorder(entry.id, -1)}><ChevronUp class="h-4 w-4" /></Button>
             <Button variant="ghost" size="icon" class="!h-11 !w-11 bg-carbon-900" aria-label={$_('dashboardLayout.moveDown')} disabled={index === draft.mobile.length - 1} onclick={() => reorder(entry.id, 1)}><ChevronDown class="h-4 w-4" /></Button>
@@ -411,8 +411,8 @@
     <div class="flex flex-col items-center gap-2.5 border border-dashed border-carbon-500 bg-carbon-900/50 px-5 py-16 text-center" data-testid="dashboard-empty">
       <span class="grid h-12 w-12 place-items-center border border-carbon-500 text-zinc-500"><LayoutGrid class="h-6 w-6" /></span>
       <strong class="font-mono text-xs tracking-command text-zinc-100">{$_('dashboardLayout.emptyTitle')}</strong>
-      <p class="max-w-[360px] text-[12.5px] text-zinc-400">{$_('dashboardLayout.emptyDescription')}</p>
-      <div class="mt-1.5 flex flex-wrap justify-center gap-2"><Button onclick={openLibrary}><Plus class="mr-2 h-4 w-4" />{$_('dashboardLayout.addCard')}</Button><Button variant="ghost" onclick={openTemplates}><RotateCcw class="mr-2 h-4 w-4" />{$_('dashboardLayout.templates')}</Button></div>
+      <p class="max-w-[360px] text-sm text-zinc-400">{$_('dashboardLayout.emptyDescription')}</p>
+      <div class="mt-1.5 flex flex-wrap justify-center gap-2"><Button onclick={openLibrary}><Plus class="h-4 w-4" />{$_('dashboardLayout.addCard')}</Button><Button variant="ghost" onclick={openTemplates}><RotateCcw class="h-4 w-4" />{$_('dashboardLayout.templates')}</Button></div>
     </div>
   {/if}
 </section>
@@ -428,21 +428,21 @@
                     {:else}<Plug x="14" y="3" width="24" height="24" />{/if}
                   </svg>
                 </span>
-                <div class="min-w-0"><strong class="block truncate text-[13px] font-semibold text-zinc-100">{$_(definition.title)}</strong><p class="dashboard-tile-description mt-0.5 text-[11.5px] leading-snug text-zinc-400">{$_(definition.description)}</p><span class="mt-1 block font-mono text-[10px] tracking-industrial text-zinc-500">{definition.tag} · {definition.w} × {definition.h}</span></div>
+                <div class="min-w-0"><strong class="block truncate text-sm font-semibold text-zinc-100">{$_(definition.title)}</strong><p class="dashboard-tile-description mt-0.5 text-label leading-snug text-zinc-400">{$_(definition.description)}</p><span class="mt-1 block font-mono text-2xs tracking-industrial text-zinc-500">{definition.tag} · {definition.w} × {definition.h}</span></div>
 {/snippet}
 {#snippet libraryContents()}
     <header class="relative shrink-0 border-b border-carbon-600 py-3.5 pl-4 pr-12"><h2 id="dashboard-library-title" class="flex items-center gap-2.5 font-mono text-xs font-bold tracking-command text-zinc-100"><span class="nx-stripe"></span>{$_('dashboardLayout.library')}</h2><p class="sr-only">{$_('dashboardLayout.libraryDescription')}</p></header>
     <div class="shrink-0 space-y-2.5 border-b border-carbon-600 px-4 pt-3.5 pb-3">
-      <div class="relative"><Search class="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-zinc-500" /><Input bind:value={search} class="!h-9 !bg-carbon-950 pl-[34px]" placeholder={$_('dashboardLayout.search')} aria-label={$_('dashboardLayout.search')} /></div>
+      <div class="relative"><Search class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" /><Input bind:value={search} class="!bg-carbon-950 pl-[34px]" placeholder={$_('dashboardLayout.search')} aria-label={$_('dashboardLayout.search')} /></div>
       <div class="flex flex-wrap gap-1.5">
-        {#each ['all', ...GROUPS] as value}<Button variant="ghost" class={`dashboard-chip !h-[26px] !border !border-carbon-600 !bg-carbon-950 !px-2.5 !font-mono !text-[10px] !font-normal !tracking-industrial !text-zinc-400 hover:!text-nexus-300 ${group === value ? 'selected' : ''}`} aria-pressed={group === value} onclick={() => group = value}>{$_(`dashboardLayout.groups.${value}`)} {value === 'all' ? catalog.length : catalog.filter(card => card.group === value).length}</Button>{/each}
+        {#each ['all', ...GROUPS] as value}<Button variant="ghost" size="sm" class={`dashboard-chip !border !border-carbon-600 !bg-carbon-950 !px-2.5 !font-mono !text-2xs !font-normal !tracking-industrial !text-zinc-400 hover:!text-nexus-300 ${group === value ? 'selected' : ''}`} aria-pressed={group === value} onclick={() => group = value}>{$_(`dashboardLayout.groups.${value}`)} {value === 'all' ? catalog.length : catalog.filter(card => card.group === value).length}</Button>{/each}
       </div>
     </div>
     <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4" data-testid="dashboard-library-list">
       {#each GROUPS as category}
         {@const definitions = filtered.filter(definition => definition.group === category)}
         {#if definitions.length}
-          <section><h3 class="mt-4 mb-2 flex justify-between font-mono text-[10px] tracking-chiseled text-zinc-500"><span>{$_(`dashboardLayout.groups.${category}`)}</span><span>{definitions.filter(definition => active.cards.some(card => card.id === definition.id)).length}/{definitions.length} {$_('dashboardLayout.added')}</span></h3>
+          <section><h3 class="mt-4 mb-2 flex justify-between font-mono text-2xs tracking-chiseled text-zinc-500"><span>{$_(`dashboardLayout.groups.${category}`)}</span><span>{definitions.filter(definition => active.cards.some(card => card.id === definition.id)).length}/{definitions.length} {$_('dashboardLayout.added')}</span></h3>
             {#each definitions as definition (definition.id)}
               {@const added = active.cards.some(card => card.id === definition.id)}
               {#if added || definition.enabled === false}
@@ -450,7 +450,7 @@
                 {@render tilePreview(definition)}
                 <div class="flex flex-col items-end gap-1">
                   {#if added}<StatusBadge variant="active">{$_('dashboardLayout.added')}</StatusBadge><Button variant="ghost" size="sm" class="!h-6 !border !px-2" onclick={() => locate(definition.id)}>{$_('dashboardLayout.locate')}</Button>
-                  {:else if definition.enabled === false}<span class="font-mono text-[10px] text-zinc-500">{$_('dashboardLayout.disabled')}</span>
+                  {:else if definition.enabled === false}<span class="font-mono text-2xs text-zinc-500">{$_('dashboardLayout.disabled')}</span>
                   {/if}
                 </div>
               </div>
@@ -458,7 +458,7 @@
                 <Button variant="ghost" class="dashboard-library-tile group mb-2 !grid !h-auto !w-full grid-cols-[68px_minmax(0,1fr)_auto] !items-center !gap-3 !whitespace-normal !border !border-carbon-600 !bg-carbon-800 !p-2.5 !text-left !font-normal !normal-case !tracking-normal hover:!border-nexus-500/55 hover:!bg-carbon-700"
                   aria-label={$_('dashboardLayout.addNamedCard', { values: { title: $_(definition.title) } })} onclick={() => add(definition)}>
                   {@render tilePreview(definition)}
-                  <span class="grid h-[30px] w-[30px] place-items-center border-2 border-carbon-500 text-zinc-300 group-hover:border-nexus-400 group-hover:bg-nexus-500 group-hover:text-black"><Plus class="h-4 w-4" /></span>
+                  <span class="grid h-control-sm w-control-sm place-items-center border-2 border-carbon-500 text-zinc-300 group-hover:border-nexus-400 group-hover:bg-nexus-500 group-hover:text-black"><Plus class="h-4 w-4" /></span>
                 </Button>
               {/if}
             {/each}
@@ -467,14 +467,14 @@
       {/each}
       {#if !filtered.length}<p class="py-8 text-center text-xs text-zinc-500">{$_('dashboardLayout.noMatches')}</p>{/if}
     </div>
-    <footer class="flex shrink-0 justify-between border-t border-carbon-600 bg-carbon-950/40 px-4 py-3 font-mono text-[10px] tracking-command text-zinc-500"><span>{$_('dashboardLayout.added')} <b class="font-normal text-zinc-200">{active.cards.length}</b> / {catalog.length}</span><span>{$_('dashboardLayout.localOnly')}</span></footer>
+    <footer class="flex shrink-0 justify-between border-t border-carbon-600 bg-carbon-950/40 px-4 py-3 font-mono text-2xs tracking-command text-zinc-500"><span>{$_('dashboardLayout.added')} <b class="font-normal text-zinc-200">{active.cards.length}</b> / {catalog.length}</span><span>{$_('dashboardLayout.localOnly')}</span></footer>
 {/snippet}
 <Sheet.Root bind:open={libraryOpen} preventScroll
   openFocus={() => { document.querySelector<HTMLInputElement>('.dashboard-library input')?.focus({ preventScroll: true }); }}
   closeFocus={() => undefined}>
   <Sheet.Content side={mobile ? 'bottom' : 'right'} aria-labelledby="dashboard-library-title"
     class="dashboard-library !top-0 !h-dvh !w-[392px] !max-w-full !gap-0 !p-0 flex flex-col overflow-hidden border-carbon-500 bg-carbon-900"
-    closeLabel={$_('common.close')} closeClass="right-3 top-2.5 flex h-[30px] w-[30px] items-center justify-center !p-0 !text-zinc-400 !opacity-100"
+    closeLabel={$_('common.close')} closeClass="right-3 top-2.5 flex h-control-sm w-control-sm items-center justify-center !p-0 !text-zinc-400 !opacity-100"
     onClosed={libraryClosed}>
     <Sheet.Title class="sr-only">{$_('dashboardLayout.library')}</Sheet.Title><Sheet.Description class="sr-only">{$_('dashboardLayout.libraryDescription')}</Sheet.Description>
     {@render libraryContents()}

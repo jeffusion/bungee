@@ -2,7 +2,8 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import { _, isLoading } from 'svelte-i18n';
   import { requestPluginControl } from '$api/client';
-  import { IndustrialDialog, IndustrialToggle } from '$components/industrial';
+  import { BSelect, IndustrialDialog, IndustrialToggle } from '$components/industrial';
+  import { Input } from '$components/ui/input';
   import { Button } from '$components/ui/button';
   import type { Connection, ConnectionInput, DiscoveryMetadata, LoginProvider, MicrosoftConfiguration, OidcConfiguration } from './contracts';
 
@@ -96,37 +97,37 @@
       {:else}<div class="grid grid-cols-2 gap-2" role="group" aria-labelledby={id + '-provider-label'}>{#each providers as value}<Button type="button" variant={provider === value ? 'default' : 'outline'} disabled={busy} aria-pressed={provider === value} onclick={() => choose(value)}>{t('providers.' + value)}</Button>{/each}</div>{/if}
     </div>
     <div class="space-y-2">
-      <label class="grid gap-1"><span class="nx-field-label">{t('connections.callback')}</span><input class="nx-input font-mono" readonly value={callback} data-testid="login-callback" /></label>
+      <label class="grid gap-1"><span class="nx-field-label">{t('connections.callback')}</span><Input readonly value={callback} data-testid="login-callback" /></label>
       {#if callback}<Button type="button" variant="ghost" onclick={copyCallback}>{t(copied ? 'connections.copied' : 'connections.copy')}</Button>{:else}<p role="alert" class="text-sm text-red-400">{t('connections.missingOrigin')}</p>{/if}
     </div>
     {#if provider}
       <div class="space-y-1"><a class="text-sm text-nexus-300 underline" href={guides[provider]} target="_blank" rel="noreferrer">{t(provider === 'oidc' ? 'connections.oidcGuide' : 'connections.createApp')}</a><p class="text-sm text-zinc-400">{t('guides.' + provider)}</p></div>
-      <label class="grid gap-1"><span class="nx-field-label">{t('connections.label')}</span><input class="nx-input" required bind:value={label} disabled={busy} /></label>
+      <label class="grid gap-1"><span class="nx-field-label">{t('connections.label')}</span><Input required bind:value={label} disabled={busy} /></label>
       {#if provider === 'microsoft'}
-        <label class="grid gap-1"><span class="nx-field-label">{t('connections.accountType')}</span><select class="nx-input" bind:value={accountType} disabled={busy}>{#each ['tenant', 'organizations', 'consumers', 'common'] as value}<option value={value}>{t('accounts.' + value)}</option>{/each}</select></label>
-        {#if accountType === 'tenant'}<label class="grid gap-1"><span class="nx-field-label">Tenant ID</span><input class="nx-input" required bind:value={tenantId} disabled={busy} placeholder="00000000-0000-0000-0000-000000000000" pattern={'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'} /></label>{/if}
+        <div class="grid gap-1"><span class="nx-field-label">{t('connections.accountType')}</span><BSelect bind:value={accountType} options={['tenant', 'organizations', 'consumers', 'common'].map(value => ({ value, label: t('accounts.' + value) }))} ariaLabel={t('connections.accountType')} disabled={busy} /></div>
+        {#if accountType === 'tenant'}<label class="grid gap-1"><span class="nx-field-label">Tenant ID</span><Input required bind:value={tenantId} disabled={busy} placeholder="00000000-0000-0000-0000-000000000000" pattern={'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'} /></label>{/if}
       {/if}
       {#if provider === 'oidc'}
-        <label class="grid gap-1"><span class="nx-field-label">{t('connections.mode')}</span><select class="nx-input" value={mode} onchange={event => changeMode(event.currentTarget.value)} disabled={busy}><option value="issuer">{t('connections.modeIssuer')}</option><option value="discovery">{t('connections.modeDiscovery')}</option><option value="manual">{t('connections.modeManual')}</option></select></label>
+        <div class="grid gap-1"><span class="nx-field-label">{t('connections.mode')}</span><BSelect value={mode} onchange={next => changeMode(String(next))} options={[{ value: 'issuer', label: t('connections.modeIssuer') }, { value: 'discovery', label: t('connections.modeDiscovery') }, { value: 'manual', label: t('connections.modeManual') }]} ariaLabel={t('connections.mode')} disabled={busy} /></div>
         {#if mode !== 'manual'}
-          <label class="grid gap-1"><span class="nx-field-label">{t(mode === 'issuer' ? 'connections.issuer' : 'connections.discoveryUrl')}</span><input class="nx-input" required type="url" bind:value={source} oninput={invalidateSource} onblur={discover} disabled={busy} /></label>
+          <label class="grid gap-1"><span class="nx-field-label">{t(mode === 'issuer' ? 'connections.issuer' : 'connections.discoveryUrl')}</span><Input required type="url" bind:value={source} oninput={invalidateSource} onblur={discover} disabled={busy} /></label>
           {#if discovering}<p class="text-sm text-zinc-400" role="status">{t('connections.discovering')}</p>{/if}
           {#if discoveryError}<p role="alert" class="text-sm text-red-400">{discoveryError}</p>{/if}
           {#if metadataCurrent && metadata}<dl class="space-y-2" data-testid="discovered-metadata">{#each [['connections.issuer', metadata.issuer], ['connections.authorizationEndpoint', metadata.authorizationEndpoint], ['connections.tokenEndpoint', metadata.tokenEndpoint], ['connections.jwksUri', metadata.jwksUri]] as [key, value]}<div><dt class="nx-field-label">{t(key)}</dt><dd class="break-all text-sm text-zinc-200">{value}</dd></div>{/each}</dl>{/if}
         {:else}
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.issuer')}</span><input class="nx-input" required type="url" bind:value={manualIssuer} disabled={busy} /></label>
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.authorizationEndpoint')}</span><input class="nx-input" required type="url" bind:value={authorizationEndpoint} disabled={busy} /></label>
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.tokenEndpoint')}</span><input class="nx-input" required type="url" bind:value={tokenEndpoint} disabled={busy} /></label>
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.jwksUri')}</span><input class="nx-input" required type="url" bind:value={jwksUri} disabled={busy} /></label>
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.authMethod')}</span><select class="nx-input" bind:value={tokenEndpointAuthMethod} disabled={busy}><option value="client_secret_basic">HTTP Basic</option><option value="client_secret_post">POST</option></select></label>
-          <label class="grid gap-1"><span class="nx-field-label">{t('connections.signingAlg')}</span><select class="nx-input" bind:value={idTokenSigningAlg} disabled={busy}>{#each ['RS256', 'PS256', 'ES256'] as value}<option value={value}>{value}</option>{/each}</select></label>
+          <label class="grid gap-1"><span class="nx-field-label">{t('connections.issuer')}</span><Input required type="url" bind:value={manualIssuer} disabled={busy} /></label>
+          <label class="grid gap-1"><span class="nx-field-label">{t('connections.authorizationEndpoint')}</span><Input required type="url" bind:value={authorizationEndpoint} disabled={busy} /></label>
+          <label class="grid gap-1"><span class="nx-field-label">{t('connections.tokenEndpoint')}</span><Input required type="url" bind:value={tokenEndpoint} disabled={busy} /></label>
+          <label class="grid gap-1"><span class="nx-field-label">{t('connections.jwksUri')}</span><Input required type="url" bind:value={jwksUri} disabled={busy} /></label>
+          <div class="grid gap-1"><span class="nx-field-label">{t('connections.authMethod')}</span><BSelect bind:value={tokenEndpointAuthMethod} options={[{ value: 'client_secret_basic', label: 'HTTP Basic' }, { value: 'client_secret_post', label: 'POST' }]} ariaLabel={t('connections.authMethod')} disabled={busy} /></div>
+          <div class="grid gap-1"><span class="nx-field-label">{t('connections.signingAlg')}</span><BSelect bind:value={idTokenSigningAlg} options={['RS256', 'PS256', 'ES256'].map(value => ({ value, label: value }))} ariaLabel={t('connections.signingAlg')} disabled={busy} /></div>
         {/if}
       {/if}
       {#if provider !== 'oidc' || mode === 'manual' || metadataCurrent}
-        <label class="grid gap-1"><span class="nx-field-label">{t('connections.clientId')}</span><input class="nx-input" required bind:value={clientId} disabled={busy} /></label>
-        <label class="grid gap-1"><span class="nx-field-label">{t('connections.secret')}</span><input class="nx-input" type="password" autocomplete="new-password" required={!existing?.hasSecret} bind:value={clientSecret} disabled={busy} placeholder={existing?.hasSecret ? t('admin.secretRetained') : ''} /></label>
+        <label class="grid gap-1"><span class="nx-field-label">{t('connections.clientId')}</span><Input required bind:value={clientId} disabled={busy} /></label>
+        <label class="grid gap-1"><span class="nx-field-label">{t('connections.secret')}</span><Input type="password" autocomplete="new-password" required={!existing?.hasSecret} bind:value={clientSecret} disabled={busy} placeholder={existing?.hasSecret ? t('admin.secretRetained') : ''} /></label>
       {/if}
-      {#if provider === 'oidc'}<details><summary class="cursor-pointer text-sm text-zinc-400">{t('connections.advanced')}</summary><label class="mt-3 grid gap-1"><span class="nx-field-label">{t('connections.scopes')}</span><input class="nx-input" required bind:value={scopes} disabled={busy} /></label></details>{/if}
+      {#if provider === 'oidc'}<details><summary class="cursor-pointer text-sm text-zinc-400">{t('connections.advanced')}</summary><label class="mt-3 grid gap-1"><span class="nx-field-label">{t('connections.scopes')}</span><Input required bind:value={scopes} disabled={busy} /></label></details>{/if}
       {#if existing}<div class="flex items-center gap-2"><IndustrialToggle id={id + '-enabled'} bind:checked={enabled} disabled={busy} label={t('connections.enabled')} /><label for={id + '-enabled'} class="nx-field-label cursor-pointer">{t('connections.enabled')}</label></div>{/if}
       <p class="text-sm text-zinc-400">{t('connections.saveNote')}</p>
     {/if}

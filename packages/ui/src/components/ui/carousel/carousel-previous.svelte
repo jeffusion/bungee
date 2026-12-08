@@ -14,7 +14,7 @@
 	let className: $$Props["class"] = undefined;
 	export { className as class };
 	export let variant: VariantProps<typeof buttonVariants>["variant"] = "ghost";
-	export let size: VariantProps<typeof buttonVariants>["size"] = "icon";
+	export let size: VariantProps<typeof buttonVariants>["size"] = "icon-sm";
 
 	const { orientation, canScrollPrev, scrollPrev, handleKeyDown } =
 		getEmblaContext("<Carousel.Previous/>");
@@ -24,7 +24,7 @@
 	{variant}
 	{size}
 	class={cn(
-		"absolute h-8 w-8 touch-manipulation border border-carbon-600 bg-carbon-800 text-zinc-400 hover:border-nexus-500 hover:text-nexus-300 hover:bg-carbon-700",
+		"absolute touch-manipulation border border-carbon-600 bg-carbon-800 text-zinc-400 hover:border-nexus-500 hover:text-nexus-300 hover:bg-carbon-700",
 		$orientation === "horizontal"
 			? "-left-12 top-1/2 -translate-y-1/2"
 			: "-top-12 left-1/2 -translate-x-1/2 rotate-90",

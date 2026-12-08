@@ -407,7 +407,7 @@ let service = $state<Service>({
   <!-- ===== Breadcrumb header ======================================= -->
   <div class="border-b border-carbon-600 bg-carbon-900/70 backdrop-blur sticky top-[var(--app-header-height)] z-30" bind:offsetHeight={breadcrumbHeight}>
     <div class="nx-page py-3">
-      <nav class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] uppercase tracking-command sm:flex-nowrap">
+      <nav class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-label uppercase tracking-command sm:flex-nowrap">
         <button type="button" class="hidden shrink-0 text-zinc-500 hover:text-nexus-300 transition-colors sm:inline-flex" onclick={() => (window.location.hash = '/')}>
           {$_('breadcrumb.home')}
         </button>
@@ -476,7 +476,7 @@ let service = $state<Service>({
                   {$_('serviceEditor.serviceNameHelp')}
                 </span>
                 {#if errors.some((e) => e.field === 'name')}
-                  <span class="block font-mono text-[10px] uppercase tracking-command text-red-300">
+                  <span class="block font-mono text-2xs uppercase tracking-command text-red-300">
                     {errors.find((e) => e.field === 'name')?.message}
                   </span>
                 {/if}
@@ -544,12 +544,12 @@ let service = $state<Service>({
                   <svg viewBox="0 0 24 24" class="h-10 w-10 mx-auto text-zinc-600 mb-3" fill="none" stroke="currentColor" stroke-width="1.4">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 010 5.656m-5.656 0a4 4 0 010-5.656m9.9-2.12a8 8 0 010 11.314m-14.142 0a8 8 0 010-11.314" />
                   </svg>
-                  <p class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('serviceEditor.noConsumers')}</p>
+                  <p class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('serviceEditor.noConsumers')}</p>
                 </div>
               {/if}
             {:else}
               <div class="py-8 text-center">
-                <p class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('serviceEditor.consumersNameRequired')}</p>
+                <p class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('serviceEditor.consumersNameRequired')}</p>
               </div>
             {/if}
   </PanelCard>
@@ -567,20 +567,20 @@ let service = $state<Service>({
               <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div class="border border-carbon-600 bg-carbon-900/60 px-3 py-2">
                   <span class="nx-label-sm block mb-1">{$_('serviceEditor.serviceName')}</span>
-                  <p class="font-mono text-[12px] text-zinc-100 truncate" title={service.name}>{service.name || '—'}</p>
-                  <p class="font-mono text-[10px] text-zinc-500 mt-0.5 truncate">{service.description || $_('serviceEditor.reviewNoDescription')}</p>
+                  <p class="font-mono text-sm text-zinc-100 truncate" title={service.name}>{service.name || '—'}</p>
+                  <p class="font-mono text-2xs text-zinc-500 mt-0.5 truncate">{service.description || $_('serviceEditor.reviewNoDescription')}</p>
                 </div>
                 <div class="border border-carbon-600 bg-carbon-900/60 px-3 py-2">
                   <span class="nx-label-sm block mb-1">{$_('services.endpointLabel')}</span>
                   <p class="nx-display text-2xl text-nexus-300">EP·{service.endpoints.length} SVC·{service.service_references?.length ?? 0}</p>
-                  <p class="font-mono text-[10px] text-zinc-500 mt-0.5">
+                  <p class="font-mono text-2xs text-zinc-500 mt-0.5">
                     {$_('serviceEditor.reviewTotalWeight', { values: { weight: [...service.endpoints, ...(service.service_references ?? [])].reduce((sum, e) => sum + (e.weight || 100), 0) } })}
                   </p>
                 </div>
                 <div class="border border-carbon-600 bg-carbon-900/60 px-3 py-2">
                   <span class="nx-label-sm block mb-1">{$_('services.consumerLabel')}</span>
                   <p class="nx-display text-2xl text-zinc-100">{consumers.count}</p>
-                  <p class="font-mono text-[10px] text-zinc-500 mt-0.5">
+                  <p class="font-mono text-2xs text-zinc-500 mt-0.5">
                     {$_('serviceEditor.consumersRoutesCount', { values: { count: consumers.count } })}
                   </p>
                 </div>
@@ -596,7 +596,7 @@ let service = $state<Service>({
               <div class="space-y-2">
                 <div class="flex items-center gap-3">
                   <HealthSummary aggregate={healthAggregate} />
-                  <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('serviceEditor.reviewHealthStatus')}</span>
+                  <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('serviceEditor.reviewHealthStatus')}</span>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-carbon-600">
                   {#if service.health_check?.enabled}
@@ -647,28 +647,28 @@ let service = $state<Service>({
           {#if conflictMessage}
             <div class="flex items-center gap-2">
               <StatusDot status="warn" />
-              <span class="font-mono text-[11px] text-amber-300">保存冲突 · 草稿已保留</span>
+              <span class="font-mono text-label text-amber-300">保存冲突 · 草稿已保留</span>
             </div>
           {:else if allErrors.length > 0}
             <div class="flex items-center gap-2 min-w-0">
               <StatusDot status="danger" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-red-300">
+              <span class="font-mono text-label uppercase tracking-command text-red-300">
                 {allErrors.length} {$_('validation.errors')}
               </span>
-              <button class="font-mono text-[10px] uppercase tracking-command text-zinc-400 hover:text-nexus-300 hover:underline transition-colors" onclick={() => (showValidationDetails = !showValidationDetails)}>
+              <button class="font-mono text-2xs uppercase tracking-command text-zinc-400 hover:text-nexus-300 hover:underline transition-colors" onclick={() => (showValidationDetails = !showValidationDetails)}>
                 [{showValidationDetails ? $_('common.hide') : $_('common.show')}]
               </button>
             </div>
           {:else if isValid}
             <div class="flex items-center gap-2">
               <StatusDot status="ok" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-emerald-300">
+              <span class="font-mono text-label uppercase tracking-command text-emerald-300">
                 {$_('validation.allGood')}
               </span>
             </div>
           {/if}
           {#if lastAutoSave && !isEditMode}
-            <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500 hidden md:inline">
+            <span class="font-mono text-2xs uppercase tracking-command text-zinc-500 hidden md:inline">
               {$_('autosave.lastSaved')}: {formatRelativeTime(lastAutoSave)}
             </span>
           {/if}
@@ -680,7 +680,7 @@ let service = $state<Service>({
           </Button>
           <Button variant="default" disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="service-save-button">
             {#if saving}
-              <LoadingIndicator label="" size="xs" centered={false} />
+              <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}
               <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
@@ -695,7 +695,7 @@ let service = $state<Service>({
         <div class="mt-3 border border-red-500/40 bg-red-500/5 px-3 py-2">
           <ul class="space-y-1">
             {#each allErrors as err}
-              <li class="flex items-start gap-2 font-mono text-[11px]">
+              <li class="flex items-start gap-2 font-mono text-label">
                 <span class="text-red-400">×</span>
                 <span class="text-red-200">{err.field}:</span>
                 <span class="text-zinc-400">{err.message}</span>
@@ -714,7 +714,7 @@ let service = $state<Service>({
     message={confirmDialogMessage}
     confirmText={$_('confirmDialog.yes')}
     cancelText={$_('confirmDialog.no')}
-  confirmClass="nx-btn-primary"
+  confirmVariant="default"
     on:confirm={handleConfirmYes}
     on:cancel={handleConfirmNo}
   />

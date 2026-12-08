@@ -3,7 +3,7 @@
   import MenuIcon from './MenuIcon.svelte';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
   let { items }: { items: EffectiveMenu[] } = $props();
-  const rowClass = 'flex min-h-[44px] w-full items-center gap-3 border-l-2 px-3 py-2 text-left font-mono text-sm';
+  const rowClass = 'flex min-h-control-touch w-full items-center gap-3 border-l-2 px-3 py-2 text-left font-mono text-sm';
   const interactiveClass = 'hover:bg-carbon-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500';
 </script>
 {#snippet pageContents(page: EffectivePage)}

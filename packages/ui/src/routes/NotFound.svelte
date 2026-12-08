@@ -1,11 +1,12 @@
 <script lang="ts">
   import { _ } from '$i18n';
+  import { Button } from '$components/ui/button';
 </script>
 
 <div data-testid="page-not-found" class="min-h-[calc(100vh-4rem)] flex flex-col items-center justify-center px-6 py-12 nx-grid-bg relative">
   <div class="text-center space-y-6 max-w-md">
     <div class="flex justify-center">
-      <span class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-500 border border-carbon-600 bg-carbon-900 px-3 py-1">
+      <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-500 border border-carbon-600 bg-carbon-900 px-3 py-1">
         ERR — 404 / ROUTE NOT FOUND
       </span>
     </div>
@@ -23,12 +24,12 @@
     </p>
 
     <div class="pt-2">
-      <a href="/#/" class="nx-btn-primary">
+      <Button href="/#/">
         <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.4">
           <path stroke-linecap="round" stroke-linejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
         </svg>
         <span>{$_('notFound.goHome')}</span>
-      </a>
+      </Button>
     </div>
   </div>
 </div>

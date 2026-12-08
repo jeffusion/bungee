@@ -489,7 +489,7 @@
   <!-- ===== Breadcrumb ============================================ -->
   <div class="border-b border-carbon-600 bg-carbon-900/70 backdrop-blur sticky top-[var(--app-header-height)] z-30" bind:offsetHeight={breadcrumbHeight}>
     <div class="nx-page py-3">
-      <nav class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] uppercase tracking-command sm:flex-nowrap">
+      <nav class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-label uppercase tracking-command sm:flex-nowrap">
         <button type="button" class="hidden shrink-0 text-zinc-500 hover:text-nexus-300 transition-colors sm:inline-flex" onclick={() => (window.location.hash = '/')}>
           {$_('breadcrumb.home')}
         </button>
@@ -528,12 +528,12 @@
       >
         {#snippet betweenPanels()}
           {#if !isEditMode}
-            <button class="nx-btn-ghost w-full justify-center" onclick={() => (showTemplates = true)}>
+            <Button variant="ghost" class="w-full justify-center" onclick={() => (showTemplates = true)}>
               <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
               </svg>
               {$_('routeEditor.useTemplate')}
-            </button>
+            </Button>
           {/if}
         {/snippet}
       </EditorNavigation>
@@ -622,14 +622,14 @@
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <span class="nx-label-sm block mb-1">{$_('routes.path')}</span>
-                  <code class="font-mono text-[12px] text-zinc-100">{route.path || '—'}</code>
+                  <code class="font-mono text-sm text-zinc-100">{route.path || '—'}</code>
                 </div>
                 {#if route.path_rewrite && Object.keys(route.path_rewrite).length > 0}
                   <div>
                     <span class="nx-label-sm block mb-1">{$_('routeEditor.pathRewrite')}</span>
                     <div class="space-y-1">
                       {#each Object.entries(route.path_rewrite) as [pattern, replacement]}
-                        <div class="font-mono text-[11px] border border-carbon-600 bg-carbon-900/60 px-2 py-1 flex items-center gap-2">
+                        <div class="font-mono text-label border border-carbon-600 bg-carbon-900/60 px-2 py-1 flex items-center gap-2">
                           <span class="text-zinc-200">{pattern}</span>
                           <svg viewBox="0 0 24 24" class="h-3 w-3 text-zinc-500" fill="none" stroke="currentColor" stroke-width="2">
                             <path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3" />
@@ -717,13 +717,13 @@
                 {#if route.direct_response?.enabled}
                   <div class="flex items-center gap-2">
                     <StatusBadge variant="online">{$_('routeEditor.review.directResponse')}</StatusBadge>
-                    <span class="font-mono text-[11px] text-zinc-400">{$_('routeEditor.review.status')}: {route.direct_response.status}</span>
+                    <span class="font-mono text-label text-zinc-400">{$_('routeEditor.review.status')}: {route.direct_response.status}</span>
                   </div>
                 {/if}
                 {#if route.redirect?.enabled}
                   <div class="flex items-center gap-2">
                     <StatusBadge variant="online">{$_('routeEditor.review.redirect')}</StatusBadge>
-                    <span class="font-mono text-[11px] text-zinc-400">{$_('routeEditor.review.url')}: {route.redirect.url} ({$_('routeEditor.review.status')}: {route.redirect.status ?? 302})</span>
+                    <span class="font-mono text-label text-zinc-400">{$_('routeEditor.review.url')}: {route.redirect.url} ({$_('routeEditor.review.status')}: {route.redirect.status ?? 302})</span>
                   </div>
                 {/if}
                 {#if route.response_rules && route.response_rules.some((r) => r.enabled)}
@@ -731,7 +731,7 @@
                     <span class="nx-label-sm block mb-1.5">{$_('routeEditor.review.responseRules')}</span>
                     <div class="space-y-1">
                       {#each route.response_rules.filter((r) => r.enabled) as rule}
-                        <div class="border border-carbon-600 bg-carbon-900/60 px-2 py-1 flex justify-between items-center font-mono text-[11px]">
+                        <div class="border border-carbon-600 bg-carbon-900/60 px-2 py-1 flex justify-between items-center font-mono text-label">
                           <span class="text-zinc-200">{rule.path} ({rule.match_type ?? 'exact'})</span>
                           <StatusBadge variant="muted">{rule.type}</StatusBadge>
                         </div>
@@ -740,7 +740,7 @@
                   </div>
                 {/if}
                 {#if !route.direct_response?.enabled && !route.redirect?.enabled && (!route.response_rules || !route.response_rules.some((r) => r.enabled))}
-                  <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">— {$_('routeEditor.review.noResponseRules')}</span>
+                  <span class="font-mono text-label uppercase tracking-command text-zinc-500">— {$_('routeEditor.review.noResponseRules')}</span>
                 {/if}
               </div>
             </PanelCard>
@@ -764,42 +764,42 @@
           {#if allErrors.length > 0}
             <div class="flex items-center gap-2 min-w-0">
               <StatusDot status="danger" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-red-300">
+              <span class="font-mono text-label uppercase tracking-command text-red-300">
                 {allErrors.length} {$_('validation.errors')}
               </span>
-              <button class="font-mono text-[10px] uppercase tracking-command text-zinc-400 hover:text-nexus-300 hover:underline transition-colors" onclick={() => (showValidationDetails = !showValidationDetails)} data-testid="route-validation-toggle">
+              <button class="font-mono text-2xs uppercase tracking-command text-zinc-400 hover:text-nexus-300 hover:underline transition-colors" onclick={() => (showValidationDetails = !showValidationDetails)} data-testid="route-validation-toggle">
                 [{showValidationDetails ? $_('common.hide') : $_('common.show')}]
               </button>
             </div>
           {:else if isValid}
             <div class="flex items-center gap-2">
               <StatusDot status="ok" />
-              <span class="font-mono text-[11px] uppercase tracking-command text-emerald-300">
+              <span class="font-mono text-label uppercase tracking-command text-emerald-300">
                 {$_('validation.allGood')}
               </span>
             </div>
           {/if}
           {#if lastAutoSave && !isEditMode}
-            <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500 hidden md:inline">
+            <span class="font-mono text-2xs uppercase tracking-command text-zinc-500 hidden md:inline">
               {$_('autosave.lastSaved')}: {formatRelativeTime(lastAutoSave)}
             </span>
           {/if}
         </div>
 
         <div class="flex items-center justify-end gap-2">
-          <button class="nx-btn-ghost" onclick={handleCancel} disabled={saving} data-testid="route-editor-back">
+          <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="route-editor-back">
             {dirty ? $_('common.cancel') : $_('common.backToList')}
-          </button>
-          <button class="nx-btn-primary" disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="route-save-button">
+          </Button>
+          <Button disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="route-save-button">
             {#if saving}
-              <LoadingIndicator label="" size="xs" centered={false} />
+              <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}
               <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
               </svg>
             {/if}
             {$_('common.save')}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -807,7 +807,7 @@
         <div class="mt-3 border border-red-500/40 bg-red-500/5 px-3 py-2" data-testid="route-validation-message">
           <ul class="space-y-1">
             {#each allErrors as err}
-              <li class="flex items-start gap-2 font-mono text-[11px]">
+              <li class="flex items-start gap-2 font-mono text-label">
                 <span class="text-red-400">×</span>
                 <span class="text-red-200">{err.field}:</span>
                 <span class="text-zinc-400">{err.message}</span>
@@ -830,7 +830,7 @@
       message={confirmDialogMessage}
       confirmText={$_('confirmDialog.yes')}
       cancelText={$_('confirmDialog.no')}
-      confirmClass="nx-btn-primary"
+      confirmVariant="default"
       on:confirm={handleConfirmYes}
       on:cancel={handleConfirmNo}
     />

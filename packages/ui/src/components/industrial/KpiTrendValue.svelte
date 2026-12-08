@@ -5,7 +5,7 @@
     change === direction ? 'text-emerald-400' : 'text-red-400');
 </script>
 
-<span class="kpi-trend-value font-mono text-[10px] uppercase tracking-command {tone}" class:clamped={clamp}>{change === 'up' ? '↑' : change === 'down' ? '↓' : change === 'flat' ? '→' : ''} {value}</span>
+<span class="kpi-trend-value font-mono text-2xs uppercase tracking-command {tone}" class:clamped={clamp}>{change === 'up' ? '↑' : change === 'down' ? '↓' : change === 'flat' ? '→' : ''} {value}</span>
 
 <style>
   .clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 12px; }

@@ -1,4 +1,5 @@
-import { type VariantProps, tv } from "tailwind-variants";
+import type { VariantProps } from "tailwind-variants";
+import { tv } from "$utils";
 
 import Root from "./alert.svelte";
 import Description from "./alert-description.svelte";

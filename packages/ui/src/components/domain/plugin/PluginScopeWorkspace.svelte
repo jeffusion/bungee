@@ -59,7 +59,7 @@
   $effect(() => { pickerValue = selectedKey; });
 
   function statusLabel(item: PluginScopeItem) {
-    return `${t(item.configured ? 'configured' : 'unconfigured')}${item.dirty ? ` · ${t('unsaved')}` : ''}`;
+    return `${item.statusText ?? t(item.configured ? 'configured' : 'unconfigured')}${item.dirty ? ` · ${t('unsaved')}` : ''}`;
   }
 
   async function handleSelect(key: string | string[]) {
@@ -99,13 +99,13 @@
         <div class="space-y-2 border-b border-carbon-600 bg-carbon-900/50 p-3">
           <div class="relative">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
-            <Input id={`${uid}-search`} type="search" class="pl-8" bind:value={search} aria-label={t('search')} placeholder={t('search')} />
+            <Input id={`${uid}-search`} type="search" size="sm" class="pl-8" bind:value={search} aria-label={t('search')} placeholder={t('search')} />
           </div>
           <SegmentedControl size="sm" stretch options={filterOptions} value={filter} ariaLabel={t('filterAria')}
             onchange={value => { if (value === 'all' || value === 'configured' || value === 'unconfigured') filter = value; }} />
           {#if hidden || !visible.length}
             <div class="space-y-1">
-              <p role="status" class="text-xs text-zinc-400">{t(!visible.length ? 'noMatch' : 'hiddenSelection')}</p>
+              <p role="status" class="text-sm text-zinc-400">{t(!visible.length ? 'noMatch' : 'hiddenSelection')}</p>
               <Button variant="ghost" size="sm" onclick={resetFilters}>{t('resetFilters')}</Button>
             </div>
           {/if}
@@ -117,7 +117,7 @@
           {#if group.kind !== 'all'}
             <div class="flex justify-between border-b border-carbon-600 bg-carbon-900 px-3 py-2">
               <span class="nx-label text-zinc-400">// {groupLabel}</span>
-              <span class="font-mono text-[10px] text-zinc-400">{group.items.length}</span>
+              <span class="font-mono text-2xs text-zinc-400">{group.items.length}</span>
             </div>
           {/if}
           <ul aria-label={groupLabel} class="divide-y divide-carbon-600">
@@ -132,12 +132,12 @@
                   {#if item.kind === 'route'}<RouteIcon class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   {:else}<Server class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{/if}
                   <span class="min-w-0 flex-1">
-                    <span class="block truncate font-mono text-[13px] font-medium" title={item.label}>{item.label}</span>
-                    {#if item.subtitle}<span class="block truncate text-[11px] text-zinc-400" title={item.subtitle}>{item.subtitle}</span>{/if}
+                    <span class="block truncate font-mono text-sm font-medium" title={item.label}>{item.label}</span>
+                    {#if item.subtitle}<span class="block truncate text-label text-zinc-400" title={item.subtitle}>{item.subtitle}</span>{/if}
                   </span>
-                  {#if item.meta}<span class="max-w-14 shrink-0 truncate border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300" title={item.meta}>{item.meta}</span>{/if}
+                  {#if item.meta}<span class="max-w-14 shrink-0 truncate border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs text-zinc-300" title={item.meta}>{item.meta}</span>{/if}
                   <span class="flex shrink-0 items-center" title={statusLabel(item)}>
-                    <StatusDot status={item.dirty ? 'accent' : item.configured ? 'ok' : 'idle'} />
+                    <StatusDot status={item.dirty ? 'accent' : (item.statusTone ?? (item.configured ? 'ok' : 'idle'))} />
                     <span class="sr-only">{statusLabel(item)}</span>
                   </span>
                 </button>

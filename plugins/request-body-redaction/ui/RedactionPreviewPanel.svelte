@@ -29,7 +29,7 @@
     <h3 id={`${uid}-title`} class="nx-field-label">
       <FlaskConical class="mr-2 inline-block h-4 w-4 align-text-bottom text-zinc-400" aria-hidden="true" />{t('preview.title')}
     </h3>
-    <Button type="button" variant="ghost" size="icon" class="h-7 w-7" aria-label={t('preview.close')} title={t('preview.close')} onclick={onclose}>
+    <Button type="button" variant="ghost" size="icon-sm" aria-label={t('preview.close')} title={t('preview.close')} onclick={onclose}>
       <X class="h-4 w-4" aria-hidden="true" />
     </Button>
   </div>

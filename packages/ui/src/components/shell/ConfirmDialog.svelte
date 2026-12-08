@@ -2,26 +2,27 @@
   ConfirmDialog — Industrial modal for destructive / weighty actions.
 
   Visual: opaque dark backdrop + nx-panel-raised centered, orange stripe +
-  Orbitron-styled title, mono uppercase action labels. Confirm button
-  varies by `confirmClass` prop using industrial button variants.
+  Orbitron-styled title, mono uppercase action labels. The confirm button uses
+  the shared Button variants.
 
-  API preserved:
+  API:
     open: bool (two-way bound)
     title, message: string
     confirmText, cancelText: string
-    confirmClass: string — 'nx-btn-danger' / 'nx-btn-primary' / other industrial variants
+    confirmVariant: ButtonProps['variant'] — e.g. 'destructive' / 'default'
     on:confirm, on:cancel events
 -->
 <script lang="ts">
   import { createEventDispatcher, onMount, onDestroy } from 'svelte';
   import { _ } from '$i18n';
+  import { Button, type ButtonProps } from '$components/ui/button';
 
   export let open = false;
   export let title = '';
   export let message = '';
   export let confirmText = '';
   export let cancelText = '';
-  export let confirmClass = 'nx-btn-danger';
+  export let confirmVariant: ButtonProps['variant'] = 'destructive';
 
   $: finalTitle = title || $_('confirmDialog.title');
   $: finalMessage = message;
@@ -29,14 +30,6 @@
   $: finalCancelText = cancelText || $_('confirmDialog.cancel');
 
   const dispatch = createEventDispatcher();
-
-  $: confirmBtnClass = (() => {
-    if (confirmClass.includes('nx-btn-danger')) return 'nx-btn-danger';
-    if (confirmClass.includes('nx-btn-warn')) return 'nx-btn-warn';
-    if (confirmClass.includes('nx-btn-outline')) return 'nx-btn-outline';
-    if (confirmClass.includes('nx-btn-ghost')) return 'nx-btn-ghost';
-    return 'nx-btn-primary';
-  })();
 
   function handleConfirm() {
     dispatch('confirm');
@@ -94,17 +87,17 @@
           <span class="nx-stripe" aria-hidden="true"></span>
           <span id="confirm-dialog-title">{finalTitle}</span>
         </div>
-        <button
-          type="button"
-          class="inline-flex items-center justify-center h-7 w-7 border-2 border-carbon-500 bg-transparent text-zinc-400 transition-colors hover:border-nexus-500 hover:text-nexus-300"
-          on:click={handleCancel}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onclick={handleCancel}
           title={finalCancelText}
           aria-label={finalCancelText}
         >
           <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
           </svg>
-        </button>
+        </Button>
       </header>
 
       <div class="nx-panel-body">
@@ -112,12 +105,12 @@
       </div>
 
       <footer class="border-t border-carbon-600 px-4 py-3 flex justify-end gap-2 bg-carbon-900/60">
-        <button class="nx-btn-ghost" on:click={handleCancel} data-testid="confirm-dialog-cancel">
+        <Button variant="ghost" onclick={handleCancel} data-testid="confirm-dialog-cancel">
           {finalCancelText}
-        </button>
-        <button class={confirmBtnClass} on:click={handleConfirm} data-testid="confirm-dialog-confirm">
+        </Button>
+        <Button variant={confirmVariant} onclick={handleConfirm} data-testid="confirm-dialog-confirm">
           {finalConfirmText}
-        </button>
+        </Button>
       </footer>
     </div>
   </div>

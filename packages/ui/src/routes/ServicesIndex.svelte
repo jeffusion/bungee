@@ -24,7 +24,7 @@
     LoadingIndicator,
   } from '$components/industrial';
   import { Input } from '$components/ui/input';
-  import { Button } from '$components/ui/button';
+  import { Button, buttonVariants } from '$components/ui/button';
   import * as Sheet from '$components/ui/sheet';
 
   // ----- state ---------------------------------------------------------
@@ -209,12 +209,12 @@
       </div>
     </div>
     <div class="flex items-center gap-2">
-      <button class="nx-btn-primary"  onclick={handleCreate} data-testid="service-new-button">
+      <Button onclick={handleCreate} data-testid="service-new-button">
         <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
         </svg>
         {$_('services.newService')}
-      </button>
+      </Button>
     </div>
   </div>
 
@@ -225,24 +225,24 @@
         <path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
       </svg>
       <div slot="foot" class="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span class="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-command">
+        <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
           <StatusDot status="ok" />
           <span class="text-emerald-300">{summary.healthy}</span>
         </span>
         {#if summary.degraded > 0}
-          <span class="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-command">
+          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
             <StatusDot status="warn" />
             <span class="text-amber-300">{summary.degraded}</span>
           </span>
         {/if}
         {#if summary.unhealthy > 0}
-          <span class="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-command">
+          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
             <StatusDot status="danger" />
             <span class="text-red-300">{summary.unhealthy}</span>
           </span>
         {/if}
         {#if summary.empty > 0}
-          <span class="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-command">
+          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
             <StatusDot status="idle" />
             <span class="text-zinc-500">{summary.empty}</span>
           </span>
@@ -322,12 +322,12 @@
         <p class="text-sm text-zinc-400 max-w-md mx-auto">
           {$_('services.noServicesMessage')}
         </p>
-      <button class="nx-btn-primary"  onclick={handleCreate} data-testid="service-new-button">
+      <Button onclick={handleCreate} data-testid="service-new-button">
           <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
           </svg>
           {$_('services.createFirst')}
-        </button>
+        </Button>
       </div>
     </PanelCard>
   {:else if filteredViewModels.length === 0}
@@ -369,7 +369,7 @@
                 {#if openMenuFor === vm.service.name}
                   <div class="absolute right-0 top-full mt-1 w-40 border border-carbon-500 bg-carbon-900 shadow-industrial-lg p-1 z-30">
                     <button
-                      class="w-full text-left px-3 py-1.5 font-mono text-[11px] uppercase tracking-command text-zinc-300 hover:text-nexus-300 hover:bg-carbon-800 transition-colors flex items-center gap-2"
+                      class="w-full text-left px-3 py-1.5 font-mono text-label uppercase tracking-command text-zinc-300 hover:text-nexus-300 hover:bg-carbon-800 transition-colors flex items-center gap-2"
                       onclick={() => handleDuplicate(vm.service)}
                     >
                       <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -378,7 +378,7 @@
                       <span>{$_('common.copy')}</span>
                     </button>
                     <button
-                      class="w-full text-left px-3 py-1.5 font-mono text-[11px] uppercase tracking-command text-red-300 hover:text-red-200 hover:bg-red-500/10 transition-colors flex items-center gap-2"
+                      class="w-full text-left px-3 py-1.5 font-mono text-label uppercase tracking-command text-red-300 hover:text-red-200 hover:bg-red-500/10 transition-colors flex items-center gap-2"
                       onclick={() => handleDelete(vm.service)}
                       disabled={deletingNames.has(vm.service.name)}
                     >
@@ -435,7 +435,7 @@
                 <span class="nx-label">// {$_('services.targetsPreview')}</span>
                 {#if vm.service.endpoints.length + (vm.service.service_references?.length ?? 0) > 0}
                   <button
-                    class="font-mono text-[10px] uppercase tracking-command text-nexus-300 hover:text-nexus-200 hover:underline transition-colors"
+                    class="font-mono text-2xs uppercase tracking-command text-nexus-300 hover:text-nexus-200 hover:underline transition-colors"
                     onclick={() => openEndpointsDrawer(vm.service)}
                     data-testid="view-all-endpoints"
                   >
@@ -452,9 +452,9 @@
               <div class="flex flex-wrap gap-1.5" data-testid="consumer-tags">
                 {#each vm.consumers.services as consumer}<RelationshipLink type="service" name={consumer.name} />{/each}
                 {#each vm.consumers.routes as route}
-                  <RelationshipLink type="route" name={route.path} className="text-[11px]" />
+                  <RelationshipLink type="route" name={route.path} className="text-label" />
                 {:else}
-                  {#if !vm.consumers.services.length}<span class="font-mono text-[10px] uppercase tracking-command text-zinc-600">— {$_('services.noReferences')}</span>{/if}
+                  {#if !vm.consumers.services.length}<span class="font-mono text-2xs uppercase tracking-command text-zinc-600">— {$_('services.noReferences')}</span>{/if}
                 {/each}
               </div>
             </div>
@@ -485,7 +485,7 @@
         </header>
 
         <div class="shrink-0 px-5 py-3 border-b border-carbon-600 bg-carbon-900/60 space-y-2">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">
+          <span class="font-mono text-label uppercase tracking-command text-zinc-400">
             {$_('services.targetsCount', { values: { endpoints: selectedServiceForEndpoints.endpoints.length, services: selectedServiceForEndpoints.service_references?.length ?? 0 } })}
           </span>
           <Sheet.Description class="text-sm text-zinc-400">{$_('services.targetsHelp')}</Sheet.Description>
@@ -499,7 +499,7 @@
         </div>
 
         <footer class="shrink-0 px-5 py-3 border-t border-carbon-600 bg-carbon-900 flex justify-end">
-          <Sheet.Close class="nx-btn-primary">{$_('common.close')}</Sheet.Close>
+          <Sheet.Close class={buttonVariants({ variant: 'default' })}>{$_('common.close')}</Sheet.Close>
         </footer>
       {/if}
     </Sheet.Content>
@@ -578,7 +578,7 @@
                 data-testid="confirm-delete-btn"
               >
                 {#if deletingNames.has(serviceToDelete.name)}
-                  <LoadingIndicator label="" size="xs" centered={false} />
+                  <LoadingIndicator label="" size="xs" tone="light" centered={false} />
                 {/if}
                 {$_('common.delete')}
               </Button>

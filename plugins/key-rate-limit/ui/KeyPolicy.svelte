@@ -91,8 +91,8 @@
       <p class="text-sm text-zinc-400">{t('ui.behavior')}</p>
       <div class="flex flex-wrap items-center gap-3">
         <label class="flex-1 min-w-0"><span class="sr-only">{t('ui.search')}</span><Input placeholder={t('ui.searchPlaceholder')} bind:value={search} /></label>
-        <button class="nx-btn-ghost" disabled={loading || saving} onclick={refresh}>{t('ui.refresh')}</button>
-        <a class="nx-btn-ghost" href="/#/plugins/key-access/settings">{t('ui.manageKeys')}</a>
+        <Button variant="ghost" disabled={loading || saving} onclick={refresh}>{t('ui.refresh')}</Button>
+        <Button variant="ghost" href="/#/plugins/key-access/settings">{t('ui.manageKeys')}</Button>
       </div>
     </div>
     {#if feedback}<p role="status" class="text-sm text-emerald-400 mb-3">{t(feedback)}</p>{/if}
@@ -143,7 +143,7 @@
       </form>
     {/if}
   {/snippet}
-  {#snippet footer()}<button class="nx-btn-ghost" disabled={saving} onclick={() => editOpen = false}>{t('ui.cancel')}</button><button class="nx-btn-primary" form="key-rate-limit-form" disabled={saving || !selected || !canEditPolicy(selected.key,selected.extension,now)}>{saving ? t('ui.saving') : t('ui.save')}</button>{/snippet}
+  {#snippet footer()}<Button variant="ghost" disabled={saving} onclick={() => editOpen = false}>{t('ui.cancel')}</Button><Button type="submit" form="key-rate-limit-form" disabled={saving || !selected || !canEditPolicy(selected.key,selected.extension,now)}>{saving ? t('ui.saving') : t('ui.save')}</Button>{/snippet}
 </IndustrialDialog>
 <style>
   :global(input.rate-number) { appearance: textfield; -moz-appearance: textfield; }

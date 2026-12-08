@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { Button } from '$components/ui/button';
+  import { Button, buttonVariants } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
+  import { cn } from '$utils';
   let { pluginName = "request-logs" }: { pluginName?: string; apiBase?: string } = $props();
   import { defaultLogFilters, countLogFilters } from '$components/domain/log/filter-state';
   import { onMount, onDestroy, tick, untrack } from 'svelte';
@@ -45,7 +47,7 @@ function onExportSelect(format: string) {
   let page = $state(1);
   let limit = 50;
   let searchTerm = $state('');
-  let searchInput: HTMLInputElement;
+  let searchInput = $state<HTMLInputElement>();
   let method = $state('');
   let statusFilter = $state('');
   let resultStateFilter: ResultState | undefined = $state(undefined);
@@ -447,15 +449,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     <div class="flex items-start gap-2 mb-3 md:flex-wrap">
       <!-- 搜索框（弹性伸缩） -->
       <div class="flex-1 min-w-0 md:flex-[1_1_16rem]">
-        <input
-          type="text"
-          bind:this={searchInput}
-          bind:value={searchTerm}
-          aria-label={$_('logs.searchTerm')}
-          placeholder={$_('logs.searchPlaceholder')}
-          class="nx-input w-full"
-          data-testid="logs-filter-path-input"
-        />
+        <Input type="text" bind:ref={searchInput} bind:value={searchTerm} aria-label={$_('logs.searchTerm')} placeholder={$_('logs.searchPlaceholder')} data-testid="logs-filter-path-input" />
       </div>
 
       <!-- 桌面布局（≥768px）：控件按可用空间自然换行 -->
@@ -464,7 +458,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         <div class="flex items-center gap-2 flex-wrap">
           <div data-testid="logs-filter-scope-select">
             <BDropdownAction items={scopeOptions} onselect={onScopeChange}
-              triggerClass={`${scopeFilter ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}>
+              triggerVariant={scopeFilter ? 'default' : 'ghost'}>
               {#snippet trigger()}
                 {$_('logs.scopeTitle')}{#if scopeFilter}: {$_(`logs.scope.${scopeFilter}`)}{/if}
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
@@ -475,7 +469,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
           <div data-testid="logs-filter-type-select">
             <BDropdownAction items={transportTypeOptions} onselect={onTransportTypeChange}
-              triggerClass={`${transportTypeFilter ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}>
+              triggerVariant={transportTypeFilter ? 'default' : 'ghost'}>
               {#snippet trigger()}
                 {$_('logs.transportType')}{#if transportTypeFilter}: {transportTypeLabel(transportTypeFilter)}{/if}
                 <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
@@ -489,7 +483,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <BDropdownAction
               items={methodQuickFilterItems}
               onselect={(val) => method = val}
-              triggerClass={`${method ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
+              triggerVariant={method ? 'default' : 'ghost'}
             >
               {#snippet trigger()}
                 {$_('logs.method')}
@@ -507,7 +501,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           <BDropdownAction
             width="w-48"
             align="end"
-            triggerClass={`${statusFilter ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
+            triggerVariant={statusFilter ? 'default' : 'ghost'}
           >
             {#snippet trigger()}
               {$_('logs.status')}
@@ -522,12 +516,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                 <div class="label py-1">
                   <span class="nx-field-label">{$_('logs.statusPlaceholder')}</span>
                 </div>
-                <input
-                  type="text"
-                  bind:value={statusFilter}
-                  placeholder="200, 404, 5xx"
-                  class="nx-input"
-                />
+                <Input type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" />
               </div>
             
             </div>
@@ -537,7 +526,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           <BDropdownAction
             items={resultQuickFilterItems}
             onselect={onResultSelectChange}
-            triggerClass={`${resultStateFilter !== undefined ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
+            triggerVariant={resultStateFilter !== undefined ? 'default' : 'ghost'}
           >
             {#snippet trigger()}
               {$_('logs.result')}
@@ -554,7 +543,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         <BDropdownAction
           width="w-96"
           align="end"
-          triggerClass={`${requestTypeFilter || timeRangeType !== 'recent' || recentHours !== 1 || sortBy !== 'timestamp' || sortOrder !== 'desc' ? 'nx-btn-primary' : 'nx-btn-ghost'} nx-btn-md`}
+          triggerVariant={requestTypeFilter || timeRangeType !== 'recent' || recentHours !== 1 || sortBy !== 'timestamp' || sortOrder !== 'desc' ? 'default' : 'ghost'}
         >
             {#snippet trigger()}
               {$_('logs.moreFilters')}
@@ -590,12 +579,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   <div class="label py-1">
                     <span class="nx-field-label">{$_('logs.recentHours')}</span>
                   </div>
-                  <input
-                    type="number"
-                    bind:value={recentHours}
-                    min="1"
-                    class="nx-input"
-                  />
+                  <Input type="number" bind:value={recentHours} min="1" />
                 </div>
               {/if}
 
@@ -605,22 +589,14 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   <div class="label py-1">
                     <span class="nx-field-label">{$_('logs.startTime')}</span>
                   </div>
-                  <input
-                    type="datetime-local"
-                    bind:value={customStartTime}
-                    class="nx-input min-w-0"
-                  />
+                  <Input type="datetime-local" bind:value={customStartTime} class="min-w-0" />
                 </div>
 
                 <div class="col-span-2 min-w-0 space-y-1">
                   <div class="label py-1">
                     <span class="nx-field-label">{$_('logs.endTime')}</span>
                   </div>
-                  <input
-                    type="datetime-local"
-                    bind:value={customEndTime}
-                    class="nx-input min-w-0"
-                  />
+                  <Input type="datetime-local" bind:value={customEndTime} class="min-w-0" />
                 </div>
               {/if}
 
@@ -640,20 +616,19 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             </div>
           </BDropdownAction>
           {#if activeFiltersCount > 0}
-            <button
-              type="button"
-              class="nx-btn-ghost nx-btn-md focus-visible:ring-2 focus-visible:ring-nexus-500"
+            <Button
+              variant="ghost"
               onclick={clearAllFilters}
             >
               {$_('logs.resetFilters')}
-            </button>
+            </Button>
           {/if}
         </div>
 
         <!-- 右侧：刷新和操作按钮组 -->
         <div class="ml-auto flex items-center gap-2 flex-wrap">
           <!-- 刷新设置下拉菜单 -->
-          <BDropdownAction width="w-64" align="end" triggerClass="nx-btn-outline nx-btn-md">
+          <BDropdownAction width="w-64" align="end" triggerVariant="outline">
             {#snippet trigger()}
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -708,14 +683,13 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </BDropdownAction>
 
           <!-- 手动刷新按钮 -->
-          <button
-            type="button"
-            class="nx-btn-outline nx-btn-md"
+          <Button
+            variant="outline"
             onclick={manualRefresh}
             disabled={loading}
           >
             {#if loading}
-              <LoadingIndicator label="" size="xs" centered={false} />
+              <LoadingIndicator label="" size="xs" tone="light" centered={false} />
             {:else}
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -733,10 +707,10 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
               </svg>
             {/if}
             <span>{$_('common.refresh')}</span>
-          </button>
+          </Button>
 
           <!-- 导出按钮 -->
-          <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerClass="nx-btn-ghost nx-btn-md">
+          <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerVariant="ghost">
             {#snippet trigger()}
               <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -751,7 +725,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
       <!-- 窄屏布局（<768px）：底部操作抽屉 -->
       <div class="flex md:hidden shrink-0 items-center gap-2">
         <Sheet.Root bind:open={mobileActionsOpen} preventScroll>
-          <Sheet.Trigger class="nx-btn-ghost nx-btn-md whitespace-nowrap">
+          <Sheet.Trigger class={cn(buttonVariants({ variant: 'ghost' }), 'whitespace-nowrap')}>
             <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
             </svg>
@@ -780,7 +754,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                 </div>
                 <div class="min-w-0 space-y-1">
                   <label for="logs-mobile-status" class="nx-field-label !text-xs !tracking-normal">{$_('logs.status')}</label>
-                  <input id="logs-mobile-status" type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" class="nx-input w-full" />
+                  <Input id="logs-mobile-status" type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" />
                 </div>
                 <div class="min-w-0 space-y-1">
                   <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.result')}</span>
@@ -797,17 +771,17 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                 {#if timeRangeType === 'recent'}
                   <div class="col-span-2 min-w-0 space-y-1">
                     <label for="logs-mobile-hours" class="nx-field-label !text-xs !tracking-normal">{$_('logs.recentHours')}</label>
-                    <input id="logs-mobile-hours" type="number" bind:value={recentHours} min="1" class="nx-input w-full" />
+                    <Input id="logs-mobile-hours" type="number" bind:value={recentHours} min="1" />
                   </div>
                 {/if}
                 {#if timeRangeType === 'custom'}
                   <div class="col-span-2 min-w-0 space-y-1">
                     <label for="logs-mobile-start" class="nx-field-label !text-xs !tracking-normal">{$_('logs.startTime')}</label>
-                    <input id="logs-mobile-start" type="datetime-local" bind:value={customStartTime} class="nx-input w-full min-w-0" />
+                    <Input id="logs-mobile-start" type="datetime-local" bind:value={customStartTime} class="min-w-0" />
                   </div>
                   <div class="col-span-2 min-w-0 space-y-1">
                     <label for="logs-mobile-end" class="nx-field-label !text-xs !tracking-normal">{$_('logs.endTime')}</label>
-                    <input id="logs-mobile-end" type="datetime-local" bind:value={customEndTime} class="nx-input w-full min-w-0" />
+                    <Input id="logs-mobile-end" type="datetime-local" bind:value={customEndTime} class="min-w-0" />
                   </div>
                 {/if}
                 <div class="col-span-2 min-w-0 space-y-1">
@@ -831,14 +805,14 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <div class="shrink-0 border-t border-carbon-600 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]" data-testid="logs-mobile-actions-footer">
               <div class="grid grid-cols-2 gap-2">
                 {#if activeFiltersCount > 0}
-                  <button type="button" class="nx-btn-ghost nx-btn-md w-full focus-visible:ring-2 focus-visible:ring-nexus-500" onclick={clearAllFilters}>{$_('logs.resetFilters')}</button>
+                  <Button variant="ghost" class="w-full" onclick={clearAllFilters}>{$_('logs.resetFilters')}</Button>
                 {/if}
-                <button type="button" class="nx-btn-primary nx-btn-md w-full" class:col-span-2={activeFiltersCount === 0} onclick={manualRefresh} disabled={loading}>
-                  {#if loading}<LoadingIndicator label="" size="xs" centered={false} />{/if}
+                <Button class={cn('w-full', activeFiltersCount === 0 && 'col-span-2')} onclick={manualRefresh} disabled={loading}>
+                  {#if loading}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}
                   {$_('common.refresh')}
-                </button>
-                <button type="button" class="nx-btn-ghost nx-btn-md w-full" onclick={() => handleExport('json')}>JSON</button>
-                <button type="button" class="nx-btn-ghost nx-btn-md w-full" onclick={() => handleExport('csv')}>CSV</button>
+                </Button>
+                <Button variant="ghost" class="w-full" onclick={() => handleExport('json')}>JSON</Button>
+                <Button variant="ghost" class="w-full" onclick={() => handleExport('csv')}>CSV</Button>
               </div>
             </div>
           </Sheet.Content>
@@ -850,7 +824,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     {#if activeFiltersCount > 0}
       <section aria-label={$_('logs.filters')} class="flex items-center gap-2 flex-wrap px-1">
         {#if scopeFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
             <span class="font-medium">{$_(`logs.scope.${scopeFilter}`)}</span>
             <button
@@ -866,7 +840,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if searchTerm.trim()}
-          <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2.5 py-0.5 font-mono text-[11px] tracking-command text-zinc-300">
+          <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2.5 py-0.5 font-mono text-label tracking-command text-zinc-300">
             <span class="text-xs uppercase opacity-70">{$_('logs.searchTerm')}:</span>
             <span class="font-medium normal-case">{searchTerm}</span>
             <button
@@ -883,7 +857,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if transportTypeFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.transportType')}:</span>
             <span class="font-medium">{transportTypeLabel(transportTypeFilter)}</span>
             <button
@@ -899,7 +873,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if method}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.method')}:</span>
             <span class="font-medium">{method}</span>
             <button
@@ -916,7 +890,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if statusFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.status')}:</span>
             <span class="font-medium">{statusFilter}</span>
             <button
@@ -933,7 +907,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if resultStateFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.result')}:</span>
             <span class="font-medium">{$_(`logs.resultStates.${resultStateFilter}`)}</span>
             <button
@@ -950,7 +924,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if requestTypeFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.requestType')}:</span>
             <span class="font-medium">{$_(`logs.requestType_${requestTypeFilter}`)}</span>
             <button
@@ -967,7 +941,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if hasRetryFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.chain.onlyRetries')}:</span>
             <span class="font-medium">{hasRetryFilter ? $_('common.yes') : $_('common.no')}</span>
             <button
@@ -985,14 +959,14 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 border px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command transition-colors {hasRetryFilter === true ? 'border-amber-500/60 bg-amber-500/10 text-amber-300' : 'border-carbon-500 bg-carbon-800 text-zinc-400 hover:text-zinc-200'}"
+          class="inline-flex items-center gap-1.5 border px-2.5 py-0.5 font-mono text-label uppercase tracking-command transition-colors {hasRetryFilter === true ? 'border-amber-500/60 bg-amber-500/10 text-amber-300' : 'border-carbon-500 bg-carbon-800 text-zinc-400 hover:text-zinc-200'}"
           onclick={() => hasRetryFilter = hasRetryFilter === true ? undefined : true}
         >
           {$_('logs.chain.onlyRetries')}
         </button>
 
         {#if timeRangeType === 'recent' && recentHours !== 1}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.recentTime')} {recentHours}h</span>
             <button
@@ -1009,7 +983,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'custom'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.customTime')}</span>
             <button
@@ -1026,7 +1000,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'all'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.allTime')}</span>
             <button
@@ -1043,7 +1017,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if sortBy !== 'timestamp' || sortOrder !== 'desc'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-command text-nexus-300">
+          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="text-xs opacity-70">{$_('logs.sortBy')}:</span>
             <span class="font-medium">{$_(`logs.sortBy${sortBy.charAt(0).toUpperCase() + sortBy.slice(1)}`)} {sortOrder === 'asc' ? '↑' : '↓'}</span>
             <button
@@ -1069,28 +1043,27 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     </PanelCard>
   {:else if error}
     <PanelCard title={$_('common.error')} tag="ERR" stripe="red">
-      <p class="font-mono text-[11px] uppercase tracking-command text-red-300">{error}</p>
+      <p class="font-mono text-label uppercase tracking-command text-red-300">{error}</p>
     </PanelCard>
   {:else if logs.length === 0}
     {#if activeFiltersCount > 0}
       <PanelCard title={$_('logs.noMatchingData')} tag="EMPTY" stripe="zinc">
         <div class="py-6 flex flex-col items-center justify-center gap-3 text-center" data-testid="logs-empty-state">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+          <span class="font-mono text-label uppercase tracking-command text-zinc-500">
             {$_('logs.noMatchingData')}
           </span>
-          <button
-            type="button"
-            class="nx-btn-ghost nx-btn-md focus-visible:ring-2 focus-visible:ring-nexus-500"
+          <Button
+            variant="ghost"
             onclick={clearAllFilters}
           >
             {$_('logs.resetFilters')}
-          </button>
+          </Button>
         </div>
       </PanelCard>
     {:else}
       <PanelCard title={$_('logs.noData')} tag="EMPTY" stripe="zinc">
         <div class="py-6 text-center" data-testid="logs-empty-state">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+          <span class="font-mono text-label uppercase tracking-command text-zinc-500">
             {$_('logs.noData')}
           </span>
         </div>
@@ -1130,7 +1103,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             {#each logs as log, index (log.chainId)}
               {@const presentation = listResultPresentation(log, $_)}
               <tr class="group border-b border-carbon-600/60 hover:bg-carbon-700/40 transition-colors" data-testid={index === 0 ? 'logs-row-first' : undefined}>
-                <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400">{formatTime(log.startedAt || log.chainStartTs || log.timestamp)}</td>
+                <td class="py-2.5 px-4 font-mono text-label text-zinc-400">{formatTime(log.startedAt || log.chainStartTs || log.timestamp)}</td>
                 <td class="py-2.5 px-4">
                   <span class="nx-feature-tag">{$_(`logs.scope.${log.scope}`)}</span>
                 </td>
@@ -1138,25 +1111,25 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   <span class="nx-feature-tag" title={log.transportType === null ? $_('logs.transportTypeUnrecorded') : undefined}>{transportTypeLabel(log.transportType)}</span>
                 </td>
                 <td class="py-2.5 px-4"><span class="nx-feature-tag">{log.method || log.operation || '—'}</span></td>
-                <td class="py-2.5 px-4 font-mono text-[12px] text-zinc-200 truncate max-w-xs" title={log.path}>
+                <td class="py-2.5 px-4 font-mono text-sm text-zinc-200 truncate max-w-xs" title={log.path}>
                   {log.path}
                 </td>
                 <td class="py-2.5 px-4"><span class="nx-feature-tag">{httpStatusLabel(log.chainStatus ?? log.status)}</span></td>
                 <td class="py-2.5 px-4">
                   <span
-                    class={`inline-flex border px-2 py-0.5 font-mono text-[11px] ${resultStateTone(log.result.state)}`}
+                    class={`inline-flex border px-2 py-0.5 font-mono text-label ${resultStateTone(log.result.state)}`}
                     title={presentation.title || undefined}
                   >
                     {presentation.text}
                   </span>
                 </td>
-                <td class="py-2.5 px-4 text-right font-mono text-[11px] text-zinc-300 tabular-nums">
+                <td class="py-2.5 px-4 text-right font-mono text-label text-zinc-300 tabular-nums">
                   {log.result.state === 'running' ? '—' : formatDuration(log.chainDurationMs ?? log.duration)}
                 </td>
-                <td class="py-2.5 px-4 font-mono text-[11px] text-zinc-400 truncate max-w-xs" title={log.upstream || '-'}>
+                <td class="py-2.5 px-4 font-mono text-label text-zinc-400 truncate max-w-xs" title={log.upstream || '-'}>
                   {log.upstream || '—'}
                   {#if log.chainAttempts > 1}
-                    <span class="ml-1 text-amber-300 text-[10px]">{$_('logs.chain.attemptsSummary', { values: { count: log.chainAttempts } })}</span>
+                    <span class="ml-1 text-amber-300 text-2xs">{$_('logs.chain.attemptsSummary', { values: { count: log.chainAttempts } })}</span>
                   {/if}
                 </td>
                 <td class="py-2.5 px-4 text-right">
@@ -1175,7 +1148,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 
       <!-- Pagination -->
       <div class="flex flex-wrap justify-between items-center gap-2 px-4 py-3 border-t border-carbon-600 bg-carbon-900/60">
-        <span class="whitespace-nowrap font-mono text-[10px] uppercase tracking-command text-zinc-500">
+        <span class="whitespace-nowrap font-mono text-2xs uppercase tracking-command text-zinc-500">
           {$_('logs.showing', { values: { start: (page - 1) * limit + 1, end: Math.min(page * limit, total), total } })}
         </span>
         <div class="inline-flex shrink-0 whitespace-nowrap border border-carbon-500 bg-carbon-900">

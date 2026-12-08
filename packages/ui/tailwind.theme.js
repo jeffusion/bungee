@@ -72,6 +72,34 @@ module.exports = {
           cyan: '#22d3ee',
         },
       },
+      // Control size ladder — the single source of truth for every form control
+      // height. Defined in rem against the 14px root set in app.css (1rem = 14px);
+      // pixels stay reserved for borders, radii and shadows.
+      height: {
+        'control-sm': '1.8571rem', // 26px — compact toolbar and dense-row controls
+        'control-md': '2.25rem', // 31.5px — default form controls
+        'control-lg': '2.8571rem', // 40px — prominent and touch-first actions
+        'control-touch': '3.1429rem', // 44px — touch targets
+      },
+      minHeight: {
+        'control-sm': '1.8571rem',
+        'control-md': '2.25rem',
+        'control-lg': '2.8571rem',
+        'control-touch': '3.1429rem',
+      },
+      width: {
+        'control-sm': '1.8571rem',
+        'control-md': '2.25rem',
+        'control-lg': '2.8571rem',
+        'control-touch': '3.1429rem',
+      },
+      minWidth: {
+        'control-touch': '3.1429rem',
+      },
+      fontSize: {
+        '2xs': ['0.7143rem', { lineHeight: '1rem' }], // 10px / 14px
+        label: ['0.7857rem', { lineHeight: '1.1429rem' }], // 11px / 16px
+      },
       letterSpacing: {
         industrial: '0.08em',
         command: '0.12em',

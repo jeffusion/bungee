@@ -4,6 +4,8 @@
   import { requestPluginControl } from '$api/client';
   import { IndustrialDialog, IndustrialToggle, StatusBadge } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
+  import { Textarea } from '$components/ui/textarea';
   import * as Dialog from '$components/ui/dialog';
   import SettingsSection from './SettingsSection.svelte';
 
@@ -67,9 +69,9 @@
 {#snippet body()}
   {#if draft}<form id={id + '-turnstile'} class="space-y-4" onsubmit={save} aria-label={t('turnstile.title')}>
     <div class="flex items-center gap-3"><IndustrialToggle id={id + '-enabled'} bind:checked={draft.enabled} disabled={busy || loading} label={t('turnstile.enabled')} /><label for={id + '-enabled'} class="nx-field-label cursor-pointer">{t('turnstile.enabled')}</label></div>
-    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.siteKey')}</span><input class="nx-input" bind:value={draft.siteKey} required={draft.enabled} disabled={busy || loading} /></label>
-    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.secret')}</span><input class="nx-input" type="password" autocomplete="new-password" bind:value={secret} required={draft.enabled && !draft.hasSecret} placeholder={draft.hasSecret ? t('admin.secretRetained') : ''} disabled={busy || loading} /></label>
-    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.hostnames')}</span><textarea class="nx-input h-24" bind:value={hostnames} required={draft.enabled} disabled={busy || loading}></textarea></label>
+    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.siteKey')}</span><Input bind:value={draft.siteKey} required={draft.enabled} disabled={busy || loading} /></label>
+    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.secret')}</span><Input type="password" autocomplete="new-password" bind:value={secret} required={draft.enabled && !draft.hasSecret} placeholder={draft.hasSecret ? t('admin.secretRetained') : ''} disabled={busy || loading} /></label>
+    <label class="grid gap-1"><span class="nx-field-label">{t('turnstile.hostnames')}</span><Textarea class="h-24" bind:value={hostnames} required={draft.enabled} disabled={busy || loading} /></label>
     {#if dirty}<p role="status" class="text-sm text-amber-400">{t('turnstile.pending')}</p>{/if}
     {#if error}<p role="alert" class="text-sm text-red-400">{error}</p>{/if}
   </form>{/if}

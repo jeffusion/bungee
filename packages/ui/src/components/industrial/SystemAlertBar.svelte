@@ -54,10 +54,10 @@
 
     <div class="min-w-0 flex flex-col">
       {#if title}
-        <span class="font-mono text-[12px] font-bold uppercase tracking-command text-zinc-100 truncate">{title}</span>
+        <span class="font-mono text-sm font-bold uppercase tracking-command text-zinc-100 truncate">{title}</span>
       {/if}
       {#if subtitle}
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500 truncate">{subtitle}</span>
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500 truncate">{subtitle}</span>
       {/if}
       <slot />
     </div>

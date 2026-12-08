@@ -446,7 +446,7 @@
 </script>
 
 {#snippet outcomeSummary(row: UpstreamOutcomeStats)}
-  <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] leading-relaxed">
+  <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-2xs leading-relaxed">
     <span class="text-zinc-300">{$_('dashboardLayout.successfulRequests')} {row.successRequests ?? '—'} · {row.successRate != null ? `${row.successRate.toFixed(2)}%` : '—'}</span>
     <span class:text-red-300={(row.failedRequests ?? 0) > 0} class="text-zinc-400">{$_('dashboardLayout.failedRequests')} {row.failedRequests ?? '—'} · {row.failureRate != null ? `${row.failureRate.toFixed(2)}%` : '—'}</span>
     {#if row.cancelledRequests > 0}
@@ -505,7 +505,7 @@
       {#if servicesStats && servicesStats.unhealthyEndpoints > 0}
         <SystemAlertBar tone="danger" title={$_('dashboard.unhealthyEndpoints', { values: { count: servicesStats.unhealthyEndpoints } })}
           subtitle={$_('dashboardLayout.healthWarning')} class="mb-4">
-          {#snippet action()}<a href="/#/services" class="nx-btn-outline">{$_('nav.services')}</a>{/snippet}
+          {#snippet action()}<Button variant="outline" href="/#/services">{$_('nav.services')}</Button>{/snippet}
         </SystemAlertBar>
       {/if}
       {#if configError || statsError}
@@ -544,7 +544,7 @@
     {/snippet}
     {#snippet content(definition: CardDefinition)}
       {#if definition.enabled === false}
-        <div class="flex h-full flex-col justify-center gap-1"><strong class="flex items-center gap-2 font-mono text-[11px] tracking-command text-zinc-300"><Plug class="h-4 w-4" />{$_('dashboardLayout.pluginDisabled')}</strong><p class="text-xs text-zinc-500">{$_('dashboardLayout.pluginSlotRetained')}</p><a href="/#/plugins" class="mt-1 text-xs text-nexus-300 hover:underline">{$_('nav.plugins')}</a></div>
+        <div class="flex h-full flex-col justify-center gap-1"><strong class="flex items-center gap-2 font-mono text-label tracking-command text-zinc-300"><Plug class="h-4 w-4" />{$_('dashboardLayout.pluginDisabled')}</strong><p class="text-xs text-zinc-500">{$_('dashboardLayout.pluginSlotRetained')}</p><a href="/#/plugins" class="mt-1 text-xs text-nexus-300 hover:underline">{$_('nav.plugins')}</a></div>
       {:else if definition.group === 'kpi'}
         {#if definition.id === 'kpi.cluster'}<StatusDot status={healthyStatus} />
         {:else}<Sparkline values={trendValues(definition.id)} tone={trendTone(definition.id)} />{/if}
@@ -555,7 +555,7 @@
         {@const unit = definition.id === 'chart.latency' ? 'MS' : definition.id === 'chart.success' ? '%' : 'REQ'}
         <div class="flex h-full min-h-0 flex-col gap-2.5" data-testid={definition.id === 'chart.requests' ? 'dashboard-chart-traffic' : undefined}>
           <div class="dashboard-chart-summary flex max-h-[22px] flex-wrap items-baseline gap-x-[18px] gap-y-1.5 overflow-hidden">
-            <span class="flex items-baseline gap-1.5 font-display text-lg font-bold leading-none text-zinc-100">{values.length ? definition.id === 'chart.latency' ? Math.round(calculatedStats?.avgResponseTime ?? 0).toLocaleString() : definition.id === 'chart.success' ? calculatedStats?.successRate?.toFixed(2) ?? '—' : total.toLocaleString() : '—'}<small class="font-mono text-[10px] font-normal tracking-chiseled text-zinc-500">{unit}</small></span>
+            <span class="flex items-baseline gap-1.5 font-display text-lg font-bold leading-none text-zinc-100">{values.length ? definition.id === 'chart.latency' ? Math.round(calculatedStats?.avgResponseTime ?? 0).toLocaleString() : definition.id === 'chart.success' ? calculatedStats?.successRate?.toFixed(2) ?? '—' : total.toLocaleString() : '—'}<small class="font-mono text-2xs font-normal tracking-chiseled text-zinc-500">{unit}</small></span>
             {#if definition.id === 'chart.success'}
               <span class="dashboard-stat">{$_('dashboardLayout.lowest')} <b>{samples.length ? `${Math.min(...samples).toFixed(1)}%` : '—'}</b></span>
               <span class="dashboard-stat">{$_('dashboardLayout.cancelledRequests')} <b>{calculatedStats?.cancelledRequests.toLocaleString() ?? '—'}</b></span>
@@ -581,7 +581,7 @@
                 <MetricBar label={upstreamHost(row.upstream)} value={row.totalRequests} max={row.totalRequests} tone="neutral"
                   valueLabel={`${$_('dashboardLayout.total')} ${row.totalRequests.toLocaleString()}`}
                   segments={statusSegments.map(segment => ({ label: segment.key === 'statusOther' ? $_('dashboardLayout.otherStatus') : segment.label, value: row.httpStatusCounts?.[segment.key] ?? 0, tone: segment.tone }))} />
-                <dl class="dashboard-status-breakdown font-mono text-[10px] tabular-nums">
+                <dl class="dashboard-status-breakdown font-mono text-2xs tabular-nums">
                   {#each statusSegments as segment}
                     <div class="min-w-0" data-status={segment.key}>
                       <dt class="flex items-center gap-1.5 text-zinc-400"><i class="h-2 w-2 shrink-0 {segment.color}" aria-hidden="true"></i>{segment.key === 'statusOther' ? $_('dashboardLayout.otherStatus') : segment.label}</dt>
@@ -634,7 +634,7 @@
           {#if serviceRows.length}<div class="min-h-0 flex-1">
             <BCarouselList items={serviceRows} itemKey={row => row.id} gap={0} labels={carouselLabels} ariaLabel={$_('dashboard.serviceOverview')}>
               {#snippet children(row, measuring)}
-              <div class="dashboard-health-row" data-testid={measuring ? undefined : 'service-overview-row'}><StatusDot status={row.status} /><span class="truncate font-mono text-xs font-semibold tracking-tight text-zinc-200" title={row.name}>{row.name}</span><span class="font-mono text-[10px] tracking-industrial {healthTextClass[row.health.state]}"><HealthSummary aggregate={row.health} showDot={false} /></span>
+              <div class="dashboard-health-row" data-testid={measuring ? undefined : 'service-overview-row'}><StatusDot status={row.status} /><span class="truncate font-mono text-xs font-semibold tracking-tight text-zinc-200" title={row.name}>{row.name}</span><span class="font-mono text-2xs tracking-industrial {healthTextClass[row.health.state]}"><HealthSummary aggregate={row.health} showDot={false} /></span>
                 <MetricBar class="col-start-2 col-end-4" label={$_('dashboardLayout.endpoints')}
                   value={row.ratio} tone={row.status === 'idle' ? 'neutral' : row.status === 'accent' ? 'accent' : row.status}
                   valueLabel={row.health.unknown > 0 ? $_('runtime.unavailable') : `${row.ratio.toFixed(0)}%`} />
@@ -652,12 +652,12 @@
               {#snippet children(row, measuring)}
               <div class="dashboard-health-row" data-testid={measuring ? undefined : 'route-overview-row'}><StatusDot status={row.target.kind === 'direct_response' ? 'accent' : healthDotStatus[row.healthAgg.state]} />
                 <a href="/#/routes/edit/{encodeURIComponent(row.route.path)}" class="truncate font-mono text-xs font-semibold text-nexus-300 hover:text-nexus-200 hover:underline" title={row.route.path}>{row.route.path}</a>
-                <span class="font-mono text-[10px] tracking-industrial {healthTextClass[row.healthAgg.state]}">{#if row.target.kind === 'direct_response'}{$_('dashboardLayout.directResponse')}{:else}<HealthSummary aggregate={row.healthAgg} showDot={false} />{/if}</span>
+                <span class="font-mono text-2xs tracking-industrial {healthTextClass[row.healthAgg.state]}">{#if row.target.kind === 'direct_response'}{$_('dashboardLayout.directResponse')}{:else}<HealthSummary aggregate={row.healthAgg} showDot={false} />{/if}</span>
                 <div class="col-start-2 col-end-4 flex min-w-0 flex-wrap items-center gap-1.5">
-                  <span class="truncate font-mono text-[10px] tracking-industrial {row.target.kind === 'missing_service' ? 'text-red-300' : 'text-zinc-400'}" title={row.target.serviceName}>
+                  <span class="truncate font-mono text-2xs tracking-industrial {row.target.kind === 'missing_service' ? 'text-red-300' : 'text-zinc-400'}" title={row.target.serviceName}>
                     → {#if row.target.endpointCount}{row.target.endpointCount} EP{/if}{#if row.target.serviceNames?.length}{row.target.endpointCount ? ' + ' : ''}SVC {row.target.serviceName}{:else if row.target.kind === 'direct_response'}{$_('dashboardLayout.directResponse')}{:else if !row.target.endpointCount}—{/if}
                   </span>
-                  {#each row.featureTags as tag}<span class="dashboard-feature-tag border border-carbon-600 bg-carbon-900/60 px-1.5 font-mono text-[9px] leading-4 tracking-command text-zinc-400">{tag}</span>{/each}
+                  {#each row.featureTags as tag}<span class="dashboard-feature-tag border border-carbon-600 bg-carbon-900/60 px-1.5 font-mono text-2xs leading-4 tracking-command text-zinc-400">{tag}</span>{/each}
                 </div>
               </div>
               {/snippet}

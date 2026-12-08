@@ -10,7 +10,7 @@
 
 <FormPrimitive.Legend
 	{...$$restProps}
-	class={cn("data-[fs-error]:text-red-400 font-mono text-[11px] uppercase tracking-command text-zinc-400 leading-none", className)}
+	class={cn("data-[fs-error]:text-red-400 font-mono text-label uppercase tracking-command text-zinc-400 leading-none", className)}
 	let:legendAttrs
 >
 	<slot {legendAttrs} />

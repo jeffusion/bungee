@@ -38,7 +38,7 @@
     <svg viewBox="0 0 24 24" class="h-4 w-4 text-nexus-400" fill="none" stroke="currentColor" stroke-width="1.8">
       <path stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M4 12h10M4 17h7" />
     </svg>
-    <span class="font-mono text-[11px] uppercase tracking-command text-zinc-200">{$_('serviceEditor.loadBalancing.title')}</span>
+    <span class="font-mono text-label uppercase tracking-command text-zinc-200">{$_('serviceEditor.loadBalancing.title')}</span>
   </div>
 
   <p class="text-xs text-zinc-500">{$_('serviceEditor.loadBalancing.help')}</p>
@@ -73,7 +73,7 @@
           value={hashHeader}
           oninput={(e) => { hashHeader = (e.target as HTMLInputElement).value; syncModel(); }}
         />
-        <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('serviceEditor.loadBalancing.hashHeaderHelp')}</span>
+        <span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('serviceEditor.loadBalancing.hashHeaderHelp')}</span>
       </div>
 
       <div class="space-y-1.5">
@@ -87,7 +87,7 @@
           value={hashExpression}
           oninput={(e) => { hashExpression = (e.target as HTMLInputElement).value; syncModel(); }}
         />
-        <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('serviceEditor.loadBalancing.hashExpressionHelp')}</span>
+        <span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('serviceEditor.loadBalancing.hashExpressionHelp')}</span>
       </div>
     {/if}
   </div>

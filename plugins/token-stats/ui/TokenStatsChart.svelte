@@ -33,7 +33,7 @@
 </script>
 
 {#snippet headerActions()}
-  <a href={`/#/extensions/${pluginName}/statistics`} class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-zinc-400 hover:text-nexus-300 hover:underline">{t('page.viewModels')} <span>→</span></a>
+  <a href={`/#/extensions/${pluginName}/statistics`} class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-label text-zinc-400 hover:text-nexus-300 hover:underline">{t('page.viewModels')} <span>→</span></a>
 {/snippet}
 
 <div class="flex h-full min-h-0 flex-col gap-2" data-testid="plugin-widget-token-stats">

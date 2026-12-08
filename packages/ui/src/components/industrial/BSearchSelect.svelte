@@ -32,7 +32,7 @@
   const hasMore = $derived(!!remoteSearch && loadedPage > 0 && loadedPage * pageSize < total);
   const custom = $derived(creatable && !!keyword.trim() && !visible.some(option => option.value === keyword.trim()));
   const confirmedLabel = $derived(options.find(option => option.value === value)?.label || savedLabel || value);
-  const fieldHeight = $derived(size === 'small' ? 'h-[30px]' : size === 'large' ? 'h-[38px]' : 'h-[34px]');
+  const fieldHeight = $derived(size === 'small' ? 'h-control-sm' : size === 'large' ? 'h-control-lg' : 'h-control-md');
   const fieldTone = $derived(status === 'error' ? 'border-red-500' : status === 'warning' ? 'border-amber-500' : 'border-carbon-500');
   const resetKey = $derived(remoteSearch?.resetKey);
 
@@ -148,7 +148,7 @@
         role="combobox" aria-label={label} aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={open}
         aria-controls={open ? listId : undefined} aria-activedescendant={open && highlighted >= 0 ? `${listId}-${highlighted}` : undefined}
         aria-invalid={status === 'error' ? 'true' : undefined} autocomplete="off" data-testid={searchTestId}
-        class="h-full min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[11px] font-normal text-zinc-200 outline-none placeholder:text-zinc-400 placeholder:font-normal"
+        class="h-full min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-xs font-normal text-zinc-200 outline-none placeholder:text-zinc-400 placeholder:font-normal"
         use:listen={{ click: show, focus: () => { if (!open) input?.select(); }, input: event => edit(event.currentTarget.value), keydown }} />
       {#if allowClear && value && !disabled && !loading}
         <button type="button" class="shrink-0 text-zinc-400 hover:text-red-300 focus-visible:outline focus-visible:outline-nexus-500" aria-label={labels.clear}

@@ -4,6 +4,7 @@
   import { parseRequestedScopeId } from '$components/domain/plugin/scope-workspace';
   import { _, isLoading } from 'svelte-i18n';
   import AlertCircle from 'lucide-svelte/icons/alert-circle';
+  import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
   import RouteIcon from 'lucide-svelte/icons/route';
@@ -228,7 +229,7 @@
       <p class="text-sm text-zinc-400">{t('ui.intro')}</p>
     </div>
     <Button variant="ghost" size="sm" disabled={loading || saving || statsBusy} onclick={() => reload(true)}>
-      <RefreshCw class="mr-1.5 h-3.5 w-3.5 {(loading || statsBusy) ? 'motion-safe:animate-spin' : ''}" aria-hidden="true" />
+      <RefreshCw class="h-3.5 w-3.5 {(loading || statsBusy) ? 'motion-safe:animate-spin' : ''}" aria-hidden="true" />
       {t('ui.refresh')}
     </Button>
   </header>
@@ -266,7 +267,7 @@
             <p class="font-mono text-xs font-bold uppercase tracking-command text-zinc-200">{t('ui.noRoutesTitle')}</p>
             <p class="text-sm text-zinc-400">{t('ui.noRoutes')}</p>
           </div>
-          <a href="/#/routes" class="nx-btn-primary mt-1">{t('ui.goRoutes')}</a>
+          <Button href="/#/routes" class="mt-1">{t('ui.goRoutes')}</Button>
         </div>
       </PanelCard>
     {:else}
@@ -359,22 +360,24 @@
         <div class="min-w-0">
           {#if route}
             <PanelCard title={t('ui.currentRoute')}>
-              <code
-                slot="title-extra"
-                class="ml-1 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-xs font-medium normal-case tracking-normal text-zinc-100"
-                title={route.path}
-              >{route.path}</code>
-              <div slot="actions" class="hidden items-center gap-1.5 lg:flex">
-                {#if dirty}<StatusBadge variant="online">{t('ui.unsaved')}</StatusBadge>{/if}
-                <StatusBadge variant={routeTone(route)}>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
-                <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}</Button>
+              <div slot="title-extra" class="flex min-w-0 items-center gap-2">
+                <code class="min-w-0 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-sm font-medium normal-case tracking-normal text-zinc-100" title={route.path}>{route.path}</code>
+                <span class="hidden shrink-0 items-center gap-1.5 sm:inline-flex">
+                  <StatusBadge variant={routeTone(route)} dot>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
+                  {#if dirty}<StatusBadge variant="online" dot>{t('ui.unsaved')}</StatusBadge>{/if}
+                </span>
+              </div>
+              <div slot="actions" class="hidden sm:flex">
+                <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
               </div>
 
-              <div class="space-y-3">
-                <div class="flex flex-wrap items-center gap-2 lg:hidden">
-                  {#if dirty}<StatusBadge variant="online">{t('ui.unsaved')}</StatusBadge>{/if}
-                  <StatusBadge variant={routeTone(route)}>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
-                  <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}</Button>
+              <div class="flex flex-col gap-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 sm:hidden">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge variant={routeTone(route)} dot>{t(`ui.${redactionRouteBindingStatus(route)}`)}</StatusBadge>
+                    {#if dirty}<StatusBadge variant="online" dot>{t('ui.unsaved')}</StatusBadge>{/if}
+                  </div>
+                  <Button href={routeHref} variant="ghost" size="sm">{t('ui.editRoute')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
                 </div>
                 {#if problem}
                   <div role="alert" class="flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-200">
@@ -418,9 +421,9 @@
                 <div>
                   {#if problem !== 'conflict' && !saving && !loading}
                     {#if invalid && Array.isArray(draft) && draft.length > 0}
-                      <span class="font-mono text-[11px] text-red-300">{t('ui.fixHint')}</span>
+                      <span class="font-mono text-label text-red-300">{t('ui.fixHint')}</span>
                     {:else if dirty && route.binding && Array.isArray(draft) && draft.length === 0}
-                      <span class="font-mono text-[11px] text-zinc-400">{t('ui.removeHint')}</span>
+                      <span class="font-mono text-label text-zinc-400">{t('ui.removeHint')}</span>
                     {:else if !dirty && redactionRouteBindingStatus(route) === 'configured'}
                       <span class="text-sm text-zinc-400">{t('ui.savedConfig')}</span>
                     {/if}
@@ -430,7 +433,7 @@
                 <div class="flex flex-wrap items-center gap-2.5">
                   {#if problem === 'conflict'}
                     <Button variant="outline" disabled={saving || loading} onclick={() => reload()}>
-                      <RefreshCw class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                      <RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
                       {dirty ? t('ui.reload') : t('ui.reloadClean')}
                     </Button>
                   {:else}
@@ -443,7 +446,7 @@
                       <Button variant="destructive" disabled={!canRemove || saving || loading || writeBlocked} onclick={() => commit(true)}>{t('ui.removeBinding')}</Button>
                     {/if}
                     <Button variant="default" disabled={!canCommit || saving || loading || writeBlocked} onclick={() => commit(false)}>
-                      <Save class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                      <Save class="h-3.5 w-3.5" aria-hidden="true" />
                       {t(saving ? 'ui.saving' : 'ui.save')}
                     </Button>
                   {/if}

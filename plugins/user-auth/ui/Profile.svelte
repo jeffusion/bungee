@@ -6,6 +6,7 @@
   import { logout, getAuthStateRevision, isAuthenticationStateCurrent } from '$stores/auth';
   import { PanelCard, LoadingIndicator, StatusBadge, IndustrialDialog } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import LoginProviderIcon from './LoginProviderIcon.svelte';
   import { validPassword, authorizationUrl, type User, type Connection, type Identity } from './contracts';
 
@@ -162,9 +163,9 @@
 
 {#snippet passwordBody()}
       <form id={id + '-password'} class="space-y-3" onsubmit={change} aria-busy={busy} aria-label={t('settings.passwordTitle')}>
-        <label class="grid gap-1"><span class="nx-field-label">{t('settings.currentPassword')}</span><input class="nx-input" type="password" autocomplete="current-password" bind:value={currentPassword} required disabled={busy || !administrator} /></label>
-        <label class="grid gap-1"><span class="nx-field-label">{t('settings.newPassword')}</span><input class="nx-input" type="password" autocomplete="new-password" bind:value={password} required disabled={busy || !administrator} /></label>
-        <label class="grid gap-1"><span class="nx-field-label">{t('settings.confirmation')}</span><input class="nx-input" type="password" autocomplete="new-password" bind:value={confirmation} required disabled={busy || !administrator} /></label>
+        <label class="grid gap-1"><span class="nx-field-label">{t('settings.currentPassword')}</span><Input type="password" autocomplete="current-password" bind:value={currentPassword} required disabled={busy || !administrator} /></label>
+        <label class="grid gap-1"><span class="nx-field-label">{t('settings.newPassword')}</span><Input type="password" autocomplete="new-password" bind:value={password} required disabled={busy || !administrator} /></label>
+        <label class="grid gap-1"><span class="nx-field-label">{t('settings.confirmation')}</span><Input type="password" autocomplete="new-password" bind:value={confirmation} required disabled={busy || !administrator} /></label>
         {#if error}<p role="alert" class="text-sm text-red-400">{t(error)}</p>{/if}
       </form>
 {/snippet}

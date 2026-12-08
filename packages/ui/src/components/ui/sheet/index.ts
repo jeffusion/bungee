@@ -1,5 +1,6 @@
 import { Dialog as SheetPrimitive } from "bits-ui";
-import { type VariantProps, tv } from "tailwind-variants";
+import type { VariantProps } from "tailwind-variants";
+import { tv } from "$utils";
 import { cubicIn, cubicOut } from "svelte/easing";
 
 import Portal from "./sheet-portal.svelte";

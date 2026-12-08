@@ -76,7 +76,7 @@
             <h1 class="nx-display text-xl text-zinc-50 tracking-[0.06em]">
               {$_('login.title')}
             </h1>
-            <p class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+            <p class="font-mono text-label uppercase tracking-command text-zinc-500">
               {$_('login.subtitle')}
             </p>
           </div>
@@ -92,10 +92,10 @@
 
       <svelte:fragment slot="foot">
         <div class="flex items-center justify-between">
-          <span class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-600">
+          <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-600">
             BUNGEE REVERSE PROXY
           </span>
-          <span class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-600">
+          <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-600">
             v4.x
           </span>
         </div>

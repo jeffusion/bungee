@@ -7,6 +7,7 @@
   import { createManagementSetupContext } from '$api/management-setup';
   import { registerStaticPluginTranslations } from '$i18n/plugin-translations';
   import { PanelCard, LoadingIndicator } from '$components/industrial';
+  import { Button } from '$components/ui/button';
 
   let { onCompleted }: { onCompleted: () => void } = $props();
   let pageError = $state(''), ready = $state(false);
@@ -59,7 +60,7 @@
       <div class="px-4 py-6 space-y-5">
         <h1 class="nx-display text-xl text-zinc-50">{$_('management.setupTitle')}</h1>
         {#if pageError}<p role="alert" class="text-sm text-red-400">{$_(pageError)}</p>
-          {#if instance}<button class="nx-btn-ghost" onclick={() => instance && void check(instance)}>{$_('common.refresh')}</button>{/if}
+          {#if instance}<Button variant="ghost" onclick={() => instance && void check(instance)}>{$_('common.refresh')}</Button>{/if}
         {:else if !ProviderSetup}<p role="alert" class="text-sm text-zinc-400">{$_('management.setupComponentUnavailable')}</p>
         {:else if ready && instance}
           {#key instance.context}<ProviderSetup context={instance.context} />{/key}

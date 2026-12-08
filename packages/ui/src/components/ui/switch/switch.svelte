@@ -17,24 +17,24 @@
 
 	$: hasChildren = showChildren;
 
-	// Size scale — each size declares its full pixel contract.
-	// inner-space = width - 2 (border 1px each side)
+	// Size scale — each size declares its full rem contract against the 14px root.
+	// inner-space = width - 2px border (1px each side)
 	// checked translate-x = inner-space - thumb - right-gap (symmetric to left-gap)
 	$: sizeToken = {
 		large: {
-			root: "h-[28px] w-[50px]",
-			thumb: "h-[22px] w-[22px] data-[state=unchecked]:translate-x-[2px] data-[state=checked]:translate-x-[24px]",
-			glyph: "h-[14px] w-[14px]",
+			root: "h-[2rem] w-[3.5714rem]",
+			thumb: "h-[1.5714rem] w-[1.5714rem] data-[state=unchecked]:translate-x-[0.1429rem] data-[state=checked]:translate-x-[1.7143rem]",
+			glyph: "h-4 w-4",
 		},
 		default: {
-			root: "h-[22px] w-[40px]",
-			thumb: "h-[16px] w-[16px] data-[state=unchecked]:translate-x-[2px] data-[state=checked]:translate-x-[20px]",
-			glyph: "h-[10px] w-[10px]",
+			root: "h-[1.5714rem] w-[2.8571rem]",
+			thumb: "h-[1.1429rem] w-[1.1429rem] data-[state=unchecked]:translate-x-[0.1429rem] data-[state=checked]:translate-x-[1.4286rem]",
+			glyph: "h-2.5 w-2.5",
 		},
 		small: {
-			root: "h-[16px] w-[30px]",
-			thumb: "h-[12px] w-[12px] data-[state=unchecked]:translate-x-[1px] data-[state=checked]:translate-x-[15px]",
-			glyph: "h-[8px] w-[8px]",
+			root: "h-[1.1429rem] w-[2.1429rem]",
+			thumb: "h-[0.8571rem] w-[0.8571rem] data-[state=unchecked]:translate-x-[0.0714rem] data-[state=checked]:translate-x-[1.0714rem]",
+			glyph: "h-2 w-2",
 		},
 	}[size];
 </script>

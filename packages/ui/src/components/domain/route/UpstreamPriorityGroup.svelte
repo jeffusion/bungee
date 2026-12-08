@@ -34,8 +34,8 @@
   ondrop={event => drop(event)} role="group" data-testid="upstream-priority-group" data-priority={group.priority}>
   <div class="flex flex-wrap items-center gap-2.5 mb-3">
     <span class="nx-pill-accent">P{group.priority}</span>
-    <span class="font-mono text-[11px] uppercase tracking-command text-zinc-200">{$_('upstream.priorityGroup', { values: { priority: group.priority } })}</span>
-    <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">· {$_('upstream.loadBalancingGroup')}</span>
+    <span class="font-mono text-label uppercase tracking-command text-zinc-200">{$_('upstream.priorityGroup', { values: { priority: group.priority } })}</span>
+    <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">· {$_('upstream.loadBalancingGroup')}</span>
   </div>
   <div role="list" class="flex flex-col gap-2">
     {#each group.targets as target (target.key)}
