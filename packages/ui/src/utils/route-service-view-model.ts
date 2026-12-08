@@ -1,6 +1,7 @@
-import type { Route, Service, Upstream } from '$api/routes';
-import { findRuntimeUpstream, type RuntimeUpstreamsResponse } from '$api/runtime';
+import type { Route, Service, Upstream } from '../api/routes';
+import { findRuntimeUpstream, type RuntimeUpstreamsResponse } from '../api/runtime';
 import { sortBy } from 'lodash-es';
+import { topologyTargetLabel } from './route-topology';
 
 export type RouteTargetSummaryKind = 'service' | 'mixed' | 'custom_endpoints' | 'direct_response' | 'missing_service' | 'empty';
 
@@ -220,6 +221,105 @@ export function getServiceHealthAggregate(service: Partial<Service>, runtime: Ru
   else if (aggregate.unknown > 0) aggregate.state = 'unknown';
   else aggregate.state = 'unhealthy';
   return aggregate;
+}
+
+export type ServiceTargetPreviewState = ServiceHealthAggregate['state'] | 'disabled' | 'missing';
+
+export interface ServiceEndpointPreviewGroup {
+  kind: 'endpoint';
+  key: string;
+  target: string;
+  state: Exclude<ServiceTargetPreviewState, 'missing' | 'empty' | 'neutral'>;
+  count: number;
+  enabledCount: number;
+  disabledCount: number;
+  healthy: number;
+  halfOpen: number;
+  mixed: number;
+  unknown: number;
+  unhealthy: number;
+}
+
+export interface ServiceReferencePreviewItem {
+  kind: 'service';
+  key: string;
+  serviceId: string;
+  name: string | undefined;
+  state: ServiceTargetPreviewState;
+  aggregate: ServiceHealthAggregate | null;
+}
+
+export type ServiceTargetPreviewEntry = ServiceEndpointPreviewGroup | ServiceReferencePreviewItem;
+
+export interface ServiceTargetPreviewSummary {
+  items: ServiceTargetPreviewEntry[];
+  totalGroups: number;
+  overflowGroups: number;
+  totalTargets: number;
+  overflowTargets: number;
+}
+
+/** A display-only grouping of direct targets; configuration and endpoint identities are unchanged. */
+export function summarizeServiceTargets(
+  service: Partial<Service>, services: Service[] = [], runtime: RuntimeUpstreamsResponse | null = null, limit = 3,
+): ServiceTargetPreviewSummary {
+  const targets = [
+    ...(service.endpoints ?? []).map((endpoint, index) => ({
+      kind: 'endpoint' as const, endpoint, priority: endpoint.priority ?? 1, position: endpoint._position ?? index,
+    })),
+    ...(service.service_references ?? []).map(reference => ({
+      kind: 'service' as const, reference, priority: reference.priority, position: reference.position,
+    })),
+  ].sort((a, b) => a.priority - b.priority || a.position - b.position);
+  const groups = new Map<string, ServiceEndpointPreviewGroup>();
+  const entries: ServiceTargetPreviewEntry[] = [];
+  for (const target of targets) {
+    if (target.kind === 'service') {
+      const { reference } = target;
+      const linked = services.find(item => item._uid === reference.service_id);
+      const aggregate = linked && !reference.is_disabled ? getServiceHealthAggregate(linked, runtime, services) : null;
+      entries.push({ kind: 'service', key: `service:${reference.id}`, serviceId: reference.service_id, name: linked?.name,
+        state: reference.is_disabled ? 'disabled' : aggregate?.state ?? 'missing', aggregate });
+      continue;
+    }
+    const { endpoint } = target;
+    const label = topologyTargetLabel(endpoint.target, false);
+    let group = groups.get(label);
+    if (!group) {
+      group = { kind: 'endpoint', key: `endpoint:${label}`, target: label, state: 'disabled', count: 0,
+        enabledCount: 0, disabledCount: 0, healthy: 0, halfOpen: 0, mixed: 0, unknown: 0, unhealthy: 0 };
+      groups.set(label, group);
+      entries.push(group);
+    }
+    group.count++;
+    if (endpoint.is_disabled) {
+      group.disabledCount++;
+      continue;
+    }
+    group.enabledCount++;
+    const status = findRuntimeUpstream(runtime, service._uid ?? '', endpoint._uid)?.circuit_state;
+    if (status === 'HEALTHY') group.healthy++;
+    else if (status === 'HALF_OPEN') group.halfOpen++;
+    else if (status === 'MIXED') group.mixed++;
+    else if (status === 'UNHEALTHY') group.unhealthy++;
+    else group.unknown++;
+  }
+  for (const group of groups.values()) {
+    if (group.enabledCount === 0) continue;
+    if (group.healthy === group.enabledCount) group.state = 'healthy';
+    else if (group.healthy > 0 || group.halfOpen > 0) group.state = 'degraded';
+    else if (group.mixed > 0) group.state = 'mixed';
+    else if (group.unknown > 0) group.state = 'unknown';
+    else group.state = 'unhealthy';
+  }
+  const items = entries.slice(0, Math.max(0, limit));
+  return {
+    items,
+    totalGroups: entries.length,
+    overflowGroups: entries.length - items.length,
+    totalTargets: targets.length,
+    overflowTargets: targets.length - items.reduce((count, entry) => count + (entry.kind === 'endpoint' ? entry.count : 1), 0),
+  };
 }
 
 export function getRouteHealthAggregate(route: Partial<Route>, services: Service[] = [], runtime: RuntimeUpstreamsResponse | null = null): ServiceHealthAggregate {

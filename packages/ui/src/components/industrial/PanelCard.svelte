@@ -30,6 +30,12 @@
   /** Make the body scrollable when content overflows (flex-1 + overflow-y-auto). */
   export let scrollable: boolean = false;
 
+  /** Stretch the body to fill the available height between header and footer. */
+  export let fillBody: boolean = false;
+
+  /** Optional CSS classes for the title container. */
+  export let titleClass: string = '';
+
   /**
    * Visual emphasis. `raised` adds a deeper shadow (used on key dashboard
    * panels); `flat` is for nested panels inside another panel.
@@ -57,7 +63,7 @@
 </script>
 
 <article
-  class="{variant === 'raised' ? 'nx-panel-raised' : 'nx-panel'} {corners ? 'nx-bracketed' : ''} {scrollable ? 'flex flex-col' : ''} {extraClass}"
+  class="{variant === 'raised' ? 'nx-panel-raised' : 'nx-panel'} {corners ? 'nx-bracketed' : ''} {fillBody ? 'flex min-w-0 flex-col' : scrollable ? 'flex flex-col' : ''} {extraClass}"
 >
   {#if corners}
   <CornerBrackets />
@@ -65,7 +71,7 @@
 
   {#if !headless}
   <header class="nx-panel-head shrink-0">
-    <div class="nx-panel-head-title min-w-0 flex-1">
+    <div class="nx-panel-head-title min-w-0 flex-1 {titleClass}">
       <span class={stripeClass[stripe]} aria-hidden="true"></span>
       <span class="truncate" title={title}>{title}</span>
       <slot name="title-extra" />
@@ -81,7 +87,7 @@
   </header>
   {/if}
 
-  <div class="{flush ? '' : 'nx-panel-body'} {scrollable ? 'flex-1 overflow-y-auto min-h-0' : ''}">
+  <div class="{flush ? '' : 'nx-panel-body'} {fillBody ? 'flex flex-1 flex-col' : ''} {scrollable ? 'flex-1 overflow-y-auto min-h-0' : ''}">
     <slot />
   </div>
 
