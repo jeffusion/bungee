@@ -13,6 +13,7 @@
   import { BSelect as Select } from '$components/industrial';
   import { toast } from '$stores/toast';
   import * as Sheet from '$components/ui/sheet';
+  import { ChevronDown, Download, Menu, RefreshCw, Search, SlidersHorizontal } from 'lucide-svelte';
 
   // ---- Select option arrays (i18n-safe, constructed in reactive blocks) ----
 import { isLoading } from 'svelte-i18n';
@@ -361,15 +362,6 @@ let resultOptions = $derived($isLoading ? [] : [
   { value: '__all', label: $_('logs.resultStates.all') },
   ...RESULT_STATES.map(value => ({ value, label: $_(`logs.resultStates.${value}`) })),
 ]);
-let methodQuickFilterItems = $derived($isLoading ? [] : [
-  { value: '', label: $_('logs.allMethods') },
-  { value: 'GET', label: 'GET' },
-  { value: 'POST', label: 'POST' },
-  { value: 'PUT', label: 'PUT' },
-  { value: 'DELETE', label: 'DELETE' },
-  { value: 'PATCH', label: 'PATCH' },
-]);
-let resultQuickFilterItems = $derived(resultOptions);
 let resultSelectValue = $derived(resultStateFilter ?? '__all');
 let requestTypeOptions = $derived($isLoading ? [] : [
   { value: '', label: $_('logs.requestType_all') },
@@ -412,6 +404,13 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
   let activeFiltersCount = $derived(countLogFilters({ searchTerm, method, statusFilter, resultStateFilter, transportTypeFilter, scopeFilter,
     requestTypeFilter, hasRetryFilter, timeRangeType, recentHours, customStartTime, customEndTime,
     sortBy, sortOrder, page }));
+  let moreFiltersCount = $derived([
+    requestTypeFilter,
+    hasRetryFilter !== undefined,
+    timeRangeType !== 'recent' || recentHours !== 1,
+    sortBy !== 'timestamp' || sortOrder !== 'desc',
+  ].filter(Boolean).length);
+  let hasMoreFilters = $derived(moreFiltersCount > 0);
   // Reset pagination before dispatch, so a changed filter never queries a stale page.
   $effect(() => {
     if (!mounted) return;
@@ -434,402 +433,240 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 </script>
 
 <div class="nx-page py-5 space-y-5" data-testid="page-logs">
-  <!-- ===== Header ============================================ -->
-  <div class="flex items-center gap-3">
-    <span class="nx-stripe" aria-hidden="true"></span>
-    <div class="flex flex-col leading-tight">
-      <span class="nx-label">// REQUEST LOGS</span>
-      <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em]">{$_('logs.title')}</h1>
-    </div>
-  </div>
-
-  <!-- 统一操作栏（响应式设计） -->
-  <div class="mb-6">
-    <!-- 操作控制行 -->
-    <div class="flex items-start gap-2 mb-3 md:flex-wrap">
-      <!-- 搜索框（弹性伸缩） -->
-      <div class="flex-1 min-w-0 md:flex-[1_1_16rem]">
-        <Input type="text" bind:ref={searchInput} bind:value={searchTerm} aria-label={$_('logs.searchTerm')} placeholder={$_('logs.searchPlaceholder')} data-testid="logs-filter-path-input" />
+  <header class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-3">
+      <span class="nx-stripe" aria-hidden="true"></span>
+      <div class="flex flex-col leading-tight">
+        <span class="nx-label">// REQUEST LOGS</span>
+        <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em]">{$_('logs.title')}</h1>
       </div>
-
-      <!-- 桌面布局（≥768px）：控件按可用空间自然换行 -->
-      <div class="hidden md:flex min-w-0 items-start gap-2 flex-wrap flex-[2_1_36rem]">
-        <!-- 左侧：过滤按钮组 -->
-        <div class="flex items-center gap-2 flex-wrap">
-          <div data-testid="logs-filter-scope-select">
-            <BDropdownAction items={scopeOptions} onselect={onScopeChange}
-              triggerVariant={scopeFilter ? 'default' : 'ghost'}>
-              {#snippet trigger()}
-                {$_('logs.scopeTitle')}{#if scopeFilter}: {$_(`logs.scope.${scopeFilter}`)}{/if}
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                </svg>
-              {/snippet}
-            </BDropdownAction>
-          </div>
-          <div data-testid="logs-filter-type-select">
-            <BDropdownAction items={transportTypeOptions} onselect={onTransportTypeChange}
-              triggerVariant={transportTypeFilter ? 'default' : 'ghost'}>
-              {#snippet trigger()}
-                {$_('logs.transportType')}{#if transportTypeFilter}: {transportTypeLabel(transportTypeFilter)}{/if}
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                </svg>
-              {/snippet}
-            </BDropdownAction>
-          </div>
-          <!-- Method 下拉 -->
-          <div data-testid="logs-filter-method-select">
-            <BDropdownAction
-              items={methodQuickFilterItems}
-              onselect={(val) => method = val}
-              triggerVariant={method ? 'default' : 'ghost'}
-            >
-              {#snippet trigger()}
-                {$_('logs.method')}
-                {#if method}
-                  <span class="nx-feature-tag">1</span>
-                {/if}
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                </svg>
-              {/snippet}
-            </BDropdownAction>
-          </div>
-
-          <!-- Status 下拉 -->
-          <BDropdownAction
-            width="w-48"
-            align="end"
-            triggerVariant={statusFilter ? 'default' : 'ghost'}
-          >
-            {#snippet trigger()}
-              {$_('logs.status')}
-              {#if statusFilter}
-                <span class="nx-feature-tag">1</span>
-              {/if}
-              <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-              </svg>
-            {/snippet}
-            <div class="p-3">              <div class="space-y-1">
-                <div class="label py-1">
-                  <span class="nx-field-label">{$_('logs.statusPlaceholder')}</span>
-                </div>
-                <Input type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" />
-              </div>
-            
+    </div>
+    <div class="hidden shrink-0 items-center gap-2 md:flex">
+      <BDropdownAction width="w-64" align="end" triggerVariant="ghost">
+        {#snippet trigger()}
+          <span class={autoRefreshEnabled ? 'nx-dot-accent' : 'nx-dot-idle'} aria-hidden="true"></span>
+          <span>{$_('logs.autoRefreshShort')}</span>
+          {#if autoRefreshEnabled}<span class="tabular-nums text-nexus-300">{refreshInterval}</span>{/if}
+        {/snippet}
+        <div class="space-y-3 p-3">
+          <BSwitch bind:checked={autoRefreshEnabled} label={$_('logs.autoRefresh')} class="w-full" />
+          {#if autoRefreshEnabled}
+            <div class="space-y-1">
+              <span class="nx-field-label block">{$_('logs.refreshInterval')}</span>
+              <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} />
             </div>
-          </BDropdownAction>
-
-          <!-- Result 下拉 -->
-          <BDropdownAction
-            items={resultQuickFilterItems}
-            onselect={onResultSelectChange}
-            triggerVariant={resultStateFilter !== undefined ? 'default' : 'ghost'}
-          >
-            {#snippet trigger()}
-              {$_('logs.result')}
-              {#if resultStateFilter !== undefined}
-                <span class="nx-feature-tag">1</span>
-              {/if}
-              <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-              </svg>
-            {/snippet}
-          </BDropdownAction>
-
-          <!-- More Filters 下拉 -->
-        <BDropdownAction
-          width="w-96"
-          align="end"
-          triggerVariant={requestTypeFilter || timeRangeType !== 'recent' || recentHours !== 1 || sortBy !== 'timestamp' || sortOrder !== 'desc' ? 'default' : 'ghost'}
-        >
-            {#snippet trigger()}
-              {$_('logs.moreFilters')}
-              {#if requestTypeFilter || timeRangeType !== 'recent' || recentHours !== 1 || sortBy !== 'timestamp' || sortOrder !== 'desc'}
-                <span class="nx-feature-tag">
-                  {[requestTypeFilter, timeRangeType !== 'recent' || recentHours !== 1, sortBy !== 'timestamp' || sortOrder !== 'desc'].filter(Boolean).length}
-                </span>
-              {/if}
-              <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-              </svg>
-            {/snippet}
-            <div class="p-3">            <div class="grid grid-cols-2 gap-3">
-              <!-- 请求类型 -->
-              <div class="min-w-0 space-y-1">
-                <div class="label py-1">
-                  <span class="nx-field-label">{$_('logs.requestTypeFilter')}</span>
-                </div>
-                <Select options={requestTypeOptions} bind:value={requestTypeFilter} placeholder={$_('logs.requestType_all')} ariaLabel={$_('logs.requestTypeFilter')} />
-              </div>
-
-              <!-- 时间范围 -->
-              <div class="min-w-0 space-y-1">
-                <div class="label py-1">
-                  <span class="nx-field-label">{$_('logs.timeRange')}</span>
-                </div>
-                <Select options={timeRangeOptions} bind:value={timeRangeType} placeholder={$_('logs.allTime')} ariaLabel={$_('logs.timeRange')} />
-              </div>
-
-              <!-- 最近时间（小时） -->
-              {#if timeRangeType === 'recent'}
-                <div class="min-w-0 space-y-1">
-                  <div class="label py-1">
-                    <span class="nx-field-label">{$_('logs.recentHours')}</span>
-                  </div>
-                  <Input type="number" bind:value={recentHours} min="1" />
-                </div>
-              {/if}
-
-              <!-- 自定义时间范围 -->
-              {#if timeRangeType === 'custom'}
-                <div class="col-span-2 min-w-0 space-y-1">
-                  <div class="label py-1">
-                    <span class="nx-field-label">{$_('logs.startTime')}</span>
-                  </div>
-                  <Input type="datetime-local" bind:value={customStartTime} class="min-w-0" />
-                </div>
-
-                <div class="col-span-2 min-w-0 space-y-1">
-                  <div class="label py-1">
-                    <span class="nx-field-label">{$_('logs.endTime')}</span>
-                  </div>
-                  <Input type="datetime-local" bind:value={customEndTime} class="min-w-0" />
-                </div>
-              {/if}
-
-              <!-- 排序 -->
-              <div class="col-span-2 border-t border-carbon-600"></div>
-              <div class="col-span-2 min-w-0 space-y-1">
-                <div class="label py-1">
-                  <span class="nx-field-label">{$_('logs.sortBy')}</span>
-                </div>
-                <div class="flex flex-wrap gap-2">
-                  <Select options={sortByOptions} bind:value={sortBy} placeholder={$_('logs.sortByTimestamp')} ariaLabel={$_('logs.sortBy')} class="flex-1" />
-                  <Select options={sortOrderOptions} bind:value={sortOrder} placeholder={$_('logs.desc')} ariaLabel={$_('logs.sortBy')} width="w-24 min-w-[6rem]" />
-                </div>
-              </div>
+          {/if}
+          {#if lastRefreshTime > 0}
+            <div class="text-center text-xs text-zinc-500">
+              {$_('logs.lastRefreshed')}: {new Date(lastRefreshTime).toLocaleTimeString()}
             </div>
-          
-            </div>
-          </BDropdownAction>
-          {#if activeFiltersCount > 0}
-            <Button
-              variant="ghost"
-              onclick={clearAllFilters}
-            >
-              {$_('logs.resetFilters')}
-            </Button>
           {/if}
         </div>
+      </BDropdownAction>
+      <Button variant="ghost" onclick={manualRefresh} disabled={loading}>
+        {#if loading}
+          <LoadingIndicator label="" size="xs" tone="light" centered={false} />
+        {:else}
+          <RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
+        {/if}
+        <span>{$_('common.refresh')}</span>
+      </Button>
+      <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerVariant="ghost">
+        {#snippet trigger()}
+          <Download class="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{$_('logs.export')}</span>
+        {/snippet}
+      </BDropdownAction>
+    </div>
+  </header>
 
-        <!-- 右侧：刷新和操作按钮组 -->
-        <div class="ml-auto flex items-center gap-2 flex-wrap">
-          <!-- 刷新设置下拉菜单 -->
-          <BDropdownAction width="w-64" align="end" triggerVariant="outline">
-            {#snippet trigger()}
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                class="h-4 w-4"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-                />
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                />
-              </svg>
-              {#if autoRefreshEnabled}
-                <span class="nx-pill-accent">{refreshInterval}</span>
-              {/if}
-            {/snippet}
-            <div class="p-3">              <div class="space-y-3">
-                <!-- Auto Refresh Toggle -->
-                <div class="space-y-1">
-                  <label class="flex w-full items-center justify-between gap-3 cursor-pointer">
-                    <span class="nx-field-label">{$_('logs.autoRefresh')}</span>
-                    <BSwitch bind:checked={autoRefreshEnabled} description={$_('logs.autoRefresh')} />
-                  </label>
-                </div>
-
-                <!-- Refresh Interval -->
-                {#if autoRefreshEnabled}
-                  <div class="space-y-1">
-                    <div class="label py-1">
-                      <span class="nx-field-label">{$_('logs.refreshInterval')}</span>
+  <div class="space-y-2.5">
+    <div class="flex flex-col gap-2 lg:flex-row lg:items-center" role="group" aria-label={$_('logs.filters')}>
+      <div class="flex min-w-0 items-center gap-2 lg:flex-1">
+        <div class="relative min-w-0 flex-1">
+          <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
+          <Input type="text" bind:ref={searchInput} bind:value={searchTerm} aria-label={$_('logs.searchTerm')}
+            placeholder={$_('logs.searchPlaceholder')} class="pl-9" data-testid="logs-filter-path-input" />
+        </div>
+        <div class="flex shrink-0 items-center md:hidden">
+          <Sheet.Root bind:open={mobileActionsOpen} preventScroll>
+            <Sheet.Trigger class={cn(buttonVariants({ variant: 'ghost' }), 'shrink-0 whitespace-nowrap')}>
+              <Menu class="h-3.5 w-3.5" aria-hidden="true" />
+              {$_('logs.actions')}
+              {#if activeFiltersCount > 0}<span class="font-mono text-2xs tabular-nums text-nexus-300">({activeFiltersCount})</span>{/if}
+            </Sheet.Trigger>
+            <Sheet.Content side="bottom" class="!max-h-[90dvh] !gap-0 !p-0 flex flex-col overflow-hidden" aria-describedby={undefined}
+              closeLabel={$_('common.close')} closeClass="!right-2 !top-2 flex h-10 w-10 items-center justify-center"
+              data-testid="logs-mobile-actions">
+              <Sheet.Title class="shrink-0 border-b border-carbon-600 px-4 py-4 pr-14 font-mono text-sm font-semibold text-zinc-100">{$_('logs.actions')}</Sheet.Title>
+              <div class="min-h-0 overflow-y-auto overscroll-contain px-4 py-3" data-testid="logs-mobile-actions-scroll">
+                <div class="grid grid-cols-2 gap-x-3 gap-y-3">
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.scopeTitle')}</span>
+                    <Select options={scopeOptions} value={scopeSelectValue} onchange={onScopeChange}
+                      placeholder={$_('logs.scope.all')} ariaLabel={$_('logs.scopeTitle')} />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.transportType')}</span>
+                    <Select options={transportTypeOptions} value={transportTypeSelectValue} onchange={onTransportTypeChange}
+                      placeholder={$_('logs.allTransportTypes')} ariaLabel={$_('logs.transportType')} />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.method')}</span>
+                    <Select options={methodOptions} bind:value={method} placeholder={$_('logs.allMethods')} ariaLabel={$_('logs.method')} />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <label for="logs-mobile-status" class="nx-field-label !text-xs !tracking-normal">{$_('logs.status')}</label>
+                    <Input id="logs-mobile-status" type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.result')}</span>
+                    <Select options={resultOptions} value={resultSelectValue} onchange={onResultSelectChange} placeholder={$_('logs.resultStates.all')} ariaLabel={$_('logs.result')} />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.requestTypeFilter')}</span>
+                    <Select options={requestTypeOptions} bind:value={requestTypeFilter} placeholder={$_('logs.requestType_all')} ariaLabel={$_('logs.requestTypeFilter')} />
+                  </div>
+                  <div class="min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.timeRange')}</span>
+                    <Select options={timeRangeOptions} bind:value={timeRangeType} placeholder={$_('logs.allTime')} ariaLabel={$_('logs.timeRange')} />
+                  </div>
+                  {#if timeRangeType === 'recent'}
+                    <div class="col-span-2 min-w-0 space-y-1">
+                      <label for="logs-mobile-hours" class="nx-field-label !text-xs !tracking-normal">{$_('logs.recentHours')}</label>
+                      <Input id="logs-mobile-hours" type="number" bind:value={recentHours} min="1" />
                     </div>
-                    <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} />
+                  {/if}
+                  {#if timeRangeType === 'custom'}
+                    <div class="col-span-2 min-w-0 space-y-1">
+                      <label for="logs-mobile-start" class="nx-field-label !text-xs !tracking-normal">{$_('logs.startTime')}</label>
+                      <Input id="logs-mobile-start" type="datetime-local" bind:value={customStartTime} class="min-w-0" />
+                    </div>
+                    <div class="col-span-2 min-w-0 space-y-1">
+                      <label for="logs-mobile-end" class="nx-field-label !text-xs !tracking-normal">{$_('logs.endTime')}</label>
+                      <Input id="logs-mobile-end" type="datetime-local" bind:value={customEndTime} class="min-w-0" />
+                    </div>
+                  {/if}
+                  <div class="col-span-2 min-w-0 space-y-1">
+                    <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.sortBy')}</span>
+                    <div class="flex gap-2">
+                      <Select options={sortByOptions} bind:value={sortBy} placeholder={$_('logs.sortByTimestamp')} ariaLabel={$_('logs.sortBy')} class="min-w-0 flex-1" />
+                      <Select options={sortOrderOptions} bind:value={sortOrder} placeholder={$_('logs.desc')} ariaLabel={$_('logs.sortBy')} width="w-24 min-w-[6rem]" />
+                    </div>
                   </div>
-                {/if}
-                {#if lastRefreshTime > 0}
-                  <div class="text-xs text-gray-500 text-center">
-                    {$_('logs.lastRefreshed')}: {new Date(lastRefreshTime).toLocaleTimeString()}
+                </div>
+                <div class="mt-3 flex items-center justify-between gap-2 border-t border-carbon-600 pt-3">
+                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.autoRefresh')}</span>
+                  <div class="flex min-w-0 items-center gap-2">
+                    <BSwitch bind:checked={autoRefreshEnabled} description={$_('logs.autoRefresh')} />
+                    {#if autoRefreshEnabled}
+                      <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} width="w-24" />
+                    {/if}
                   </div>
-                {/if}
+                </div>
               </div>
-            
-            </div>
-          </BDropdownAction>
-
-          <!-- 手动刷新按钮 -->
-          <Button
-            variant="outline"
-            onclick={manualRefresh}
-            disabled={loading}
-          >
-            {#if loading}
-              <LoadingIndicator label="" size="xs" tone="light" centered={false} />
-            {:else}
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                class="h-4 w-4"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-                />
-              </svg>
-            {/if}
-            <span>{$_('common.refresh')}</span>
-          </Button>
-
-          <!-- 导出按钮 -->
-          <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerVariant="ghost">
-            {#snippet trigger()}
-              <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-              </svg>
-              <span>{$_('logs.export')}</span>
-            {/snippet}
-          </BDropdownAction>
-
+              <div class="shrink-0 border-t border-carbon-600 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]" data-testid="logs-mobile-actions-footer">
+                <div class="grid grid-cols-2 gap-2">
+                  {#if activeFiltersCount > 0}
+                    <Button variant="ghost" class="w-full" onclick={clearAllFilters}>{$_('logs.resetFilters')}</Button>
+                  {/if}
+                  <Button class={cn('w-full', activeFiltersCount === 0 && 'col-span-2')} onclick={manualRefresh} disabled={loading}>
+                    {#if loading}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}
+                    {$_('common.refresh')}
+                  </Button>
+                  <Button variant="ghost" class="w-full" onclick={() => handleExport('json')}>JSON</Button>
+                  <Button variant="ghost" class="w-full" onclick={() => handleExport('csv')}>CSV</Button>
+                </div>
+              </div>
+            </Sheet.Content>
+          </Sheet.Root>
         </div>
       </div>
 
-      <!-- 窄屏布局（<768px）：底部操作抽屉 -->
-      <div class="flex md:hidden shrink-0 items-center gap-2">
-        <Sheet.Root bind:open={mobileActionsOpen} preventScroll>
-          <Sheet.Trigger class={cn(buttonVariants({ variant: 'ghost' }), 'whitespace-nowrap')}>
-            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
-            </svg>
-            {$_('logs.actions')}
-            {#if activeFiltersCount > 0}<span class="nx-feature-tag">{activeFiltersCount}</span>{/if}
-          </Sheet.Trigger>
-          <Sheet.Content side="bottom" class="!max-h-[90dvh] !gap-0 !p-0 flex flex-col overflow-hidden" aria-describedby={undefined}
-            closeLabel={$_('common.close')} closeClass="!right-2 !top-2 flex h-10 w-10 items-center justify-center"
-            data-testid="logs-mobile-actions">
-            <Sheet.Title class="shrink-0 border-b border-carbon-600 px-4 py-4 pr-14 font-mono text-sm font-semibold text-zinc-100">{$_('logs.actions')}</Sheet.Title>
-            <div class="min-h-0 overflow-y-auto overscroll-contain px-4 py-3" data-testid="logs-mobile-actions-scroll">
-              <div class="grid grid-cols-2 gap-x-3 gap-y-3">
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.scopeTitle')}</span>
-                  <Select options={scopeOptions} value={scopeSelectValue} onchange={onScopeChange}
-                    placeholder={$_('logs.scope.all')} ariaLabel={$_('logs.scopeTitle')} />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.transportType')}</span>
-                  <Select options={transportTypeOptions} value={transportTypeSelectValue} onchange={onTransportTypeChange}
-                    placeholder={$_('logs.allTransportTypes')} ariaLabel={$_('logs.transportType')} />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.method')}</span>
-                  <Select options={methodOptions} bind:value={method} placeholder={$_('logs.allMethods')} ariaLabel={$_('logs.method')} />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <label for="logs-mobile-status" class="nx-field-label !text-xs !tracking-normal">{$_('logs.status')}</label>
-                  <Input id="logs-mobile-status" type="text" bind:value={statusFilter} placeholder="200, 404, 5xx" />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.result')}</span>
-                  <Select options={resultOptions} value={resultSelectValue} onchange={onResultSelectChange} placeholder={$_('logs.resultStates.all')} ariaLabel={$_('logs.result')} />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.requestTypeFilter')}</span>
-                  <Select options={requestTypeOptions} bind:value={requestTypeFilter} placeholder={$_('logs.requestType_all')} ariaLabel={$_('logs.requestTypeFilter')} />
-                </div>
-                <div class="min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.timeRange')}</span>
-                  <Select options={timeRangeOptions} bind:value={timeRangeType} placeholder={$_('logs.allTime')} ariaLabel={$_('logs.timeRange')} />
-                </div>
-                {#if timeRangeType === 'recent'}
-                  <div class="col-span-2 min-w-0 space-y-1">
-                    <label for="logs-mobile-hours" class="nx-field-label !text-xs !tracking-normal">{$_('logs.recentHours')}</label>
-                    <Input id="logs-mobile-hours" type="number" bind:value={recentHours} min="1" />
-                  </div>
-                {/if}
-                {#if timeRangeType === 'custom'}
-                  <div class="col-span-2 min-w-0 space-y-1">
-                    <label for="logs-mobile-start" class="nx-field-label !text-xs !tracking-normal">{$_('logs.startTime')}</label>
-                    <Input id="logs-mobile-start" type="datetime-local" bind:value={customStartTime} class="min-w-0" />
-                  </div>
-                  <div class="col-span-2 min-w-0 space-y-1">
-                    <label for="logs-mobile-end" class="nx-field-label !text-xs !tracking-normal">{$_('logs.endTime')}</label>
-                    <Input id="logs-mobile-end" type="datetime-local" bind:value={customEndTime} class="min-w-0" />
-                  </div>
-                {/if}
-                <div class="col-span-2 min-w-0 space-y-1">
-                  <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.sortBy')}</span>
-                  <div class="flex gap-2">
-                    <Select options={sortByOptions} bind:value={sortBy} placeholder={$_('logs.sortByTimestamp')} ariaLabel={$_('logs.sortBy')} class="min-w-0 flex-1" />
-                    <Select options={sortOrderOptions} bind:value={sortOrder} placeholder={$_('logs.desc')} ariaLabel={$_('logs.sortBy')} width="w-24 min-w-[6rem]" />
-                  </div>
-                </div>
-              </div>
-              <div class="mt-3 flex items-center justify-between gap-2 border-t border-carbon-600 pt-3">
-                <span class="nx-field-label !text-xs !tracking-normal">{$_('logs.autoRefresh')}</span>
-                <div class="flex min-w-0 items-center gap-2">
-                  <BSwitch bind:checked={autoRefreshEnabled} description={$_('logs.autoRefresh')} />
-                  {#if autoRefreshEnabled}
-                    <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} width="w-24" />
-                  {/if}
-                </div>
+      <div class="hidden md:flex md:flex-wrap md:items-center md:gap-2 lg:shrink-0 lg:flex-nowrap">
+        <div class="inline-flex shrink-0" data-testid="logs-filter-scope-select">
+          <Select options={scopeOptions} value={scopeSelectValue} onchange={onScopeChange} placeholder={$_('logs.scope.all')}
+            ariaLabel={$_('logs.scopeTitle')} autoWidth class={scopeFilter ? 'ring-1 ring-nexus-500' : ''} />
+        </div>
+        <div class="inline-flex shrink-0" data-testid="logs-filter-type-select">
+          <Select options={transportTypeOptions} value={transportTypeSelectValue} onchange={onTransportTypeChange}
+            placeholder={$_('logs.allTransportTypes')} ariaLabel={$_('logs.transportType')} autoWidth
+            class={transportTypeFilter ? 'ring-1 ring-nexus-500' : ''} />
+        </div>
+        <div class="inline-flex shrink-0" data-testid="logs-filter-method-select">
+          <Select options={methodOptions} bind:value={method} placeholder={$_('logs.allMethods')}
+            ariaLabel={$_('logs.method')} autoWidth class={method ? 'ring-1 ring-nexus-500' : ''} />
+        </div>
+        <Input type="text" bind:value={statusFilter} aria-label={$_('logs.status')}
+          title={$_('logs.statusPlaceholder')} placeholder={$_('logs.statusShort')}
+          class={cn('w-24 shrink-0', statusFilter && 'ring-1 ring-nexus-500')} />
+        <Select options={resultOptions} value={resultSelectValue} onchange={onResultSelectChange}
+          placeholder={$_('logs.resultStates.all')} ariaLabel={$_('logs.result')} autoWidth
+          class={resultStateFilter !== undefined ? 'ring-1 ring-nexus-500' : ''} />
+        <BDropdownAction width="w-96" align="end" triggerVariant={hasMoreFilters ? 'default' : 'ghost'}>
+          {#snippet trigger()}
+            <SlidersHorizontal class="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{$_('logs.moreFilters')}</span>
+            {#if hasMoreFilters}<span class="font-mono text-2xs tabular-nums">({moreFiltersCount})</span>{/if}
+            <ChevronDown class="h-3 w-3" aria-hidden="true" />
+          {/snippet}
+          <div class="grid grid-cols-2 gap-3 p-3">
+            <div class="min-w-0 space-y-1">
+              <span class="nx-field-label block">{$_('logs.requestTypeFilter')}</span>
+              <Select options={requestTypeOptions} bind:value={requestTypeFilter} placeholder={$_('logs.requestType_all')}
+                ariaLabel={$_('logs.requestTypeFilter')} />
+            </div>
+            <div class="min-w-0 space-y-1">
+              <span class="nx-field-label block">{$_('logs.timeRange')}</span>
+              <Select options={timeRangeOptions} bind:value={timeRangeType} placeholder={$_('logs.allTime')}
+                ariaLabel={$_('logs.timeRange')} />
+            </div>
+            {#if timeRangeType === 'recent'}
+              <label class="min-w-0 space-y-1">
+                <span class="nx-field-label block">{$_('logs.recentHours')}</span>
+                <Input type="number" bind:value={recentHours} min="1" />
+              </label>
+            {:else if timeRangeType === 'custom'}
+              <label class="col-span-2 min-w-0 space-y-1">
+                <span class="nx-field-label block">{$_('logs.startTime')}</span>
+                <Input type="datetime-local" bind:value={customStartTime} class="min-w-0" />
+              </label>
+              <label class="col-span-2 min-w-0 space-y-1">
+                <span class="nx-field-label block">{$_('logs.endTime')}</span>
+                <Input type="datetime-local" bind:value={customEndTime} class="min-w-0" />
+              </label>
+            {/if}
+            <div class="col-span-2 min-w-0 space-y-1 border-t border-carbon-600 pt-3">
+              <span class="nx-field-label block">{$_('logs.sortBy')}</span>
+              <div class="flex items-center gap-2">
+                <Select options={sortByOptions} bind:value={sortBy} placeholder={$_('logs.sortByTimestamp')}
+                  ariaLabel={$_('logs.sortBy')} class="min-w-0 flex-1" />
+                <Select options={sortOrderOptions} bind:value={sortOrder} placeholder={$_('logs.desc')}
+                  ariaLabel={$_('logs.sortOrder')} width="w-24 shrink-0" />
               </div>
             </div>
-            <div class="shrink-0 border-t border-carbon-600 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]" data-testid="logs-mobile-actions-footer">
-              <div class="grid grid-cols-2 gap-2">
-                {#if activeFiltersCount > 0}
-                  <Button variant="ghost" class="w-full" onclick={clearAllFilters}>{$_('logs.resetFilters')}</Button>
-                {/if}
-                <Button class={cn('w-full', activeFiltersCount === 0 && 'col-span-2')} onclick={manualRefresh} disabled={loading}>
-                  {#if loading}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}
-                  {$_('common.refresh')}
-                </Button>
-                <Button variant="ghost" class="w-full" onclick={() => handleExport('json')}>JSON</Button>
-                <Button variant="ghost" class="w-full" onclick={() => handleExport('csv')}>CSV</Button>
-              </div>
+            <div class="col-span-2 border-t border-carbon-600 pt-3">
+              <BSwitch checked={hasRetryFilter === true} onchange={(checked) => hasRetryFilter = checked ? true : undefined}
+                label={$_('logs.chain.onlyRetries')} class="w-full" />
             </div>
-          </Sheet.Content>
-        </Sheet.Root>
+          </div>
+        </BDropdownAction>
+        {#if activeFiltersCount > 0}
+          <Button variant="ghost" class="shrink-0" onclick={clearAllFilters}>{$_('common.reset')}</Button>
+        {/if}
       </div>
     </div>
 
     <!-- Filter Chips 展示区 -->
     {#if activeFiltersCount > 0}
-      <section aria-label={$_('logs.filters')} class="flex items-center gap-2 flex-wrap px-1">
+      <section aria-label={$_('logs.filters')} class="flex items-center gap-2 flex-wrap">
         {#if scopeFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
             <span class="font-medium">{$_(`logs.scope.${scopeFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => scopeFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
@@ -840,12 +677,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if searchTerm.trim()}
-          <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2.5 py-0.5 font-mono text-label tracking-command text-zinc-300">
-            <span class="text-xs uppercase opacity-70">{$_('logs.searchTerm')}:</span>
-            <span class="font-medium normal-case">{searchTerm}</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 font-mono text-label tracking-command text-zinc-300">
+            <span class="shrink-0 text-xs uppercase opacity-70">{$_('logs.searchTerm')}:</span>
+            <span class="truncate font-medium normal-case" title={searchTerm}>{searchTerm}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => searchTerm = '')}
               aria-label={$_('logs.clearFilters')}
             >
@@ -857,12 +694,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if transportTypeFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.transportType')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.transportType')}:</span>
             <span class="font-medium">{transportTypeLabel(transportTypeFilter)}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => transportTypeFilter = undefined)}
               aria-label={$_('logs.clearTransportType')}
             >
@@ -873,12 +710,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if method}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.method')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.method')}:</span>
             <span class="font-medium">{method}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => method = '')}
               aria-label={$_('logs.clearFilters')}
             >
@@ -890,12 +727,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if statusFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.status')}:</span>
-            <span class="font-medium">{statusFilter}</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.status')}:</span>
+            <span class="truncate font-medium" title={statusFilter}>{statusFilter}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => statusFilter = '')}
               aria-label={$_('logs.clearFilters')}
             >
@@ -907,12 +744,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if resultStateFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.result')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.result')}:</span>
             <span class="font-medium">{$_(`logs.resultStates.${resultStateFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => resultStateFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
@@ -924,12 +761,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if requestTypeFilter}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.requestType')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.requestType')}:</span>
             <span class="font-medium">{$_(`logs.requestType_${requestTypeFilter}`)}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => requestTypeFilter = '')}
               aria-label={$_('logs.clearFilters')}
             >
@@ -941,12 +778,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if hasRetryFilter !== undefined}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.chain.onlyRetries')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.chain.onlyRetries')}:</span>
             <span class="font-medium">{hasRetryFilter ? $_('common.yes') : $_('common.no')}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => hasRetryFilter = undefined)}
               aria-label={$_('logs.clearFilters')}
             >
@@ -959,19 +796,20 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 border px-2.5 py-0.5 font-mono text-label uppercase tracking-command transition-colors {hasRetryFilter === true ? 'border-amber-500/60 bg-amber-500/10 text-amber-300' : 'border-carbon-500 bg-carbon-800 text-zinc-400 hover:text-zinc-200'}"
+          class="inline-flex h-6 max-w-full items-center gap-1.5 border px-2 font-mono text-label uppercase tracking-command transition-colors {hasRetryFilter === true ? 'border-amber-500/60 bg-amber-500/10 text-amber-300' : 'border-carbon-500 bg-carbon-800 text-zinc-400 hover:text-zinc-200'}"
+          aria-pressed={hasRetryFilter === true}
           onclick={() => hasRetryFilter = hasRetryFilter === true ? undefined : true}
         >
           {$_('logs.chain.onlyRetries')}
         </button>
 
         {#if timeRangeType === 'recent' && recentHours !== 1}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.recentTime')} {recentHours}h</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => recentHours = 1)}
               aria-label={$_('logs.clearFilters')}
             >
@@ -983,12 +821,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'custom'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.customTime')}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => { timeRangeType = 'recent'; customStartTime = ''; customEndTime = ''; })}
               aria-label={$_('logs.clearFilters')}
             >
@@ -1000,12 +838,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'all'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.timeRange')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.allTime')}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => timeRangeType = 'recent')}
               aria-label={$_('logs.clearFilters')}
             >
@@ -1017,12 +855,12 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if sortBy !== 'timestamp' || sortOrder !== 'desc'}
-          <div class="inline-flex items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2.5 py-0.5 font-mono text-label uppercase tracking-command text-nexus-300">
-            <span class="text-xs opacity-70">{$_('logs.sortBy')}:</span>
+          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+            <span class="shrink-0 text-xs opacity-70">{$_('logs.sortBy')}:</span>
             <span class="font-medium">{$_(`logs.sortBy${sortBy.charAt(0).toUpperCase() + sortBy.slice(1)}`)} {sortOrder === 'asc' ? '↑' : '↓'}</span>
             <button
               type="button"
-              class="inline-flex h-6 w-6 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500"
               onclick={() => clearFilter(() => { sortBy = 'timestamp'; sortOrder = 'desc'; })}
               aria-label={$_('logs.clearFilters')}
             >

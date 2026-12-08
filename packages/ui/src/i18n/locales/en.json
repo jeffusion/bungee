@@ -1392,6 +1392,7 @@
     "title": "Request Logs",
     "filters": "Filters",
     "autoRefresh": "Auto Refresh",
+    "autoRefreshShort": "Auto",
     "refreshInterval": "Refresh Interval",
     "refreshEvery5s": "Every 5s",
     "refreshEvery10s": "Every 10s",
@@ -1401,8 +1402,9 @@
     "searchTerm": "Search",
     "searchPlaceholder": "Search path or error message...",
     "method": "Method",
-    "allMethods": "All Methods",
+    "allMethods": "All methods",
     "status": "Client response code",
+    "statusShort": "Status",
     "statusPlaceholder": "e.g. 200, 404, 5xx (multiple values)",
     "result": "Result",
     "allResults": "All",
@@ -1448,7 +1450,7 @@
     "activeFilters": "active filter(s)",
     "clearFilters": "Clear this filter",
     "resetFilters": "Reset filters",
-    "moreFilters": "More Filters",
+    "moreFilters": "More",
     "detail": {
       "transportCode": "Transport diagnostic code",
       "cancelSourceUnknown": "Request cancelled; cancellation source unknown.",
@@ -1612,7 +1614,7 @@
     "upstreamStatus": "Upstream response code",
     "connectionId": "Connection ID",
     "scope": {
-      "all": "All record types",
+      "all": "All records",
       "request": "Request",
       "connection": "Connection"
     },
