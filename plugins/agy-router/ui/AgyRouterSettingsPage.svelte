@@ -2,6 +2,7 @@
   import { isEqual } from 'lodash-es';
   import { onMount } from 'svelte';
   import { querystring } from 'svelte-spa-router';
+  import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import { _, isLoading } from '$i18n';
   import { ConfigurationValidationError } from '$api/config';
   import { LoadingIndicator, PanelCard, StatusBadge, SystemAlertBar } from '$components/industrial';
@@ -34,18 +35,25 @@
   let mounted = false;
 
   const route = $derived(routes.find(item => item.id === selected));
+  const status = $derived(route ? agyRouteBindingStatus(route) : 'unconfigured');
+  const statusTone = $derived(status === 'configured' ? 'active' : status === 'pending' ? 'standby' : 'muted');
   const dirty = $derived(!!route && !isEqual(draft, route.binding?.models ?? []));
-  const canCommit = $derived(!loadFailed && !validationError && dirty && draft.length > 0);
+  const canCommit = $derived(!loadFailed && !validationError && (dirty || status === 'disabled') && draft.length > 0);
   const canRemove = $derived(!loadFailed && !!route?.binding);
   const writeBlocked = $derived($agyConfigurationWrite.corrupt || !!($agyConfigurationWrite.pending && !$agyConfigurationWrite.pending.accepted));
   const busy = $derived(loading || saving);
   const configured = $derived(routes.filter(isConfigured).length);
   const routeCount = $derived(t('configuredTotal', { configured, total: routes.length }));
-  const scopeItems = $derived<PluginScopeItem[]>(routes.map(item => ({
-    key: scopeItemKey('route', item.id), id: item.id, kind: 'route', label: item.path,
-    configured: isConfigured(item), meta: item.binding ? String(item.binding.models.length) : undefined,
-    dirty: item.id === selected && dirty,
-  })));
+  const scopeItems = $derived<PluginScopeItem[]>(routes.map(item => {
+    const itemStatus = agyRouteBindingStatus(item);
+    return {
+      key: scopeItemKey('route', item.id), id: item.id, kind: 'route', label: item.path,
+      configured: isConfigured(item), meta: item.binding ? String(item.binding.models.length) : undefined,
+      statusTone: itemStatus === 'configured' ? 'ok' : itemStatus === 'unconfigured' ? 'idle' : 'warn',
+      statusText: t(itemStatus),
+      dirty: item.id === selected && dirty,
+    };
+  }));
   const scopeLabels = $derived({
     switchScope: t('switchRoute'), chooseScope: t('chooseRoute'), search: t('search'), filterAria: t('filterRoutes'),
     hiddenSelection: t('hiddenRoute'), noMatch: t('noMatch'),
@@ -56,9 +64,6 @@
     const status = agyRouteBindingStatus(item);
     return status === 'configured' || status === 'disabled';
   }
-
-  const status = $derived(route ? agyRouteBindingStatus(route) : 'unconfigured');
-  const statusTone = $derived(status === 'configured' ? 'active' : status === 'pending' ? 'standby' : 'muted');
 
   onMount(() => {
     mounted = true;
@@ -186,24 +191,30 @@
     <PluginScopeWorkspace items={scopeItems} selectedKey={scopeItemKey('route', selected)} onselect={selectScope}
       title={t('routes')} tag={routeCount} labels={scopeLabels} disabled={busy}>
       <PanelCard title={t('currentRoute')}>
-        <code slot="title-extra" class="min-w-0 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-xs font-medium normal-case tracking-normal text-zinc-100" title={route.path}>{route.path}</code>
-        <div slot="actions" class="hidden items-center gap-1.5 lg:flex">
-          {#if dirty}<StatusBadge variant="online">{t('unsaved')}</StatusBadge>{/if}
-          <StatusBadge variant={statusTone}>{t(status)}</StatusBadge>
-          <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button>
+        <div slot="title-extra" class="flex min-w-0 items-center gap-2">
+          <code class="min-w-0 truncate border border-carbon-600 bg-carbon-950 px-2 py-0.5 font-mono text-sm font-medium normal-case tracking-normal text-zinc-100" title={route.path}>{route.path}</code>
+          <span class="hidden shrink-0 items-center gap-1.5 sm:inline-flex">
+            <StatusBadge variant={statusTone} dot>{t(status)}</StatusBadge>
+            {#if dirty}<StatusBadge variant="online" dot>{t('unsaved')}</StatusBadge>{/if}
+          </span>
+        </div>
+        <div slot="actions" class="hidden sm:flex">
+          <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
         </div>
 
-        <div class="space-y-3">
-          <div class="flex flex-wrap items-center gap-2 lg:hidden">
-            {#if dirty}<StatusBadge variant="online">{t('unsaved')}</StatusBadge>{/if}
-            <StatusBadge variant={statusTone}>{t(status)}</StatusBadge>
-            <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button>
+        <div class="flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 sm:hidden">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge variant={statusTone} dot>{t(status)}</StatusBadge>
+              {#if dirty}<StatusBadge variant="online" dot>{t('unsaved')}</StatusBadge>{/if}
+            </div>
+            <Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
           </div>
           {#if !route.cloudCodeOrigin && !route.usesServiceReference}
-            <SystemAlertBar tone="info" title={t('originTitle')} class="flex-wrap gap-3">
-              <p class="text-sm text-zinc-400">{t('originHint')}</p>
-              <span slot="action"><Button href={routeHref} variant="ghost" size="sm">{t('editRoute')}</Button></span>
-            </SystemAlertBar>
+            <div role="note" class="space-y-1 border-l-2 border-nexus-500 bg-nexus-500/5 px-3 py-2 text-sm">
+              <p class="font-medium text-zinc-200">{t('originTitle')}</p>
+              <p class="text-zinc-400">{t('originHint')}</p>
+            </div>
           {/if}
           {#if conflict || saveFailed}
             <div role="alert" class="space-y-1 border-l-2 border-red-500 bg-red-500/10 px-3 py-2 text-sm text-red-200">
@@ -213,10 +224,8 @@
           {/if}
           {#if notice}<p role="status" class="border-l-2 border-emerald-500 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">{t(notice)}</p>{/if}
           <div inert={busy}>
-            {#key revision}
-              <AgyModelsEditor value={draft} excludeRouteId={route.id}
-                onchange={models => { draft = models; notice = null; }} onvalidate={error => { validationError = error; }} />
-            {/key}
+            <AgyModelsEditor value={draft} resetKey={revision} excludeRouteId={route.id}
+              onchange={models => { draft = models; notice = null; }} onvalidate={error => { validationError = error; }} />
           </div>
         </div>
 
@@ -229,6 +238,8 @@
                 <p class="text-sm text-zinc-400">{t('removeHint')}</p>
               {:else if !dirty && status === 'configured'}
                 <p class="text-sm text-zinc-400">{t('savedConfig')}</p>
+              {:else if !dirty && status === 'disabled'}
+                <p class="text-sm text-amber-300">{t('disabledHint')}</p>
               {/if}
             {/if}
           </div>
@@ -241,7 +252,8 @@
                 <Button variant="destructive" disabled={!canRemove || busy || writeBlocked} onclick={() => commit(true)}>{t('removeBinding')}</Button>
               {/if}
               <Button variant="default" disabled={!canCommit || busy || writeBlocked}
-                aria-busy={saving} onclick={() => commit(false)}>{t(saving ? 'saving' : 'save')}</Button>
+                aria-busy={saving} onclick={() => commit(false)}>
+                {#if saving}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}{t(saving ? 'saving' : (!dirty && status === 'disabled' ? 'enableAndSave' : 'save'))}</Button>
             {/if}
           </div>
         </div>

@@ -24,8 +24,9 @@
     type AgyBindingMode, type AgyBindingRow, type AgyFieldName, type AgyGatewayTarget, type AgyModelBinding, type AgyTargetProtocol,
   } from './model-bindings';
 
-  let { value = [], excludeRouteId, onchange, onvalidate }: {
+  let { value = [], resetKey = 0, excludeRouteId, onchange, onvalidate }: {
     value?: AgyModelBinding[];
+    resetKey?: number;
     excludeRouteId?: string;
     onchange: (value: AgyModelBinding[]) => void;
     onvalidate: (error: string | null) => void;
@@ -40,6 +41,7 @@
   let rows = $state<AgyBindingRow[]>([]);
   let expandedRowId = $state<number | null>(null);
   let observedValue: AgyModelBinding[] | undefined;
+  let observedResetKey: number | undefined;
   let publishedSnapshot: string | undefined;
   let touchedByRow = $state<Record<number, Set<AgyFieldName>>>({});
   let advancedOpen = $state<Record<number, boolean>>({});
@@ -60,12 +62,18 @@
 
   $effect.pre(() => {
     const next = value;
+    const nextResetKey = resetKey;
     untrack(() => {
-      if (next === observedValue) return;
+      if (next === observedValue && nextResetKey === observedResetKey) return;
+      const resetChanged = observedResetKey !== undefined && nextResetKey !== observedResetKey;
       observedValue = next;
-      const echoed = publishedSnapshot !== undefined && JSON.stringify(next) === publishedSnapshot;
+      observedResetKey = nextResetKey;
+      const echoed = !resetChanged && publishedSnapshot !== undefined && JSON.stringify(next) === publishedSnapshot;
+      if (echoed) {
+        publishedSnapshot = undefined;
+        return;
+      }
       publishedSnapshot = undefined;
-      if (echoed) return;
       rows = createRowsFromBindings(next, () => nextRowId++);
       expandedRowId = null;
       touchedByRow = {};
@@ -204,23 +212,25 @@
   });
 </script>
 
-<div class="space-y-5" data-testid="agy-model-bindings">
-  {#if catalogLoading}<LoadingIndicator label={t('loading')} />{/if}
+<div class="space-y-3" data-testid="agy-model-bindings">
+  {#if catalogLoading}
+    <div class="flex items-center border border-carbon-600 bg-carbon-900/50 px-3 py-2"><LoadingIndicator size="xs" centered={false} label={t('loading')} /></div>
+  {/if}
   {#if !catalogLoading && !catalogReady}
     <div class="flex flex-wrap items-center gap-2">
       <p role="status" class="text-sm text-zinc-400">{t(catalogError ? 'catalogError' : 'noCatalog')}</p>
-      <Button variant="outline" onclick={loadCatalog}>{t('retry')}</Button>
+      <Button variant="outline" size="sm" onclick={loadCatalog}>{t('retry')}</Button>
     </div>
   {/if}
   {#if targetsError}
     <div class="flex flex-wrap items-center gap-2">
       <p role="alert" class="text-sm text-red-400">{t('targetsError')}</p>
-      <Button variant="outline" onclick={loadTargets}>{t('retry')}</Button>
+      <Button variant="outline" size="sm" onclick={loadTargets}>{t('retry')}</Button>
     </div>
   {/if}
   {#snippet addButton()}
     <Button id={`${componentId}-add`} variant="outline" size="sm" onclick={addModel}>
-      <Plus class="mr-1.5 h-4 w-4" aria-hidden="true" />{t('addBinding')}
+      <Plus class="h-3.5 w-3.5" aria-hidden="true" />{t('addBinding')}
     </Button>
   {/snippet}
   {#if !rows.length}
@@ -257,39 +267,40 @@
         {@const clientId = preview.clientId || t('unnamedModel')}
         {@const displayName = binding.label?.trim() || row.catalogName}
         <div class="min-w-0" data-testid="agy-model-binding">
-          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-l-2 px-3 py-2.5 {rowError ? 'border-red-500' : isExpanded ? 'border-nexus-500 bg-nexus-500/5' : 'border-transparent'}">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-l-2 px-3 py-2 transition-colors {rowError ? 'border-red-500 hover:bg-carbon-800/40' : isExpanded ? 'border-nexus-500 bg-nexus-500/5' : 'border-transparent hover:bg-carbon-800/40'}">
             <button id={`${id}-summary`} type="button" aria-expanded={isExpanded} aria-controls={isExpanded ? `${id}-editor` : undefined}
-              onclick={() => toggleRow(row.id)} class="min-w-0 basis-full text-left focus-visible:outline focus-visible:outline-nexus-500 sm:flex-1 sm:basis-0">
-              <span class="flex min-w-0 items-center gap-2">
+              onclick={() => toggleRow(row.id)} class="min-w-0 basis-full text-left cursor-pointer focus-visible:outline focus-visible:outline-nexus-500 sm:flex-1 sm:basis-0">
+              <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                 <span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-label text-zinc-300">{modeTag}</span>
-                <span class="min-w-0 truncate font-mono text-sm font-medium text-zinc-100" title={clientId}>{clientId}</span>
+                <span class="min-w-0 max-w-full truncate font-mono text-sm font-medium text-zinc-100" title={clientId}>{clientId}</span>
+                {#if displayName && displayName !== clientId}
+                  <span class="min-w-0 max-w-full truncate text-sm text-zinc-400" title={displayName}>· {displayName}</span>
+                {/if}
+                {#if binding.orchestratorPlanner}
+                  <span class="shrink-0 border border-carbon-500 px-1.5 py-0.5 text-label text-zinc-300">{t('rolePlannerShort')}</span>
+                {/if}
+                {#if binding.orchestratorExecutor}
+                  <span class="shrink-0 border border-carbon-500 px-1.5 py-0.5 text-label text-zinc-300">{t('roleExecutorShort')}</span>
+                {/if}
               </span>
-              {#if displayName && displayName !== clientId}<span class="mt-1 block truncate text-xs text-zinc-400" title={displayName}>{displayName}</span>{/if}
-              <span class="mt-1 block truncate font-mono text-xs text-zinc-400" title={`${preview.model || '—'} · ${preview.protocolLabel ?? '—'} · ${preview.targetDisplay ?? '—'}`}>
+              <span class="mt-1 block truncate font-mono text-label text-zinc-400" title={`${preview.model || '—'} · ${preview.protocolLabel ?? '—'} · ${preview.targetDisplay ?? '—'}`}>
                 → {preview.model || '—'} · {preview.protocolLabel ?? '—'} · {preview.targetDisplay ?? '—'}
               </span>
-              {#if binding.orchestratorPlanner || binding.orchestratorExecutor}
-                <span class="mt-1.5 flex flex-wrap gap-1.5">
-                  {#if binding.orchestratorPlanner}<span class="border border-carbon-500 px-1.5 py-0.5 text-xs text-zinc-300">{t('rolePlannerShort')}</span>{/if}
-                  {#if binding.orchestratorExecutor}<span class="border border-carbon-500 px-1.5 py-0.5 text-xs text-zinc-300">{t('roleExecutorShort')}</span>{/if}
-                </span>
-              {/if}
-              {#if !isExpanded && rowError}<span class="mt-1 block break-words text-xs text-red-300">{rowError}</span>{/if}
+              {#if !isExpanded && rowError}<span class="mt-1 block break-words text-sm text-red-300">{rowError}</span>{/if}
             </button>
             <div class="ml-auto flex shrink-0 items-center gap-1.5">
               <Button variant="ghost" size="sm" aria-expanded={isExpanded} aria-controls={isExpanded ? `${id}-editor` : undefined}
                 aria-label={`${t(isExpanded ? 'collapse' : 'edit')} · ${clientId}`} onclick={() => toggleRow(row.id)}>
-                <ChevronDown aria-hidden="true" class="mr-1 h-3.5 w-3.5 {isExpanded ? 'rotate-180' : ''}" />{t(isExpanded ? 'collapse' : 'edit')}
+                <ChevronDown aria-hidden="true" class="h-3.5 w-3.5 transition-transform duration-150 {isExpanded ? 'rotate-180' : ''}" />{t(isExpanded ? 'collapse' : 'edit')}
               </Button>
-              <Button variant="ghost" size="sm" class="text-zinc-400 hover:text-red-300" aria-label={`${t('remove')} · ${clientId}`}
-                onclick={() => remove(row.id)}>{t('remove')}</Button>
+              <Button variant="destructive" size="sm" aria-label={`${t('remove')} · ${clientId}`} onclick={() => remove(row.id)}>{t('remove')}</Button>
             </div>
           </div>
           {#if isExpanded}
             <div id={`${id}-editor`} class="min-w-0 space-y-4 border-t border-carbon-600 bg-carbon-950/60 p-3 sm:p-4">
               {#snippet fieldError(field: AgyFieldName)}
                 {@const message = visibleError(row, field)}
-                {#if message}<p id={`${id}-${field}-error`} class="text-xs text-red-400">{message}</p>{/if}
+                {#if message}<p id={`${id}-${field}-error`} class="text-sm text-red-400">{message}</p>{/if}
               {/snippet}
 
               {#snippet contextField()}
@@ -423,7 +434,7 @@
                     aria-disabled={advancedError || undefined} onclick={() => { if (!advancedError) advancedOpen[row.id] = !expanded; }}>
                     <ChevronRight aria-hidden="true" class={expanded ? 'h-4 w-4 rotate-90' : 'h-4 w-4'} />
                     {t('advanced')}
-                    {#if advancedError}<span class="ml-auto text-xs text-red-400">{t('advancedHasError')}</span>
+                    {#if advancedError}<span class="ml-auto text-sm text-red-400">{t('advancedHasError')}</span>
                     {:else if !expanded && customized}<span class="ml-auto nx-label">{t('advancedCustomized')}</span>{/if}
                   </button>
                   <div id={`${id}-advanced`} hidden={!expanded}>
@@ -435,7 +446,7 @@
                           <div class="min-w-0 space-y-1.5">
                             <Label class="block" for={`${id}-alias`}>{t('alias')}</Label>
                             <div class="flex min-w-0 items-stretch">
-                              <span aria-hidden="true" class="inline-flex shrink-0 items-center whitespace-nowrap border-2 border-r-0 border-carbon-500 bg-carbon-800 px-2 font-mono text-xs text-zinc-400">{AGY_MODEL_PREFIX}</span>
+                              <span aria-hidden="true" class="inline-flex shrink-0 items-center whitespace-nowrap border border-r-0 border-carbon-500 bg-carbon-800 px-2.5 font-mono text-sm text-zinc-400">{AGY_MODEL_PREFIX}</span>
                               <Input id={`${id}-alias`} value={row.aliasCustomized ? row.alias : ''} maxlength={maxName}
                                 placeholder={row.alias || t('aliasPlaceholder')} aria-invalid={error ? true : undefined}
                                 aria-describedby={`${id}-alias-hint${error ? ` ${id}-alias-error` : ''}`}
