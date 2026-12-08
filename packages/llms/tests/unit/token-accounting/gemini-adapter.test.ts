@@ -115,6 +115,28 @@ function createGeminiSession(streaming: boolean, deferFinalization = false): Tok
   return deferFinalization ? create(input, { deferFinalization: true }) : create(input);
 }
 
+function createNamedGeminiSession(model: string, streaming: boolean): TokenAccountingSession {
+  return getCreateTokenAccountingSession()({
+    provider: 'gemini', model, routeId: 'gemini-route', upstreamId: 'gemini-primary',
+    requestId: 'req_gemini_envelope', attemptId: 'attempt_gemini_envelope', streaming
+  });
+}
+
+function createWrappedGeminiRequest(): Record<string, unknown> {
+  return {
+    project: 'example-project',
+    requestId: 'relay-request',
+    userAgent: 'antigravity',
+    requestType: 'agent',
+    model: 'gemini-4-neon-high',
+    request: {
+      systemInstruction: { parts: [{ text: 'You are a coding assistant.' }] },
+      contents: [{ role: 'user', parts: [{ text: 'Summarize the repository.' }] }],
+      generationConfig: { temperature: 0.2 }
+    }
+  };
+}
+
 function createGeminiRequestBody(imageData: string): Record<string, unknown> {
   return {
     systemInstruction: {
@@ -722,5 +744,125 @@ describe('Gemini token accounting adapter', () => {
 
     const aborted = createGeminiSession(true, true);
     expect(aborted.finalizeAbortedStream()).toEqual(expect.objectContaining({ final: false, outcome: 'aborted' }));
+  });
+
+  test('reads official usage and model from relay envelopes that nest Gemini under request and response', () => {
+    const nonStream = createNamedGeminiSession('gemini-2.0-flash', false);
+    nonStream.consumeRequest({ body: createWrappedGeminiRequest() });
+    const settled = expectCanonicalEvent(nonStream.consumeResponse({ body: {
+      response: {
+        modelVersion: 'gemini-4-neon-high',
+        candidates: [{ content: { role: 'model', parts: [{ text: 'Summary.' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 80, thoughtsTokenCount: 40, toolUsePromptTokenCount: 12, cachedContentTokenCount: 300, totalTokenCount: 1332 }
+      }
+    } }));
+    expect(settled).toEqual(expect.objectContaining({
+      model: 'gemini-4-neon-high', final: true,
+      inputTokens: 1212, outputTokens: 120, cacheReadTokens: 300,
+      inputAuthority: 'official', outputAuthority: 'official'
+    }));
+
+    const stream = createNamedGeminiSession('gemini-2.0-flash', true);
+    stream.consumeRequest({ body: createWrappedGeminiRequest() });
+    const progress = expectCanonicalEvent(stream.consumeStreamChunk({ chunk: { response: {
+      modelVersion: 'gemini-4-neon-high', candidates: [{ content: { role: 'model', parts: [{ text: 'Partial' }] } }]
+    } } }));
+    expect(progress).toEqual(expect.objectContaining({ model: 'gemini-4-neon-high', final: false, inputAuthority: 'heuristic' }));
+    const usage = expectCanonicalEvent(stream.consumeStreamChunk({ chunk: { response: {
+      candidates: [{ content: { role: 'model', parts: [{ text: ' answer.' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 80, thoughtsTokenCount: 40, toolUsePromptTokenCount: 12, cachedContentTokenCount: 300 }
+    } } }));
+    expect(usage).toEqual(expect.objectContaining({ final: false, inputTokens: 1212, outputTokens: 120, cacheReadTokens: 300, inputAuthority: 'official', outputAuthority: 'official' }));
+    expect(expectCanonicalEvent(stream.finalizeCompletedStream())).toEqual(expect.objectContaining({ final: true, outcome: 'completed', inputTokens: 1212, outputTokens: 120 }));
+  });
+
+  test('estimates relay envelope requests when the wrapped response omits usageMetadata', () => {
+    const nonStream = createNamedGeminiSession('gemini-4-neon-high', false);
+    nonStream.consumeRequest({ body: createWrappedGeminiRequest() });
+    const settled = expectCanonicalEvent(nonStream.consumeResponse({ body: { response: {
+      modelVersion: 'gemini-4-neon-high', candidates: [{ content: { role: 'model', parts: [{ text: 'Estimated summary.' }] }, finishReason: 'STOP' }]
+    } } }));
+    expect(settled).toEqual(expect.objectContaining({ final: true, model: 'gemini-4-neon-high' }));
+    expectLocalOrHeuristic(settled.inputAuthority);
+    expectLocalOrHeuristic(settled.outputAuthority);
+    expect(settled.inputTokens).toBeGreaterThan(0);
+    expect(settled.outputTokens).toBeGreaterThan(0);
+
+    const stream = createNamedGeminiSession('gemini-4-neon-high', true);
+    stream.consumeRequest({ body: createWrappedGeminiRequest() });
+    stream.consumeStreamChunk({ chunk: { response: { candidates: [{
+      content: { parts: [{ text: 'Estimated stream answer.' }] }, finishReason: 'STOP'
+    }] } } });
+    const eof = expectCanonicalEvent(stream.finalizeCompletedStream());
+    expect(eof).toEqual(expect.objectContaining({ final: true, outcome: 'completed', inputAuthority: 'local', outputAuthority: 'local' }));
+    expect(eof.inputTokens).toBeGreaterThan(0);
+    expect(eof.outputTokens).toBeGreaterThan(0);
+  });
+
+  test('treats relay envelope errors as failures without inventing usage', () => {
+    const nonStream = createNamedGeminiSession('gemini-4-neon-high', false);
+    nonStream.consumeRequest({ body: createWrappedGeminiRequest() });
+    const error = expectCanonicalEvent(nonStream.consumeResponse({ body: { response: { error: { code: 429, message: 'Resource exhausted.' } } } }));
+    expect(error.outputTokens).toBeUndefined();
+    expect(error.outputAuthority).toBe('none');
+
+    const deferredStream = createNamedGeminiSession('gemini-4-neon-high', true);
+    deferredStream.consumeRequest({ body: createWrappedGeminiRequest() });
+    const failed = expectCanonicalEvent(deferredStream.consumeStreamChunk({ chunk: { response: { error: { code: 500, message: 'Upstream failure.' } } } }));
+    expect(failed).toEqual(expect.objectContaining({ final: false, outputTokens: undefined, outputAuthority: 'none' }));
+    expect(expectCanonicalEvent(deferredStream.finalizeCompletedStream())).toEqual(expect.objectContaining({ final: false, outcome: 'failed' }));
+  });
+
+  test('resolves the model from response.modelVersion when the wrapped request omits model', () => {
+    const wrapped = createWrappedGeminiRequest();
+    delete wrapped.model;
+    const nonStream = createNamedGeminiSession('unknown', false);
+    nonStream.consumeRequest({ body: wrapped });
+    const settled = expectCanonicalEvent(nonStream.consumeResponse({ body: { response: { modelVersion: 'gemini-4-neon-high', candidates: [{ content: { parts: [{ text: 'Answer.' }] } }] } } }));
+    expect(settled.model).toBe('gemini-4-neon-high');
+
+    const stream = createNamedGeminiSession('unknown', true);
+    stream.consumeRequest({ body: wrapped });
+    const progress = expectCanonicalEvent(stream.consumeStreamChunk({ chunk: { response: { modelVersion: 'gemini-4-neon-high', candidates: [{ content: { parts: [{ text: 'Answer.' }] } }] } } }));
+    expect(progress.model).toBe('gemini-4-neon-high');
+  });
+
+  test('FINISH_REASON_UNSPECIFIED is not a completion and only a later STOP completes the stream', () => {
+    const session = createNamedGeminiSession('gemini-4-neon-high', true);
+    session.consumeRequest({ body: createWrappedGeminiRequest() });
+    const unspecified = expectCanonicalEvent(session.consumeStreamChunk({
+      chunk: { response: { candidates: [{
+        content: { role: 'model', parts: [{ text: 'thinking', thought: true }] },
+        finishReason: 'FINISH_REASON_UNSPECIFIED'
+      }] } }
+    }));
+    expect(unspecified.final).toBe(false);
+    const eof = expectCanonicalEvent(session.finalizeCompletedStream());
+    expect(eof).toEqual(expect.objectContaining({ final: false, outcome: 'failed' }));
+
+    const stopped = createNamedGeminiSession('gemini-4-neon-high', true);
+    stopped.consumeRequest({ body: createWrappedGeminiRequest() });
+    stopped.consumeStreamChunk({ chunk: { response: { candidates: [{
+      content: { parts: [{ text: 'thinking' }] }, finishReason: 'FINISH_REASON_UNSPECIFIED'
+    }] } } });
+    stopped.consumeStreamChunk({ chunk: { response: { candidates: [{
+      content: { parts: [{ text: 'answer' }] }, finishReason: 'STOP'
+    }] } } });
+    expect(expectCanonicalEvent(stopped.finalizeCompletedStream())).toEqual(expect.objectContaining({ final: true, outcome: 'completed' }));
+  });
+
+  test('positive thoughtsTokenCount without candidatesTokenCount is official output; a zero thoughts count alone is not', () => {
+    const thoughtsOnly = createNamedGeminiSession('gemini-4-neon-high', true);
+    thoughtsOnly.consumeRequest({ body: createWrappedGeminiRequest() });
+    const usage = expectCanonicalEvent(thoughtsOnly.consumeStreamChunk({ chunk: { response: {
+      usageMetadata: { promptTokenCount: 50, thoughtsTokenCount: 7 }
+    } } }));
+    expect(usage).toEqual(expect.objectContaining({ inputTokens: 50, outputTokens: 7, inputAuthority: 'official', outputAuthority: 'official' }));
+
+    const zeroThoughts = createNamedGeminiSession('gemini-4-neon-high', true);
+    zeroThoughts.consumeRequest({ body: createWrappedGeminiRequest() });
+    const noUsage = expectCanonicalEvent(zeroThoughts.consumeStreamChunk({ chunk: { response: { usageMetadata: { promptTokenCount: 50, thoughtsTokenCount: 0 } } } }));
+    expect(noUsage.outputTokens).toBeUndefined();
+    expect(noUsage.outputAuthority).not.toBe('official');
   });
 });

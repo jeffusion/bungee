@@ -85,3 +85,41 @@ test('a later branch is not hidden by a previously completed choice', () => {
   timing.observe('openai', { choices: [{ index: 1, finish_reason: 'stop' }] }, 600);
   expect(timing.duration(900)).toBe(500);
 });
+
+test.each([
+  { response: { candidates: [{ content: { parts: [{ text: 'answer' }] } }] } },
+  { response: { candidates: [{ content: { parts: [{ text: 'reason', thought: true }] } }] } },
+  { response: { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { value: 1 } } }] } }] } },
+])('recognizes Gemini relay envelope output %#', body => {
+  expect(generationSignals('gemini', body).output).toBe(true);
+  expect(generationSignals('gemini', body).completed).toBe(false);
+});
+
+test('times Gemini relay envelopes from first wrapped output to the wrapped finishReason', () => {
+  const timing = new GenerationTiming();
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: 'thinking', thought: true }] } }] } }, 100);
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: 'answer' }] } }] } }, 300);
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: '.' }] }, finishReason: 'STOP' }] } }, 500);
+  expect(timing.duration(900)).toBe(400);
+});
+
+test('FINISH_REASON_UNSPECIFIED in a relay envelope does not end the generation timer', () => {
+  const timing = new GenerationTiming();
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: 'a' }] } }] } }, 100);
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }] } }, 200);
+  expect(timing.duration(900)).toBe(800);
+  timing.observe('gemini', { response: { candidates: [{ content: { parts: [] }, finishReason: 'STOP' }] } }, 400);
+  expect(timing.duration(900)).toBe(300);
+});
+
+test('a relay envelope error invalidates the generation timer while a null error does not', () => {
+  const failed = new GenerationTiming();
+  failed.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: 'a' }] } }] } }, 100);
+  failed.observe('gemini', { response: { error: { code: 500, message: 'boom' } } }, 400);
+  expect(failed.duration(900)).toBeUndefined();
+
+  const nullError = new GenerationTiming();
+  nullError.observe('gemini', { response: { candidates: [{ content: { parts: [{ text: 'a' }] } }], error: null } }, 100);
+  nullError.observe('gemini', { response: { candidates: [{ content: { parts: [] }, finishReason: 'STOP' }], error: null } }, 400);
+  expect(nullError.duration(900)).toBe(300);
+});

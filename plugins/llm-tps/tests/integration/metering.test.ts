@@ -61,3 +61,40 @@ test('HTTP and WebSocket generation reach TPS storage without requiring complete
     await provider.onDestroy(); await tps.onDestroy(); store.close();
   }
 });
+
+test('Gemini v1internal relay streams produce TPS samples keyed by wrapped model and upstream host', async () => {
+  const store = createStorage();
+  const host = new PluginServiceHost();
+  const logger = { debug() {}, info() {}, warn() {}, error() {} };
+  const provider = new TokenMeteringPlugin();
+  const tps = new LlmTpsPlugin();
+  try {
+    await provider.init({ config: {}, storage: store.storage, logger, services: host.createContext('token-metering') });
+    host.markReady('token-metering');
+    await tps.init({ config: {}, storage: store.storage, logger, scope: { type: 'route', routeId: 'route-gemini' },
+      services: host.createContext('llm-tps', 'route:route-gemini', { 'token-metering': '^1.0.0' }) });
+    host.markReady('llm-tps', 'route:route-gemini');
+    const hooks = createPluginHooks();
+    provider.register(hooks);
+    const identity = { requestId: 'gemini-request', attemptId: 'gemini-attempt', routeId: 'route-gemini', upstreamId: 'gemini-endpoint', isActive: () => true };
+    const gemini = (phase: Record<string, unknown>) => hooks.onAttemptObservation.promise({ ...identity, ...phase } as AttemptObservationEvent);
+    await gemini({ phase: 'selected' });
+    await gemini({ phase: 'request', upstreamHost: 'cloudcode-pa.googleapis.com:443', url: '/agy/v1internal:streamGenerateContent',
+      body: { model: 'gemini-4-neon-high', request: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] } } });
+    await gemini({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 100,
+      body: { response: { candidates: [{ content: { role: 'model', parts: [{ text: 'thinking', thought: true }] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }] } } });
+    await gemini({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 600,
+      body: { response: { candidates: [{ content: { role: 'model', parts: [{ text: 'answer' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 40, thoughtsTokenCount: 10 } } } });
+    await gemini({ phase: 'end', sent: true, outcome: 'completed', observedAtMonotonicMs: 700 });
+    await gemini({ phase: 'request-end' });
+    await provider.onDestroy();
+    await tps.onDestroy();
+    const stats = await store.adapter.queryStats({ range: '1h', asOfMs: Date.now() });
+    expect(stats.total).toMatchObject({ sampleCount: 1, estimatedSampleCount: 0, generationDurationMs: 500, outputTokens: 50 });
+    expect(stats.endpoints).toEqual([expect.objectContaining({ upstreamHost: 'cloudcode-pa.googleapis.com:443', sampleCount: 1, tps: 100 })]);
+    expect(stats.models).toEqual([expect.objectContaining({ routeId: 'route-gemini', model: 'gemini-4-neon-high', sampleCount: 1, outputTokens: 50, generationDurationMs: 500 })]);
+  } finally {
+    await provider.onDestroy(); await tps.onDestroy(); store.close();
+  }
+});

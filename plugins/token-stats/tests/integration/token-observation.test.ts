@@ -411,6 +411,27 @@ describe('Token Stats SQLite metering integration', () => {
     expect(await new TokenStatsRepository(storage).query('24h', 'model')).toMatchObject({ logicalRequests: 0, upstreamAttempts: 0 });
   });
 
+  test('Gemini v1internal relay envelopes are metered from wrapped usage over SSE', async () => {
+    const fixture = await createGatewayFixture();
+    const frame = (response: unknown) => `data: ${JSON.stringify({ response })}\n\n`;
+    const wire = frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking', thought: true }] }, finishReason: 'FINISH_REASON_UNSPECIFIED' }] })
+      + frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'hello' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, thoughtsTokenCount: 5, cachedContentTokenCount: 30 } });
+    globalThis.fetch = consumingUpstreamFetch(Object.assign(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode(wire)); controller.close(); },
+    }), { headers: { 'content-type': 'text/event-stream' } }), { preconnect: () => undefined }) satisfies typeof fetch);
+    const response = await handleRequest(new Request('http://localhost/token-stats/v1internal:streamGenerateContent', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify({ project: 'p', model: 'gemini-4-neon-high', request: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] } }),
+    }), fixture.config);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('FINISH_REASON_UNSPECIFIED');
+    const rows = await waitForAttempts(fixture.db, 1);
+    expect(rows[0]).toMatchObject({ provider: 'gemini', model: 'gemini-4-neon-high', outcome: 'completed',
+      input_tokens: 100, output_tokens: 25, input_source: 'usage', output_source: 'usage' });
+    expect(fixture.db.query('SELECT cache_read_tokens FROM token_stats_attempts').all()).toEqual([{ cache_read_tokens: 30 }]);
+  });
+
   test('rolls exact 1h/12h/24h windows with official, estimated, cache, and unknown values', async () => {
     const { storage } = createStorage();
     const repository = new TokenStatsRepository(storage);
