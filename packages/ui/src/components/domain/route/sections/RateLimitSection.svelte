@@ -20,7 +20,7 @@ import { BSwitch } from '$components/industrial';
     <div class="space-y-3">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <label class="block space-y-1.5">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.requestsPerSecond')}</span>
+          <span class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.requestsPerSecond')}</span>
           <Input
             type="number"
             bind:value={route.rate_limit.requests_per_second}
@@ -29,7 +29,7 @@ import { BSwitch } from '$components/industrial';
         </label>
 
         <label class="block space-y-1.5">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.burst')}</span>
+          <span class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.burst')}</span>
           <Input
             type="number"
             bind:value={route.rate_limit.burst}
@@ -39,13 +39,13 @@ import { BSwitch } from '$components/industrial';
       </div>
 
       <label class="block space-y-1.5">
-        <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.rateLimitKeyExpression')}</span>
+        <span class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.rateLimitKeyExpression')}</span>
         <Input
           type="text"
           bind:value={route.rate_limit.key_expression}
           placeholder={'e.g. {{ headers.authorization }}'}
         />
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
           {$_('routeEditor.rateLimitKeyExpressionHelp')}
         </span>
       </label>

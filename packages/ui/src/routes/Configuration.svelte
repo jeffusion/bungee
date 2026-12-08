@@ -575,7 +575,7 @@
       {#each ['general', 'publication'] as section, index}
         <button type="button" style="transition-property: color" class="group inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent px-0.5 text-left text-sm text-zinc-300 duration-150 hover:text-nexus-300 focus-visible:text-nexus-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500" onclick={() => jumpTo(section)}>
           <span aria-hidden="true" class="nx-display text-sm text-zinc-500 transition-[color] duration-150 group-hover:text-nexus-400 group-focus-visible:text-nexus-400">0{index + 1}</span>
-          <span aria-hidden="true" class="font-mono text-[10px] text-zinc-600 transition-[color] duration-150 group-hover:text-nexus-400 group-focus-visible:text-nexus-400">//</span>
+          <span aria-hidden="true" class="font-mono text-2xs text-zinc-600 transition-[color] duration-150 group-hover:text-nexus-400 group-focus-visible:text-nexus-400">//</span>
           {t(`sectionNav.${section}`)}
         </button>
       {/each}
@@ -585,7 +585,7 @@
         <fieldset disabled={editingLocked} class="space-y-5">
           <div class="grid gap-x-6 gap-y-1.5 md:grid-cols-2">
             <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]" data-testid="config-log-level-select">
-              <div class="flex min-h-[44px] items-center sm:min-h-[40px]">
+              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
                 <Label for="config-log-level">{$_('configuration.logLevel')}</Label>
               </div>
               {#key draft.log_level}
@@ -604,7 +604,7 @@
             </div>
 
             <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-[44px] items-center sm:min-h-[40px]">
+              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
                 <label class="nx-field-label" id="config-request-limit-label" for="config-request-limit">{$_('configuration.bodyParserLimit')}</label>
               </div>
               <Input id="config-request-limit" aria-labelledby="config-request-limit-label" class="focus-visible:border-nexus-500" value={draft.body_parser_limit ?? ''} placeholder={`${t('useDefault')} (50mb)`} aria-describedby="config-request-limit-help"
@@ -615,7 +615,7 @@
 
           <div class="grid gap-x-6 gap-y-1.5 md:grid-cols-2">
             <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-[44px] items-center sm:min-h-[40px]">
+              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
                 <Label for="config-websocket-max-message">{t('websocket.messageLabel')} <span class="normal-case">(MiB)</span></Label>
               </div>
               <NumberInput id="config-websocket-max-message" step="any"
@@ -632,7 +632,7 @@
             </div>
 
             <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-[44px] flex-wrap items-center gap-3 sm:min-h-[40px]">
+              <div class="flex min-h-control-touch flex-wrap items-center gap-3 sm:min-h-control-lg">
                 <Label for="config-websocket-max-connections">{t('websocket.label')}</Label>
                 <span class="inline-flex items-center gap-2">
                   <span class="font-mono text-sm text-zinc-400">{t('websocket.noLimitShort')}</span>
@@ -723,7 +723,7 @@
     </div>
   {/snippet}
   {#snippet footer()}
-    <Button class="min-h-[44px] sm:min-h-[40px]" onclick={publish} disabled={!canPublish}
+    <Button size="lg" class="h-control-touch sm:h-control-lg" onclick={publish} disabled={!canPublish}
       aria-describedby={reviewOutcome || pendingId ? 'config-review-outcome' : undefined}
       data-testid="config-confirm-publish">{t(submitting ? 'tracking' : 'publish')}</Button>
   {/snippet}

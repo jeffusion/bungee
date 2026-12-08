@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
+  import { Textarea } from '$components/ui/textarea';
   import { createEventDispatcher } from 'svelte';
 
   export let expression = '';
@@ -138,13 +139,13 @@
     </div>
   {/if}
 
-  <textarea
-    class="nx-input py-2 resize-y font-mono text-sm w-full"
+  <Textarea
+    class="resize-y"
     bind:value={expression}
     on:input={handleChange}
     {placeholder}
     rows="3"
-  ></textarea>
+  />
 
   {#if testData}
     <div class="flex gap-2">

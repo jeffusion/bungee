@@ -56,7 +56,7 @@
     aria-live="polite"
   >
     <span class={tone.dot} aria-hidden="true"></span>
-    <span class="flex-1 font-mono text-[11px] uppercase tracking-command {tone.text} truncate">
+    <span class="flex-1 font-mono text-label uppercase tracking-command {tone.text} truncate">
       {message}
     </span>
     <button

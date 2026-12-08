@@ -40,6 +40,6 @@
 </script>
 
 <div class="flex flex-col items-end leading-none">
-  <span class="nx-display text-xl tabular-nums {timeClass}">{timeText}</span>
-  <span class="mt-1 font-mono text-[10px] uppercase tracking-chiseled text-zinc-500">{dateText}</span>
+  <span class="nx-display text-xl leading-none tabular-nums {timeClass}">{timeText}</span>
+  <span class="mt-1 font-mono text-2xs leading-none uppercase tracking-chiseled text-zinc-500">{dateText}</span>
 </div>

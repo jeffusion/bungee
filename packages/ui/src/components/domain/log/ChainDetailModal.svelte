@@ -62,7 +62,7 @@
   }
 
   function chipClass(tone = 'border-carbon-500 bg-carbon-700/50 text-zinc-300'): string {
-    return `inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-[10px] uppercase tracking-command ${tone}`;
+    return `inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-2xs uppercase tracking-command ${tone}`;
   }
 
   function getRequestTypeLabel(requestType?: string): string {
@@ -102,7 +102,7 @@
         </div>
       {:else if error}
         <div class="border-l-2 border-l-red-500 bg-red-500/5 px-4 py-3">
-          <div class="font-mono text-[11px] uppercase tracking-command text-red-300">{error}</div>
+          <div class="font-mono text-label uppercase tracking-command text-red-300">{error}</div>
         </div>
       {:else if chainDetail}
         {@const c = chainDetail.chain}
@@ -215,7 +215,7 @@
                     class="w-full min-w-0 grid grid-cols-[1rem_minmax(0,1fr)_auto_0.75rem] sm:grid-cols-[1.25rem_auto_minmax(0,1fr)_4.5rem_0.75rem] items-center gap-x-2 sm:gap-x-3 gap-y-2 px-3 sm:px-4 py-3 text-left hover:bg-carbon-700/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-nexus-500"
                     onclick={() => toggleAttempt(index)}
                   >
-                    <span class="col-start-1 row-start-1 font-mono text-[11px] text-zinc-400 tabular-nums">#{attempt.attemptNumber ?? index + 1}</span>
+                    <span class="col-start-1 row-start-1 font-mono text-label text-zinc-400 tabular-nums">#{attempt.attemptNumber ?? index + 1}</span>
                     <span class="col-start-2 col-span-2 sm:col-span-1 row-start-1 min-w-0 flex flex-wrap items-center gap-1">
                       <span class={`${chipClass(getStatusToneClass(attempt.status))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.upstreamStatus')}>{httpStatusLabel(attempt.status)}</span>
                       <span class={`${chipClass()} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`} title={t('logs.transportType')}>{transportTypeLabel(attempt.transportType)}</span>
@@ -233,11 +233,11 @@
                         <span class={`${chipClass(getRequestTypeToneClass(attempt.requestType))} shrink-0 whitespace-nowrap !px-1.5 !tracking-normal`}>{getRequestTypeLabel(attempt.requestType)}</span>
                       {/if}
                     </span>
-                    <span class="col-start-1 col-span-2 row-start-2 sm:col-start-3 sm:col-span-1 sm:row-start-1 min-w-0 font-mono text-[11px] text-zinc-400 truncate" title={attempt.attemptUpstream || attempt.upstream || '-'}>
+                    <span class="col-start-1 col-span-2 row-start-2 sm:col-start-3 sm:col-span-1 sm:row-start-1 min-w-0 font-mono text-label text-zinc-400 truncate" title={attempt.attemptUpstream || attempt.upstream || '-'}>
                       {attempt.attemptUpstream || attempt.upstream || '—'}
                     </span>
                     <span
-                      class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap text-right"
+                      class="col-start-3 sm:col-start-4 row-start-2 sm:row-start-1 font-mono text-label text-zinc-300 tabular-nums whitespace-nowrap text-right"
                       title={t('logs.detail.attemptDuration', { values: { duration: formatDuration(attempt.duration) } })}
                     >{formatDuration(attempt.duration)}</span>
                     <svg

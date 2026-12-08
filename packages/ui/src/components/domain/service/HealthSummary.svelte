@@ -70,13 +70,13 @@
   {#if showDot}<StatusDot status={statusByState[aggregate.state]} />{/if}
   {#if showLabel}
     <span
-      class="font-mono text-[11px] uppercase tracking-command {textClassByState[aggregate.state]}"
+      class="font-mono text-label uppercase tracking-command {textClassByState[aggregate.state]}"
       data-testid="health-label"
     >
       {getStateLabel(aggregate.state)}
     </span>
     {#if aggregate.total > 0 && aggregate.state !== 'empty'}
-      <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+      <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
         · {aggregate.healthy}/{aggregate.total}
       </span>
     {/if}

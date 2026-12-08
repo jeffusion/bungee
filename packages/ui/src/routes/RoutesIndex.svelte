@@ -358,12 +358,12 @@
           </svg>
         {/if}
       </IconButton>
-      <button class="nx-btn-primary"  onclick={handleCreate} data-testid="route-new-button">
+      <Button onclick={handleCreate} data-testid="route-new-button">
         <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
         </svg>
         {$_('routes.newRoute')}
-      </button>
+      </Button>
     </div>
   </div>
 
@@ -433,7 +433,7 @@
 		variant={anyFiltersActive ? 'destructive' : 'ghost'}
 		onclick={clearFilters}
 		disabled={!anyFiltersActive}
-		class="h-[34px] font-mono text-[11px] uppercase tracking-command"
+		class="font-mono text-label uppercase tracking-command"
 	>
 		<svg viewBox="0 0 24 24" class="mr-1 h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
 			<path stroke-linecap="round" stroke-linejoin="round" d="M4 4l16 16M20 4L4 20" />
@@ -487,14 +487,14 @@
           {routes.length === 0 ? $_('routes.noRoutesMessage') : $_('routes.noMatchingMessage')}
         </p>
         {#if routes.length === 0}
-      <button class="nx-btn-primary"  onclick={handleCreate} data-testid="route-new-button">
+      <Button onclick={handleCreate} data-testid="route-new-button">
             <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
             </svg>
             {$_('routes.createFirstRoute')}
-          </button>
+          </Button>
         {:else}
-	<Button variant="ghost" onclick={clearFilters} class="font-mono text-[11px] uppercase tracking-command">RESET FILTERS</Button>
+	<Button variant="ghost" onclick={clearFilters} class="font-mono text-label uppercase tracking-command">RESET FILTERS</Button>
         {/if}
       </div>
     </PanelCard>
@@ -535,7 +535,7 @@
                 <!-- Path -->
                 <td class="py-3 px-4 first:pl-6 align-middle">
                   <button
-                    class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-[12px] text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500"
+                    class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500"
                     onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
                     title={route.path}
                     data-testid="route-path-link"
@@ -552,12 +552,12 @@
                   {:else if target.kind === 'direct_response'}
                     <div class="flex items-center gap-2">
                       <StatusDot status="accent" />
-                      <span class="font-mono text-[12px] uppercase tracking-command text-nexus-300">
+                      <span class="font-mono text-sm uppercase tracking-command text-nexus-300">
                         {$_('routes.targetTypes.directResponse')}
                       </span>
                     </div>
                   {:else}
-                    <span class="font-mono text-[11px] uppercase tracking-command text-zinc-600">— EMPTY</span>
+                    <span class="font-mono text-label uppercase tracking-command text-zinc-600">— EMPTY</span>
                   {/if}
                 </td>
 
@@ -574,7 +574,7 @@
                       {/each}
                     </div>
                   {:else}
-                    <span class="font-mono text-[11px] text-zinc-600">—</span>
+                    <span class="font-mono text-label text-zinc-600">—</span>
                   {/if}
                 </td>
 
@@ -583,16 +583,16 @@
                   {#if target.kind === 'direct_response'}
                     <div class="inline-flex items-center gap-2 whitespace-nowrap">
                       <StatusDot status="idle" />
-                      <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">N/A</span>
+                      <span class="font-mono text-label uppercase tracking-command text-zinc-500">N/A</span>
                     </div>
                   {:else}
                     <div class="inline-flex items-center gap-2 whitespace-nowrap">
                       <StatusDot status={healthDotStatus[healthAgg.state]} />
-                      <span class="font-mono text-[11px] uppercase tracking-command {healthTextClass[healthAgg.state]}">
+                      <span class="font-mono text-label uppercase tracking-command {healthTextClass[healthAgg.state]}">
                         {healthLabel(healthAgg.state)}
                       </span>
                       {#if healthAgg.total > 0}
-                        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+                        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
                           · {healthAgg.healthy}/{healthAgg.total}
                         </span>
                       {/if}
@@ -661,7 +661,7 @@
           <div class="px-4 py-3 space-y-3" data-testid="route-row">
             <div class="flex items-start justify-between gap-3">
               <button
-                class="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[12px] text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight"
+                class="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight"
                 onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
                 title={route.path}
                 data-testid="route-path-link"
@@ -682,7 +682,7 @@
               </div>
             </div>
 
-            <div class="grid min-w-0 grid-cols-1 gap-2 text-[11px]">
+            <div class="grid min-w-0 grid-cols-1 gap-2 text-label">
               <div class="min-w-0" data-testid="target-cell">
                 <span class="nx-label block mb-1">// {$_('routes.tableHeaders.target')}</span>
                 {#if route.endpoints?.length || route.service_references?.length}
@@ -725,7 +725,7 @@
       </div>
 
       <svelte:fragment slot="foot">
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
           {$_('routes.showingRoutes', { values: { count: filteredRoutes.length, total: routes.length } })}
         </span>
       </svelte:fragment>
@@ -739,7 +739,7 @@
     message={routeToDelete ? $_('routes.confirmDeleteMessage', { values: { path: routeToDelete.path } }) : ''}
     confirmText={$_('common.delete')}
     cancelText={$_('common.cancel')}
-    confirmClass="nx-btn-danger"
+    confirmVariant="destructive"
     on:confirm={confirmDelete}
     on:cancel={cancelDelete}
   />

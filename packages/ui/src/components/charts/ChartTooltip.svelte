@@ -34,7 +34,7 @@
 </script>
 
 <SharedContent {anchor} open={anchor !== null} {id} onclose={close} interactive={false}
-  class="min-w-48 font-mono text-[11px]" data-testid="line-chart-tooltip">
+  class="min-w-48 font-mono text-label" data-testid="line-chart-tooltip">
   <div class="border-b border-carbon-600 pb-2 text-zinc-400">{title}</div>
   <div class="mt-2 space-y-1.5">
     {#each rows as row}

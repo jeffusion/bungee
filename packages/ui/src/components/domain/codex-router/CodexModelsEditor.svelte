@@ -148,11 +148,11 @@
     <div class="min-w-0" data-testid="codex-model-binding">
       <PanelCard title={`${t('binding')} ${index + 1}`} variant="flat" corners={false} stripe="zinc">
         {#snippet actions()}
-          <Button variant="ghost" class="h-[44px] shrink-0 px-2 text-xs sm:h-[40px]" onclick={() => remove(index)}>{t('remove')}</Button>
+          <Button variant="ghost" size="lg" class="h-control-touch shrink-0 px-2 text-xs sm:h-control-lg" onclick={() => remove(index)}>{t('remove')}</Button>
         {/snippet}
         <div class="min-w-0 space-y-6">
           <SegmentedControl options={modeOptions} value={mode(index)} ariaLabel={t('mode')}
-            class="max-w-full [&>button]:h-[44px] [&>button]:px-3 [&>button]:py-0 sm:[&>button]:h-[32px]"
+            class="max-w-full [&>button]:h-control-touch [&>button]:px-3 [&>button]:py-0 sm:[&>button]:h-control-sm"
             onchange={nextMode => changeMode(index, nextMode)} />
           {#if mode(index) === 'replace'}
           <div class="min-w-0 space-y-3" data-testid="codex-binding-source">

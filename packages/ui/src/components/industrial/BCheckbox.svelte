@@ -44,7 +44,7 @@
 			<label for={id} class="text-zinc-200 text-sm leading-tight cursor-pointer select-none">{label}</label>
 		{/if}
 		{#if description}
-			<p class="font-mono text-[10px] uppercase tracking-command text-zinc-500 truncate">{description}</p>
+			<p class="font-mono text-2xs uppercase tracking-command text-zinc-500 truncate">{description}</p>
 		{/if}
 	</div>
 </div>

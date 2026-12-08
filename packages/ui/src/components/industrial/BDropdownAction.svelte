@@ -1,5 +1,6 @@
 <script lang="ts">
   import * as DropdownMenu from "../ui/dropdown-menu";
+  import { buttonVariants, type ButtonProps } from "../ui/button";
   import { cn } from "$utils";
 
   type MenuItem = { label: string; value: string; disabled?: boolean };
@@ -9,7 +10,9 @@
     width = "w-40",
     align = "end",
     class: className = "",
-    triggerClass = "nx-btn-ghost nx-btn-md",
+    triggerVariant = "ghost",
+    triggerSize = "default",
+    triggerClass = "",
     onselect,
     trigger,
     children,
@@ -18,6 +21,8 @@
     width?: string;
     align?: "start" | "end" | "center";
     class?: string;
+    triggerVariant?: ButtonProps["variant"];
+    triggerSize?: ButtonProps["size"];
     triggerClass?: string;
     onselect?: (value: string) => void;
     trigger?: import("svelte").Snippet;
@@ -36,10 +41,13 @@
   The Bits UI DropdownMenu.Trigger renders the root <button> for us;
   snippet consumers must NOT wrap the trigger content in a <button> or
   <div>. Instead, render svg + text children directly inside the trigger
-  button. Use `triggerClass` to style the button shell (e.g. nx-btn-*).
+  button. Use `triggerVariant`/`triggerSize` for the shared Button shell and
+  `triggerClass` only for layout adjustments.
 -->
 <DropdownMenu.Root bind:open>
-  <DropdownMenu.Trigger class={triggerClass}>
+  <DropdownMenu.Trigger
+    class={cn(buttonVariants({ variant: triggerVariant, size: triggerSize }), triggerClass)}
+  >
     {#if trigger}
       {@render trigger()}
     {/if}

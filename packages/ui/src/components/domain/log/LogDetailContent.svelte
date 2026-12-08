@@ -9,6 +9,7 @@
   import type { ContentPart, ContentView, LogDiagnosticEntry, LogEntry, TransportType } from '$api/logs';
   import { getContent, loadBodyById, loadHeaderById } from '$api/logs';
   import { LoadingIndicator, SegmentedControl } from '$components/industrial';
+  import { Button } from '$components/ui/button';
   import { formatSSELog } from '@jeffusion/bungee-types';
 
   let {
@@ -112,7 +113,7 @@
   const BODY_VIEWER_DEFAULT_EXPAND_DEPTH = 2;
 
   function chipClass(tone = 'border-carbon-500 bg-carbon-700/50 text-zinc-300'): string {
-    return `inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-[10px] uppercase tracking-command ${tone}`;
+    return `inline-flex items-center gap-1 border px-2 py-0.5 font-mono text-2xs uppercase tracking-command ${tone}`;
   }
 
   function bodyContentType(headers: Record<string, string> | null): string {
@@ -525,27 +526,29 @@
     {#if error}
       <div class="border-l-2 border-l-red-500 bg-red-500/5 px-4 py-2.5 flex items-center justify-between text-xs font-mono text-red-300">
         <span>{error}</span>
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-xs text-zinc-300 hover:text-white"
+        <Button
+          variant="ghost"
+          size="sm"
+          class="text-zinc-300 hover:text-white"
           onclick={() => loadContent(direction, true)}
         >
           {t('common.refresh')}
-        </button>
+        </Button>
       </div>
     {/if}
 
     {#if nativeError}
       <div class="border-l-2 border-l-red-500 bg-red-500/5 px-4 py-2.5 flex items-center justify-between text-xs font-mono text-red-300">
         <span>{nativeError}</span>
-        <button
-          type="button"
-          class="nx-btn-ghost nx-btn-xs text-zinc-300 hover:text-white"
+        <Button
+          variant="ghost"
+          size="sm"
+          class="text-zinc-300 hover:text-white"
           onclick={() => loadNativeEvidence(direction)}
           disabled={loading}
         >
           {t('common.refresh')}
-        </button>
+        </Button>
       </div>
     {/if}
 
@@ -576,40 +579,42 @@
             <span class="text-amber-400">({view.capture.reason})</span>
           {/if}
           {#if view.projection === 'partial'}
-            <span class="border border-nexus-500/60 bg-nexus-500/10 px-1.5 py-0.5 text-[10px] text-nexus-300">
+            <span class="border border-nexus-500/60 bg-nexus-500/10 px-1.5 py-0.5 text-2xs text-nexus-300">
               {t('logs.content.partialNotice')}
             </span>
           {/if}
           {#if view.capture.state === 'pending' || isRunning}
-            <button
-              type="button"
-              class="nx-btn-ghost nx-btn-xs text-nexus-300 hover:text-nexus-200 ml-2"
+            <Button
+              variant="ghost"
+              size="sm"
+              class="text-nexus-300 hover:text-nexus-200 ml-2"
               onclick={() => loadContent(direction, true)}
               title={t('common.refresh')}
             >
               {#if loading}
-                <LoadingIndicator label="" size="xs" centered={false} />
+                <LoadingIndicator label="" size="xs" tone="light" centered={false} />
               {/if}
               {t('common.refresh')}
-            </button>
+            </Button>
           {/if}
         </div>
 
         <!-- Native evidence toggle button -->
         {#if view.nativeRef.state === 'available' && !sameAsNative}
-          <button
-            type="button"
-            class="nx-btn-ghost nx-btn-xs text-nexus-300 hover:text-nexus-200"
+          <Button
+            variant="ghost"
+            size="sm"
+            class="text-nexus-300 hover:text-nexus-200"
             onclick={() => loadNativeEvidence(direction)}
             disabled={loading}
           >
             {#if loadingNative}
-              <LoadingIndicator label="" size="xs" centered={false} />
+              <LoadingIndicator label="" size="xs" tone="light" centered={false} />
             {/if}
             {showNative && nativeLoaded ? t('common.close') : t('logs.content.loadNative')}
-          </button>
+          </Button>
         {:else if view.nativeRef.state === 'unavailable'}
-          <span class="text-zinc-500 text-[10px]" title={view.nativeRef.reason}>
+          <span class="text-zinc-500 text-2xs" title={view.nativeRef.reason}>
             {t('logs.content.nativeUnavailable')}
           </span>
         {/if}
@@ -619,19 +624,20 @@
       {#if !sameAsNative && showNative && nativeLoaded}
         <div class="border border-carbon-600 bg-carbon-950 p-3 space-y-2">
           <div class="flex items-center justify-between">
-            <span class="font-mono text-[11px] font-bold uppercase tracking-command text-nexus-400">
+            <span class="font-mono text-label font-bold uppercase tracking-command text-nexus-400">
               {t('logs.content.nativeEvidence')}
             </span>
-            <button
-              type="button"
-              class="nx-btn-ghost nx-btn-xs"
+            <Button
+              variant="ghost"
+              size="sm"
+              class=""
               onclick={() => {
                 if (direction === 'input') showInputNative = false;
                 else showOutputNative = false;
               }}
             >
               {t('common.close')}
-            </button>
+            </Button>
           </div>
           <JsonBodyViewer
             value={nativeRaw}
@@ -656,13 +662,14 @@
                     {group.label}
                   </span>
                   {#if group.textOnly}
-                    <button
-                      type="button"
-                      class="nx-btn-ghost nx-btn-xs text-zinc-300 hover:text-nexus-300"
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      class="text-zinc-300 hover:text-nexus-300"
                       onclick={() => copyTextToClipboard(group.textOnly, group.groupId)}
                     >
                       {copyCandidateFeedback[group.groupId] ? t('logs.content.copied') : t('logs.content.copyText')}
-                    </button>
+                    </Button>
                   {/if}
                 </div>
               {/if}
@@ -671,7 +678,7 @@
                 {#each group.parts as part, pIdx}
                   {#if part.type === 'text'}
                     <div class="space-y-1">
-                      <div class="flex items-center justify-between text-[10px] font-mono text-zinc-400">
+                      <div class="flex items-center justify-between text-2xs font-mono text-zinc-400">
                         <span>{t('logs.content.textPart', { values: { index: pIdx + 1 } })}</span>
                         <button
                           type="button"
@@ -686,7 +693,7 @@
                   {:else if part.type === 'json'}
                     <div class="space-y-1">
                       {#if !singleJson}
-                        <div class="text-[10px] font-mono text-zinc-400">{t('logs.content.jsonPart', { values: { index: pIdx + 1 } })}</div>
+                        <div class="text-2xs font-mono text-zinc-400">{t('logs.content.jsonPart', { values: { index: pIdx + 1 } })}</div>
                       {/if}
                       <JsonBodyViewer
                         value={part.value}
@@ -701,7 +708,7 @@
                   {:else if part.type === 'blob'}
                     <div class="border border-carbon-700 bg-carbon-950 p-2 font-mono text-xs text-zinc-400 flex items-center justify-between">
                       <span>BLOB ({part.mediaType})</span>
-                      <span class="text-[10px] text-zinc-500">{part.ref}</span>
+                      <span class="text-2xs text-zinc-500">{part.ref}</span>
                     </div>
                   {/if}
                 {/each}
@@ -736,25 +743,25 @@
       <div class="flex items-center gap-3 flex-wrap">
         {#if showTransportType}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.transportType')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.transportType')}</div>
             <span class={chipClass()}>{transportTypeLabel(log.transportType)}</span>
           </div>
         {/if}
         {#if 'connectionId' in log && log.connectionId}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.connectionId')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.connectionId')}</div>
             <span class="font-mono text-xs break-all text-zinc-300 select-all" title={log.connectionId}>{log.connectionId}</span>
           </div>
         {/if}
         {#if 'protocolOutcome' in log && log.protocolOutcome}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.protocolOutcome')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.detail.protocolOutcome')}</div>
             <span class={chipClass(protocolTone(log.protocolOutcome))}>{t(`logs.protocolOutcome.${log.protocolOutcome}`)}</span>
           </div>
         {/if}
         {#if 'transportCode' in log && log.transportCode}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.transportCode')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.detail.transportCode')}</div>
             <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')} title={transportExplanation(log.transportCode) ? t(transportExplanation(log.transportCode)!) : log.transportCode}>
               {log.transportCode}
             </span>
@@ -762,13 +769,13 @@
         {/if}
         {#if 'protocolCode' in log && log.protocolCode}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.protocolCode')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.detail.protocolCode')}</div>
             <span class={chipClass('border-carbon-600 bg-carbon-800 text-zinc-300')}>{log.protocolCode}</span>
           </div>
         {/if}
         {#if isDiagnostic && log.closeCode !== undefined}
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.closeCode')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.closeCode')}</div>
             <span class={chipClass(log.closeCode === 1000 || log.closeCode === 1001 ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-amber-500/60 bg-amber-500/10 text-amber-300')}>{log.closeCode}</span>
           </div>
         {/if}
@@ -777,24 +784,24 @@
       {#if hasTransformedPath}
         <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.originalPath')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.detail.originalPath')}</div>
             <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.path}</div>
           </div>
           <div>
-            <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.transformedPath')}</div>
+            <div class="text-label opacity-60 mb-0.5">{t('logs.detail.transformedPath')}</div>
             <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.transformedPath}</div>
           </div>
         </div>
       {:else if showPath}
         <div>
-          <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.path')}</div>
+          <div class="text-label opacity-60 mb-0.5">{t('logs.detail.path')}</div>
           <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.path}</div>
         </div>
       {/if}
 
       {#if log.query}
         <div>
-          <div class="text-[11px] opacity-60 mb-0.5">{t('logs.detail.query')}</div>
+          <div class="text-label opacity-60 mb-0.5">{t('logs.detail.query')}</div>
           <div class="font-mono text-xs bg-carbon-700/50 px-2.5 py-1.5 break-all border border-carbon-600 text-zinc-200">{log.query}</div>
         </div>
       {/if}
@@ -807,13 +814,13 @@
     <div class="flex items-center gap-4 flex-wrap text-xs font-mono">
       {#if log.routePath}
         <div>
-          <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.routePath')}:</span>
+          <span class="text-label opacity-60 mr-1.5">{t('logs.detail.routePath')}:</span>
           <span class="text-zinc-200">{log.routePath}</span>
         </div>
       {/if}
       {#if 'transformer' in log && log.transformer}
         <div>
-          <span class="text-[11px] opacity-60 mr-1.5">{t('logs.detail.transformer')}:</span>
+          <span class="text-label opacity-60 mr-1.5">{t('logs.detail.transformer')}:</span>
           <span class="text-zinc-200">{log.transformer}</span>
         </div>
       {/if}
@@ -822,7 +829,7 @@
 
   <!-- Error Info -->
   {#if log.errorMessage}
-    <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300 flex items-start gap-2">
+    <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300 flex items-start gap-2">
       <svg xmlns="http://www.w3.org/2000/svg" class="stroke-current shrink-0 h-5 w-5 mt-0.5" fill="none" viewBox="0 0 24 24">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
       </svg>
@@ -884,14 +891,14 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if originalHeadersError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{originalHeadersError}</span>
               </div>
             {:else if originalRequestHeaders && Object.keys(originalRequestHeaders).length > 0}
               <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
                 {#each Object.entries(originalRequestHeaders ?? {}) as [key, value]}
                   <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-label uppercase tracking-command text-zinc-400 break-all">{key}</div>
                     <div class="text-xs text-zinc-200 break-all">{value}</div>
                   </div>
                 {/each}
@@ -924,7 +931,7 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if originalBodyError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{originalBodyError}</span>
               </div>
             {:else if originalBodyLoaded && originalRawBody !== undefined}
@@ -956,14 +963,14 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if requestHeadersError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{requestHeadersError}</span>
               </div>
             {:else if requestHeaders && Object.keys(requestHeaders).length > 0}
               <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
                 {#each Object.entries(requestHeaders ?? {}) as [key, value]}
                   <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-label uppercase tracking-command text-zinc-400 break-all">{key}</div>
                     <div class="text-xs text-zinc-200 break-all">{value}</div>
                   </div>
                 {/each}
@@ -984,7 +991,7 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if sentBodyError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{sentBodyError}</span>
               </div>
             {:else if sentBodyLoaded && sentRawBody !== undefined}
@@ -1016,14 +1023,14 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if responseHeadersError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{responseHeadersError}</span>
               </div>
             {:else if responseHeaders && Object.keys(responseHeaders).length > 0}
               <div class="border border-carbon-600 bg-carbon-900/60 divide-y divide-carbon-700">
                 {#each Object.entries(responseHeaders ?? {}) as [key, value]}
                   <div class="grid grid-cols-1 sm:grid-cols-[minmax(140px,30%)_1fr] gap-1 sm:gap-3 px-3 py-1.5 font-mono">
-                    <div class="text-[11px] uppercase tracking-command text-zinc-400 break-all">{key}</div>
+                    <div class="text-label uppercase tracking-command text-zinc-400 break-all">{key}</div>
                     <div class="text-xs text-zinc-200 break-all">{value}</div>
                   </div>
                 {/each}
@@ -1056,7 +1063,7 @@
                 <span class="text-sm">{t('common.loading')}</span>
               </div>
             {:else if responseBodyError}
-              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-red-300">
+              <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-red-300">
                 <span class="text-sm">{responseBodyError}</span>
               </div>
             {:else if responseBodyLoaded && responseRawBody !== undefined}

@@ -223,11 +223,11 @@
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
               <label class="block space-y-1.5">
-                <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.responseRulePath')}</span>
+                <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.responseRulePath')}</span>
                 <Input type="text" value={activeRule.path ?? ''} oninput={(e) => { activeRule.path = (e.target as HTMLInputElement).value; }} placeholder={$_('routeEditor.responseRulePathPlaceholder')} />
               </label>
               <label class="block space-y-1.5">
-                <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.matchType')}</span>
+                <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.matchType')}</span>
                 <BSelect options={matchTypeOptions} value={activeRule.match_type ?? 'exact'} onchange={(v) => handleMatchTypeChange(activeRule, v)} />
               </label>
             </div>
@@ -240,22 +240,22 @@
             {#if activeRule.type === 'direct_response'}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label class="block space-y-1.5">
-                  <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.statusCode')}</span>
+                  <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.statusCode')}</span>
                   <BSelect options={directStatusCodeOptions} value={String(activeRule.status ?? 200)} onchange={(v) => handleStatusChange(activeRule, v)} />
                 </label>
                 <label class="block space-y-1.5">
-                  <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.contentType')}</span>
+                  <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.contentType')}</span>
                   <BSelect options={contentTypeOptions} value={activeRule.content_type ?? 'text/plain'} onchange={(v) => handleContentTypeChange(activeRule, v)} />
                 </label>
               </div>
 
               <label class="block space-y-1.5">
-                <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.responseBody')}</span>
+                <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.responseBody')}</span>
                 <Textarea class="h-32 resize-y font-mono text-sm" value={activeRule.body ?? ''} oninput={(e) => { activeRule.body = (e.target as HTMLTextAreaElement).value; }} placeholder={$_('body.placeholder')} />
               </label>
 
               <div class="space-y-2">
-                <div class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.customHeaders')}</div>
+                <div class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.customHeaders')}</div>
                 {#each Object.entries(activeRule.headers || {}) as [key, value]}
                   <div class="flex gap-2 items-center border border-carbon-600 bg-carbon-900/60 px-3 py-2">
                     <div class="flex-1 font-mono text-sm text-zinc-200">{key}: {value}</div>
@@ -270,13 +270,13 @@
               </div>
             {:else}
               <label class="block space-y-1.5">
-                <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.redirectUrl')}</span>
+                <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.redirectUrl')}</span>
                 <Input type="text" value={activeRule.url ?? ''} oninput={(e) => { activeRule.url = (e.target as HTMLInputElement).value; }} placeholder="https://example.com/new-path" />
               </label>
 
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label class="block space-y-1.5">
-                  <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">{$_('routeEditor.statusCode')}</span>
+                  <span class="font-mono text-label uppercase tracking-command text-zinc-400">{$_('routeEditor.statusCode')}</span>
                   <BSelect options={redirectStatusCodeOptions} value={String(activeRule.status ?? 302)} onchange={(v) => handleStatusChange(activeRule, v)} />
                 </label>
                 <BSwitch

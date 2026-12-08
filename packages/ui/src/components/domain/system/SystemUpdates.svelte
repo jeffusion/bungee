@@ -229,8 +229,8 @@
     {#if needsAttention || open}
       <button type="button" bind:this={trigger} data-testid="system-updates-trigger" aria-label={triggerLabel()} title={triggerLabel()}
         onclick={() => { open = true; void read(); }}
-        class="group flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center sm:min-h-[18px] sm:min-w-0 sm:justify-start focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-nexus-500">
-        <span class={`inline-flex h-[22px] items-center gap-1 border px-1.5 font-mono text-[10px] leading-none tracking-[0.03em] tabular-nums transition-colors sm:h-[17px] sm:px-1.5 sm:text-[9.5px] ${triggerPillClass}`}>
+        class="group flex min-h-control-touch min-w-control-touch shrink-0 items-center justify-center sm:min-h-[18px] sm:min-w-0 sm:justify-start focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-nexus-500">
+        <span class={`inline-flex h-[22px] items-center gap-1 border px-1.5 font-mono text-2xs leading-none tracking-[0.03em] tabular-nums transition-colors sm:h-[17px] sm:px-1.5 sm:text-2xs ${triggerPillClass}`}>
           {#if triggerState === 'available'}
             <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-500 shadow-[0_0_6px_rgba(249,115,22,0.85)]" aria-hidden="true"></span>
             <span>v{runningVersion}</span>
@@ -247,7 +247,7 @@
         </span>
       </button>
     {:else}
-      <span class="pointer-events-none select-none font-mono text-[10px] leading-none tracking-[0.04em] text-zinc-500 tabular-nums">v{runningVersion}</span>
+      <span class="pointer-events-none select-none font-mono text-2xs leading-none tracking-[0.04em] text-zinc-500 tabular-nums">v{runningVersion}</span>
     {/if}
   </div>
   <IndustrialDialog bind:open busy={confirming} returnFocus={needsAttention ? undefined : returnFocus} title={$_('updates.title')}
@@ -258,14 +258,14 @@
           <div class="flex items-start justify-between gap-4 px-4 py-3.5">
             <dl class="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2">
               <div class="min-w-0">
-                <dt class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-400">{$_('updates.current')}</dt>
+                <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.current')}</dt>
                 <dd class="nx-display mt-1 text-lg text-zinc-100 tabular-nums">
                   {status?.running_version ? `v${status.running_version}` : '—'}
                 </dd>
               </div>
               <ArrowRight class={`mt-4 h-3.5 w-3.5 shrink-0 ${newerRelease ? 'text-nexus-400' : 'text-zinc-600'}`} aria-hidden="true" />
               <div class="min-w-0">
-                <dt class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-400">{$_('updates.target')}</dt>
+                <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.target')}</dt>
                 <dd class={`nx-display mt-1 text-lg tabular-nums ${newerRelease ? 'text-nexus-400' : status?.latest?.version ? 'text-emerald-400' : 'text-zinc-500'}`}>
                   {status?.latest?.version ? `v${status.latest.version}` : '—'}
                 </dd>
@@ -276,7 +276,7 @@
             {/if}
           </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-carbon-600/80 bg-carbon-950/60 px-4 py-2 text-[11px] text-zinc-400">
+          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-carbon-600/80 bg-carbon-950/60 px-4 py-2 text-label text-zinc-400">
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
               {#if status?.latest?.published_at}
                 <span>{$_('updates.published')} <span class="text-zinc-300">{formatTimestamp(status.latest.published_at)}</span></span>
@@ -285,7 +285,7 @@
             </div>
             {#if releaseUrl}
               <a href={releaseUrl} target="_blank" rel="noopener noreferrer"
-                class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-nexus-300 transition-colors hover:text-nexus-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
+                class="inline-flex shrink-0 items-center gap-1 font-mono text-label text-nexus-300 transition-colors hover:text-nexus-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
                 <span>{$_('updates.releaseNotes')}</span>
                 <ExternalLink class="h-3 w-3 shrink-0" aria-hidden="true" />
               </a>
@@ -294,7 +294,7 @@
 
           {#if status?.selected_version && status.selected_version !== status.running_version}
             <div class="flex items-center justify-between border-t border-carbon-600/80 px-4 py-1.5 text-xs">
-              <span class="font-mono text-[10px] uppercase tracking-chiseled text-zinc-400">{$_('updates.selected')}</span>
+              <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.selected')}</span>
               <span class="font-mono text-zinc-200 tabular-nums">v{status.selected_version}</span>
             </div>
           {/if}

@@ -3,6 +3,7 @@
   import type { ValidationError } from '$validation';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import { _ } from '$i18n';
+  import { Button } from '$components/ui/button';
   import { Input } from '$components/ui/input';
   import { DEFAULT_REQUEST_MS, setFirstResponseMs, setRequestMs } from '$utils/route-timeouts';
 
@@ -106,8 +107,8 @@
     <div class="border border-carbon-600 bg-carbon-950/60">
       <div class="flex items-center gap-2 px-3 py-2 border-b border-carbon-600">
         <span class="nx-stripe" aria-hidden="true"></span>
-        <span class="font-mono text-[11px] uppercase tracking-command text-zinc-200">{$_('routeEditor.pathRewrite')}</span>
-        <span class="font-mono text-[10px] uppercase tracking-command text-zinc-600">({$_('routeEditor.optional')})</span>
+        <span class="font-mono text-label uppercase tracking-command text-zinc-200">{$_('routeEditor.pathRewrite')}</span>
+        <span class="font-mono text-2xs uppercase tracking-command text-zinc-600">({$_('routeEditor.optional')})</span>
       </div>
       <div class="p-3 space-y-2">
         {#each pathRewriteEntries as entry, index}
@@ -126,24 +127,19 @@
             <div class="flex-1">
               <Input type="text" placeholder={$_('routeEditor.replacementPlaceholder')} bind:value={entry.replacement} />
             </div>
-            <button
-              type="button"
-              class="inline-flex items-center justify-center h-9 w-9 border-2 border-red-500 bg-red-500/10 text-red-300 hover:bg-red-500/20 transition-colors"
-              on:click={() => requestDeletePathRewrite(index)}
-              aria-label={$_('common.delete')}
-            >
+            <Button variant="destructive" size="icon" onclick={() => requestDeletePathRewrite(index)} aria-label={$_('common.delete')}>
               <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
-            </button>
+            </Button>
           </div>
         {/each}
-        <button type="button" class="nx-btn-ghost" on:click={addPathRewrite}>
+        <Button variant="ghost" onclick={addPathRewrite}>
           <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
           </svg>
           {$_('routeEditor.addPathRewriteRule')}
-        </button>
+        </Button>
       </div>
     </div>
   {/if}
@@ -175,7 +171,7 @@
   message={$_('routeEditor.confirmDeleteRule')}
   confirmText={$_('common.delete')}
   cancelText={$_('common.cancel')}
-  confirmClass="nx-btn-danger"
+  confirmVariant="destructive"
   on:confirm={confirmDelete}
   on:cancel={cancelDelete}
 />

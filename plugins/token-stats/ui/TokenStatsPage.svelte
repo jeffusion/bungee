@@ -101,9 +101,9 @@
         ariaLabel={t('page.range')} width="w-40" size="small" />
     </div>
     <div class="flex min-w-0 flex-wrap items-center gap-3">
-      <span class="font-mono text-[10px] text-zinc-400" aria-live="polite">{refreshedAt ? `${t('page.updatedAt')} ${new Date(refreshedAt).toLocaleTimeString($locale ?? undefined)}` : ''}</span>
+      <span class="font-mono text-2xs text-zinc-400" aria-live="polite">{refreshedAt ? `${t('page.updatedAt')} ${new Date(refreshedAt).toLocaleTimeString($locale ?? undefined)}` : ''}</span>
       <Button variant="ghost" size="sm" disabled={busy} onclick={refresh} aria-label={t('ui.refresh')} aria-busy={busy}>
-        <RefreshCw class={`mr-1.5 h-3.5 w-3.5 ${busy ? 'motion-safe:animate-spin' : ''}`} />{t('ui.refresh')}
+        <RefreshCw class={`h-3.5 w-3.5 ${busy ? 'motion-safe:animate-spin' : ''}`} />{t('ui.refresh')}
       </Button>
       <Button href={`/#/plugins/${pluginName}/pricing`} variant="ghost" size="sm">{t('settings.title')}</Button>
     </div>
@@ -158,11 +158,11 @@
           <li class="min-w-0 border-b border-carbon-600 pb-4 last:border-0 last:pb-0" data-testid="token-stats-model-row">
             <div class="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
               <strong class="min-w-0 break-all font-mono text-xs font-normal text-zinc-200">{modelLabel(row.dimension)}</strong>
-              <span class="font-mono text-[11px] text-zinc-400"><span title={fullCount(total)}>{display(total)} Token</span> · <span title={formatEstimatedUsd(row.estimatedCostUsd)}>{displayCost(row.estimatedCostUsd)}</span></span>
+              <span class="font-mono text-label text-zinc-400"><span title={fullCount(total)}>{display(total)} Token</span> · <span title={formatEstimatedUsd(row.estimatedCostUsd)}>{displayCost(row.estimatedCostUsd)}</span></span>
             </div>
             <MetricBar label={`${modelLabel(row.dimension)} · ${t('page.tokens')}`} value={Math.max(0, total ?? 0)} max={maxTokens}
               valueLabel={display(total)} tone="neutral" segments={parts(row)} headless />
-            <dl class="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono text-[11px] text-zinc-400">
+            <dl class="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono text-label text-zinc-400">
               <div>{t('ui.input')} <span class="text-zinc-200" title={fullCount(usagePresentation(row).input)}>{display(usagePresentation(row).input)}</span></div>
               <div>{t('ui.output')} <span class="text-zinc-200" title={fullCount(usagePresentation(row).output)}>{display(usagePresentation(row).output)}</span></div>
               <div>{t('page.cacheRead')} <span class="text-zinc-200" title={fullCount(row.cacheReadTokens)}>{display(row.cacheReadTokens)}</span> ({formatCacheInputPercentage(row.cacheReadTokens, row)})</div>

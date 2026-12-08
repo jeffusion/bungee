@@ -40,7 +40,7 @@
       {options} ariaLabel={label} placeholder={t(targetType === 'route' ? 'routePlaceholder' : targetType === 'service' ? 'servicePlaceholder' : 'targetTypePlaceholder')}
       {loading} {status} disabled={loading || error || !targetType}
       onchange={id => { if (targetType) onchange({ type: targetType, id: String(id) }); }} />
-    {#if errorMessage}<p id={errorId} class="text-xs text-red-400">{errorMessage}</p>{/if}
+    {#if errorMessage}<p id={errorId} class="text-sm text-red-400">{errorMessage}</p>{/if}
   </div>
 {/snippet}
 

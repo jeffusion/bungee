@@ -2,6 +2,8 @@
 import type { Route } from '$api/routes';
 import { _ } from '$i18n';
 import { BSwitch } from '$components/industrial';
+import { Button } from '$components/ui/button';
+import { Input } from '$components/ui/input';
 
   export let route: Route;
 
@@ -39,11 +41,11 @@ import { BSwitch } from '$components/industrial';
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         <label class="block space-y-1.5">
           <span class="nx-field-label">// {$_('routeEditor.maxRetries')}</span>
-          <input type="number" min="1" max="5" class="nx-input" bind:value={route.retry.max_retries} placeholder="1" />
+          <Input type="number" min="1" max="5" bind:value={route.retry.max_retries} placeholder="1" />
         </label>
         <label class="block space-y-1.5">
           <span class="nx-field-label">// {$_('routeEditor.perRetryTimeoutMs')}</span>
-          <input type="number" class="nx-input" bind:value={route.retry.per_retry_timeout_ms} placeholder="e.g. 5000" />
+          <Input type="number" bind:value={route.retry.per_retry_timeout_ms} placeholder="e.g. 5000" />
         </label>
       </div>
 
@@ -53,7 +55,7 @@ import { BSwitch } from '$components/industrial';
         {#if route.retry.retry_on && route.retry.retry_on.length > 0}
           <div class="flex flex-wrap gap-1.5">
             {#each route.retry.retry_on as code, i}
-              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
+              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-label text-zinc-200">
                 {code}
                 <button
                   type="button"
@@ -71,22 +73,21 @@ import { BSwitch } from '$components/industrial';
         {/if}
 
         <div class="flex items-stretch gap-1">
-          <input
+          <Input
             type="number"
-            class="nx-input flex-1"
+            class="flex-1"
             placeholder={$_('routeEditor.statusCode')}
             bind:value={newStatusCode}
             on:keydown={(e) => e.key === 'Enter' && addStatusCode()}
           />
-          <button type="button" class="nx-btn-ghost" on:click={addStatusCode}>{$_('common.add')}</button>
+          <Button variant="ghost" onclick={addStatusCode}>{$_('common.add')}</Button>
           {#each commonStatusCodes as code}
-            <button
-              type="button"
-              class="nx-btn-ghost"
-              on:click={() => { newStatusCode = code.toString(); addStatusCode(); }}
+            <Button
+              variant="ghost"
+              onclick={() => { newStatusCode = code.toString(); addStatusCode(); }}
             >
               {code}
-            </button>
+            </Button>
           {/each}
         </div>
       </div>

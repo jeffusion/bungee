@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { onMount } from 'svelte';
   import { PluginsAPI, type ModelMappingCatalogStatus } from '$api/plugins';
   import { _ } from '$i18n';
@@ -190,7 +191,7 @@
     <!-- Summary Stats -->
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
       <KpiCard label={$_('plugins.modelMappingCatalog.catalogSource')} value={status.source.toUpperCase()} unit="SRC" tone={status.source === 'stored' ? 'ok' : 'warn'} stripe={status.source === 'stored' ? 'emerald' : 'amber'}>
-        <span slot="foot" class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+        <span slot="foot" class="font-mono text-2xs uppercase tracking-command text-zinc-500">
           {status.source === 'stored' ? $_('plugins.modelMappingCatalog.sourceStored') : $_('plugins.modelMappingCatalog.sourceStatic')}
         </span>
       </KpiCard>
@@ -200,11 +201,11 @@
     </div>
 
     {#if status.source === 'static'}
-      <div class="border-l-2 border-l-amber-500 bg-amber-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-amber-200">
+      <div class="border-l-2 border-l-amber-500 bg-amber-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-amber-200">
         <span>{$_('plugins.modelMappingCatalog.staticHint')}</span>
       </div>
     {:else}
-      <div class="border-l-2 border-l-emerald-500 bg-emerald-500/5 px-3 py-2 font-mono text-[11px] uppercase tracking-command text-emerald-200">
+      <div class="border-l-2 border-l-emerald-500 bg-emerald-500/5 px-3 py-2 font-mono text-label uppercase tracking-command text-emerald-200">
         <span>{$_('plugins.modelMappingCatalog.storedHint')}</span>
       </div>
     {/if}
@@ -223,10 +224,10 @@
           }}
         >
           <div class="relative">
-            <input
-              bind:this={providerInput}
+            <Input
+              bind:ref={providerInput}
               type="text"
-              class="nx-input w-full {selectedProvider ? 'pr-9' : ''}"
+              class={selectedProvider ? 'pr-9' : ''}
               value={providerOpen ? providerFilter : selectedProvider || $_('plugins.modelMappingCatalog.allProviders')}
               aria-label={$_('plugins.modelMappingCatalog.provider')}
               role="combobox"
@@ -271,10 +272,10 @@
         </div>
         
         <div class="relative w-full">
-          <input 
-            type="text" 
-            placeholder={$_('plugins.modelMappingCatalog.searchModels')} 
-            class="nx-input w-full pl-10"
+          <Input
+            type="text"
+            placeholder={$_('plugins.modelMappingCatalog.searchModels')}
+            class="pl-10"
             value={searchQuery}
             oninput={changeSearch}
             aria-label={$_('plugins.modelMappingCatalog.searchModels')}

@@ -45,7 +45,7 @@
       <div class="flex min-w-0 items-center gap-2">
         <span class="nx-label-sm shrink-0">{target.kind === 'endpoint' ? 'EP' : 'SVC'}</span>
         {#if target.kind === 'endpoint'}
-          <span class="truncate font-mono text-[12px] text-zinc-100" title={target.endpoint.target}>{target.endpoint.target}</span>
+          <span class="truncate font-mono text-sm text-zinc-100" title={target.endpoint.target}>{target.endpoint.target}</span>
         {:else if service}
           <RelationshipLink type="service" name={service.name} className="min-w-0 max-w-full [&>span]:max-w-none" />
         {:else}
@@ -53,15 +53,15 @@
         {/if}
       </div>
       {#if target.kind === 'endpoint'}
-        {#if target.endpoint.description}<div class="truncate font-mono text-[10px] text-zinc-400" title={target.endpoint.description}>{target.endpoint.description}</div>{/if}
-        {#if target.endpoint.condition}<code class="block truncate font-mono text-[11px] text-nexus-300" title={target.endpoint.condition}>{target.endpoint.condition}</code>{/if}
+        {#if target.endpoint.description}<div class="truncate font-mono text-2xs text-zinc-400" title={target.endpoint.description}>{target.endpoint.description}</div>{/if}
+        {#if target.endpoint.condition}<code class="block truncate font-mono text-label text-nexus-300" title={target.endpoint.condition}>{target.endpoint.condition}</code>{/if}
       {/if}
     </div>
     <div class="ml-auto flex shrink-0 items-center gap-3">
       <div class="flex items-center gap-2">
         <span class="nx-label-sm">W:</span>
         <div class="w-24"><NumberInput bind:value={() => policy.weight, updateWeight}
-          required emptyValue={0} min={1} max={Number.MAX_SAFE_INTEGER} aria-label={$_('upstream.weight')} class="h-7 text-[11px]"
+          required emptyValue={0} min={1} max={Number.MAX_SAFE_INTEGER} aria-label={$_('upstream.weight')} size="sm"
           increaseLabel="+" decreaseLabel="−" invalidMessage={$_('serviceReferences.positiveInteger')} /></div>
       </div>
       <div class="flex w-24 justify-end items-center gap-1">
@@ -73,7 +73,7 @@
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
           </IconButton>
         {:else}
-          <Button variant="ghost" size="icon" class="h-7 w-7" disabled={!service} aria-label={$_('serviceReferences.details')} aria-expanded={expanded} onclick={() => expanded = !expanded}>
+          <Button variant="ghost" size="icon-sm" disabled={!service} aria-label={$_('serviceReferences.details')} aria-expanded={expanded} onclick={() => expanded = !expanded}>
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 transition-transform {expanded ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
           </Button>
         {/if}

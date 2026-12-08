@@ -62,7 +62,7 @@
 <div
   role="radiogroup"
   aria-label={ariaLabel}
-  class="{stretch ? 'flex w-full' : 'inline-flex'} items-stretch gap-[2px] border border-carbon-600 bg-carbon-950 p-[2px] shadow-[inset_0_1px_2px_rgba(0,0,0,0.65)] {extraClass}"
+  class="{stretch ? 'flex w-full' : 'inline-flex'} {size === 'sm' ? 'h-control-sm' : 'h-control-md'} items-stretch gap-0.5 border border-carbon-600 bg-carbon-950 p-0.5 shadow-[inset_0_1px_2px_rgba(0,0,0,0.65)] {extraClass}"
 >
   {#each options as opt, index (opt.value)}
     {@const selected = value === opt.value}
@@ -71,8 +71,8 @@
       role="radio"
       aria-checked={selected}
       tabindex={index === (selectedIndex < 0 ? 0 : selectedIndex) ? 0 : -1}
-      class="group inline-flex items-center justify-center gap-1.5 whitespace-nowrap border font-mono text-[11px] font-semibold uppercase tracking-industrial tabular-nums leading-4 transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-nexus-500
-        {size === 'sm' ? 'px-2 py-[2px]' : 'px-3 py-1'} {stretch ? 'flex-auto' : ''}
+      class="group inline-flex items-center justify-center gap-1.5 whitespace-nowrap border font-mono text-label font-semibold uppercase tracking-industrial tabular-nums leading-4 transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-nexus-500
+        {size === 'sm' ? 'px-2' : 'px-3'} {stretch ? 'flex-auto' : ''}
         {selected ? 'border-carbon-500 border-t-zinc-500/50 bg-carbon-700 text-zinc-50 shadow-[0_1px_2px_rgba(0,0,0,0.45)]' : 'border-transparent bg-transparent text-zinc-400 hover:bg-carbon-800/70 hover:text-zinc-200'}"
       onclick={() => select(opt.value)}
       onkeydown={(event) => handleKeydown(event, index)}
@@ -80,7 +80,7 @@
       {#if leading}
         {@render leading(opt.value)}
       {:else}
-        <span aria-hidden="true" class="h-[4px] w-[4px] shrink-0 transition-colors duration-150 {selected ? 'bg-nexus-500 shadow-glow-orange' : 'bg-carbon-600/70 group-hover:bg-zinc-500'}"></span>
+        <span aria-hidden="true" class="h-1 w-1 shrink-0 transition-colors duration-150 {selected ? 'bg-nexus-500 shadow-glow-orange' : 'bg-carbon-600/70 group-hover:bg-zinc-500'}"></span>
       {/if}
       <span>{opt.label}</span>{#if opt.count !== undefined}{' '}<span class={selected ? 'text-nexus-400' : 'text-zinc-500'}>{opt.count}</span>{/if}
     </button>

@@ -8,6 +8,7 @@
   import { getPluginText } from '$utils/plugin-i18n';
   import PluginIcon from '$components/shell/PluginIcon.svelte';
   import { LoadingIndicator, PanelCard, StatusBadge } from '$components/industrial';
+  import { Button } from '$components/ui/button';
   import { generatedWidgetRegistry, componentSourceMap } from '$components/native-widgets/generated';
   import { resolveNativeNavigation } from '$components/native-widgets/navigation-resolution';
   import { resolveNativeSettings } from '$components/native-widgets/settings-resolution';
@@ -91,7 +92,7 @@
   {:else if !plugin}
     <PanelCard title={$_('plugins.notFound')} tag="404" stripe="red">
       <div class="py-6 text-center">
-        <a href="/#/plugins" class="nx-btn-primary">{$_('plugins.backToPlugins')}</a>
+        <Button href="/#/plugins">{$_('plugins.backToPlugins')}</Button>
       </div>
     </PanelCard>
   {:else}
@@ -105,7 +106,7 @@
           <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em] truncate">
             {getPluginText(plugin.metadata?.name, plugin.name, $_) || plugin.name}
           </h1>
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+          <span class="font-mono text-label uppercase tracking-command text-zinc-500">
             {plugin.version && plugin.version !== 'unknown' ? `v${plugin.version}` : $_('plugins.unversioned')}
           </span>
           {#if plugin.enabled}
@@ -114,7 +115,7 @@
             <StatusBadge variant="muted">{$_('plugins.disabled')}</StatusBadge>
           {/if}
         </div>
-        <p class="text-xs text-zinc-400 mt-1 truncate">
+        <p class="text-sm text-zinc-400 mt-1 truncate">
           {getPluginText(plugin.metadata?.description, plugin.name, $_) || $_('plugins.noDescription')}
         </p>
       </div>
@@ -139,7 +140,7 @@
         {:else if settings?.kind === 'sandbox' && activeTabPath}
           {#key plugin.name}<PluginHost pluginName={plugin.name} path={activeTabPath} height="calc(100dvh - 220px)" />{/key}
         {:else}
-          <div class="flex justify-center items-center h-64 font-mono text-[11px] uppercase tracking-command text-zinc-500">
+          <div class="flex justify-center items-center h-64 font-mono text-label uppercase tracking-command text-zinc-500">
             Select a tab to view content
           </div>
         {/if}

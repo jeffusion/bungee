@@ -132,13 +132,13 @@
     <div class="flex flex-wrap items-center gap-2">
       <Button variant={previewOpen ? 'secondary' : 'ghost'} size="sm" disabled={invalidList}
         aria-expanded={previewOpen} aria-controls={previewOpen ? previewControlsId : undefined} onclick={ontogglepreview}>
-        <FlaskConical class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />{t('preview.title')}
+        <FlaskConical class="h-3.5 w-3.5" aria-hidden="true" />{t('preview.title')}
       </Button>
       {#if sources.length}
         <BDropdownAction items={sources} width="w-72 max-w-[calc(100vw-2rem)]" onselect={oncopyfrom}>
           {#snippet trigger()}
             {t('rules.copy')}
-            <ChevronDown class="ml-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            <ChevronDown class="h-3.5 w-3.5" aria-hidden="true" />
           {/snippet}
         </BDropdownAction>
       {/if}
@@ -146,9 +146,9 @@
         <Button variant="ghost" size="sm" class="hover:text-red-300" onclick={clearAll}>{t('rules.clear')}</Button>
       {/if}
       {#if !invalidList}
-        <Button id={`${uid}-add`} variant="outline" size="sm" class="min-h-[44px] sm:min-h-0"
+        <Button id={`${uid}-add`} variant="outline" size="sm" class="h-control-touch sm:h-control-sm"
           disabled={rules.length >= MAX_REDACTION_RULES} onclick={add}>
-          <Plus class="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />{t('rules.add')}
+          <Plus class="h-3.5 w-3.5" aria-hidden="true" />{t('rules.add')}
         </Button>
       {/if}
     </div>
@@ -184,19 +184,19 @@
           <div class="flex items-center gap-1">
             {#if issue !== 'invalidRule'}
               {@const multilineLabel = t(needsMultiline ? 'rules.requiresMultiline' : multiline ? 'rules.singleline' : 'rules.multiline')}
-              <Button variant="ghost" size="icon" class="h-[44px] w-[44px] sm:h-8 sm:w-8" aria-label={multilineLabel} title={multilineLabel}
+              <Button variant="ghost" size="icon-sm" class="h-control-touch w-control-touch sm:h-control-sm sm:w-control-sm" aria-label={multilineLabel} title={multilineLabel}
                 aria-pressed={multiline} disabled={needsMultiline} onclick={() => { multilineKeys[key] = !multiline; }}>
                 {#if multiline}<Minimize2 class="h-3.5 w-3.5" aria-hidden="true" />{:else}<WrapText class="h-3.5 w-3.5" aria-hidden="true" />{/if}
               </Button>
             {/if}
             {#each [{ icon: ArrowUp, key: 'up', direction: -1 }, { icon: ArrowDown, key: 'down', direction: 1 }] as action (action.key)}
               {@const text = t(`rules.${action.key}`, { rule: ruleName })}
-              <Button variant="ghost" size="icon" class="h-[44px] w-[44px] sm:h-8 sm:w-8" aria-label={text} title={text}
+              <Button variant="ghost" size="icon-sm" class="h-control-touch w-control-touch sm:h-control-sm sm:w-control-sm" aria-label={text} title={text}
                 disabled={index + action.direction < 0 || index + action.direction >= rules.length} onclick={() => move(index, action.direction)}>
                 <action.icon class="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
             {/each}
-            <Button variant="ghost" size="icon" class="h-[44px] w-[44px] hover:text-red-300 sm:h-8 sm:w-8"
+            <Button variant="ghost" size="icon-sm" class="h-control-touch w-control-touch hover:text-red-300 sm:h-control-sm sm:w-control-sm"
               aria-label={t('rules.remove', { rule: ruleName })} title={t('rules.remove', { rule: ruleName })} onclick={() => remove(index)}>
               <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
@@ -233,7 +233,7 @@
                   {@render editField(`${id}-replacement`, replacement, multiline, t('rules.replacementPlaceholder'), !!replaceError, false,
                     event => update(index, { replacement: (event.target as HTMLInputElement | HTMLTextAreaElement).value }))}
                 {:else}
-                  <p class="flex min-h-[34px] items-center border border-carbon-600 bg-carbon-950 px-3 text-sm text-zinc-300">
+                  <p class="flex min-h-control-md items-center border border-carbon-600 bg-carbon-950 px-3 text-sm text-zinc-300">
                     {#if mode === 'default'}<code>{DEFAULT_REDACTION_REPLACEMENT}</code>{:else}{t('rules.deleteHelp')}{/if}
                   </p>
                 {/if}

@@ -1,4 +1,5 @@
-import { type VariantProps, tv } from "tailwind-variants";
+import type { VariantProps } from "tailwind-variants";
+import { tv } from "$utils";
 import Root from "./toggle.svelte";
 
 export const toggleVariants = tv({
@@ -10,9 +11,9 @@ export const toggleVariants = tv({
 				"border-carbon-500 hover:bg-nexus-500/10 hover:text-nexus-400 border bg-transparent",
 		},
 		size: {
-			default: "h-[34px] px-3",
-			sm: "h-[28px] px-2.5",
-			lg: "h-[40px] px-5",
+			default: "h-control-md px-3",
+			sm: "h-control-sm px-2.5",
+			lg: "h-control-lg px-5",
 		},
 	},
 	defaultVariants: {

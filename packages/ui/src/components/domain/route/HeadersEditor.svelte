@@ -172,7 +172,7 @@
   <div class="block">
     <span class="nx-label-sm font-semibold">{label}</span>
     {#if showHelp}
-      <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">
+      <span class="font-mono text-label uppercase tracking-command text-zinc-500">
         Support dynamic expressions: <code class="text-xs">{'{{ expression }}'}</code>
       </span>
     {/if}
@@ -182,7 +182,7 @@
   <div class="space-y-4">
     <!-- Add Headers -->
     <div class="border border-carbon-600 bg-carbon-950/60">
-      <div class="px-3 py-2 font-mono text-[11px] uppercase tracking-command text-zinc-200 border-b border-carbon-600">
+      <div class="px-3 py-2 font-mono text-label uppercase tracking-command text-zinc-200 border-b border-carbon-600">
         {$_('headers.add')} ({addEntries.length})
       </div>
       <div class="p-3 space-y-2">
@@ -238,7 +238,7 @@
 
     <!-- Remove Headers -->
     <div class="border border-carbon-600 bg-carbon-950/60">
-      <div class="px-3 py-2 font-mono text-[11px] uppercase tracking-command text-zinc-200 border-b border-carbon-600">
+      <div class="px-3 py-2 font-mono text-label uppercase tracking-command text-zinc-200 border-b border-carbon-600">
         {$_('headers.remove')} ({removeEntries.length})
       </div>
       <div class="p-3 space-y-2">
@@ -276,7 +276,7 @@
         {#if removeEntries.length > 0}
           <div class="flex flex-wrap gap-2 mt-2">
             {#each removeEntries as entry, index}
-              <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
+              <div class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-label text-zinc-200">
                 {entry}
                 <button
                   type="button"
@@ -298,7 +298,7 @@
 
     <!-- Replace Headers -->
     <div class="border border-carbon-600 bg-carbon-950/60">
-      <div class="px-3 py-2 font-mono text-[11px] uppercase tracking-command text-zinc-200 border-b border-carbon-600">
+      <div class="px-3 py-2 font-mono text-label uppercase tracking-command text-zinc-200 border-b border-carbon-600">
         {$_('headers.replace')} ({replaceEntries.length})
       </div>
       <div class="p-3 space-y-2">
@@ -354,7 +354,7 @@
 
     <!-- Default Headers -->
     <div class="border border-carbon-600 bg-carbon-950/60">
-      <div class="px-3 py-2 font-mono text-[11px] uppercase tracking-command text-zinc-200 border-b border-carbon-600">
+      <div class="px-3 py-2 font-mono text-label uppercase tracking-command text-zinc-200 border-b border-carbon-600">
         {$_('headers.default')} ({defaultEntries.length})
       </div>
       <div class="p-3 space-y-2">

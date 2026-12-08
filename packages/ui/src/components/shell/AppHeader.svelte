@@ -96,13 +96,13 @@
   function selectNavigation(event: MouseEvent) {
     if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) menuOpen = false;
   }
-  const headerActionClass = 'header-action flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 whitespace-nowrap font-mono text-[11px] font-semibold uppercase tracking-command transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500';
+  const headerActionClass = 'header-action flex min-h-control-touch min-w-control-touch items-center justify-center gap-2 whitespace-nowrap font-mono text-label font-semibold uppercase tracking-command transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500';
   const headerUtilityClass = `${headerActionClass} header-utility w-11 px-0 hover:bg-carbon-800 hover:text-nexus-300`;
   const tabClass = `${headerActionClass} header-tab relative h-full gap-[12px] px-[18px] text-zinc-300 hover:bg-carbon-700 hover:text-zinc-100 data-[state=open]:bg-carbon-700 data-[state=open]:text-zinc-100`;
 </script>
 {#snippet navigationLink(item: EffectivePage)}
   <Button href={item.href} variant="ghost" aria-current={item.active ? 'page' : undefined} onclick={selectNavigation}
-  class={`drawer-page h-auto min-h-[44px] w-full justify-start gap-2 whitespace-normal border-0 border-l-[3px] px-3 py-2 text-left font-mono text-[11px] font-normal ${item.active ? 'border-nexus-500 bg-nexus-500/10 text-nexus-300' : 'border-transparent text-zinc-300 hover:bg-carbon-800'}`}>
+  class={`drawer-page h-auto min-h-control-touch w-full justify-start gap-2 whitespace-normal border-0 border-l-[3px] px-3 py-2 text-left font-mono text-label font-normal ${item.active ? 'border-nexus-500 bg-nexus-500/10 text-nexus-300' : 'border-transparent text-zinc-300 hover:bg-carbon-800'}`}>
     <MenuIcon icon={item.icon} /><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span>
   </Button>
 {/snippet}
@@ -124,10 +124,10 @@
       <Sheet.Content side="left" data-testid="header-menu" class="nx-bracketed flex !h-dvh flex-col !gap-0 overflow-hidden border-carbon-600 bg-carbon-900 !p-0 !shadow-industrial"
         style="width: min(384px, calc(100vw - 24px)); max-width: none; padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); padding-bottom: env(safe-area-inset-bottom)"
         inTransitionConfig={{ x: '-100%', duration: 180, opacity: 1 }} outTransitionConfig={{ x: '-100%', duration: 200, opacity: 1 }}
-        closeLabel={$_('header.closeMenu')} closeClass={buttonVariants({ variant: 'ghost', size: 'icon', className: '!h-[40px] !w-[40px] !right-[12px] !top-[calc(8px+env(safe-area-inset-top))] !opacity-100' })} onClosed={menuClosed}>
+        closeLabel={$_('header.closeMenu')} closeClass={buttonVariants({ variant: 'ghost', size: 'icon', className: '!h-control-lg !w-control-lg !right-[12px] !top-[calc(8px+env(safe-area-inset-top))] !opacity-100' })} onClosed={menuClosed}>
         <CornerBrackets />
         <div class="nx-panel-head min-h-[56px] shrink-0 pr-16">
-          <div class="nx-panel-head-title"><span class="nx-stripe" aria-hidden="true"></span><Sheet.Title class="font-mono text-[16px] font-semibold uppercase tracking-command">{$_('header.navigation')}</Sheet.Title></div>
+          <div class="nx-panel-head-title"><span class="nx-stripe" aria-hidden="true"></span><Sheet.Title class="font-mono text-base font-semibold uppercase tracking-command">{$_('header.navigation')}</Sheet.Title></div>
         </div>
         <Sheet.Description class="sr-only">{$_('header.description')}</Sheet.Description>
         <!-- Business pages remain reachable on short landscape screens. -->
@@ -140,7 +140,7 @@
                 {:else}
                 {@const contentId = `header-section-${encodeURIComponent(item.id)}`}
                 <li data-testid="header-menu-section">
-                  <button type="button" class="drawer-section flex min-h-[44px] w-full items-center gap-2 border-l-[3px] border-transparent px-3 text-left font-mono text-[11px] font-semibold uppercase tracking-command text-zinc-400 transition-colors hover:text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500"
+                  <button type="button" class="drawer-section flex min-h-control-touch w-full items-center gap-2 border-l-[3px] border-transparent px-3 text-left font-mono text-label font-semibold uppercase tracking-command text-zinc-400 transition-colors hover:text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500"
                     aria-expanded={!collapsedSections[item.id]} aria-controls={contentId} onclick={() => collapsedSections[item.id] = !collapsedSections[item.id]}>
                     <MenuIcon icon={item.icon} /><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span><span class="min-w-4 flex-1 border-t border-carbon-600" aria-hidden="true"></span>
                     <ChevronDown class={`h-4 w-4 shrink-0 transition-transform duration-150 ${collapsedSections[item.id] ? '-rotate-90' : ''}`} aria-hidden="true" />
@@ -163,7 +163,7 @@
       <svg aria-hidden="true" viewBox="0 0 24 24" class="h-[18px] w-[18px] text-nexus-500" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M13 3L5 13h6l-1 8l8-11h-6l1-7z" /></svg>
     </a>
     <div class="flex min-w-0 flex-col justify-center leading-none">
-      <span aria-hidden="true" class="pointer-events-none relative z-10 hidden nx-display text-[15px] tracking-[0.04em] text-zinc-50 sm:block">BUNGEE</span>
+      <span aria-hidden="true" class="pointer-events-none relative z-10 hidden nx-display text-base leading-none tracking-[0.04em] text-zinc-50 sm:block">BUNGEE</span>
       <div class="relative z-20 sm:mt-[3px]">
         <SystemUpdates returnFocus={brand} />
       </div>
@@ -190,7 +190,7 @@
               {#if item.kind === 'group'}
                 {#if index > 0}<DropdownMenu.Separator class="bg-carbon-600" />{/if}
                 <DropdownMenu.Group class="space-y-1">
-                  <DropdownMenu.Label class="font-mono text-[11px] font-normal text-zinc-400"><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span></DropdownMenu.Label>
+                  <DropdownMenu.Label class="font-mono text-label font-normal text-zinc-400"><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span></DropdownMenu.Label>
                   {#each item.children as page (page.id)}
                     {@render overflowLink(page, true)}
                   {/each}
@@ -208,7 +208,7 @@
       <DropdownMenu.Trigger id="header-language-trigger" aria-label={$_('header.language')} title={`${$_('header.language')} · ${SUPPORTED_LOCALES.find(item => item.code === $locale)?.name ?? $locale}`}
         class={`${headerUtilityClass} ${languageOpen ? 'bg-nexus-500/10 text-nexus-300' : 'text-zinc-500'}`}><Languages aria-hidden="true" class="h-4 w-4" /></DropdownMenu.Trigger>
       <DropdownMenu.Content data-testid="header-language-menu" align="end" sideOffset={4} class="z-[60] min-w-36 border-carbon-500 bg-carbon-900 text-zinc-200 shadow-industrial">
-        <DropdownMenu.RadioGroup value={$locale || ''} class="space-y-1">{#each SUPPORTED_LOCALES as supportedLocale}<DropdownMenu.RadioItem value={supportedLocale.code} class="min-h-[40px] font-mono" onclick={() => { switchLocale(supportedLocale.code); languageOpen = false; }}>{supportedLocale.name}</DropdownMenu.RadioItem>{/each}</DropdownMenu.RadioGroup>
+        <DropdownMenu.RadioGroup value={$locale || ''} class="space-y-1">{#each SUPPORTED_LOCALES as supportedLocale}<DropdownMenu.RadioItem value={supportedLocale.code} class="min-h-control-lg font-mono" onclick={() => { switchLocale(supportedLocale.code); languageOpen = false; }}>{supportedLocale.name}</DropdownMenu.RadioItem>{/each}</DropdownMenu.RadioGroup>
       </DropdownMenu.Content>
     </DropdownMenu.Root>
   </div>
@@ -217,7 +217,7 @@
 {/if}
 
 {#snippet overflowLink(page: EffectivePage, nested = false)}
-  <DropdownMenu.Item href={page.href} aria-current={page.active ? 'page' : undefined} class={`min-h-[40px] gap-2 text-[11px] data-[highlighted]:bg-carbon-700 ${nested ? 'pl-4' : ''} ${page.active ? 'bg-nexus-500/10 text-nexus-300 data-[highlighted]:text-nexus-300' : 'data-[highlighted]:text-zinc-100'}`}>
+  <DropdownMenu.Item href={page.href} aria-current={page.active ? 'page' : undefined} class={`min-h-control-lg gap-2 text-label data-[highlighted]:bg-carbon-700 ${nested ? 'pl-4' : ''} ${page.active ? 'bg-nexus-500/10 text-nexus-300 data-[highlighted]:text-nexus-300' : 'data-[highlighted]:text-zinc-100'}`}>
     <MenuIcon icon={page.icon} /><span class="min-w-0 break-words [overflow-wrap:anywhere]">{page.label}</span>
   </DropdownMenu.Item>
 {/snippet}

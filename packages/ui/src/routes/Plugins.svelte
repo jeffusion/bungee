@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import * as Tooltip from '$components/ui/tooltip';
   import PluginActivationDialog from '$components/domain/plugin/PluginActivationDialog.svelte';
   import { activationBlockedReason, activationDependencies, accountError } from '$components/domain/plugin/activation-state';
@@ -135,8 +136,8 @@
         </h1>
       </div>
     </div>
-    <button
-      class="nx-btn-ghost"
+    <Button
+      variant="ghost"
       onclick={refreshServerState}
       disabled={$pluginsLoading}
       title={$_('plugins.refreshHint')}
@@ -145,7 +146,7 @@
         <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
       </svg>
       {$_('common.refresh')}
-    </button>
+    </Button>
   </div>
 
   {#if writeBlocked}
@@ -189,9 +190,9 @@
           <svg class="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-500 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
           </svg>
-          <input
+          <Input
             type="text"
-            class="nx-input pl-9"
+            class="pl-9"
             bind:value={searchQuery}
             placeholder={$_('plugins.searchPlaceholder')}
             data-testid="plugin-search-input"
@@ -226,9 +227,9 @@
     <PanelCard title={$_('plugins.noMatch')} tag="NO MATCH" stripe="amber">
       <div class="py-8 text-center space-y-3">
         <p class="text-sm text-zinc-400">{$_('plugins.noMatchMessage')}</p>
-        <button class="nx-btn-ghost" onclick={() => { searchQuery = ''; filterState = 'all'; }}>
+        <Button variant="ghost" onclick={() => { searchQuery = ''; filterState = 'all'; }}>
           {$_('routes.filters.label')} ✕
-        </button>
+        </Button>
       </div>
     </PanelCard>
   {:else}
@@ -272,12 +273,12 @@
             <!-- The description fills the remaining card body. -->
             {#if description}
               <p
-                class="text-xs text-zinc-400 min-h-[40px] flex-1 line-clamp-2"
+                class="text-xs text-zinc-400 min-h-10 flex-1 line-clamp-2"
               >
                 {description}
               </p>
             {:else}
-              <p class="text-xs text-zinc-600 italic min-h-[40px] flex-1">
+              <p class="text-xs text-zinc-600 italic min-h-10 flex-1">
                 {$_('plugins.noDescription')}
               </p>
             {/if}
@@ -316,7 +317,7 @@
                     </Tooltip.Content>
                   </Tooltip.Root>
                 {:else}{@render toggle()}{/if}
-                <span class="font-mono text-[10px] uppercase tracking-command text-zinc-500">
+                <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
                   {$_('plugins.enabledState')}
                 </span>
               </div>

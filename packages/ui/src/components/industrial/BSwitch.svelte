@@ -50,7 +50,7 @@
 		<div class="min-w-0 space-y-0.5">
 			<span class="text-sm leading-tight text-zinc-200">{label}</span>
 			{#if description}
-				<p class="truncate font-mono text-[10px] uppercase tracking-command text-zinc-500">{description}</p>
+				<p class="truncate font-mono text-2xs uppercase tracking-command text-zinc-500">{description}</p>
 			{/if}
 		</div>
 		<Switch.Root

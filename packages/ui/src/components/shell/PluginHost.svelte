@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { push } from 'svelte-spa-router';
   import { LoadingIndicator } from '$components/industrial';
+  import { Button } from '$components/ui/button';
   import { api, requestPluginControl } from '$api/client';
   import { getConfigSnapshot } from '$api/config';
   import { accountReferences } from '$api/upstream-sources';
@@ -208,8 +209,8 @@
       <p class="text-sm text-zinc-200">插件请求打开外部页面，请核对地址后继续。</p>
       <p class="my-2 font-mono text-xs text-nexus-300 break-all">{new URL(externalUrl).origin}{new URL(externalUrl).pathname}</p>
       <div class="flex gap-2">
-        <a class="nx-btn-primary" href={externalUrl} target="_blank" rel="noopener noreferrer" onclick={() => externalUrl = null}>打开验证页面</a>
-        <button class="nx-btn-ghost" onclick={() => externalUrl = null}>取消</button>
+        <Button href={externalUrl} target="_blank" rel="noopener noreferrer" onclick={() => externalUrl = null}>打开验证页面</Button>
+        <Button variant="ghost" onclick={() => externalUrl = null}>取消</Button>
       </div>
     </div>
   {/if}

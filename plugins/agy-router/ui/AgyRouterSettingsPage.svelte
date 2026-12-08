@@ -179,7 +179,7 @@
     <PanelCard title={t('routes')} stripe="zinc">
       <div class="space-y-3 py-8 text-center">
         <p class="text-sm text-zinc-400">{t('noRoutes')}</p>
-        <a href="/#/routes" class="nx-btn-primary">{t('goRoutes')}</a>
+        <Button href="/#/routes">{t('goRoutes')}</Button>
       </div>
     </PanelCard>
   {:else if routes.length && route}

@@ -214,8 +214,8 @@
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex items-center gap-3"><span class="nx-stripe" aria-hidden="true"></span><h1 class="nx-display text-xl text-zinc-50">{$_('nav.menus')}</h1></div>
     <div class="flex flex-wrap items-center gap-2">
-      {#if dirty}<span class="text-xs text-amber-400">{t('unsaved')}</span><Button variant="ghost" size="sm" class="h-[44px] sm:h-[28px]" disabled={saving} onclick={() => void discard()}>{t('discard')}</Button>{/if}
-      <Button class="h-[44px] sm:h-[34px]" disabled={!dirty || invalidGroup || saving || !!dragging || !!pendingPageAction || !$menus.available || uncertain || conflict || serverChanged} onclick={() => void save()} data-testid="menus-save">{saving ? t('saving') : t('save')}</Button>
+      {#if dirty}<span class="text-xs text-amber-400">{t('unsaved')}</span><Button variant="ghost" size="sm" class="h-control-touch sm:h-control-sm" disabled={saving} onclick={() => void discard()}>{t('discard')}</Button>{/if}
+      <Button class="h-control-touch sm:h-control-md" disabled={!dirty || invalidGroup || saving || !!dragging || !!pendingPageAction || !$menus.available || uncertain || conflict || serverChanged} onclick={() => void save()} data-testid="menus-save">{saving ? t('saving') : t('save')}</Button>
     </div>
   </div>
   {#if status}<p role="status" class={`border px-3 py-2 text-sm ${status === 'saved' ? 'border-emerald-500/40 text-emerald-400' : 'border-amber-500/40 text-amber-400'}`} data-testid="menus-status">{t(status)}</p>{/if}
@@ -225,16 +225,16 @@
     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-carbon-600 px-3 py-2">
       <p class="max-w-xl text-xs text-zinc-400">{t('editHelp')}</p>
       <div class="flex min-w-0 flex-wrap items-center gap-1">
-        <Button id="menus-add-group" variant="ghost" size="sm" class="h-[44px] sm:h-[28px]" disabled={saving} onclick={addGroup}><Plus class="mr-2 hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />{t('addGroup')}</Button>
-        <Button id="menus-preview" variant="ghost" size="sm" class="h-[44px] sm:h-[28px]" onclick={() => previewOpen = true}><Eye class="mr-2 hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />{t('preview')}</Button>
+        <Button id="menus-add-group" variant="ghost" size="sm" class="h-control-touch sm:h-control-sm" disabled={saving} onclick={addGroup}><Plus class="hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />{t('addGroup')}</Button>
+        <Button id="menus-preview" variant="ghost" size="sm" class="h-control-touch sm:h-control-sm" onclick={() => previewOpen = true}><Eye class="hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />{t('preview')}</Button>
         <DropdownMenu.Root bind:open={pageActionsOpen} closeFocus={() => pendingPageAction || $confirmation || catalogOpen ? null : document.getElementById('menus-page-actions')}>
-          <DropdownMenu.Trigger id="menus-page-actions" disabled={saving} aria-label={t('pageActions')} title={t('pageActions')} class="inline-flex h-[44px] w-[44px] items-center justify-center text-zinc-400 hover:bg-carbon-700/60 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 sm:h-[40px] sm:w-[40px]"><Ellipsis class="h-4 w-4" aria-hidden="true" /></DropdownMenu.Trigger>
+          <DropdownMenu.Trigger id="menus-page-actions" disabled={saving} aria-label={t('pageActions')} title={t('pageActions')} class="inline-flex h-control-touch w-control-touch items-center justify-center text-zinc-400 hover:bg-carbon-700/60 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 sm:h-control-lg sm:w-control-lg"><Ellipsis class="h-4 w-4" aria-hidden="true" /></DropdownMenu.Trigger>
           <DropdownMenu.Content align="end" class="z-[60] w-56 border-carbon-500 bg-carbon-900 text-zinc-200 shadow-industrial">
             <div use:pageActionLifecycle>
-            <DropdownMenu.Item class="min-h-[44px] px-3" onclick={() => pendingPageAction = () => void reread()}>{t('reload')}</DropdownMenu.Item>
-            <DropdownMenu.Item class="min-h-[44px] px-3" onclick={() => pendingPageAction = () => void reset()}>{t('reset')}</DropdownMenu.Item>
+            <DropdownMenu.Item class="min-h-control-touch px-3" onclick={() => pendingPageAction = () => void reread()}>{t('reload')}</DropdownMenu.Item>
+            <DropdownMenu.Item class="min-h-control-touch px-3" onclick={() => pendingPageAction = () => void reset()}>{t('reset')}</DropdownMenu.Item>
             <DropdownMenu.Separator />
-            <DropdownMenu.Item class="min-h-[44px] px-3" onclick={() => pendingPageAction = () => { catalogOpener = document.getElementById('menus-page-actions'); catalogOpen = true; }}>{t('catalog')}</DropdownMenu.Item>
+            <DropdownMenu.Item class="min-h-control-touch px-3" onclick={() => pendingPageAction = () => { catalogOpener = document.getElementById('menus-page-actions'); catalogOpen = true; }}>{t('catalog')}</DropdownMenu.Item>
             </div>
           </DropdownMenu.Content>
         </DropdownMenu.Root>

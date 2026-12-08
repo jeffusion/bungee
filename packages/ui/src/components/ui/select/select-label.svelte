@@ -9,7 +9,7 @@
 </script>
 
 <SelectPrimitive.Label
-	class={cn("py-1.5 pl-8 pr-2 font-mono text-[11px] uppercase tracking-command text-zinc-400", className)}
+	class={cn("py-1.5 pl-8 pr-2 font-mono text-label uppercase tracking-command text-zinc-400", className)}
 	{...$$restProps}
 >
 	<slot />

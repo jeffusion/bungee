@@ -8,6 +8,8 @@
   import { PluginsAPI } from '$api/plugins';
   import { keysApi, type ApiKey } from '$api/keys';
   import { PanelCard, IndustrialDialog, LoadingIndicator, StatusBadge, SegmentedControl, BSwitch } from '$components/industrial';
+  import { Input } from '$components/ui/input';
+  import { Textarea } from '$components/ui/textarea';
   import { keyStatus, modelPatterns, latestRequest } from '$components/domain/credentials/policy-state';
   import { createdCredential, publicationMessage, keyApplied, renderMessage, type Message } from './key-flow';
   let { pluginName = 'key-access' }: {pluginName?:string;apiBase?:string} = $props();
@@ -146,13 +148,13 @@
   async function copySecret(value=secret) { try { await navigator.clipboard.writeText(value); copied = true; } catch { secretStatus = secretStatus ? { ...secretStatus, append: message('ui.clipboardUnavailable') } : message('ui.clipboardUnavailable'); } }
 </script>
 <div class="space-y-4" data-testid="access-control-settings">
-  <div class="flex flex-wrap items-center justify-between gap-3"><SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => void refresh()} ariaLabel={t('ui.settings')} /><button class="nx-btn-ghost nx-btn-md" disabled={busy || loading} onclick={refresh}>{t('ui.refresh')}</button></div>
+  <div class="flex flex-wrap items-center justify-between gap-3"><SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => void refresh()} ariaLabel={t('ui.settings')} /><Button variant="ghost" disabled={busy || loading} onclick={refresh}>{t('ui.refresh')}</Button></div>
   {#if !ready && !inactive}<p role="alert" class="text-sm text-amber-400">{t('ui.notReady')}</p>{/if}
   {#if status}<p role="status" class="text-sm text-zinc-300">{displayMessage(status)}</p>{/if}
   {#if error && !createOpen && !policyOpen && !deleteOpen && !routeConfigOpen}<p role="alert" class="text-sm text-red-400">{displayMessage(error)}</p>{/if}
   {#if tab === 'keys'}
     <PanelCard title={t('ui.keys')} tag={t('ui.keyCount', { count: keys.length })}>
-      <div class="flex flex-wrap justify-between items-center gap-3 mb-4"><p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p><button class="nx-btn-primary" disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</button></div>
+      <div class="flex flex-wrap justify-between items-center gap-3 mb-4"><p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p><Button disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</Button></div>
       {#if loading}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{:else if !keys.length}<p class="text-sm text-zinc-400">{t('ui.noKeys')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3">{key.name}</td><td class="px-2 py-3 font-mono">{key.prefix}…</td><td class="px-2 py-3">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3"><div class="flex gap-2"><Button variant="ghost" size="sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</Button><Button variant="ghost" size="sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</Button><Button variant="destructive" size="sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
     </PanelCard>
   {:else}
@@ -164,7 +166,7 @@
   {/if}
 </div>
 {#snippet basicFields()}
-<fieldset class="space-y-3"><legend class="nx-field-label">{t('ui.basicInfo')}</legend><div class="grid grid-cols-1 sm:grid-cols-2 gap-4"><label class="block space-y-2"><span class="nx-field-label">{t('ui.name')}</span><input class="nx-input w-full" placeholder={t('ui.namePlaceholder')} bind:value={name} maxlength="128" required disabled={busy} /></label><label class="block space-y-2"><span class="nx-field-label">{t('ui.expiration')}</span><input class="nx-input w-full min-w-0" type="datetime-local" bind:value={expires} disabled={busy} /></label></div></fieldset>
+<fieldset class="space-y-3"><legend class="nx-field-label">{t('ui.basicInfo')}</legend><div class="grid grid-cols-1 sm:grid-cols-2 gap-4"><label class="block space-y-2"><span class="nx-field-label">{t('ui.name')}</span><Input placeholder={t('ui.namePlaceholder')} bind:value={name} maxlength="128" required disabled={busy} /></label><label class="block space-y-2"><span class="nx-field-label">{t('ui.expiration')}</span><Input class="min-w-0" type="datetime-local" bind:value={expires} disabled={busy} /></label></div></fieldset>
 {/snippet}
 {#snippet routeFields()}
   <fieldset class="space-y-3 border-t border-carbon-600 pt-4">
@@ -184,7 +186,7 @@
   </fieldset>
   <fieldset class="space-y-2 border-t border-carbon-600 pt-4">
     <legend class="nx-field-label">{t('ui.modelScopeOptional')}</legend>
-    <label class="block space-y-2"><span class="text-sm text-zinc-400">{t('ui.allowedModels')}</span><textarea class="nx-input w-full min-h-20 font-mono" rows="3" placeholder="gpt-*&#10;gemini-*" bind:value={models} disabled={busy || policyLoading}></textarea></label>
+    <label class="block space-y-2"><span class="text-sm text-zinc-400">{t('ui.allowedModels')}</span><Textarea class="min-h-20" rows={3} placeholder="gpt-*&#10;gemini-*" bind:value={models} disabled={busy || policyLoading} /></label>
     <p class="text-sm text-zinc-400">{t('ui.modelsHelp')}</p>
   </fieldset>
 {/snippet}
@@ -196,26 +198,26 @@
       {#if error}<p role="alert" class="text-sm text-red-400">{displayMessage(error)}</p>{/if}
     </form>
   {/snippet}
-  {#snippet footer()}<button class="nx-btn-ghost" disabled={busy} onclick={() => { createOpen = false; }}>{t('ui.cancel')}</button><button class="nx-btn-primary" form="create-api-key" disabled={busy}>{busy ? t('ui.saving') : t('ui.save')}</button>{/snippet}
+  {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => { createOpen = false; }}>{t('ui.cancel')}</Button><Button type="submit" form="create-api-key" disabled={busy}>{busy ? t('ui.saving') : t('ui.save')}</Button>{/snippet}
 </IndustrialDialog>
 <IndustrialDialog bind:open={policyOpen} title={t('ui.editKey', { name: target?.name ?? '' })} description={t('ui.editHelp')} width="48rem" {busy} scrollBody onOpenChange={open => { if (!open) { guard.invalidate(); } }}>
   {#snippet body()}{#if policyLoading}<LoadingIndicator label={t('ui.loadingPolicy')} height="sm" />{:else}<form id="key-route-policy" class="space-y-5" onsubmit={update}>{@render basicFields()}
       {@render routeFields()}{#if error}<p role="alert" class="text-sm text-red-400">{displayMessage(error)}</p>{/if}</form>{/if}{/snippet}
-  {#snippet footer()}<button class="nx-btn-ghost" disabled={busy} onclick={() => { policyOpen = false; guard.invalidate(); }}>{t('ui.cancel')}</button><button class="nx-btn-primary" form="key-route-policy" disabled={busy || policyLoading || !policyReady || !target || target.revokedAt !== null}>{busy ? t('ui.saving') : t('ui.save')}</button>{/snippet}
+  {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => { policyOpen = false; guard.invalidate(); }}>{t('ui.cancel')}</Button><Button type="submit" form="key-route-policy" disabled={busy || policyLoading || !policyReady || !target || target.revokedAt !== null}>{busy ? t('ui.saving') : t('ui.save')}</Button>{/snippet}
 </IndustrialDialog>
 <IndustrialDialog bind:open={secretOpen} title={t('ui.viewKey')} description={t('ui.viewHelp')} busy={busy} onOpenChange={open => { if (!open) { secret = ''; secretStatus = null; guard.invalidate(); } }}>
   {#snippet body()}{#if secret}<code class="block select-all break-all border border-carbon-600 bg-carbon-950 p-3 font-mono text-zinc-200">{secret}</code>{:else if busy}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{/if}{#if secretStatus}<p role="status" class="text-sm text-zinc-300 mt-3">{displayMessage(secretStatus)}</p>{/if}{#if copied}<p class="text-sm text-emerald-400 mt-3">{t('ui.copied')}</p>{/if}{/snippet}
-  {#snippet footer()}<button class="nx-btn-primary" disabled={busy || !secret} onclick={() => copySecret()}>{copied ? t('ui.copyAgain') : t('ui.copyPlaintext')}</button>{/snippet}
+  {#snippet footer()}<Button disabled={busy || !secret} onclick={() => copySecret()}>{copied ? t('ui.copyAgain') : t('ui.copyPlaintext')}</Button>{/snippet}
 </IndustrialDialog>
 <IndustrialDialog bind:open={deleteOpen} title={t('ui.deleteKey')} description={t('ui.deleteDescription', { name: target?.name ?? '' })} {busy}>
   {#snippet body()}<p class="text-sm text-zinc-300">{t('ui.deleteHelp')}</p>{#if error}<p role="alert" class="text-sm text-red-400 mt-3">{displayMessage(error)}</p>{/if}{/snippet}
-  {#snippet footer()}<button class="nx-btn-danger" disabled={busy || !ready} onclick={removeKey}>{busy ? t('ui.deleting') : t('ui.confirmDelete')}</button>{/snippet}
+  {#snippet footer()}<Button variant="destructive" disabled={busy || !ready} onclick={removeKey}>{busy ? t('ui.deleting') : t('ui.confirmDelete')}</Button>{/snippet}
 </IndustrialDialog>
 
 <IndustrialDialog bind:open={routeConfigOpen} title={t('ui.configureKey')} description={t('ui.configureDescription', { path: selectedRoute?.path ?? '' })} {busy} scrollBody>
   {#snippet body()}
     <div class="space-y-4">
-      <button class="nx-btn-primary" disabled={busy} onclick={() => { routeConfigOpen = false; newKey(selectedRoute?.id); }}>{t('ui.newKey')}</button>
+      <Button disabled={busy} onclick={() => { routeConfigOpen = false; newKey(selectedRoute?.id); }}>{t('ui.newKey')}</Button>
       <div class="space-y-2">
         <p class="nx-field-label">{t('ui.chooseExistingKey')}</p>
         <p class="text-sm text-zinc-400">{t('ui.applyHelp')}</p>
@@ -231,5 +233,5 @@
     </div>
     {#if error}<p role="alert" class="text-sm text-red-400 mt-3">{displayMessage(error)}</p>{/if}
   {/snippet}
-  {#snippet footer()}<button class="nx-btn-ghost" disabled={busy} onclick={() => routeConfigOpen = false}>{t('ui.cancel')}</button>{/snippet}
+  {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => routeConfigOpen = false}>{t('ui.cancel')}</Button>{/snippet}
 </IndustrialDialog>

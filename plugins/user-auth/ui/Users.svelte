@@ -5,6 +5,7 @@
   import { logout, getAuthStateRevision, isAuthenticationStateCurrent, subject } from '$stores/auth';
   import { PanelCard, IndustrialToggle, IndustrialDialog } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { validPassword, type User } from './contracts';
 
   let {pluginName = 'user-auth'}: {pluginName?: string; apiBase?: string} = $props();
@@ -82,11 +83,11 @@
   <form id={id + '-form'} onsubmit={save} class="space-y-3" aria-label={title} aria-busy={busy}>
     {#if operation === 'reset'}<p class="text-sm text-zinc-200 break-all">{draft.username}</p>
     {:else}
-      <div class="grid gap-3"><label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><input class="nx-input" required maxlength="64" bind:value={draft.username} disabled={busy} /></label><label class="grid gap-1"><span class="nx-field-label">{t('users.displayName')}</span><input class="nx-input" maxlength="256" bind:value={draft.displayName} disabled={busy} /></label></div>
+      <div class="grid gap-3"><label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><Input required maxlength="64" bind:value={draft.username} disabled={busy} /></label><label class="grid gap-1"><span class="nx-field-label">{t('users.displayName')}</span><Input maxlength="256" bind:value={draft.displayName} disabled={busy} /></label></div>
     {/if}
     {#if operation === 'reset' || !draft.id}
       {#if operation !== 'reset'}<p class="text-sm text-zinc-400">{t('users.optionalPassword')}</p>{/if}
-      <div class="grid gap-3"><label class="grid gap-1"><span class="nx-field-label">{t('users.password')}</span><input class="nx-input" type="password" autocomplete="new-password" required={operation === 'reset'} bind:value={password} disabled={busy} /></label><label class="grid gap-1"><span class="nx-field-label">{t('users.confirmation')}</span><input class="nx-input" type="password" autocomplete="new-password" required={operation === 'reset'} bind:value={confirmation} disabled={busy} /></label></div>
+      <div class="grid gap-3"><label class="grid gap-1"><span class="nx-field-label">{t('users.password')}</span><Input type="password" autocomplete="new-password" required={operation === 'reset'} bind:value={password} disabled={busy} /></label><label class="grid gap-1"><span class="nx-field-label">{t('users.confirmation')}</span><Input type="password" autocomplete="new-password" required={operation === 'reset'} bind:value={confirmation} disabled={busy} /></label></div>
     {/if}
     {#if error}<p class="text-sm text-red-400" role="alert">{error}</p>{/if}
   </form>

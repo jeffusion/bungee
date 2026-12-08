@@ -154,12 +154,13 @@
         placeholder={$_('common.search')}
         aria-label={$_('routeEditor.targetSearch')}
         bind:value={upstreamSearchTerm}
-        class="h-7 flex-1 min-w-0 text-xs sm:w-40"
+        size="sm"
+        class="flex-1 min-w-0 sm:w-40"
       />
       <Button
         variant="default"
         size="sm"
-        class="shrink-0 whitespace-nowrap h-[28px]"
+        class="shrink-0 whitespace-nowrap gap-1.5"
         onclick={() => openUpstreamModal()}
         data-testid="route-upstream-add-button"
       >
@@ -175,7 +176,7 @@
 {#snippet contents()}
   {#if errors.some(e => e.field === 'endpoints')}
     <div class="border-l-2 border-l-red-500 bg-red-500/5 px-3 py-2">
-      <span class="font-mono text-[11px] uppercase tracking-command text-red-300">
+      <span class="font-mono text-label uppercase tracking-command text-red-300">
         {errors.find(e => e.field === 'endpoints')?.message}
       </span>
     </div>
@@ -189,7 +190,7 @@
 
   {#if weightErrors.length > 0}
     <div class="border-l-2 border-l-amber-500 bg-amber-500/5 px-3 py-2">
-      <span class="font-mono text-[11px] uppercase tracking-command text-amber-300">
+      <span class="font-mono text-label uppercase tracking-command text-amber-300">
         {weightErrors[0].message}
       </span>
     </div>

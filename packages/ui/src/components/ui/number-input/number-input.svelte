@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { HTMLInputAttributes } from 'svelte/elements';
-  import { Input, type FormInputEvent } from '$components/ui/input';
+  import { Input, type FormInputEvent, type InputSize } from '$components/ui/input';
   import { buttonVariants } from '$components/ui/button';
   import { cn } from '$utils';
   import ChevronUp from 'lucide-svelte/icons/chevron-up';
@@ -9,10 +9,12 @@
 
   let { value = $bindable<number | undefined>(), min, max, emptyValue, required = false, disabled = false,
     readonly = false, increaseLabel, decreaseLabel, invalidMessage, invalid: externalInvalid = false,
+    size = 'default',
     step: stepMode, class: className, ...props }: Omit<HTMLInputAttributes,
-      'value' | 'min' | 'max' | 'type' | 'step' | 'inputmode' | 'pattern'> & {
+      'value' | 'min' | 'max' | 'type' | 'step' | 'inputmode' | 'pattern' | 'size'> & {
     value?: number; min: number; max: number; emptyValue?: number;
     increaseLabel: string; decreaseLabel: string; invalidMessage: string;
+    size?: InputSize;
     /** Caller-owned error (server/domain), merged with the local range check. */
     invalid?: boolean;
     /** HTML step="any": decimals allowed; arrows still step by one whole unit. */
@@ -36,7 +38,7 @@
     || (numeric !== undefined && !numericValid)
     || (numeric !== undefined && (numeric < min || numeric > max)) || callerInvalid);
   const buttonClass = cn(buttonVariants({ variant: 'ghost', size: 'icon' }),
-    'h-[17px] w-7 border-0 border-l border-carbon-500 focus-visible:ring-1 !min-h-0');
+    'h-auto w-7 flex-1 border-0 border-l border-carbon-500 focus-visible:ring-1 !min-h-0');
   const input = () => root?.querySelector('input');
   function formatNumber(number: number) {
     const text = String(number);
@@ -120,7 +122,7 @@
 </script>
 
 <div class="relative w-full" bind:this={root}>
-  <Input {...props} class={cn('pr-9', className)} value={draft} type="text"
+  <Input {...props} size={size} class={cn('pr-9', className)} value={draft} type="text"
     inputmode={allowDecimal ? 'decimal' : 'numeric'} pattern={allowDecimal ? undefined : '[0-9]*'}
     role="spinbutton" {required} {disabled} {readonly} aria-valuemin={min} aria-valuemax={max}
     aria-valuenow={numericValid ? numeric : undefined} aria-invalid={invalid}

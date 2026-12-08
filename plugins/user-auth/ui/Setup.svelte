@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { isLoading } from 'svelte-i18n';
   import { _ } from '@bungee/plugin-sdk';
   import type { ManagementSetupContext } from '@bungee/plugin-sdk';
@@ -29,9 +31,9 @@
 
 <form onsubmit={initialize} aria-label={t('setup.title')} aria-busy={busy} class="space-y-4">
   <p class="text-sm text-zinc-400">{t('setup.description')}</p>
-  <label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><input class="nx-input" bind:value={username} autocomplete="username" required maxlength="64" disabled={busy} /></label>
-  <label class="grid gap-1"><span class="nx-field-label">{t('setup.password')}</span><input class="nx-input" type="password" bind:value={password} autocomplete="new-password" required disabled={busy} /></label>
-  <label class="grid gap-1"><span class="nx-field-label">{t('setup.confirmation')}</span><input class="nx-input" type="password" bind:value={passwordConfirmation} autocomplete="new-password" required disabled={busy} /></label>
+  <label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><Input bind:value={username} autocomplete="username" required maxlength="64" disabled={busy} /></label>
+  <label class="grid gap-1"><span class="nx-field-label">{t('setup.password')}</span><Input type="password" bind:value={password} autocomplete="new-password" required disabled={busy} /></label>
+  <label class="grid gap-1"><span class="nx-field-label">{t('setup.confirmation')}</span><Input type="password" bind:value={passwordConfirmation} autocomplete="new-password" required disabled={busy} /></label>
   {#if error}<p role="alert" class="text-sm text-red-400">{t(error)}</p>{#if detail}<details class="text-sm text-zinc-400"><summary>{t('login.technicalDetails')}</summary><pre class="whitespace-pre-wrap break-all">{detail}</pre></details>{/if}{/if}
-  <button class="nx-btn-primary w-full justify-center" disabled={busy}>{busy ? t('setup.busy') : t('setup.submit')}</button>
+  <Button type="submit" class="w-full justify-center" disabled={busy}>{busy ? t('setup.busy') : t('setup.submit')}</Button>
 </form>

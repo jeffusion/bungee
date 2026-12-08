@@ -1,9 +1,10 @@
-import { type VariantProps, tv } from "tailwind-variants";
+import type { VariantProps } from "tailwind-variants";
+import { tv } from "$utils";
 import type { Button as ButtonPrimitive } from "bits-ui";
 import Root from "./button.svelte";
 
 const buttonVariants = tv({
-  base: "inline-flex items-center justify-center whitespace-nowrap border-2 rounded-none font-sans text-[11px] font-bold uppercase tracking-command transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500 focus-visible:ring-offset-2 focus-visible:ring-offset-carbon-950 disabled:pointer-events-none disabled:opacity-50",
+  base: "inline-flex items-center justify-center whitespace-nowrap border-2 rounded-none font-sans text-label font-bold uppercase tracking-command transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500 focus-visible:ring-offset-2 focus-visible:ring-offset-carbon-950 disabled:pointer-events-none disabled:opacity-50",
 	variants: {
 		variant: {
 			default: "border-nexus-400 bg-nexus-500 text-black hover:border-nexus-300 hover:bg-nexus-400",
@@ -15,10 +16,11 @@ const buttonVariants = tv({
 			link: "border-transparent bg-transparent px-0 text-nexus-400 underline-offset-4 hover:text-nexus-300 hover:underline",
 		},
 		size: {
-		default: "h-[34px] px-3.5",
-		sm: "h-[28px] px-2.5 text-[10px]",
-		lg: "h-[38px] px-5 text-xs",
-		icon: "h-[34px] w-[34px]",
+		default: "h-control-md gap-2 px-3.5",
+		sm: "h-control-sm gap-1.5 px-2.5 text-2xs",
+		lg: "h-control-lg gap-2 px-5 text-sm",
+		icon: "h-control-md w-control-md",
+		'icon-sm': "h-control-sm w-control-sm",
 		},
 	},
 	defaultVariants: {

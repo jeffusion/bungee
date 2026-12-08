@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { isLoading } from 'svelte-i18n';
   import { _, isManagementLoginStaleError, type ManagementLoginContext } from '@bungee/plugin-sdk';
   import TurnstileChallenge from './TurnstileChallenge.svelte';
@@ -70,18 +72,18 @@
 </script>
 
 <form onsubmit={login} aria-label={t('login.title')} aria-busy={busy} class="space-y-4">
-  <label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><input class="nx-input" bind:value={username} autocomplete="username" required maxlength="64" disabled={busy} /></label>
-  <label class="grid gap-1"><span class="nx-field-label">{t('login.password')}</span><input class="nx-input" bind:value={password} type="password" autocomplete="current-password" required disabled={busy} /></label>
+  <label class="grid gap-1"><span class="nx-field-label">{t('login.username')}</span><Input bind:value={username} autocomplete="username" required maxlength="64" disabled={busy} /></label>
+  <label class="grid gap-1"><span class="nx-field-label">{t('login.password')}</span><Input bind:value={password} type="password" autocomplete="current-password" required disabled={busy} /></label>
   {#if error}
     <p role="alert" class="text-sm text-red-400">{t(error)}</p>
     {#if detail === 'invalid_origin' && context.provider.publicOrigin}<a class="text-sm text-nexus-300 underline break-all" href={`${context.provider.publicOrigin}/#/login`}>{t('login.correctAddress', { origin: context.provider.publicOrigin })}</a>{/if}
     <details class="text-sm text-zinc-400"><summary>{t('login.technicalDetails')}</summary><pre class="whitespace-pre-wrap break-all">{detail}</pre></details>
   {/if}
   {#if options?.local.turnstile.enabled && options.local.turnstile.siteKey}<TurnstileChallenge siteKey={options.local.turnstile.siteKey} {resetKey} onToken={value => { token = value; }} retryLabel={t('login.retryChallenge')} failureLabel={t('login.challengeFailed')} />{/if}
-  {#if !options && !optionsBusy}<button type="button" class="nx-btn-ghost" onclick={loadOptions}>{t('session.reload')}</button>{/if}
+  {#if !options && !optionsBusy}<Button type="button" variant="ghost" onclick={loadOptions}>{t('session.reload')}</Button>{/if}
   <RecoveryHelp />
-  <button class="nx-btn-primary w-full justify-center" disabled={busy || optionsBusy || !options || (options.local.turnstile.enabled && !token)}>{busy ? t('login.busy') : t('login.submit')}</button>
+  <Button type="submit" class="w-full justify-center" disabled={busy || optionsBusy || !options || (options.local.turnstile.enabled && !token)}>{busy ? t('login.busy') : t('login.submit')}</Button>
 </form>
 {#if options?.methods.length}<div class="mt-4 grid gap-3" aria-label={t('login.methods')}>
-  {#each options.methods as connection (connection.id)}<button type="button" class="nx-btn-ghost w-full justify-center gap-2 break-words" aria-label={`${connection.label} · ${t('providers.' + connection.provider)}`} disabled={busy} onclick={() => begin(connection.id)}><span>{connection.label}</span><span class="text-sm text-zinc-400">{t('providers.' + connection.provider)}</span></button>{/each}
+  {#each options.methods as connection (connection.id)}<Button type="button" variant="ghost" class="w-full justify-center break-words" aria-label={`${connection.label} · ${t('providers.' + connection.provider)}`} disabled={busy} onclick={() => begin(connection.id)}><span>{connection.label}</span><span class="text-sm text-zinc-400">{t('providers.' + connection.provider)}</span></Button>{/each}
 </div>{/if}

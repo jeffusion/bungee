@@ -2,6 +2,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { _, isLoading } from 'svelte-i18n';
   import { IndustrialDialog, LoadingIndicator } from '$components/industrial';
+  import { Button } from '$components/ui/button';
+  import { Input } from '$components/ui/input';
   import { api } from '$api/client';
   import { readAuthMode, verifyToken, type AuthMode } from '$api/auth';
   import { PluginsAPI, setPluginEnabled, type Plugin } from '$api/plugins';
@@ -140,9 +142,9 @@
           <p>{t('updateOrigin')}</p></div>{/if}
         {#if enabled && initialized !== null && !checking}
           <p class="text-sm text-zinc-300">{setupRequired ? t('initialSetupRequired') : t('existingAccount')}</p>
-          <label class="block space-y-1"><span class="nx-field-label">{t('username')}</span><input class="nx-input" bind:value={username} autocomplete="username" required maxlength="64" disabled={busy || complete} /></label>
-          <label class="block space-y-1"><span class="nx-field-label">{t('password')}</span><input class="nx-input" type="password" bind:value={password} autocomplete={setupRequired ? 'new-password' : 'current-password'} required disabled={busy || complete} /></label>
-          {#if setupRequired}<label class="block space-y-1"><span class="nx-field-label">{t('passwordConfirmation')}</span><input class="nx-input" type="password" bind:value={passwordConfirmation} autocomplete="new-password" required disabled={busy || complete} /></label>{/if}
+          <label class="block space-y-1"><span class="nx-field-label">{t('username')}</span><Input bind:value={username} autocomplete="username" required maxlength="64" disabled={busy || complete} /></label>
+          <label class="block space-y-1"><span class="nx-field-label">{t('password')}</span><Input type="password" bind:value={password} autocomplete={setupRequired ? 'new-password' : 'current-password'} required disabled={busy || complete} /></label>
+          {#if setupRequired}<label class="block space-y-1"><span class="nx-field-label">{t('passwordConfirmation')}</span><Input type="password" bind:value={passwordConfirmation} autocomplete="new-password" required disabled={busy || complete} /></label>{/if}
         {:else if !enabled}
           <p class="text-sm text-zinc-300">{t('disableAccountHelp')}</p>
         {/if}
@@ -155,10 +157,10 @@
     </form>
   {/snippet}
   {#snippet footer()}
-    {#if !complete && !accepted}<button class="nx-btn-ghost" disabled={busy} onclick={() => { open = false; onclose(); }}>{t('cancel')}</button>{/if}
-    {#if complete}<button class="nx-btn-primary" onclick={() => { open = false; onclose(); }}>{t('done')}</button>
-    {:else if accepted}<button class="nx-btn-primary" disabled={busy || checking || mismatch} onclick={recover}>{busy ? t('recovering') : t('retry')}</button>
-    {:else if !setupUnchecked}<button form="plugin-activation" class="nx-btn-primary" disabled={busy || checking || mismatch || loginUnavailable || localDisable || writeBlocked}>{busy ? t('processing') : !enabled ? t('disable') : plugin.management ? setupRequired ? t('initializeEnable') : t('verifyEnable') : t('enable')}</button>{/if}
-    {#if !accepted && !complete && (setupUnchecked || mismatch || message)}<button class="nx-btn-ghost" disabled={busy || checking} onclick={() => checkOrigin()}>{t('checkStatus')}</button>{/if}
+    {#if !complete && !accepted}<Button variant="ghost" disabled={busy} onclick={() => { open = false; onclose(); }}>{t('cancel')}</Button>{/if}
+    {#if complete}<Button onclick={() => { open = false; onclose(); }}>{t('done')}</Button>
+    {:else if accepted}<Button disabled={busy || checking || mismatch} onclick={recover}>{busy ? t('recovering') : t('retry')}</Button>
+    {:else if !setupUnchecked}<Button type="submit" form="plugin-activation" disabled={busy || checking || mismatch || loginUnavailable || localDisable || writeBlocked}>{busy ? t('processing') : !enabled ? t('disable') : plugin.management ? setupRequired ? t('initializeEnable') : t('verifyEnable') : t('enable')}</Button>{/if}
+    {#if !accepted && !complete && (setupUnchecked || mismatch || message)}<Button variant="ghost" disabled={busy || checking} onclick={() => checkOrigin()}>{t('checkStatus')}</Button>{/if}
   {/snippet}
 </IndustrialDialog>

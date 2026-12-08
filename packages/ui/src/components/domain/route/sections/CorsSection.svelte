@@ -69,11 +69,11 @@ import { BSwitch, BCheckbox } from '$components/industrial';
     <div class="space-y-4">
       <!-- Allowed origins -->
       <div class="space-y-1.5">
-        <label for={`${controlId}-origin`} class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedOrigins')}</label>
+        <label for={`${controlId}-origin`} class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedOrigins')}</label>
         {#if route.cors.allowed_origins && route.cors.allowed_origins.length > 0}
           <div class="flex flex-wrap gap-1.5">
             {#each route.cors.allowed_origins as origin, i}
-              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
+              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-label text-zinc-200">
                 {origin}
                 <button type="button" aria-label={`${$_('common.delete')} ${origin}`} class="text-zinc-500 hover:text-red-300 transition-colors" onclick={() => removeOrigin(i)}>
                   <svg viewBox="0 0 24 24" class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.4">
@@ -100,7 +100,7 @@ import { BSwitch, BCheckbox } from '$components/industrial';
 
       <!-- Allowed methods -->
       <fieldset class="space-y-1.5">
-        <legend class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedMethods')}</legend>
+        <legend class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedMethods')}</legend>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-1.5">
           {#each httpMethods as method}
             <BCheckbox
@@ -115,11 +115,11 @@ import { BSwitch, BCheckbox } from '$components/industrial';
 
       <!-- Allowed headers -->
       <div class="space-y-1.5">
-        <label for={`${controlId}-allowed-header`} class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedHeaders')}</label>
+        <label for={`${controlId}-allowed-header`} class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.allowedHeaders')}</label>
         {#if route.cors.allowed_headers && route.cors.allowed_headers.length > 0}
           <div class="flex flex-wrap gap-1.5">
             {#each route.cors.allowed_headers as header, i}
-              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
+              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-label text-zinc-200">
                 {header}
                 <button type="button" aria-label={`${$_('common.delete')} ${header}`} class="text-zinc-500 hover:text-red-300 transition-colors" onclick={() => removeAllowedHeader(i)}>
                   <svg viewBox="0 0 24 24" class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.4">
@@ -145,11 +145,11 @@ import { BSwitch, BCheckbox } from '$components/industrial';
 
       <!-- Expose headers -->
       <div class="space-y-1.5">
-        <label for={`${controlId}-exposed-header`} class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.exposeHeaders')}</label>
+        <label for={`${controlId}-exposed-header`} class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.exposeHeaders')}</label>
         {#if route.cors.exposed_headers && route.cors.exposed_headers.length > 0}
           <div class="flex flex-wrap gap-1.5">
             {#each route.cors.exposed_headers as header, i}
-              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
+              <span class="inline-flex items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 py-0.5 font-mono text-label text-zinc-200">
                 {header}
                 <button type="button" aria-label={`${$_('common.delete')} ${header}`} class="text-zinc-500 hover:text-red-300 transition-colors" onclick={() => removeExposeHeader(i)}>
                   <svg viewBox="0 0 24 24" class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.4">
@@ -181,7 +181,7 @@ import { BSwitch, BCheckbox } from '$components/industrial';
           onchange={handleCredentialsChange}
         />
         <label class="block space-y-1.5">
-          <span class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_('routeEditor.maxAge')}</span>
+          <span class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_('routeEditor.maxAge')}</span>
           <Input type="number" bind:value={route.cors.max_age} placeholder="e.g. 3600" />
         </label>
       </div>

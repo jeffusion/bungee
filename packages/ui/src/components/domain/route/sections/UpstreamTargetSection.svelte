@@ -65,7 +65,7 @@
       <p class="text-sm text-zinc-400">{$_('routeEditor.saveAsServiceHelp')}</p>
       <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
       <Input placeholder={$_('routeEditor.saveAsServiceName')} aria-label={$_('routeEditor.saveAsServiceName')} bind:value={saveServiceName} class="sm:max-w-xs" />
-      <Button variant="ghost" size="sm" class="shrink-0 whitespace-nowrap gap-1.5" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
+      <Button variant="ghost" class="shrink-0 whitespace-nowrap gap-1.5" onclick={saveAsService} disabled={savingService || !saveServiceName.trim() || !targetCount || errors.length > 0}>
         {#if savingService}<LoadingIndicator label="" size="xs" tone="light" centered={false} />{/if}{$_('routeEditor.saveAsServiceButton')}
       </Button>
       </div>

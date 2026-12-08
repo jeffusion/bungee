@@ -126,7 +126,7 @@
 <div class="w-full space-y-1" data-testid="service-health-check-section">
   <div class="block">
     <span class="nx-label-sm font-semibold">{$_('routeEditor.activeHealthCheck')}</span>
-    <span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.activeHealthCheckTooltip')}</span>
+    <span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.activeHealthCheckTooltip')}</span>
   </div>
 
   <div class="space-y-1.5">
@@ -144,19 +144,19 @@
       <div class="space-y-1.5">
         <label class="block" for="health-check-path"><span class="nx-label-sm">{$_('routeEditor.healthCheckPath')}</span></label>
         <Input id="health-check-path" type="text" placeholder="/health" value={path ?? ''} oninput={(e) => { path = (e.target as HTMLInputElement).value; syncModel(); }} />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckPathHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckPathHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-interval-ms"><span class="nx-label-sm">{$_('routeEditor.healthCheckIntervalMs')}</span></label>
         <Input id="health-check-interval-ms" type="number" placeholder="10000" value={intervalMs ?? ''} oninput={(e) => { intervalMs = (e.target as HTMLInputElement).value ? Number((e.target as HTMLInputElement).value) : undefined; syncModel(); }} min="1000" />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckIntervalMsHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckIntervalMsHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-timeout-ms"><span class="nx-label-sm">{$_('routeEditor.healthCheckTimeoutMs')}</span></label>
         <Input id="health-check-timeout-ms" type="number" placeholder="3000" value={timeoutMs ?? ''} oninput={(e) => { timeoutMs = (e.target as HTMLInputElement).value ? Number((e.target as HTMLInputElement).value) : undefined; syncModel(); }} min="100" />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckTimeoutMsHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckTimeoutMsHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
@@ -167,45 +167,45 @@
       <div class="space-y-1.5">
         <label class="block" for="health-check-expected-status"><span class="nx-label-sm">{$_('routeEditor.healthCheckExpectedStatus')}</span></label>
         <Input id="health-check-expected-status" type="text" placeholder="200" value={expectedStatusInput} oninput={(e) => { expectedStatusInput = (e.target as HTMLInputElement).value; syncModel(); }} />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckExpectedStatusHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckExpectedStatusHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-unhealthy-threshold"><span class="nx-label-sm">{$_('routeEditor.healthCheckUnhealthyThreshold')}</span></label>
         <Input id="health-check-unhealthy-threshold" type="number" placeholder="3" value={unhealthyThreshold ?? ''} oninput={(e) => { unhealthyThreshold = (e.target as HTMLInputElement).value ? Number((e.target as HTMLInputElement).value) : undefined; syncModel(); }} min="1" />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckUnhealthyThresholdHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckUnhealthyThresholdHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-healthy-threshold"><span class="nx-label-sm">{$_('routeEditor.healthCheckHealthyThreshold')}</span></label>
         <Input id="health-check-healthy-threshold" type="number" placeholder="2" value={healthyThreshold ?? ''} oninput={(e) => { healthyThreshold = (e.target as HTMLInputElement).value ? Number((e.target as HTMLInputElement).value) : undefined; syncModel(); }} min="1" />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckHealthyThresholdHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckHealthyThresholdHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-content-type"><span class="nx-label-sm">{$_('routeEditor.healthCheckContentType')}</span></label>
         <Input id="health-check-content-type" type="text" placeholder="application/json" value={contentType ?? ''} oninput={(e) => { contentType = (e.target as HTMLInputElement).value; syncModel(); }} />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckContentTypeHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckContentTypeHelp')}</span></div>
       </div>
     </div>
 
     <div class="space-y-1.5">
       <label class="block" for="health-check-body"><span class="nx-label-sm">{$_('routeEditor.healthCheckBody')}</span></label>
       <Textarea id="health-check-body" rows="4" class="resize-y" value={body ?? ''} oninput={(e) => { body = (e.target as HTMLTextAreaElement).value; syncModel(); }} placeholder={$_('routeEditor.healthCheckBodyPlaceholder')} />
-      <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckBodyHelp')}</span></div>
+      <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckBodyHelp')}</span></div>
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <div class="space-y-1.5">
         <label class="block" for="health-check-headers"><span class="nx-label-sm">{$_('routeEditor.healthCheckHeaders')}</span></label>
         <Textarea id="health-check-headers" rows="4" class="resize-y font-mono" value={headersInput} oninput={(e) => { headersInput = (e.target as HTMLTextAreaElement).value; syncModel(); }} placeholder={$_('routeEditor.healthCheckHeadersPlaceholder')} />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckHeadersHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckHeadersHelp')}</span></div>
       </div>
 
       <div class="space-y-1.5">
         <label class="block" for="health-check-query"><span class="nx-label-sm">{$_('routeEditor.healthCheckQuery')}</span></label>
         <Textarea id="health-check-query" rows="4" class="resize-y font-mono" value={queryInput} oninput={(e) => { queryInput = (e.target as HTMLTextAreaElement).value; syncModel(); }} placeholder={$_('routeEditor.healthCheckQueryPlaceholder')} />
-        <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckQueryHelp')}</span></div>
+        <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.healthCheckQueryHelp')}</span></div>
       </div>
     </div>
 
@@ -217,7 +217,7 @@
         size="small"
         showChildren={false}
       />
-      <div class="block"><span class="font-mono text-[11px] uppercase tracking-command text-zinc-500">{$_('routeEditor.autoEnableOnHealthCheckHelp')}</span></div>
+      <div class="block"><span class="font-mono text-label uppercase tracking-command text-zinc-500">{$_('routeEditor.autoEnableOnHealthCheckHelp')}</span></div>
     </div>
   {/if}
 </div>

@@ -232,7 +232,7 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
         <h2 class="nx-label text-zinc-300">// {t('bindingsTitle')}</h2>
-        <span class="border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">{rows.length}</span>
+        <span class="border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs text-zinc-300">{rows.length}</span>
       </div>
       {@render addButton()}
     </div>
@@ -261,7 +261,7 @@
             <button id={`${id}-summary`} type="button" aria-expanded={isExpanded} aria-controls={isExpanded ? `${id}-editor` : undefined}
               onclick={() => toggleRow(row.id)} class="min-w-0 basis-full text-left focus-visible:outline focus-visible:outline-nexus-500 sm:flex-1 sm:basis-0">
               <span class="flex min-w-0 items-center gap-2">
-                <span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">{modeTag}</span>
+                <span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-label text-zinc-300">{modeTag}</span>
                 <span class="min-w-0 truncate font-mono text-sm font-medium text-zinc-100" title={clientId}>{clientId}</span>
               </span>
               {#if displayName && displayName !== clientId}<span class="mt-1 block truncate text-xs text-zinc-400" title={displayName}>{displayName}</span>{/if}

@@ -10,6 +10,8 @@ export interface PluginScopeItem {
   label: string;
   subtitle?: string;
   configured: boolean;
+  statusTone?: 'ok' | 'warn' | 'idle';
+  statusText?: string;
   meta?: string;
   dirty?: boolean;
   searchText?: string;

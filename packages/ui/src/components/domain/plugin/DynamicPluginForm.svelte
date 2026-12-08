@@ -209,9 +209,9 @@
     {#if typeof field?.name === 'string' ? visibleFieldNames.has(field.name) : true}
       <div class="space-y-1.5">
         {#if pluginName === 'codex-router' && field.name === 'models'}
-          <div class="font-mono text-[11px] uppercase tracking-command text-zinc-400">// {$_(field.label)}</div>
+          <div class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_(field.label)}</div>
         {:else if field.type !== 'boolean' && !(pluginName === 'codex-router' && field.name === 'collaborationRelay')}
-          <label class="font-mono text-[11px] uppercase tracking-command text-zinc-400 block" for={field.name}>
+          <label class="font-mono text-label uppercase tracking-command text-zinc-400 block" for={field.name}>
             // {$_(field.label)}
             {#if field.required}
               <span class="text-red-400">*</span>
@@ -324,7 +324,7 @@
         {/if}
 
         {#if errors[field.name]}
-          <p role="alert" class="font-mono text-[10px] uppercase tracking-command text-red-300" data-testid="plugin-config-validation-message">{errors[field.name]}</p>
+          <p role="alert" class="font-mono text-2xs uppercase tracking-command text-red-300" data-testid="plugin-config-validation-message">{errors[field.name]}</p>
         {/if}
       </div>
     {/if}

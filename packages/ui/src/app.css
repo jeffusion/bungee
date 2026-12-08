@@ -141,10 +141,10 @@
   /* Panel head — orange short bar + uppercase title + right-side tag.
    * Used by the PanelCard component. */
   .nx-panel-head {
-    @apply flex items-center justify-between border-b border-carbon-600 px-4 py-3;
+    @apply flex items-center justify-between gap-3 border-b border-carbon-600 px-4 py-3;
   }
   .nx-panel-head-title {
-    @apply flex items-center gap-2.5 text-[12px] font-bold uppercase tracking-command text-zinc-100;
+    @apply flex items-center gap-2.5 text-sm font-bold uppercase tracking-command text-zinc-100;
   }
   /* The signature orange short stripe */
   .nx-stripe {
@@ -158,7 +158,7 @@
   .nx-stripe-zinc    { @apply !bg-zinc-500; }
 
   .nx-panel-head-tag {
-    @apply font-mono text-[9px] uppercase tracking-chiseled text-zinc-500;
+    @apply font-mono text-2xs uppercase tracking-chiseled text-zinc-500;
   }
   .nx-panel-body {
     @apply p-4;
@@ -168,10 +168,10 @@
    * Typography Utilities
    * --------------------------------------------------------------- */
   .nx-label {
-    @apply text-[10px] font-mono uppercase tracking-chiseled text-zinc-500;
+    @apply text-2xs font-mono uppercase tracking-chiseled text-zinc-500;
   }
   .nx-label-sm {
-    @apply text-[9px] font-mono uppercase tracking-chiseled text-zinc-500;
+    @apply text-2xs font-mono uppercase tracking-chiseled text-zinc-500;
   }
   .nx-field-label {
     @apply font-mono text-sm font-semibold uppercase tracking-command text-zinc-400;
@@ -201,7 +201,7 @@
    * --------------------------------------------------------------- */
   .nx-badge {
     @apply inline-flex items-center gap-1.5 border px-2 py-0.5 font-mono;
-    @apply text-[10px] uppercase tracking-chiseled;
+    @apply text-2xs uppercase tracking-chiseled;
   }
   .nx-badge-active {
     @apply nx-badge border-emerald-500/60 bg-emerald-500/10 text-emerald-300;
@@ -223,15 +223,15 @@
   }
 
   .nx-pill-active {
-    @apply inline-flex items-center gap-1.5 bg-emerald-500 px-2.5 py-1 text-[10px] font-mono;
+    @apply inline-flex items-center gap-1.5 bg-emerald-500 px-2.5 py-1 text-2xs font-mono;
     @apply font-bold uppercase tracking-chiseled text-black;
   }
   .nx-pill-standby {
-    @apply inline-flex items-center gap-1.5 border border-amber-500 px-2.5 py-1 text-[10px] font-mono;
+    @apply inline-flex items-center gap-1.5 border border-amber-500 px-2.5 py-1 text-2xs font-mono;
     @apply font-bold uppercase tracking-chiseled text-amber-300;
   }
   .nx-pill-accent {
-    @apply inline-flex items-center gap-1.5 bg-nexus-500 px-2.5 py-1 text-[10px] font-mono;
+    @apply inline-flex items-center gap-1.5 bg-nexus-500 px-2.5 py-1 text-2xs font-mono;
     @apply font-bold uppercase tracking-chiseled text-black;
   }
 
@@ -253,42 +253,6 @@
   .nx-dot-accent {
     @apply nx-dot bg-nexus-500 shadow-glow-orange;
   }
-
-  /* ---------------------------------------------------------------
-   * Buttons — hardware-key feel
-   * --------------------------------------------------------------- */
-  .nx-btn {
-    @apply inline-flex items-center justify-center gap-2 border-2 px-3.5 py-1.5;
-    @apply text-[11px] font-bold uppercase tracking-command;
-    @apply transition-all duration-150 ease-out cursor-pointer;
-    @apply disabled:opacity-40 disabled:cursor-not-allowed disabled:pointer-events-none;
-  }
-  .nx-btn-primary {
-    @apply nx-btn border-nexus-400 bg-nexus-500 text-black;
-    @apply hover:bg-nexus-400 hover:shadow-glow-orange;
-    @apply active:translate-y-px active:shadow-inner;
-  }
-  .nx-btn-ghost {
-    @apply nx-btn border-carbon-500 bg-transparent text-zinc-300;
-    @apply hover:border-nexus-500 hover:text-nexus-300;
-    @apply active:translate-y-px;
-  }
-  .nx-btn-outline {
-    @apply nx-btn border-zinc-300 bg-transparent text-zinc-100;
-    @apply hover:border-nexus-500 hover:text-nexus-300;
-  }
-  .nx-btn-danger {
-    @apply nx-btn border-red-500 bg-red-500/10 text-red-300;
-    @apply hover:bg-red-500/20 hover:text-red-200;
-    @apply active:translate-y-px active:shadow-inner;
-  }
-  .nx-btn-warn {
-    @apply nx-btn border-amber-500 bg-amber-500/10 text-amber-300;
-    @apply hover:bg-amber-500/20 hover:text-amber-200;
-  }
-.nx-btn-md {
-  @apply px-3 py-1.5 text-[11px] h-9;
-}
 
   /* ---------------------------------------------------------------
    * Loading indicator — one equalizer language scaled from
@@ -343,17 +307,6 @@
         5px 0 0 var(--nx-load-xs-idle),
         10px 0 0 var(--nx-load-xs-active);
     }
-  }
-
-  .nx-btn-primary .nx-load-xs {
-    --nx-load-xs-active: #0a0b0e;
-    --nx-load-xs-idle: rgba(10, 11, 14, 0.28);
-  }
-
-  .nx-btn-outline .nx-load-xs,
-  .nx-btn-ghost .nx-load-xs {
-    --nx-load-xs-active: #f4f4f5;
-    --nx-load-xs-idle: rgba(244, 244, 245, 0.28);
   }
 
   /* ---- sm : 4 vertical bars bouncing like a hardware equalizer ---- */
@@ -610,7 +563,7 @@
    * SegmentedControl.
    * --------------------------------------------------------------- */
   .nx-pager-btn {
-    @apply px-3 py-1 font-mono text-[11px] uppercase tracking-command;
+    @apply px-3 py-1 font-mono text-label uppercase tracking-command;
     @apply text-zinc-300 bg-transparent border-r border-carbon-500;
     @apply transition-colors duration-150;
   }
@@ -632,7 +585,7 @@
    * --------------------------------------------------------------- */
   .nx-feature-tag {
     @apply inline-flex items-center border border-carbon-600 bg-carbon-900/60 text-zinc-400;
-    @apply px-2 py-0.5 font-mono text-[9px] uppercase tracking-command;
+    @apply px-2 py-0.5 font-mono text-2xs uppercase tracking-command;
     @apply transition-colors duration-150;
   }
   .nx-feature-tag-interactive {
@@ -694,16 +647,6 @@
   }
   .nx-row-active {
     @apply border-l-[3px] border-l-nexus-500 bg-carbon-700;
-  }
-
-  /* ---------------------------------------------------------------
-   * Form inputs
-   * --------------------------------------------------------------- */
-  .nx-input {
-    @apply h-9 w-full border border-carbon-500 bg-carbon-900 px-3 font-mono text-sm font-normal text-zinc-200;
-    @apply placeholder:text-zinc-400 placeholder:font-normal;
-    @apply focus:border-nexus-500 focus:outline-none focus:ring-1 focus:ring-nexus-500/40;
-    @apply transition-colors duration-100;
   }
 
   /* ---------------------------------------------------------------

@@ -18,7 +18,7 @@
 
 {#snippet grip()}
     {#if editing}
-      <button type="button" class="dashboard-grip -ml-[6px] flex h-[30px] w-[26px] shrink-0 items-center justify-center text-zinc-500 hover:text-nexus-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500"
+      <button type="button" class="dashboard-grip -ml-[6px] flex h-control-sm w-[26px] shrink-0 items-center justify-center text-zinc-500 hover:text-nexus-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500"
         aria-label={$_('dashboardLayout.moveCard', { values: { title: $_(definition.title) } })}
         title={$_('dashboardLayout.keyboardHint')} onkeydown={onmove}>
         <svg viewBox="0 0 12 18" class="h-[18px] w-3 fill-current" aria-hidden="true">
@@ -30,22 +30,22 @@
 {#snippet tools()}
     {#if editing}
       <div class="flex shrink-0 items-center gap-0.5" onpointerdown={(event) => event.stopPropagation()} role="group" aria-label={$_('dashboardLayout.cardTools')}>
-        <span class="dashboard-size mr-1 whitespace-nowrap border border-carbon-500 bg-carbon-950 px-1.5 font-mono text-[10px] leading-[18px] tabular-nums text-zinc-400" aria-hidden="true">{card.w} × {card.h}</span>
+        <span class="dashboard-size mr-1 whitespace-nowrap border border-carbon-500 bg-carbon-950 px-1.5 font-mono text-2xs leading-[18px] tabular-nums text-zinc-400" aria-hidden="true">{card.w} × {card.h}</span>
         <Dropdown.Root>
           <Dropdown.Trigger class="dashboard-tool" aria-label={$_('dashboardLayout.resizeCard', { values: { title: $_(definition.title) } })} title={$_('dashboardLayout.size')}><Maximize2 class="h-4 w-4" /></Dropdown.Trigger>
           <Dropdown.Content align="end" sideOffset={6} class="min-w-[220px] border-carbon-500 bg-carbon-900 text-zinc-300">
-            <Dropdown.Label class="font-mono text-[10px] font-normal tracking-industrial text-zinc-500">{$_('dashboardLayout.size')} · {card.w} × {card.h}</Dropdown.Label>
+            <Dropdown.Label class="font-mono text-2xs font-normal tracking-industrial text-zinc-500">{$_('dashboardLayout.size')} · {card.w} × {card.h}</Dropdown.Label>
             <Dropdown.RadioGroup value={`${card.w}x${card.h}`}>
               {#each presets as [label, w, h]}
                 <Dropdown.RadioItem value={`${w}x${h}`} on:click={() => onsize(Number(w), Number(h))} class="dashboard-size-option flex justify-between gap-4 !py-2 !pl-2 text-xs data-[state=checked]:text-nexus-500 [&>span:first-child]:hidden">
                   <span class="flex items-center"><span class="dashboard-size-glyph mr-2" aria-hidden="true">{#each Array(GRID_COLUMNS) as _, i}<i class:filled={i < Number(w)}></i>{/each}</span>{$_(`dashboardLayout.sizes.${label}`)}</span>
-                  <span class="font-mono text-[10px] text-zinc-500">{w} × {h}</span>
+                  <span class="font-mono text-2xs text-zinc-500">{w} × {h}</span>
                 </Dropdown.RadioItem>
               {/each}
             </Dropdown.RadioGroup>
           </Dropdown.Content>
         </Dropdown.Root>
-        <Button variant="link" size="icon" class="dashboard-tool dashboard-tool-remove !h-[30px] !w-[30px] !p-0 !text-zinc-400 hover:!text-red-300" aria-label={$_('dashboardLayout.removeCard', { values: { title: $_(definition.title) } })}
+        <Button variant="link" size="icon-sm" class="dashboard-tool dashboard-tool-remove !p-0 !text-zinc-400 hover:!text-red-300" aria-label={$_('dashboardLayout.removeCard', { values: { title: $_(definition.title) } })}
           onclick={onremove}><X class="h-4 w-4" /></Button>
       </div>
     {:else}

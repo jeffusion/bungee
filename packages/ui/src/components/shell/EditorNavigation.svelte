@@ -50,12 +50,12 @@
         const item = items.find(item => item.id === selection?.value);
         if (item) onselect(item.id);
       }}>
-      <Select.Trigger class="min-h-[44px] gap-2" aria-label={selectedItem ? `${title}: ${selectedItem.label}` : title}>
+      <Select.Trigger class="min-h-control-touch gap-2" aria-label={selectedItem ? `${title}: ${selectedItem.label}` : title}>
         {#if selectedItem}{@render navigationContent(selectedItem)}{:else}{title}{/if}
       </Select.Trigger>
       <Select.Content class="w-[var(--bits-select-anchor-width)] max-w-[calc(100vw-2rem)]">
         {#each items as item (item.id)}
-          <Select.Item value={item.id} label={item.label} class="min-h-[44px] gap-2">
+          <Select.Item value={item.id} label={item.label} class="min-h-control-touch gap-2">
             {@render navigationContent(item, true)}
           </Select.Item>
         {/each}
@@ -92,7 +92,7 @@
 
     <div class="hidden lg:block">
     <PanelCard title={shortcuts.title} tag={shortcuts.tag}>
-      <ul class="space-y-1.5 font-mono text-[11px]">
+      <ul class="space-y-1.5 font-mono text-label">
         <li class="flex items-center gap-1.5">
           <kbd>{getModifierKey()}</kbd><span class="text-zinc-600">+</span><kbd>S</kbd>
           <span class="text-zinc-400 ml-2">{shortcuts.save}</span>
@@ -147,7 +147,7 @@
   }
   .nav-badge {
     @apply ml-auto inline-flex items-center px-1.5 py-0.5;
-    @apply font-mono text-[10px] uppercase tracking-command;
+    @apply font-mono text-2xs uppercase tracking-command;
     @apply border border-carbon-500 bg-carbon-950 text-zinc-300;
     @apply shrink-0 whitespace-nowrap;
   }
