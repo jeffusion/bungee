@@ -191,6 +191,35 @@ describe('dashboard request results and native attempt facts',()=>{
       const next=await query.getDashboardStats(base,base+60000,'minute');expect(next.timeSeries[0].totalRequests).toBe(1);expect(next.upstreams[0].totalRequests).toBe(1);}
     finally{interception.mockRestore();other.close();}
   },STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
+  test('groups recorded route targets with bounded results and keeps missing routes separate', async () => {
+    const { writer, query } = service();
+    const end = base + 60_000;
+    const clock = spyOn(Date, 'now').mockReturnValue(end);
+    try {
+      const facts = [
+        ['/a', 200, 'completed'], ['/a', 503, 'completed'], ['/a', 200, 'cancelled'], ['/a', null, 'pending'],
+        ['/b', 200, 'completed'], ['/c', 200, 'completed'], [undefined, 200, 'completed'], ['', 200, 'completed'],
+      ] as const;
+      for (const [i, [routePath, status, transportOutcome]] of facts.entries()) {
+        writer.writeAttempt({ scope: 'request', revision: 1, requestId: `topology-attempt-${i}`,
+          timestamp: base, method: 'GET', path: '/test', duration: 10, status, transportType: 'http',
+          transportOutcome, routePath, upstream: target });
+      }
+      await writer.flush();
+      const rows = [
+        { routePath: '/a', upstream: target, totalAttempts: 4, successAttempts: 1, failedAttempts: 1,
+          cancelledAttempts: 1, pendingAttempts: 1, successRate: 50, failureRate: 50 },
+        ...['/b', '/c'].map(routePath => ({ routePath, upstream: target, totalAttempts: 1, successAttempts: 1,
+          failedAttempts: 0, cancelledAttempts: 0, pendingAttempts: 0, successRate: 100, failureRate: 0 })),
+      ];
+      expect(await query.getRouteUpstreamAttempts(base, end, 2)).toEqual({ rows: rows.slice(0, 2), truncated: true, limit: 2, unattributedAttempts: 2 });
+      expect(await query.getRouteUpstreamAttempts(base, end, 3)).toEqual({ rows, truncated: false, limit: 3, unattributedAttempts: 2 });
+      const request = new Request('http://localhost/api/stats/dashboard?range=1h');
+      const response = await new StatsHandler(query).getDashboard(request);
+      expect(response.status).toBe(200);
+      expect((await response.json()).routeUpstreams).toEqual({ rows, truncated: false, limit: 500, unattributedAttempts: 2 });
+    } finally { clock.mockRestore(); }
+  });
   test('dashboard declares independent units and six-state rates do not hide cancelled requests among errors',async()=>{
     const {writer,query}=service();await insert(writer,'ok',{timestamp:Date.now()-1000});await insert(writer,'cancel',{timestamp:Date.now()-1000,transport:'cancelled'});
     const response=await new StatsHandler(query).getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'));const dto=await response.json();

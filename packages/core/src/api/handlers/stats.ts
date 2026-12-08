@@ -176,13 +176,13 @@ export class StatsHandler {
     try {
       const endTime = Date.now();
       const startTime = this.getStartTimeForRange(range, endTime);
-      const { timeSeries, upstreams, requestCounts, httpStatusCounts, transportCounts,connectionCounts,totalConnections,connectionUpstreams,successRate,failureRate,totalRequests,avgResponseTime } = await this.logQueryService.getDashboardStats(
+      const { timeSeries, upstreams, routeUpstreams, requestCounts, httpStatusCounts, transportCounts,connectionCounts,totalConnections,connectionUpstreams,successRate,failureRate,totalRequests,avgResponseTime } = await this.logQueryService.getDashboardStats(
         startTime, endTime, this.getIntervalForRange(range),
       );
       return Response.json({
         startTime, endTime, range,
         units: { history: 'request', upstreams: 'upstream_attempt' },
-        history: this.historyDto(timeSeries), upstreams, requestCounts, httpStatusCounts, transportCounts,
+        history: this.historyDto(timeSeries), upstreams, routeUpstreams, requestCounts, httpStatusCounts, transportCounts,
         connectionCounts,totalConnections,connectionUpstreams,successRate,failureRate,totalRequests,avgResponseTime,
       });
     } catch (error) {
