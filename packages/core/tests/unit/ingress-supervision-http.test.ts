@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../tests/helpers/fake-timers';
 import { randomUUID } from 'node:crypto';
 import { DataAdmissionHost } from '../../src/data-admission/host';
 import type { RateLimitWorkerIdentity } from '../../src/rate-limit';
@@ -259,25 +260,32 @@ describe('ingress supervision HTTP', () => {
     }
   });
 
-  test('uses one deadline for send and JSON parsing and aborts an uncooperative send', async () => {
-    let aborted = false;
+  test('uses one deadline for send and JSON parsing and aborts an uncooperative send', () => withFakeTimers(async clock => {
+    let started = false, aborted = false;
     const controller = new IngressControllerClient({
       baseUrl: 'http://127.0.0.1', credential, timeoutMs: 20,
       fetch: async (_input, init) => {
+        started = true;
         init?.signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
         await new Promise<void>(() => undefined);
         return Response.json({ ok: true });
       },
     });
 
-    await expect(rawRequest(controller)).rejects.toMatchObject({
+    const result = rawRequest(controller).catch(error => error);
+    await clock.flush();
+    expect(started).toBe(true);
+    await clock.advance(19);
+    expect(aborted).toBe(false);
+    await clock.advance(1);
+    expect(await result).toMatchObject({
       message: 'supervision HTTP request failed',
       cause: { name: 'TimeoutError' },
     });
     expect(aborted).toBeTrue();
-  });
+  }));
 
-  test('cancels a late response body after the send deadline', async () => {
+  test('cancels a late response body after the send deadline', () => withFakeTimers(async clock => {
     let resolveLate!: (response: Response) => void;
     let cancelled = false;
     const controller = new IngressControllerClient({
@@ -285,13 +293,19 @@ describe('ingress supervision HTTP', () => {
       fetch: async () => new Promise<Response>((resolve) => { resolveLate = resolve; }),
     });
 
-    await expect(rawRequest(controller)).rejects.toMatchObject({ message: 'supervision HTTP request failed' });
+    const result = rawRequest(controller).catch(error => error);
+    await clock.flush();
+    expect(resolveLate).toBeFunction();
+    await clock.advance(19);
+    expect(cancelled).toBeFalse();
+    await clock.advance(1);
+    expect(await result).toMatchObject({ message: 'supervision HTTP request failed' });
     resolveLate(new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } })));
-    await Bun.sleep(10);
+    await clock.flush();
     expect(cancelled).toBeTrue();
-  });
+  }));
 
-  test('cancels a hanging response body and consumes a late JSON settlement', async () => {
+  test('cancels a hanging response body and consumes a late JSON settlement', () => withFakeTimers(async clock => {
     let resolveJson!: (value: unknown) => void;
     let cancelled = false;
     const response = new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } }));
@@ -301,11 +315,17 @@ describe('ingress supervision HTTP', () => {
       fetch: async () => response,
     });
 
-    await expect(rawRequest(controller)).rejects.toMatchObject({ message: 'supervision HTTP request failed' });
+    const result = rawRequest(controller).catch(error => error);
+    await clock.flush();
+    expect(resolveJson).toBeFunction();
+    await clock.advance(19);
+    expect(cancelled).toBeFalse();
+    await clock.advance(1);
+    expect(await result).toMatchObject({ message: 'supervision HTTP request failed' });
     resolveJson({ ok: true });
-    await Bun.sleep(10);
+    await clock.flush();
     expect(cancelled).toBeTrue();
-  });
+  }));
 
   test('returns normal JSON responses and preserves ordinary send causes', async () => {
     const success = new IngressControllerClient({
@@ -379,13 +399,21 @@ describe('ingress supervision HTTP', () => {
     const onUnhandled = (cause: unknown): void => { unhandled.push(cause); };
     process.on('unhandledRejection', onUnhandled);
     try {
-      const controller = new IngressControllerClient({
-        baseUrl: 'http://127.0.0.1', credential, timeoutMs: 20,
-        fetch: async () => new Promise<Response>((_resolve, reject) => { rejectLate = reject; }),
+      await withFakeTimers(async clock => {
+        const controller = new IngressControllerClient({
+          baseUrl: 'http://127.0.0.1', credential, timeoutMs: 20,
+          fetch: async () => new Promise<Response>((_resolve, reject) => { rejectLate = reject; }),
+        });
+        const result = rawRequest(controller).catch(error => error);
+        await clock.flush();
+        expect(rejectLate).toBeFunction();
+        await clock.advance(20);
+        expect(await result).toMatchObject({ message: 'supervision HTTP request failed' });
+        rejectLate(new Error('late transport failure'));
+        await clock.flush();
       });
-      await expect(rawRequest(controller)).rejects.toMatchObject({ message: 'supervision HTTP request failed' });
-      rejectLate(new Error('late transport failure'));
-      await Bun.sleep(10);
+      // Give Bun a turn to report unhandled rejections; no request deadline is running.
+      await new Promise<void>(resolve => setImmediate(resolve));
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
@@ -576,22 +604,27 @@ describe('ingress supervision HTTP', () => {
     server.stop();
   });
 
-  test('timer expiry freezes and clears prepared without stopping active service state', async () => {
+  test('timer expiry freezes and clears prepared without stopping active service state', () => withFakeTimers(async clock => {
     const server = new IngressSupervisionHttpServer({
       credential, registry: new IngressAdmissionRegistry(), attachGraceMs: 20,
     });
-    const controller = client(server);
-    await controller.attach(await controller.challenge(authority), authority, 1);
-    expect((await controller.status(authority)).state).toBe('frozen');
-    await controller.lease(authority, Date.now() + 40, 2);
-    await controller.command(authority, 3, '/prepare', prepareBody(admission(1)));
-    await new Promise((resolve) => setTimeout(resolve, 70));
-    const status = await controller.status(authority);
-    expect(status.state).toBe('frozen');
-    expect(status.registry.prepared).toBeNull();
-    expect(server.isFrozen()).toBeTrue();
-    server.stop();
-  });
+    try {
+      const controller = client(server);
+      await controller.attach(await controller.challenge(authority), authority, 1);
+      expect((await controller.status(authority)).state).toBe('frozen');
+      await controller.lease(authority, clock.now() + 40, 2);
+      await controller.command(authority, 3, '/prepare', prepareBody(admission(1)));
+      await clock.advance(39);
+      expect(server.isFrozen()).toBeFalse();
+      await clock.advance(1);
+      const status = await controller.status(authority);
+      expect(status.state).toBe('frozen');
+      expect(status.registry.prepared).toBeNull();
+      expect(server.isFrozen()).toBeTrue();
+    } finally {
+      server.stop();
+    }
+  }));
 
   test('cancels chunked oversized control bodies at the reader boundary', async () => {
     const server = new IngressSupervisionHttpServer({
@@ -610,23 +643,30 @@ describe('ingress supervision HTTP', () => {
     server.stop();
   });
 
-  test('cancels a slow control reader at the body timeout', async () => {
+  test('cancels a slow control reader at the body timeout', () => withFakeTimers(async clock => {
     const server = new IngressSupervisionHttpServer({
       credential, registry: new IngressAdmissionRegistry(), maxBodyBytes: 1024, bodyTimeoutMs: 20,
     });
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) { timer = setTimeout(() => controller.close(), 200); },
-      cancel() { cancelled = true; if (timer !== undefined) clearTimeout(timer); },
-    });
-    const response = await server.fetch(new Request('http://127.0.0.1/__supervision/challenge', {
-      method: 'POST', body, duplex: 'half',
-    } as RequestInit & { readonly duplex: 'half' }));
-    expect(response.status).toBe(408);
-    expect(cancelled).toBeTrue();
-    server.stop();
-  });
+    try {
+      let reading = false, cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() { reading = true; },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 });
+      const pending = server.fetch(new Request('http://127.0.0.1/__supervision/challenge', {
+        method: 'POST', body, duplex: 'half',
+      } as RequestInit & { readonly duplex: 'half' }));
+      await clock.flush();
+      expect(reading).toBeTrue();
+      await clock.advance(19);
+      expect(cancelled).toBeFalse();
+      await clock.advance(1);
+      expect((await pending).status).toBe(408);
+      expect(cancelled).toBeTrue();
+    } finally {
+      server.stop();
+    }
+  }));
 
   test('classifies Bun ConnectionRefused errors as unavailable and preserves the cause', async () => {
     const cause = Object.assign(new Error('Unable to connect. Is the computer able to access the url?'), { code: 'ConnectionRefused' });

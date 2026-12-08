@@ -1,5 +1,6 @@
 import { controlHost } from '../helpers/control-host';
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../tests/helpers/fake-timers';
 import type { ControlHostContext, SecretStore, SecretValue } from '../../../../packages/core/src/plugin-control/contracts';
 import { AccountStore } from '../../server/accounts';
 import { createControl } from '../../server/control';
@@ -354,18 +355,27 @@ describe('ChatGPT usage control', () => {
     await control.dispose();
   });
 
-  test('timeout aborts non-cooperative fake fetches', async () => {
+  test('timeout aborts non-cooperative fake fetches', () => withFakeTimers(async clock => {
     const controllerSignals: AbortSignal[] = [];
     const slow: FetchLike = async (_input, init) => {
       controllerSignals.push(init?.signal as AbortSignal);
       return await new Promise<Response>(() => undefined);
     };
     const { account, control } = await setup(slow, undefined, 5);
-    const response = await api(control, 'getAccountUsage', new Request(`http://localhost/accounts/usage?accountRef=${account.id}`));
-    expect((await response.json()).usage.error).toEqual({ code: 'timeout' });
-    expect(controllerSignals.every((signal) => signal.aborted)).toBe(true);
-    await control.dispose();
-  });
+    try {
+      const pending = api(control, 'getAccountUsage', new Request(`http://localhost/accounts/usage?accountRef=${account.id}`));
+      await clock.flush();
+      expect(controllerSignals.length).toBeGreaterThan(0);
+      expect(controllerSignals.every(signal => !signal.aborted)).toBe(true);
+      await clock.advance(4);
+      expect(controllerSignals.every(signal => !signal.aborted)).toBe(true);
+      await clock.advance(1);
+      expect((await (await pending).json()).usage.error).toEqual({ code: 'timeout' });
+      expect(controllerSignals.every(signal => signal.aborted)).toBe(true);
+    } finally {
+      await control.dispose();
+    }
+  }));
 
   test('consume sends one exact POST, shares same key, and rejects another key while busy', async () => {
     let releasePost!: () => void;

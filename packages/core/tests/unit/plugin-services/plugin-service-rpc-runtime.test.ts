@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../../tests/helpers/fake-timers';
 import {
   RpcInvocationError,
   RpcServiceRuntime,
@@ -158,16 +159,23 @@ describe('host absolute deadline bounds', () => {
     await runtime.dispose();
   });
 
-  test('absolute-bound cancellation preserves the actual non-cooperative task lease until terminal', async () => {
+  test('absolute-bound cancellation preserves the actual non-cooperative task lease until terminal', () => withFakeTimers(async clock => {
     const pending = gate();
-    const { runtime, releases } = makeRuntime({ slow: () => pending.promise.then(() => null) });
-    const call = rejection(runtime.invoke(req('slow', null, { timeoutMs: 5_000, deadlineAt: Date.now() + 30 })));
-    expect((await call).code).toBe('timeout');
+    let started = false;
+    const { runtime, releases } = makeRuntime({ slow: () => { started = true; return pending.promise.then(() => null); } });
+    const call = runtime.invokeTracked(req('slow', null, { timeoutMs: 5_000, deadlineAt: clock.now() + 30 }));
+    let settled = false;
+    const failure = rejection(call.result).then(error => { settled = true; return error; });
+    expect(started).toBe(true);
+    await clock.advance(29);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect((await failure).code).toBe('timeout');
     expect(runtime.status().active).toBe(1); expect(releases.count).toBe(0);
-    pending.open(); await idle();
+    pending.open(); await call.terminal;
     expect(runtime.status().active).toBe(0); expect(releases.count).toBe(1);
     await runtime.dispose();
-  });
+  }));
 });
 
 describe('registration', () => {
@@ -489,18 +497,25 @@ describe('capacity, cancellation, and deadlines', () => {
     expect(releases.count).toBe(1);
   });
 
-  test('a query deadline rejects as timeout but retains the lease until the gate ends', async () => {
+  test('a query deadline rejects as timeout but retains the lease until the gate ends', () => withFakeTimers(async clock => {
     const pending = gate();
-    const { runtime, releases } = makeRuntime({ slow: () => pending.promise.then(() => null) });
-    const call = runtime.invoke(req('slow', null, { timeoutMs: 10 }));
-    expect((await rejection(call)).code).toBe('timeout');
+    let started = false;
+    const { runtime, releases } = makeRuntime({ slow: () => { started = true; return pending.promise.then(() => null); } });
+    const call = runtime.invokeTracked(req('slow', null, { timeoutMs: 10 }));
+    let settled = false;
+    const failure = rejection(call.result).then(error => { settled = true; return error; });
+    expect(started).toBe(true);
+    await clock.advance(9);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect((await failure).code).toBe('timeout');
     expect(runtime.status().active).toBe(1);
     expect(releases.count).toBe(0);
     pending.open();
-    await idle();
+    await call.terminal;
     expect(runtime.status().active).toBe(0);
     expect(releases.count).toBe(1);
-  });
+  }));
 });
 
 describe('commands', () => {
@@ -571,28 +586,38 @@ describe('retirement, drain, and disposal', () => {
     expect(releases.count).toBe(1);
   });
 
-  test('drain is bounded, reports the real active state, and completes once the gate ends', async () => {
+  test('drain is bounded, reports the real active state, and completes once the gate ends', () => withFakeTimers(async clock => {
     const pending = gate();
     const { runtime, handle } = makeRuntime({ slow: () => pending.promise.then(() => null) });
     const call = runtime.invoke(req('slow', null));
-    expect(await runtime.drain(handle, { timeoutMs: 5 })).toEqual({ drained: false, active: 1 });
+    let settled = false;
+    const waiting = runtime.drain(handle, { timeoutMs: 5 }).then(result => { settled = true; return result; });
+    await clock.advance(4);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await waiting).toEqual({ drained: false, active: 1 });
     pending.open();
     expect(await call).toBeNull();
-    await idle();
+    await clock.flush();
     expect(await runtime.drain(handle, { timeoutMs: 100 })).toEqual({ drained: true, active: 0 });
-  });
+  }));
 
-  test('dispose aborts callers and never reports success while real work is still active', async () => {
+  test('dispose aborts callers and never reports success while real work is still active', () => withFakeTimers(async clock => {
     const pending = gate();
     const { runtime } = makeRuntime({ slow: () => pending.promise.then(() => null) });
     const cancelled = rejection(runtime.invoke(req('slow', null)));
-    expect(await runtime.dispose({ timeoutMs: 5 })).toEqual({ disposed: false, active: 1 });
+    let settled = false;
+    const waiting = runtime.dispose({ timeoutMs: 5 }).then(result => { settled = true; return result; });
+    await clock.advance(4);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await waiting).toEqual({ disposed: false, active: 1 });
     expect((await cancelled).code).toBe('closed');
     expect((await rejection(runtime.invoke(req('slow', null)))).code).toBe('closed');
     pending.open();
-    await idle();
+    await clock.flush();
     expect(await runtime.dispose({ timeoutMs: 100 })).toEqual({ disposed: true, active: 0 });
-  });
+  }));
 });
 
 describe('request snapshot and admission re-entrancy', () => {
@@ -677,31 +702,37 @@ describe('command business tracking', () => {
   });
 
   for (const reason of ['cancel', 'timeout'] as const) {
-    test(`${reason} forbids a delayed first business dispatch while retaining the executor lease`, async () => {
+    test(`${reason} forbids a delayed first business dispatch while retaining the executor lease`, () => withFakeTimers(async clock => {
       const pending = gate();
       const controller = new AbortController();
-      let calls = 0;
+      let calls = 0, started = false, settled = false;
       const commandExecutor: RpcCommandExecutor<unknown> = {
-        execute: async execution => { await pending.promise; return execution.executeBusiness(); },
+        execute: async execution => { started = true; await pending.promise; return execution.executeBusiness(); },
       };
       const { runtime, releases } = makeRuntime({ run: () => { calls += 1; return null; } }, { commandExecutor });
       const error = rejection(runtime.invoke(req('run', { id: 'op' }, {
         purpose: 'management', operationId: `op-delayed-${reason}`, signal: controller.signal,
         ...(reason === 'timeout' ? { timeoutMs: 5 } : {}),
-      })));
+      }))).then(error => { settled = true; return error; });
+      expect(started).toBe(true);
       if (reason === 'cancel') controller.abort();
+      else {
+        await clock.advance(4);
+        expect(settled).toBe(false);
+        await clock.advance(1);
+      }
       expect((await error).code).toBe('unknown');
       expect(runtime.status().active).toBe(1);
       expect(releases.count).toBe(0);
       pending.open();
-      await idle();
+      await clock.flush();
       expect(calls).toBe(0);
       expect(runtime.status().active).toBe(0);
       expect(releases.count).toBe(1);
-    });
+    }));
   }
 
-  test('a fire-and-forget executor keeps counts and lease until the real business ends', async () => {
+  test('a fire-and-forget executor keeps counts and lease until the real business ends', () => withFakeTimers(async clock => {
     const pending = gate();
     let handlerCalls = 0;
     const commandExecutor: RpcCommandExecutor<unknown> = {
@@ -712,18 +743,20 @@ describe('command business tracking', () => {
       { commandExecutor },
     );
     const call = runtime.invoke(req('run', { id: 'op' }, { purpose: 'management', operationId: 'op-fire' }));
-    await idle();
+    await clock.flush();
     expect(handlerCalls).toBe(1);
     expect(runtime.status().active).toBe(1);
     expect(releases.count).toBe(0);
-    expect(await runtime.drain(handle, { timeoutMs: 5 })).toEqual({ drained: false, active: 1 });
+    const draining = runtime.drain(handle, { timeoutMs: 5 });
+    await clock.advance(5);
+    expect(await draining).toEqual({ drained: false, active: 1 });
     expect(releases.count).toBe(0);
     pending.open();
     expect(await call).toBeNull();
-    await idle();
+    await clock.flush();
     expect(runtime.status().active).toBe(0);
     expect(releases.count).toBe(1);
-  });
+  }));
 
   test('a late business closure after the executor returns is refused and never runs user code', async () => {
     let saved: (() => Promise<unknown>) | null = null;
@@ -838,7 +871,7 @@ describe('endpoint retention', () => {
 });
 
 describe('waiter capacity', () => {
-  test('waiter slots are bounded and a timed-out wait frees its slot for a later wait', async () => {
+  test('waiter slots are bounded and a timed-out wait frees its slot for a later wait', () => withFakeTimers(async clock => {
     const pending = gate();
     const { runtime, handle } = makeRuntime(
       { slow: () => pending.promise.then(() => null) },
@@ -848,14 +881,15 @@ describe('waiter capacity', () => {
     const first = runtime.drain(handle, { timeoutMs: 5 });
     expect((await rejection(runtime.drain(handle, { timeoutMs: 5 }))).code).toBe('overloaded');
     expect(runtime.status().active).toBe(1);
+    await clock.advance(5);
     expect(await first).toEqual({ drained: false, active: 1 });
     const second = runtime.drain(handle, { timeoutMs: 200 });
     pending.open();
     expect(await call).toBeNull();
-    await idle();
+    await clock.flush();
     expect(await second).toEqual({ drained: true, active: 0 });
     expect(runtime.status().waiters).toBe(0);
-  });
+  }));
 
   test('an overflowing timeout is rejected instead of silently clamping to a 1ms timer', async () => {
     const { runtime, handle } = makeRuntime();
@@ -903,58 +937,44 @@ describe('endpoint metadata', () => {
 
 describe('absolute deadline enforcement', () => {
   for (const style of ['return', 'fire-and-forget'] as const) {
-    test(`a synchronous executor that outlives the deadline cannot effect business or report success (${style})`, async () => {
-      const realNow = Date.now;
-      let now = realNow();
-      Date.now = () => now;
-      try {
-        let effects = 0;
-        const commandExecutor: RpcCommandExecutor<unknown> = {
-          execute: (execution) => {
-            // Block the event loop so the deadline timer cannot fire, then dispatch late.
-            now = execution.context.deadlineAt! + 1;
-            if (style === 'return') return execution.executeBusiness();
-            void execution.executeBusiness();
-            return Promise.resolve(null);
-          },
-        };
-        const { runtime, releases } = makeRuntime({ run: () => { effects += 1; return null; } }, { commandExecutor });
-        const error = await rejection(runtime.invoke(req('run', { id: 'x' }, {
-          purpose: 'management', operationId: `op-sync-${style}`, timeoutMs: 1,
-        })));
-        expect(error.code).toBe('unknown');
-        expect(error.operationId).toBe(`op-sync-${style}`);
-        expect(effects).toBe(0);
-        await idle();
-        expect(releases.count).toBe(1);
-        expect(runtime.status().active).toBe(0);
-      } finally {
-        Date.now = realNow;
-      }
-    });
-  }
-
-  test('a query that settles synchronously past the deadline is refused as timeout, not delivered', async () => {
-    const realNow = Date.now;
-    let now = realNow();
-    Date.now = () => now;
-    try {
-      const { runtime, releases } = makeRuntime({
-        slow: (_input: null, context: RpcHandlerContext<unknown>) => {
-          now = context.deadlineAt! + 1;
-          return null;
+    test(`a synchronous executor that outlives the deadline cannot effect business or report success (${style})`, () => withFakeTimers(async clock => {
+      let effects = 0;
+      const commandExecutor: RpcCommandExecutor<unknown> = {
+        execute: (execution) => {
+          // Move wall time past the deadline without running its timer, then dispatch late.
+          clock.set(execution.context.deadlineAt! + 1);
+          if (style === 'return') return execution.executeBusiness();
+          void execution.executeBusiness();
+          return Promise.resolve(null);
         },
-      });
-      const error = await rejection(runtime.invoke(req('slow', null, { timeoutMs: 1 })));
-      expect(error.code).toBe('timeout');
-      expect(error.operationId).toBeNull();
-      await idle();
+      };
+      const { runtime, releases } = makeRuntime({ run: () => { effects += 1; return null; } }, { commandExecutor });
+      const error = await rejection(runtime.invoke(req('run', { id: 'x' }, {
+        purpose: 'management', operationId: `op-sync-${style}`, timeoutMs: 1,
+      })));
+      expect(error.code).toBe('unknown');
+      expect(error.operationId).toBe(`op-sync-${style}`);
+      expect(effects).toBe(0);
+      await clock.flush();
       expect(releases.count).toBe(1);
       expect(runtime.status().active).toBe(0);
-    } finally {
-      Date.now = realNow;
-    }
-  });
+    }));
+  }
+
+  test('a query that settles synchronously past the deadline is refused as timeout, not delivered', () => withFakeTimers(async clock => {
+    const { runtime, releases } = makeRuntime({
+      slow: (_input: null, context: RpcHandlerContext<unknown>) => {
+        clock.set(context.deadlineAt! + 1);
+        return null;
+      },
+    });
+    const error = await rejection(runtime.invoke(req('slow', null, { timeoutMs: 1 })));
+    expect(error.code).toBe('timeout');
+    expect(error.operationId).toBeNull();
+    await clock.flush();
+    expect(releases.count).toBe(1);
+    expect(runtime.status().active).toBe(0);
+  }));
 });
 
 describe('command control actions', () => {
@@ -1036,12 +1056,13 @@ describe('command control actions', () => {
     })))).code).toBe('capability_unavailable');
   });
 
-  test('a gated query-result keeps its lease and reports cancelled/timeout, never unknown', async () => {
+  test('a gated query-result keeps its lease and reports cancelled/timeout, never unknown', () => withFakeTimers(async clock => {
     for (const reason of ['cancel', 'timeout'] as const) {
       const pending = gate();
+      let started = false, settled = false;
       const commandExecutor: RpcCommandExecutor<unknown> = {
         execute: async () => null,
-        queryResult: () => pending.promise.then(() => null),
+        queryResult: () => { started = true; return pending.promise.then(() => null); },
       };
       const { runtime, releases } = makeRuntime({}, { commandExecutor });
       const controller = new AbortController();
@@ -1049,17 +1070,23 @@ describe('command control actions', () => {
         purpose: 'management', operationId: `op-qr-${reason}`, commandAction: 'query-result',
         signal: controller.signal,
         ...(reason === 'timeout' ? { timeoutMs: 5 } : {}),
-      })));
+      }))).then(error => { settled = true; return error; });
+      expect(started).toBe(true);
       if (reason === 'cancel') controller.abort();
+      else {
+        await clock.advance(4);
+        expect(settled).toBe(false);
+        await clock.advance(1);
+      }
       expect((await call).code).toBe(reason === 'cancel' ? 'cancelled' : 'timeout');
       expect(runtime.status().active).toBe(1);
       expect(releases.count).toBe(0);
       pending.open();
-      await idle();
+      await clock.flush();
       expect(runtime.status().active).toBe(0);
       expect(releases.count).toBe(1);
     }
-  });
+  }));
 
   test('a gated reconcile keeps its lease and reports unknown after delivery', async () => {
     const pending = gate();
@@ -1223,22 +1250,28 @@ describe('retirement proof and owner drain', () => {
     expect((await rejection(closedRuntime.invoke(req('echo', 'x', { purpose: 'request' })))).code).toBe('closed');
   });
 
-  test('drainOwner joins same-caller and callee work without double counting and waits for real tasks', async () => {
+  test('drainOwner joins same-caller and callee work without double counting and waits for real tasks', () => withFakeTimers(async clock => {
     const pending = gate();
     const { runtime, handle } = makeRuntime({ slow: () => pending.promise.then(() => null) });
     const call = runtime.invoke(req('slow', null, { caller: { subject: 'loner' } }));
     // The caller has no publications: the caller-subject arm alone must join its real task.
-    expect(await runtime.drainOwner('loner', [], { timeoutMs: 5 })).toEqual({ drained: false, active: 1 });
+    const byCaller = runtime.drainOwner('loner', [], { timeoutMs: 5 });
+    await clock.advance(5);
+    expect(await byCaller).toEqual({ drained: false, active: 1 });
     // The handle arm finds the very same task once, not twice.
-    expect(await runtime.drainOwner('loner', [handle], { timeoutMs: 5 })).toEqual({ drained: false, active: 1 });
-    expect(await runtime.drainOwner('someone-else', [handle], { timeoutMs: 5 })).toEqual({ drained: false, active: 1 });
+    const byBoth = runtime.drainOwner('loner', [handle], { timeoutMs: 5 });
+    await clock.advance(5);
+    expect(await byBoth).toEqual({ drained: false, active: 1 });
+    const byHandle = runtime.drainOwner('someone-else', [handle], { timeoutMs: 5 });
+    await clock.advance(5);
+    expect(await byHandle).toEqual({ drained: false, active: 1 });
     pending.open();
     expect(await call).toBeNull();
-    await idle();
+    await clock.flush();
     expect(await runtime.drainOwner('loner', [handle], { timeoutMs: 100 })).toEqual({ drained: true, active: 0 });
-  });
+  }));
 
-  test('drainOwner reports overloaded at waiter capacity instead of a fake drained verdict', async () => {
+  test('drainOwner reports overloaded at waiter capacity instead of a fake drained verdict', () => withFakeTimers(async clock => {
     const pending = gate();
     const { runtime, handle } = makeRuntime(
       { slow: () => pending.promise.then(() => null) },
@@ -1248,10 +1281,11 @@ describe('retirement proof and owner drain', () => {
     const first = runtime.drainOwner('caller', [handle], { timeoutMs: 5 });
     expect((await rejection(runtime.drainOwner('caller', [handle], { timeoutMs: 5 }))).code).toBe('overloaded');
     expect(runtime.status().active).toBe(1);
+    await clock.advance(5);
     expect(await first).toEqual({ drained: false, active: 1 });
     pending.open();
     expect(await call).toBeNull();
-    await idle();
+    await clock.flush();
     expect(runtime.status().waiters).toBe(0);
-  });
+  }));
 });

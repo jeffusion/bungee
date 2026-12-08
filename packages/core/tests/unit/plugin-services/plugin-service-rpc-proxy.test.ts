@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test';
+import { withFakeTimers } from '../../../../../tests/helpers/fake-timers';
 import { RpcInvocationError, RpcServiceRuntime, type RpcEndpointHandle, type RpcProxyExecutor } from '../../../src/plugin-services/rpc-runtime';
 
 const contract = { id: 'peer.proxy', version: 1, methods: {
@@ -94,7 +95,7 @@ describe('host remote proxy actual-terminal barrier', () => {
     expect(made.releases()).toBe(1); await made.runtime.dispose();
   });
 
-  test('a rejected terminal confirmation retains capacity until actual verified endpoint-stop proof', async () => {
+  test('a rejected terminal confirmation retains capacity until actual verified endpoint-stop proof', () => withFakeTimers(async clock => {
     const terminal = deferred<void>(), result = deferred<string>();
     const made = fixture(() => ({ result: result.promise, terminal: terminal.promise }));
     const call = rejected(made.runtime.invoke(made.request()));
@@ -102,11 +103,16 @@ describe('host remote proxy actual-terminal barrier', () => {
     const error = await call;
     expect(error.code).toBe('failed'); expect(error.cause).toBeUndefined();
     expect(error.message).not.toContain('secret'); expect(made.releases()).toBe(0);
-    expect(await made.runtime.drain(made.endpoint, { timeoutMs: 1 })).toEqual({ drained: false, active: 1 });
+    let settled = false;
+    const waiting = made.runtime.drain(made.endpoint, { timeoutMs: 5 }).then(result => { settled = true; return result; });
+    await clock.advance(4);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await waiting).toEqual({ drained: false, active: 1 });
     expect(made.runtime.confirmProxyEndpointStopped(made.endpoint)).toBe(true);
     expect(made.releases()).toBe(1); expect(made.runtime.status().active).toBe(0);
-    result.resolve('late'); await tick(); expect(made.releases()).toBe(1);
-  });
+    result.resolve('late'); await clock.flush(); expect(made.releases()).toBe(1);
+  }));
 
   test('commands and result queries forward the same operation identity without executing a source-side journal', async () => {
     const seen: Array<{ action: string | undefined; operation: string | null; input: unknown }> = [];
@@ -121,17 +127,22 @@ describe('host remote proxy actual-terminal barrier', () => {
     await made.runtime.dispose();
   });
 
-  test('unconfirmed command transport failure is unknown, not a false known rejection or early lease release', async () => {
+  test('unconfirmed command transport failure is unknown, not a false known rejection or early lease release', () => withFakeTimers(async clock => {
     const terminal = deferred<void>();
     const made = fixture(() => ({ result: Promise.reject(new Error('network-secret')), terminal: terminal.promise }));
     const request = { ...made.request(), target: { ...made.request().target, method: 'change' }, purpose: 'management' as const, operationId: 'network-command' };
     const error = await rejected(made.runtime.invoke(request));
     expect(error.code).toBe('unknown'); expect(error.operationId).toBe('network-command'); expect(error.cause).toBeUndefined();
     expect(made.releases()).toBe(0);
-    expect(await made.runtime.dispose({ timeoutMs: 1 })).toEqual({ disposed: false, active: 1 });
+    let settled = false;
+    const waiting = made.runtime.dispose({ timeoutMs: 5 }).then(result => { settled = true; return result; });
+    await clock.advance(4);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await waiting).toEqual({ disposed: false, active: 1 });
     made.runtime.confirmProxyEndpointStopped(made.endpoint);
     expect(made.releases()).toBe(1);
-  });
+  }));
 
   test('endpoint capacity is not reclaimed by a reply; actual-terminal releases the revoked record', async () => {
     const terminal = deferred<void>();
