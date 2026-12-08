@@ -1,13 +1,23 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { push } from 'svelte-spa-router';
+  import { onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
+  import { location, push, querystring } from 'svelte-spa-router';
+  import ArrowDown from 'lucide-svelte/icons/arrow-down';
+  import ArrowDownUp from 'lucide-svelte/icons/arrow-down-up';
+  import ArrowUp from 'lucide-svelte/icons/arrow-up';
+  import Download from 'lucide-svelte/icons/download';
+  import Upload from 'lucide-svelte/icons/upload';
   import { _, isLoading } from '$i18n';
   import { resolveRouteEndpoints, RoutesAPI } from '$api/routes';
   import type { Route, Service } from '$api/routes';
   import { ServicesAPI } from '$api/services';
+  import { getDashboardStats } from '$api/stats';
+  import type { RouteUpstreamAttemptsSnapshot } from '$types';
+  import { findRuntimeUpstream, runtimeAvailabilityKey } from '$api/runtime';
   import { runtimeUpstreams } from '$stores/runtime';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
+  import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
   import ServiceTargets from '$components/domain/service/ServiceTargets.svelte';
   import { toast } from '$stores/toast';
   import {
@@ -18,15 +28,16 @@
   import type {
     RouteTargetSummaryKind,
     RouteFeatureBadgeSection,
+    RouteFeatureBadgeDescriptor,
     ServiceHealthAggregate,
   } from '$utils/route-service-view-model';
 	import {
 		PanelCard,
-		KpiCard,
 		StatusDot,
 		IconButton,
 		LoadingIndicator,
 		BSelect,
+		SegmentedControl,
 	} from '$components/industrial';
 	import { Input } from '$components/ui/input';
 	import { Button } from '$components/ui/button';
@@ -38,11 +49,47 @@
   let services: Service[] = $state([]);
   let loading = $state(true);
   let error: string | null = $state(null);
-  let searchQuery = $state('');
+  const targetKinds = ['service', 'custom_endpoints', 'mixed', 'direct_response', 'missing_service', 'empty'] as const satisfies readonly RouteTargetSummaryKind[];
+  const featureSections = ['websocket', 'cors', 'rateLimit', 'retry', 'directResponse', 'plugins', 'modification'] as const satisfies readonly RouteFeatureBadgeSection[];
+  const healthOrder = ['unhealthy', 'degraded', 'mixed', 'unknown', 'empty', 'neutral', 'healthy'] as const satisfies readonly ServiceHealthAggregate['state'][];
+  type SortKey = 'route' | 'health';
+  type ViewMode = 'list' | 'topology';
 
-  let filterTargetType: 'all' | RouteTargetSummaryKind = $state('all');
-  let filterFeature: 'all' | RouteFeatureBadgeSection = $state('all');
-  let filterHealth: 'all' | ServiceHealthAggregate['state'] = $state('all');
+  const initialQuery = new URLSearchParams(typeof window === 'undefined' ? '' : get(querystring));
+  function initialFacet<T extends string>(key: string, values: readonly T[]): T | 'all' {
+    return values.find(value => value === initialQuery.get(key)) ?? 'all';
+  }
+  let viewMode = $state<ViewMode>(initialQuery.get('view') === 'topology' ? 'topology' : 'list');
+  let searchQuery = $state(initialQuery.get('q') ?? '');
+  let filterTargetType = $state(initialFacet('target', targetKinds));
+  let filterFeature = $state(initialFacet('feature', featureSections));
+  let filterHealth = $state(initialFacet('health', healthOrder));
+  let sortKey = $state<SortKey | null>(null);
+  let sortDir = $state<'asc' | 'desc'>('asc');
+
+  $effect(() => {
+    const filters = {
+      view: viewMode === 'topology' ? 'topology' : null,
+      q: searchQuery || null,
+      target: filterTargetType === 'all' ? null : filterTargetType,
+      feature: filterFeature === 'all' ? null : filterFeature,
+      health: filterHealth === 'all' ? null : filterHealth,
+    };
+    if (typeof window === 'undefined' || get(location) !== '/routes') return;
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    if ((queryStart < 0 ? hash : hash.slice(0, queryStart)) !== '/routes') return;
+    const currentQuery = queryStart < 0 ? '' : hash.slice(queryStart + 1);
+    const params = new URLSearchParams(currentQuery);
+    for (const [key, value] of Object.entries(filters)) {
+      if (value === null) params.delete(key);
+      else params.set(key, value);
+    }
+    const query = params.toString();
+    if (query === currentQuery) return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, '', `${pathname}${search}#/routes${query ? `?${query}` : ''}`);
+  });
 
   let isInitialLoad = true;
   let showDeleteDialog = $state(false);
@@ -50,6 +97,11 @@
   let deletingPaths = $state(new Set<string>());
   let duplicatingPaths = $state(new Set<string>());
   let importing = $state(false);
+  let topologyStats = $state<RouteUpstreamAttemptsSnapshot | null>(null);
+  let topologyStatsLoading = $state(false);
+  let topologyStatsUnavailable = $state(false);
+  let topologyStatsRequestId = 0;
+  const canLoadTopologyStats = $derived(viewMode === 'topology' && !loading && routes.length > 0);
 
   // ------------------------------------------------------------------
   // Data loading
@@ -70,6 +122,41 @@
       if (shouldShowLoading) loading = false;
     }
   }
+
+  async function loadTopologyStats(silent = false) {
+    if (viewMode !== 'topology') return;
+    const requestId = ++topologyStatsRequestId;
+    if (!silent) {
+      topologyStatsLoading = true;
+      topologyStatsUnavailable = false;
+    }
+    try {
+      const snapshot = await getDashboardStats('1h');
+      if (requestId !== topologyStatsRequestId || viewMode !== 'topology') return;
+      topologyStats = snapshot.routeUpstreams && Array.isArray(snapshot.routeUpstreams.rows) ? snapshot.routeUpstreams : null;
+      topologyStatsUnavailable = topologyStats === null;
+    } catch {
+      if (requestId !== topologyStatsRequestId || viewMode !== 'topology') return;
+      topologyStats = null;
+      topologyStatsUnavailable = true;
+    } finally {
+      if (requestId === topologyStatsRequestId) topologyStatsLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (!canLoadTopologyStats) {
+      topologyStatsRequestId++;
+      topologyStatsLoading = false;
+      return;
+    }
+    untrack(() => { void loadTopologyStats(topologyStats !== null); });
+    const interval = setInterval(() => void loadTopologyStats(true), 30000);
+    return () => {
+      topologyStatsRequestId++;
+      clearInterval(interval);
+    };
+  });
 
   // ------------------------------------------------------------------
   // CRUD handlers
@@ -158,7 +245,7 @@
           toast.show(msg, 'success');
           await loadRoutes();
         } else {
-          toast.show($_('routes.importFailed', { values: { error: `${failCount} routes failed` } }), 'error');
+          toast.show($_('routes.importAllFailed', { values: { failed: failCount } }), 'error');
         }
       } catch (err: any) {
         toast.show($_('routes.importFailed', { values: { error: err.message } }), 'error');
@@ -172,30 +259,96 @@
   // ------------------------------------------------------------------
   // Derived data
   // ------------------------------------------------------------------
-  let filteredRoutes = $derived(routes.filter((route) => {
-    const target = getRouteTargetSummary(route, services);
-    const badges = getRouteFeatureBadges(route);
-    const healthAgg = getRouteHealthAggregate(route, services, $runtimeUpstreams);
-    const endpoints = resolveRouteEndpoints(route, services);
-    const q = searchQuery.toLowerCase();
-    const matchesSearch =
-      route.path.toLowerCase().includes(q) ||
-      (getRouteTargetSummary(route, services).serviceName?.toLowerCase().includes(q) ?? false) ||
-      endpoints.some((u) => u.target.toLowerCase().includes(q));
-    const matchesTargetType = filterTargetType === 'all' || target.kind === filterTargetType;
-    const matchesFeature = filterFeature === 'all' || badges.some((b) => b.section === filterFeature);
-    const matchesHealth = filterHealth === 'all' || healthAgg.state === filterHealth;
-    return matchesSearch && matchesTargetType && matchesFeature && matchesHealth;
-  }));
+  const routeRows = $derived(routes.map(route => ({
+    route,
+    target: getRouteTargetSummary(route, services),
+    badges: getRouteFeatureBadges(route),
+    healthAgg: getRouteHealthAggregate(route, services, $runtimeUpstreams),
+  })));
 
-  let uniqueServiceRefsCount = $derived(new Set(routes.flatMap(route => (route.service_references ?? []).map(reference => reference.service_id))).size);
+  const filteredRoutes = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return routeRows.filter(({ route, target, badges, healthAgg }) => {
+      const matchesSearch = !q || route.path.toLowerCase().includes(q) ||
+        (target.serviceName?.toLowerCase().includes(q) ?? false) ||
+        resolveRouteEndpoints(route, services).some(upstream => upstream.target.toLowerCase().includes(q));
+      return matchesSearch &&
+        (filterTargetType === 'all' || target.kind === filterTargetType) &&
+        (filterFeature === 'all' || badges.some(badge => badge.section === filterFeature)) &&
+        (filterHealth === 'all' || healthAgg.state === filterHealth);
+    });
+  });
 
-  let healthyRoutesCount = $derived(routes.filter((r) => {
-    const s = getRouteHealthAggregate(r, services, $runtimeUpstreams).state;
-    return s === 'healthy' || s === 'neutral';
-  }).length);
+  const displayRoutes = $derived.by(() => {
+    if (sortKey === null) return filteredRoutes;
+    const direction = sortDir === 'asc' ? 1 : -1;
+    return [...filteredRoutes].sort((a, b) => direction * (sortKey === 'health'
+      ? healthOrder.indexOf(a.healthAgg.state) - healthOrder.indexOf(b.healthAgg.state)
+      : a.route.path.localeCompare(b.route.path)));
+  });
 
-  let featuredRoutesCount = $derived(routes.filter((r) => getRouteFeatureBadges(r).length > 0).length);
+  const topologyRoutes = $derived(displayRoutes.map(item => item.route));
+  const viewOptions = $derived($isLoading ? [] : [
+    { value: 'list', label: $_('routes.views.list') },
+    { value: 'topology', label: $_('routes.views.topology') },
+  ]);
+
+  function toggleSort(key: SortKey) {
+    if (sortKey !== key) {
+      sortKey = key;
+      sortDir = 'asc';
+    } else if (sortDir === 'asc') sortDir = 'desc';
+    else sortKey = null;
+  }
+
+  const healthChipOrder = ['healthy', 'degraded', 'unhealthy', 'mixed', 'unknown', 'neutral', 'empty'] as const;
+  const healthDistribution = $derived.by(() => {
+    const counts: Record<HealthState, number> = { healthy: 0, degraded: 0, unhealthy: 0, mixed: 0, unknown: 0, neutral: 0, empty: 0 };
+    for (const { healthAgg } of routeRows) counts[healthAgg.state]++;
+    return counts;
+  });
+  const healthSegments = $derived([
+    { count: healthDistribution.healthy, color: 'bg-emerald-500' },
+    { count: healthDistribution.degraded + healthDistribution.mixed, color: 'bg-amber-400' },
+    { count: healthDistribution.unhealthy, color: 'bg-red-500' },
+    { count: healthDistribution.unknown + healthDistribution.neutral + healthDistribution.empty, color: 'bg-zinc-600' },
+  ]);
+  const healthChips = $derived($isLoading ? [] : healthChipOrder
+    .filter(state => state === 'healthy' || healthDistribution[state] > 0 || filterHealth === state)
+    .map(state => ({ state, count: healthDistribution[state], label: healthLabel(state) })));
+
+  const runtimeActivity = $derived.by(() => {
+    const endpoints = new Map<string, { ownerUid: string; endpointUid: string | undefined }>();
+    const servicesById = new Map(services.map(service => [service._uid, service]));
+    const seenServices = new Set<string>();
+    function collect(owner: Pick<Route, '_uid' | 'endpoints' | 'service_references'>) {
+      const ownerUid = owner._uid ?? '';
+      for (const endpoint of owner.endpoints ?? []) {
+        if (endpoint.is_disabled) continue;
+        endpoints.set(JSON.stringify([ownerUid, endpoint._uid]), { ownerUid, endpointUid: endpoint._uid });
+      }
+      for (const reference of owner.service_references ?? []) {
+        if (reference.is_disabled || seenServices.has(reference.service_id)) continue;
+        const service = servicesById.get(reference.service_id);
+        if (!service) continue;
+        seenServices.add(reference.service_id);
+        collect(service);
+      }
+    }
+    for (const route of routes) collect(route);
+    if (!endpoints.size) return { status: 'none' } as const;
+    const runtime = $runtimeUpstreams;
+    if (runtime?.availability !== 'complete') return { status: 'unavailable', reason: runtimeAvailabilityKey(runtime) } as const;
+    let activeRequests = 0;
+    let activeEndpoints = 0;
+    for (const { ownerUid, endpointUid } of endpoints.values()) {
+      const count = findRuntimeUpstream(runtime, ownerUid, endpointUid)?.active_request_count;
+      if (count == null || count > Number.MAX_SAFE_INTEGER - activeRequests) return { status: 'unavailable', reason: 'runtime.unavailable' } as const;
+      activeRequests += count;
+      if (count > 0) activeEndpoints++;
+    }
+    return { status: 'complete', activeRequests, activeEndpoints } as const;
+  });
 
   let anyFiltersActive =
     $derived(!!searchQuery ||
@@ -232,12 +385,6 @@
     { value: 'neutral', label: $_('routes.filters.health.neutral') },
     { value: 'empty', label: $_('routes.filters.health.empty') },
   ]);
-  const activeFacetLabels = $derived($isLoading ? [] : [
-    filterTargetType !== 'all' ? `${$_('routes.tableHeaders.target')}: ${targetFilterOptions.find(option => option.value === filterTargetType)?.label}` : '',
-    filterFeature !== 'all' ? `${$_('routes.tableHeaders.features')}: ${featureFilterOptions.find(option => option.value === filterFeature)?.label}` : '',
-    filterHealth !== 'all' ? `${$_('routes.tableHeaders.health')}: ${healthFilterOptions.find(option => option.value === filterHealth)?.label}` : '',
-  ].filter(Boolean));
-
   function clearFilters() {
     searchQuery = '';
     filterTargetType = 'all';
@@ -255,6 +402,11 @@
     if (section === 'directResponse') return 'response';
     if (section === 'plugins') return 'plugins';
     return 'match';
+  }
+
+  function featureTooltip(badge: RouteFeatureBadgeDescriptor) {
+    const feature = !$isLoading && badge.labelKey ? $_(badge.labelKey) : badge.label;
+    return $isLoading ? feature : $_('routes.featureJumpTooltip', { values: { feature } });
   }
 
   function gotoFeature(routePath: string, section: string) {
@@ -302,32 +454,89 @@
 </script>
 
 {#snippet routeSearch(id: string)}
-  <div class="relative">
-    <svg class="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-500 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+  <div class="relative min-w-0 flex-1">
+    <svg class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
       <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
     </svg>
-    <Input {id} type="text" placeholder={$_('routes.searchPlaceholder')} class="pl-9" bind:value={searchQuery} />
+    <Input {id} type="search" size="sm" placeholder={$_('routes.searchPlaceholder')} aria-label={$_('routes.searchPlaceholder')} class="pl-8" bind:value={searchQuery} />
   </div>
 {/snippet}
 
-{#snippet targetFilter(autoWidth: boolean, label: string)}
+{#snippet routeFilters(autoWidth: boolean)}
   <BSelect options={targetFilterOptions} bind:value={filterTargetType} placeholder={$_('routes.filters.targetType.all')}
-    ariaLabel={label} {autoWidth} class={autoWidth ? '' : `min-w-0 ${filterTargetType !== 'all' ? 'ring-1 ring-nexus-500' : ''}`} />
-{/snippet}
-
-{#snippet featureFilter(autoWidth: boolean, label: string)}
+    ariaLabel={$_('routes.tableHeaders.target')} {autoWidth} size="small" class="min-w-0 {filterTargetType !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
   <BSelect options={featureFilterOptions} bind:value={filterFeature} placeholder={$_('routes.filters.feature.all')}
-    ariaLabel={label} {autoWidth} class={autoWidth ? '' : `min-w-0 ${filterFeature !== 'all' ? 'ring-1 ring-nexus-500' : ''}`} />
-{/snippet}
-
-{#snippet healthFilter(autoWidth: boolean, label: string)}
+    ariaLabel={$_('routes.tableHeaders.features')} {autoWidth} size="small" class="min-w-0 {filterFeature !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
   <BSelect options={healthFilterOptions} bind:value={filterHealth} placeholder={$_('routes.filters.health.all')}
-    ariaLabel={label} {autoWidth} class={autoWidth ? '' : `min-w-0 ${filterHealth !== 'all' ? 'ring-1 ring-nexus-500' : ''}`} />
+    ariaLabel={$_('routes.tableHeaders.health')} {autoWidth} size="small" class="min-w-0 {filterHealth !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
 {/snippet}
 
-{#snippet targetPreview(route: Route)}
-  <p class="mb-1 font-mono text-xs text-zinc-400">{$_('services.targetsCount', { values: { endpoints: route.endpoints?.length ?? 0, services: route.service_references?.length ?? 0 } })}</p>
-  <ServiceTargets service={route} {services} compact inline onshowall={() => push(`/routes/edit/${encodeURIComponent(route.path)}?section=target`)} />
+{#snippet resetFilters()}
+  {#if anyFiltersActive}
+    <Button variant="ghost" size="sm" onclick={clearFilters} class="shrink-0">{$_('common.reset')}</Button>
+  {/if}
+{/snippet}
+
+{#snippet targetPreview(route: Route, kind: RouteTargetSummaryKind)}
+  {#if route.endpoints?.length || route.service_references?.length}
+    <ServiceTargets service={route} {services} compact inline onshowall={() => push(`/routes/edit/${encodeURIComponent(route.path)}?section=target`)} />
+  {:else if kind === 'direct_response'}
+    <div class="flex items-center gap-2">
+      <StatusDot status="accent" />
+      <span class="font-mono text-sm text-nexus-300">{$_('routes.targetTypes.directResponse')}</span>
+    </div>
+  {:else}
+    <span class="text-sm text-zinc-400">— {$_('routes.targetTypes.empty')}</span>
+  {/if}
+{/snippet}
+
+{#snippet featureBadges(route: Route, badges: RouteFeatureBadgeDescriptor[])}
+  <div class="flex flex-wrap gap-1">
+    {#each badges as badge (badge.id)}
+      <FeatureBadge {badge} className="shrink-0 whitespace-nowrap" onclick={() => gotoFeature(route.path, badge.section)} title={featureTooltip(badge)} />
+    {/each}
+  </div>
+{/snippet}
+
+{#snippet healthSummary(kind: RouteTargetSummaryKind, health: ServiceHealthAggregate)}
+  {#if kind === 'direct_response'}
+    <div class="inline-flex items-center gap-2" title={$_('routes.health.directResponseTooltip')}>
+      <StatusDot status="idle" />
+      <span class="font-mono text-label text-zinc-400">{$_('routes.health.notApplicable')}</span>
+    </div>
+  {:else}
+    {@const activeCount = health.total - health.disabled}
+    <div class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5" title={$_('services.referenceHealthCounts', { values: { ...health } })}>
+      <span class="inline-flex items-center gap-1.5">
+        <StatusDot status={healthDotStatus[health.state]} />
+        <span class="font-mono text-label {healthTextClass[health.state]}">{healthLabel(health.state)}</span>
+      </span>
+      {#if activeCount > 0}
+        <span class="font-mono text-2xs tabular-nums text-zinc-400">· {health.healthy}/{activeCount}</span>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet sortHeader(key: SortKey, label: string, title: string)}
+  <button type="button" class="inline-flex items-center gap-1.5 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500" {title} onclick={() => toggleSort(key)}>
+    {label}
+    {#if sortKey !== key}
+      <ArrowDownUp class="h-3 w-3 text-zinc-400" aria-hidden="true" />
+    {:else if sortDir === 'asc'}
+      <ArrowUp class="h-3 w-3 text-nexus-300" aria-hidden="true" />
+    {:else}
+      <ArrowDown class="h-3 w-3 text-nexus-300" aria-hidden="true" />
+    {/if}
+  </button>
+{/snippet}
+
+{#snippet summaryChip(label: string, count: number, selected: boolean, onclick: () => void, dot: (typeof healthDotStatus)[HealthState])}
+  <button type="button" aria-pressed={selected} {onclick}
+    class="inline-flex items-center gap-1.5 whitespace-nowrap border px-2 py-0.5 font-mono text-2xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {selected ? 'border-nexus-500 bg-nexus-500/10 text-zinc-100' : 'border-carbon-600 bg-carbon-900/60 text-zinc-400 hover:border-carbon-500 hover:text-zinc-200'}">
+    <StatusDot status={dot} />
+    {label} <span class="tabular-nums">{count}</span>
+  </button>
 {/snippet}
 
 <div class="nx-page py-5 space-y-5" data-testid="page-routes">
@@ -343,23 +552,20 @@
       </div>
     </div>
 
-    <div class="flex items-center gap-2">
-      <IconButton title={$_('routes.export')} on:click={handleExportAll}>
-        <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-        </svg>
-      </IconButton>
-      <IconButton title={$_('routes.import')} on:click={handleImportRoutes} disabled={importing}>
+    <div class="flex flex-wrap items-center gap-2">
+      <Button variant="ghost" onclick={handleExportAll}>
+        <Download class="h-3.5 w-3.5" aria-hidden="true" />{$_('routes.export')}
+      </Button>
+      <Button variant="ghost" onclick={handleImportRoutes} disabled={importing} aria-busy={importing}>
         {#if importing}
           <LoadingIndicator label="" size="xs" centered={false} />
         {:else}
-          <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
-          </svg>
+          <Upload class="h-3.5 w-3.5" aria-hidden="true" />
         {/if}
-      </IconButton>
+        {$_('routes.import')}
+      </Button>
       <Button onclick={handleCreate} data-testid="route-new-button">
-        <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
+        <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
         </svg>
         {$_('routes.newRoute')}
@@ -367,368 +573,249 @@
     </div>
   </div>
 
-  <!-- ===== KPI strip ============================================== -->
-  <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-    <KpiCard label={$_('routes.kpi.totalRoutes')} value={routes.length} unit="ROUTES">
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" />
-      </svg>
-    </KpiCard>
-
-    <KpiCard label={$_('routes.kpi.linkedServices')} value={uniqueServiceRefsCount} unit="UNITS">
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
-      </svg>
-    </KpiCard>
-
-    <KpiCard
-      label={$_('routes.kpi.healthyRoutes')}
-      value={healthyRoutesCount}
-      unit={`/ ${routes.length}`}
-      tone={healthyRoutesCount === routes.length && routes.length > 0 ? 'ok' : 'auto'}
-      stripe={healthyRoutesCount < routes.length ? 'amber' : 'orange'}
-    >
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-      </svg>
-    </KpiCard>
-
-    <KpiCard label={$_('routes.kpi.featuredRoutes')} value={featuredRoutesCount} unit="WITH-FX">
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
-      </svg>
-    </KpiCard>
-  </section>
-
-	<!-- ===== Filters panel ========================================== -->
-	<div class="hidden lg:block">
-	<PanelCard title={$_('routes.filters.label')} tag="FILTER" flush>
-	<div class="px-4 py-3 grid grid-cols-1 lg:grid-cols-[1fr_auto_auto_auto_auto] gap-3 items-end">
-	<!-- Search -->
-	<div class="block">
-		<label for="routes-search" class="nx-field-label mb-1.5 block">// {$_('routes.searchPlaceholder')}</label>
-		{@render routeSearch('routes-search')}
-	</div>
-
-	<!-- Target type -->
-	<div class="block">
-		<span class="nx-field-label mb-1.5 block">// TARGET</span>
-		{@render targetFilter(true, 'Filter by target type')}
-	</div>
-
-	<!-- Feature -->
-	<div class="block">
-		<span class="nx-field-label mb-1.5 block">// FEATURE</span>
-		{@render featureFilter(true, 'Filter by feature')}
-	</div>
-
-	<!-- Health -->
-	<div class="block">
-		<span class="nx-field-label mb-1.5 block">// HEALTH</span>
-		{@render healthFilter(true, 'Filter by health')}
-	</div>
-
-	<!-- Reset -->
-	<Button
-		variant={anyFiltersActive ? 'destructive' : 'ghost'}
-		onclick={clearFilters}
-		disabled={!anyFiltersActive}
-		class="font-mono text-label uppercase tracking-command"
-	>
-		<svg viewBox="0 0 24 24" class="mr-1 h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
-			<path stroke-linecap="round" stroke-linejoin="round" d="M4 4l16 16M20 4L4 20" />
-		</svg>
-		RESET
-	</Button>
-	</div>
-	</PanelCard>
-	</div>
-
-  <section class="space-y-2 lg:hidden" aria-label={$_('routes.filters.label')}>
-    <div class="flex items-center gap-2">
-      <div class="min-w-0 flex-1">
-        <label for="routes-mobile-search" class="sr-only">{$_('routes.searchPlaceholder')}</label>
-        {@render routeSearch('routes-mobile-search')}
-      </div>
-      <Button size="icon" variant={anyFiltersActive ? 'default' : 'ghost'} onclick={clearFilters}
-        disabled={!anyFiltersActive} aria-label={$_('common.reset')} title={$_('common.reset')} class="shrink-0">
-        <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M3 11a9 9 0 119 10M3 4v7h7" />
-        </svg>
-      </Button>
-    </div>
-    <div class="grid grid-cols-3 gap-2">
-      {@render targetFilter(false, $_('routes.tableHeaders.target'))}
-      {@render featureFilter(false, $_('routes.tableHeaders.features'))}
-      {@render healthFilter(false, $_('routes.tableHeaders.health'))}
-    </div>
-    {#if activeFacetLabels.length > 0}
-      <p class="text-sm text-zinc-400 break-words" aria-live="polite">{activeFacetLabels.join(' · ')}</p>
-    {/if}
-  </section>
-
-  <!-- ===== Inventory table ======================================== -->
   {#if loading}
-    <PanelCard title={$_('routes.title')} tag="LOADING">
-      <LoadingIndicator label="LOADING ROUTE INVENTORY" />
+    <PanelCard title={$_('routes.listTitle')}>
+      <LoadingIndicator label={$_('common.loading')} />
     </PanelCard>
   {:else if error}
-    <PanelCard title={$_('common.error')} tag="ERR" stripe="red">
-      <p class="font-mono text-xs uppercase tracking-command text-red-300">{error}</p>
+    <PanelCard title={$_('common.error')} stripe="red">
+      <p class="text-sm text-red-300">{error}</p>
     </PanelCard>
-  {:else if filteredRoutes.length === 0}
-    <PanelCard
-      title={routes.length === 0 ? $_('routes.noRoutes') : $_('routes.noMatchingRoutes')}
-      tag={routes.length === 0 ? 'EMPTY' : 'NO MATCH'}
-      stripe={routes.length === 0 ? 'zinc' : 'amber'}
-    >
-      <div class="py-10 text-center space-y-4">
-        <p class="text-sm text-zinc-400 max-w-md mx-auto">
-          {routes.length === 0 ? $_('routes.noRoutesMessage') : $_('routes.noMatchingMessage')}
-        </p>
-        {#if routes.length === 0}
-      <Button onclick={handleCreate} data-testid="route-new-button">
-            <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
-            </svg>
-            {$_('routes.createFirstRoute')}
-          </Button>
-        {:else}
-	<Button variant="ghost" onclick={clearFilters} class="font-mono text-label uppercase tracking-command">RESET FILTERS</Button>
-        {/if}
+  {:else if routes.length === 0}
+    <PanelCard title={$_('routes.noRoutes')} stripe="zinc">
+      <div class="space-y-4 py-10 text-center">
+        <p class="mx-auto max-w-md text-sm text-zinc-400">{$_('routes.noRoutesMessage')}</p>
+        <Button onclick={handleCreate} data-testid="route-new-button">
+          <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
+          </svg>
+          {$_('routes.createFirstRoute')}
+        </Button>
       </div>
     </PanelCard>
   {:else}
-    <PanelCard
-      title="ROUTE INVENTORY"
-      tag="N={filteredRoutes.length}/{routes.length}"
-      flush
-    >
-      <!-- ===== Desktop table ========================== -->
-      <div class="hidden overflow-x-auto xl:block">
-        <table class="w-full min-w-[72rem] table-fixed" data-testid="route-rules-table">
-          <colgroup>
-            <col class="w-[24%]" />
-            <col />
-            <col class="w-40" />
-            <col class="w-44" />
-            <col class="w-36" />
-          </colgroup>
-          <thead class="border-b border-carbon-600 bg-carbon-900/60">
-            <tr>
-              <th class="text-left nx-label font-bold py-2.5 px-4 first:pl-6 whitespace-nowrap">{$_('routes.tableHeaders.route')}</th>
-              <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.target')}</th>
-              <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.features')}</th>
-              <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.health')}</th>
-              <th class="text-right nx-label font-bold py-2.5 px-4 last:pr-6 whitespace-nowrap">{$_('routes.tableHeaders.actions')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each filteredRoutes as route}
-              {@const target = getRouteTargetSummary(route, services)}
-              {@const badges = getRouteFeatureBadges(route)}
-              {@const healthAgg = getRouteHealthAggregate(route, services, $runtimeUpstreams)}
-              <tr
-                class="group border-b border-carbon-600/70 hover:bg-carbon-700/40 transition-colors"
-                data-testid="route-row"
-              >
-                <!-- Path -->
-                <td class="py-3 px-4 first:pl-6 align-middle">
-                  <button
-                    class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500"
-                    onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                    title={route.path}
-                    data-testid="route-path-link"
-                  >
-                    <span class="nx-caret-left shrink-0" aria-hidden="true"></span>
-                    <span class="truncate">{route.path}</span>
-                  </button>
-                </td>
-
-                <!-- Target -->
-                <td class="py-3 px-4 align-middle" data-testid="target-cell">
-                  {#if route.endpoints?.length || route.service_references?.length}
-                    {@render targetPreview(route)}
-                  {:else if target.kind === 'direct_response'}
-                    <div class="flex items-center gap-2">
-                      <StatusDot status="accent" />
-                      <span class="font-mono text-sm uppercase tracking-command text-nexus-300">
-                        {$_('routes.targetTypes.directResponse')}
-                      </span>
-                    </div>
-                  {:else}
-                    <span class="font-mono text-label uppercase tracking-command text-zinc-600">— EMPTY</span>
-                  {/if}
-                </td>
-
-                <!-- Features -->
-                <td class="py-3 px-4 align-middle" data-testid="feature-cell">
-                  {#if badges.length > 0}
-                    <div class="flex flex-wrap gap-1">
-                      {#each badges as badge}
-                        <FeatureBadge
-                          {badge}
-                          className="shrink-0 whitespace-nowrap"
-                          on:click={() => gotoFeature(route.path, badge.section)}
-                        />
-                      {/each}
-                    </div>
-                  {:else}
-                    <span class="font-mono text-label text-zinc-600">—</span>
-                  {/if}
-                </td>
-
-                <!-- Health -->
-                <td class="py-3 px-4 align-middle whitespace-nowrap" data-testid="health-cell">
-                  {#if target.kind === 'direct_response'}
-                    <div class="inline-flex items-center gap-2 whitespace-nowrap">
-                      <StatusDot status="idle" />
-                      <span class="font-mono text-label uppercase tracking-command text-zinc-500">N/A</span>
-                    </div>
-                  {:else}
-                    <div class="inline-flex items-center gap-2 whitespace-nowrap">
-                      <StatusDot status={healthDotStatus[healthAgg.state]} />
-                      <span class="font-mono text-label uppercase tracking-command {healthTextClass[healthAgg.state]}">
-                        {healthLabel(healthAgg.state)}
-                      </span>
-                      {#if healthAgg.total > 0}
-                        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
-                          · {healthAgg.healthy}/{healthAgg.total}
-                        </span>
-                      {/if}
-                    </div>
-                  {/if}
-                </td>
-
-                <!-- Actions -->
-                <td class="py-3 px-4 last:pr-6 text-right align-middle whitespace-nowrap">
-                  <div
-                    class="inline-flex flex-nowrap gap-1"
-                    data-testid="action-controls"
-                  >
-                    <IconButton
-                      size="sm"
-                      title={$_('common.edit')}
-                      on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                    >
-                      <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                      </svg>
-                    </IconButton>
-                    <IconButton
-                      size="sm"
-                      title={$_('routeCard.duplicate')}
-                      disabled={duplicatingPaths.has(route.path)}
-                      on:click={() => handleDuplicate(route)}
-                    >
-                      {#if duplicatingPaths.has(route.path)}
-                        <LoadingIndicator label="" size="xs" centered={false} />
-                      {:else}
-                        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" />
-                        </svg>
-                      {/if}
-                    </IconButton>
-                    <IconButton
-                      size="sm"
-                      variant="danger"
-                      title={$_('common.delete')}
-                      disabled={deletingPaths.has(route.path)}
-                      on:click={() => handleDelete(route)}
-                    >
-                      {#if deletingPaths.has(route.path)}
-                        <LoadingIndicator label="" size="xs" centered={false} />
-                      {:else}
-                        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                        </svg>
-                      {/if}
-                    </IconButton>
-                  </div>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-
-      <!-- ===== Mobile cards ============================ -->
-      <div class="xl:hidden divide-y divide-carbon-600" data-testid="route-rules-list">
-        {#each filteredRoutes as route}
-          {@const target = getRouteTargetSummary(route, services)}
-          {@const badges = getRouteFeatureBadges(route)}
-          {@const healthAgg = getRouteHealthAggregate(route, services, $runtimeUpstreams)}
-          <div class="px-4 py-3 space-y-3" data-testid="route-row">
-            <div class="flex items-start justify-between gap-3">
-              <button
-                class="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight"
-                onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                title={route.path}
-                data-testid="route-path-link"
-              >
-                <span class="nx-caret-left shrink-0"></span>
-                <span class="truncate">{route.path}</span>
-              </button>
-              <div class="inline-flex shrink-0 gap-1" data-testid="action-controls">
-                <IconButton size="sm" title={$_('common.edit')}  on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}>
-                  <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
-                </IconButton>
-                <IconButton size="sm" title={$_('routeCard.duplicate')} on:click={() => handleDuplicate(route)} disabled={duplicatingPaths.has(route.path)}>
-                  <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" /></svg>
-                </IconButton>
-                <IconButton size="sm" variant="danger" title={$_('common.delete')} on:click={() => handleDelete(route)} disabled={deletingPaths.has(route.path)}>
-                  <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                </IconButton>
-              </div>
-            </div>
-
-            <div class="grid min-w-0 grid-cols-1 gap-2 text-label">
-              <div class="min-w-0" data-testid="target-cell">
-                <span class="nx-label block mb-1">// {$_('routes.tableHeaders.target')}</span>
-                {#if route.endpoints?.length || route.service_references?.length}
-                  {@render targetPreview(route)}
-                {:else if target.kind === 'direct_response'}
-                  <div class="flex items-center gap-1.5"><StatusDot status="accent" /><span class="font-mono uppercase tracking-command text-nexus-300">{$_('routes.targetTypes.directResponse')}</span></div>
-                {:else}
-                  <span class="font-mono text-zinc-600">—</span>
-                {/if}
-              </div>
-              <div class="flex items-center justify-between gap-2 whitespace-nowrap" data-testid="health-cell">
-                <span class="nx-label">// {$_('routes.tableHeaders.health')}</span>
-                {#if target.kind === 'direct_response'}
-                  <div class="flex items-center gap-1.5"><StatusDot status="idle" /><span class="font-mono uppercase tracking-command text-zinc-500">N/A</span></div>
-                {:else}
-                  <div class="flex items-center gap-1.5">
-                    <StatusDot status={healthDotStatus[healthAgg.state]} />
-                    <span class="font-mono uppercase tracking-command {healthTextClass[healthAgg.state]}">{healthLabel(healthAgg.state)}</span>
-                  </div>
-                {/if}
-              </div>
-            </div>
-
-            {#if badges.length > 0}
-              <div data-testid="feature-cell">
-                <span class="nx-label block mb-1">// {$_('routes.tableHeaders.features')}</span>
-                <div class="flex flex-wrap gap-1">
-                  {#each badges as badge}
-                    <FeatureBadge
-                      {badge}
-                      className="shrink-0 whitespace-nowrap"
-                      on:click={() => gotoFeature(route.path, badge.section)}
-                    />
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
+    <PanelCard title={viewMode === 'topology' ? $_('routes.views.topologyTitle') : $_('routes.listTitle')}
+      class="[&>.nx-panel-head]:flex-wrap [&>.nx-panel-head]:gap-y-2 [&>.nx-panel-head>div:last-child]:ml-auto [&_.nx-panel-head-title]:basis-auto [&_.nx-panel-head-title]:flex-wrap [&_.nx-panel-head-title>.truncate]:shrink-0"
+      flush>
+      <div slot="title-extra" class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 normal-case tracking-normal font-normal"
+        role="group" aria-label={$_('routes.summary.label')} data-testid="route-summary-strip">
+        <span class="whitespace-nowrap border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-zinc-300">{anyFiltersActive ? `${displayRoutes.length} / ${routes.length}` : routes.length}</span>
+        <div class="hidden h-1.5 w-12 shrink-0 overflow-hidden bg-carbon-700 sm:flex" aria-hidden="true">
+          {#each healthSegments as segment (segment.color)}
+            <span class={segment.color} style:width={`${segment.count / routes.length * 100}%`}></span>
+          {/each}
+        </div>
+        {#each healthChips as chip (chip.state)}
+          {@render summaryChip(chip.label, chip.count, filterHealth === chip.state, () => { filterHealth = filterHealth === chip.state ? 'all' : chip.state; }, healthDotStatus[chip.state])}
         {/each}
       </div>
+      <div slot="actions" class="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1"
+          title={$_('routes.summary.activeTooltip') + (runtimeActivity.status === 'unavailable' ? ` ${$_(runtimeActivity.reason)}` : '')}>
+          <span class="nx-label">{$_('routes.summary.activeRequests')}</span>
+          {#if runtimeActivity.status === 'complete'}
+            <span class="font-mono text-sm tabular-nums {runtimeActivity.activeRequests > 0 ? 'font-semibold text-nexus-300' : 'text-zinc-200'}">{runtimeActivity.activeRequests}</span>
+            {#if runtimeActivity.activeEndpoints > 0}
+              <span class="font-mono text-2xs text-zinc-400">· {$_('routes.summary.activeEndpoints', { values: { count: runtimeActivity.activeEndpoints } })}</span>
+            {/if}
+          {:else}
+            <span class="font-mono text-sm text-zinc-500" aria-label={$_(runtimeActivity.status === 'none' ? 'runtime.notApplicable' : 'runtime.unavailable')}>—</span>
+          {/if}
+        </div>
+        <SegmentedControl size="sm" options={viewOptions} value={viewMode} ariaLabel={$_('routes.views.label')}
+          onchange={(next) => { if (next === 'list' || next === 'topology') viewMode = next; }} />
+      </div>
+      <div class="border-b border-carbon-600 bg-carbon-900/40 px-4 py-2.5" role="group" aria-label={$_('routes.filters.label')}>
+        <div class="hidden flex-wrap items-center gap-2 lg:flex">
+          {@render routeSearch('routes-search')}
+          {@render routeFilters(true)}
+          {@render resetFilters()}
+        </div>
+        <div class="space-y-2 lg:hidden">
+          <div class="flex items-center gap-2">
+            {@render routeSearch('routes-mobile-search')}
+            {@render resetFilters()}
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            {@render routeFilters(false)}
+          </div>
+        </div>
+      </div>
+      {#if displayRoutes.length === 0}
+        <div class="space-y-2 px-4 py-8 text-center">
+          <h2 class="text-base font-semibold text-zinc-100">{$_('routes.noMatchingRoutes')}</h2>
+          <p class="text-sm text-zinc-400">{$_('routes.noMatchingMessage')}</p>
+          <Button variant="ghost" size="sm" onclick={clearFilters}>{$_('routes.resetFilters')}</Button>
+        </div>
+      {:else if viewMode === 'topology'}
+        <div class="p-4" data-testid="routes-topology-panel">
+          <RouteTopologyGraph routes={topologyRoutes} {services} runtime={$runtimeUpstreams}
+            routeUpstreams={topologyStats} range="1h" statsLoading={topologyStatsLoading && !topologyStats}
+            statsUnavailable={topologyStatsUnavailable} autoHeight partialGraph={anyFiltersActive || topologyRoutes.length < routes.length} />
+        </div>
+      {:else}
+        <!-- ===== Desktop table ========================== -->
+        <div class="hidden overflow-x-auto xl:block">
+          <table class="w-full min-w-[60rem] table-fixed" data-testid="route-rules-table">
+            <colgroup>
+              <col class="w-[20%]" />
+              <col />
+              <col class="w-52" />
+              <col class="w-36" />
+              <col class="w-32" />
+            </colgroup>
+            <thead class="border-b border-carbon-600 bg-carbon-900/60">
+              <tr>
+                <th scope="col" class="text-left nx-label font-bold py-2.5 px-4 first:pl-6 whitespace-nowrap"
+                  aria-sort={sortKey === 'route' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                  {@render sortHeader('route', $_('routes.tableHeaders.route'), $_('routes.sortByRoute'))}
+                </th>
+                <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.target')}</th>
+                <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.features')}</th>
+                <th scope="col" class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap"
+                  aria-sort={sortKey === 'health' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                  {@render sortHeader('health', $_('routes.tableHeaders.health'), $_('routes.sortByHealth'))}
+                </th>
+                <th class="text-right nx-label font-bold py-2.5 px-4 last:pr-6 whitespace-nowrap">{$_('routes.tableHeaders.actions')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each displayRoutes as { route, target, badges, healthAgg } (route._uid ?? route.path)}
+                <tr
+                  class="group border-b border-carbon-600/70 hover:bg-carbon-700/40 transition-colors"
+                  data-testid="route-row"
+                >
+                  <!-- Path -->
+                  <td class="py-2.5 px-4 first:pl-6 align-middle">
+                    <button
+                      class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500"
+                      onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
+                      title={route.path}
+                      data-testid="route-path-link"
+                    >
+                      <span class="nx-caret-left shrink-0" aria-hidden="true"></span>
+                      <span class="truncate">{route.path}</span>
+                    </button>
+                  </td>
 
-      <svelte:fragment slot="foot">
-        <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">
-          {$_('routes.showingRoutes', { values: { count: filteredRoutes.length, total: routes.length } })}
-        </span>
-      </svelte:fragment>
+                  <!-- Target -->
+                  <td class="px-4 py-2.5 align-middle" data-testid="target-cell">
+                    {@render targetPreview(route, target.kind)}
+                  </td>
+
+                  <!-- Features -->
+                  <td class="px-4 py-2.5 align-middle" data-testid="feature-cell">
+                    {#if badges.length > 0}
+                      {@render featureBadges(route, badges)}
+                    {:else}
+                      <span class="font-mono text-label text-zinc-500">—</span>
+                    {/if}
+                  </td>
+
+                  <!-- Health -->
+                  <td class="px-4 py-2.5 align-middle" data-testid="health-cell">
+                    {@render healthSummary(target.kind, healthAgg)}
+                  </td>
+
+                  <!-- Actions -->
+                  <td class="py-2.5 px-4 last:pr-6 text-right align-middle whitespace-nowrap">
+                    <div
+                      class="inline-flex flex-nowrap gap-1"
+                      data-testid="action-controls"
+                    >
+                      <IconButton
+                        size="sm"
+                        title={$_('common.edit')}
+                        on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
+                      >
+                        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                        </svg>
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        title={$_('routeCard.duplicate')}
+                        disabled={duplicatingPaths.has(route.path)}
+                        on:click={() => handleDuplicate(route)}
+                      >
+                        {#if duplicatingPaths.has(route.path)}
+                          <LoadingIndicator label="" size="xs" centered={false} />
+                        {:else}
+                          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" />
+                          </svg>
+                        {/if}
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="danger"
+                        title={$_('common.delete')}
+                        disabled={deletingPaths.has(route.path)}
+                        on:click={() => handleDelete(route)}
+                      >
+                        {#if deletingPaths.has(route.path)}
+                          <LoadingIndicator label="" size="xs" centered={false} />
+                        {:else}
+                          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                          </svg>
+                        {/if}
+                      </IconButton>
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- ===== Mobile cards ============================ -->
+        <div class="xl:hidden divide-y divide-carbon-600" data-testid="route-rules-list">
+          {#each displayRoutes as { route, target, badges, healthAgg } (route._uid ?? route.path)}
+            <div class="px-4 py-3 space-y-3" data-testid="route-row">
+              <div class="flex items-start justify-between gap-3">
+                <button
+                  class="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight"
+                  onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
+                  title={route.path}
+                  data-testid="route-path-link"
+                >
+                  <span class="nx-caret-left shrink-0"></span>
+                  <span class="truncate">{route.path}</span>
+                </button>
+                <div class="inline-flex shrink-0 gap-1" data-testid="action-controls">
+                  <IconButton size="sm" title={$_('common.edit')}  on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}>
+                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                  </IconButton>
+                  <IconButton size="sm" title={$_('routeCard.duplicate')} on:click={() => handleDuplicate(route)} disabled={duplicatingPaths.has(route.path)}>
+                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" /></svg>
+                  </IconButton>
+                  <IconButton size="sm" variant="danger" title={$_('common.delete')} on:click={() => handleDelete(route)} disabled={deletingPaths.has(route.path)}>
+                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                  </IconButton>
+                </div>
+              </div>
+
+              <div class="grid min-w-0 gap-2">
+                <div class="min-w-0" data-testid="target-cell">
+                  <span class="nx-label mb-1 block">{$_('routes.tableHeaders.target')}</span>
+                  {@render targetPreview(route, target.kind)}
+                </div>
+                <div class="flex items-center justify-between gap-2" data-testid="health-cell">
+                  <span class="nx-label">{$_('routes.tableHeaders.health')}</span>
+                  {@render healthSummary(target.kind, healthAgg)}
+                </div>
+              </div>
+              {#if badges.length > 0}
+                <div data-testid="feature-cell">
+                  <span class="nx-label mb-1 block">{$_('routes.tableHeaders.features')}</span>
+                  {@render featureBadges(route, badges)}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
     </PanelCard>
   {/if}
 

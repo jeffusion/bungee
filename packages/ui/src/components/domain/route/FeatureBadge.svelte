@@ -1,48 +1,19 @@
-<!--
-  FeatureBadge — Compact chip marking a route's *capability* (auth / cors /
-  rateLimit / retry / directResponse / plugins / modification).
-
-  Visual: industrial — mono uppercase, single zinc → orange palette
-  (clickable hover lights up in nexus orange). The previous version used
-  7 unique brand colours which conflicts with the industrial system's
-  single-accent rule.
-
-  API preserved:
-    badge: RouteFeatureBadgeDescriptor (required)
-    className: extra classes appended to the chip
-    on:click → emitted with { id, section } for parents that deep-link
--->
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
-  import { _ } from '$i18n';
+  import { _, isLoading } from '$i18n';
   import type { RouteFeatureBadgeDescriptor } from '$utils/route-service-view-model';
 
-  const dispatch = createEventDispatcher<{
-    click: { id: string; section: string };
-  }>();
+  let { badge, className = '', onclick, title }: {
+    badge: RouteFeatureBadgeDescriptor;
+    className?: string;
+    onclick?: () => void;
+    title?: string;
+  } = $props();
 
-  export let badge: RouteFeatureBadgeDescriptor;
-  export let className = '';
-
-  function handleClick() {
-    dispatch('click', { id: badge.id, section: badge.section });
-  }
-
-  function handleKey(e: KeyboardEvent) {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      handleClick();
-    }
-  }
+  const label = $derived(!$isLoading && badge.labelKey ? $_(badge.labelKey) : badge.label);
 </script>
 
-<button
-  type="button"
-  class="nx-feature-tag-interactive {className}"
-  title={badge.label}
-  data-testid={`feature-badge-${badge.id}`}
-  on:click={handleClick}
-  on:keydown={handleKey}
->
-  {(badge.labelKey ? $_(badge.labelKey) : badge.label).toUpperCase()}
-</button>
+{#if onclick}
+  <button type="button" class="nx-feature-tag-interactive normal-case {className}" title={title ?? label} data-testid={`feature-badge-${badge.id}`} {onclick}>{label}</button>
+{:else}
+  <span class="nx-feature-tag normal-case {className}" title={title ?? label} data-testid={`feature-badge-${badge.id}`}>{label}</span>
+{/if}

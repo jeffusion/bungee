@@ -58,14 +58,21 @@
   <div class={inline ? 'min-w-0 space-y-0.5' : 'space-y-1'} data-testid="service-target-preview">
     {#each targets.slice(0, 3) as target (target.key)}
       {@const policy = target.kind === 'endpoint' ? target.endpoint : target.reference}
-      <div class={inline ? 'grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 py-1' : 'space-y-1.5 border-b border-carbon-600/60 py-2 last:border-0'} class:opacity-50={policy.is_disabled}>
+      {@const missingService = target.kind === 'service' && !services.some(item => item._uid === target.reference.service_id)}
+      {@const showStatus = !inline || targets.length > 1 || Boolean(policy.is_disabled) || missingService}
+      {@const showPolicy = !inline || targets.length > 1 || (policy.weight ?? 100) !== 100 || target.priority !== 1}
+      <div class={inline ? 'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-0.5' : 'space-y-1.5 border-b border-carbon-600/60 py-2 last:border-0'} class:opacity-50={policy.is_disabled}>
         {@render identity(target)}
         <div class={inline ? 'contents' : 'flex flex-wrap items-center justify-between gap-x-3 gap-y-1'}>
-          <span class={inline ? 'inline-flex whitespace-nowrap' : 'inline-flex'}>{@render status(target)}</span>
-          <span class="flex font-mono text-xs text-zinc-400 tabular-nums {inline ? 'gap-2 whitespace-nowrap' : 'gap-3'}">
-            <span title={$_('upstream.weight')}>{inline ? 'W:' : $_('upstream.weight')} {policy.weight ?? 100}</span>
-            <span title={$_('upstream.priority')}>{inline ? 'P:' : $_('upstream.priority')} {target.priority}</span>
-          </span>
+          {#if showStatus}
+            <span class={inline ? 'inline-flex whitespace-nowrap' : 'inline-flex'}>{@render status(target)}</span>
+          {/if}
+          {#if showPolicy}
+            <span class="flex font-mono tabular-nums {inline ? 'gap-2 whitespace-nowrap text-2xs text-zinc-500' : 'gap-3 text-xs text-zinc-400'}">
+              <span title={$_('upstream.weight')}>{inline ? 'W:' : $_('upstream.weight')} {policy.weight ?? 100}</span>
+              <span title={$_('upstream.priority')}>{inline ? 'P:' : $_('upstream.priority')} {target.priority}</span>
+            </span>
+          {/if}
         </div>
       </div>
     {/each}

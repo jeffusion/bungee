@@ -38,10 +38,12 @@ const definitions: [string, string, CardGroup, string, CardDefinition['stripe']?
   ['chart.status', 'dashboard.upstreamStatusCodes', 'upstream', 'MATRIX'],
   ['health.services', 'dashboard.serviceOverview', 'health', 'HEALTH'],
   ['health.routes', 'dashboard.routeOverview', 'health', 'ROUTES'],
+  ['health.topology', 'dashboard.routeTopology', 'health', 'TOPO'],
 ];
 export const BUILTIN_CARDS: CardDefinition[] = definitions.map(([id, title, group, tag, stripe]) => ({
   id, title, group, tag, stripe, description: `dashboardLayout.descriptions.${id.replace('.', '_')}`,
-  w: group === 'kpi' ? 6 : GRID_COLUMNS / 2, h: group === 'kpi' ? 4 : 8,
+  w: id === 'health.topology' ? GRID_COLUMNS : group === 'kpi' ? 6 : GRID_COLUMNS / 2,
+  h: id === 'health.topology' ? 10 : group === 'kpi' ? 4 : 8,
 }));
 export interface KpiMetric {
   value: string | number | null;
@@ -75,13 +77,15 @@ export function templateLayout(template: LayoutTemplate, plugins: CardDefinition
       { id: 'health.routes', x: 0, y: chartY + 4, w: 10, h: 8 },
       { id: 'chart.success', x: 10, y: chartY + 4, w: 10, h: 4 }, { id: 'chart.errors', x: 20, y: chartY + 4, w: 10, h: 4 },
       { id: 'chart.upstreams', x: 10, y: chartY + 8, w: 10, h: 4 }, { id: 'chart.status', x: 20, y: chartY + 8, w: 10, h: 4 });
+    cards.push({ id: 'health.topology', x: 0, y: chartY + 12, w: GRID_COLUMNS, h: 5 });
     return finerRows(cards);
   }
   const cards: LayoutCard[] = KPI_IDS.map((id, i) => ({ id, x: i * 6, y: 0, w: 6, h: 2 }));
   const y = 2;
   cards.push({ id: 'chart.requests', x: 0, y, w: 15, h: 4 }, { id: 'chart.latency', x: 15, y, w: 15, h: 4 });
   cards.push({ id: 'health.services', x: 0, y: 6, w: 15, h: 6 }, { id: 'health.routes', x: 15, y: 6, w: 15, h: 6 },
-    { id: 'chart.failures', x: 0, y: 12, w: GRID_COLUMNS, h: 4 });
+    { id: 'health.topology', x: 0, y: 12, w: GRID_COLUMNS, h: 5 },
+    { id: 'chart.failures', x: 0, y: 17, w: GRID_COLUMNS, h: 4 });
   return finerRows(cards);
 }
 /** Halve the row unit while preserving the templates' physical card geometry. */
