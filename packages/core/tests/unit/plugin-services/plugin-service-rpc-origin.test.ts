@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../../tests/helpers/fake-timers';
 import { HostRpcAdapter, RpcServiceError, type HostRpcOwnerInput } from '../../../src/plugin-services/host-rpc';
 import { RpcInvocationError, RpcServiceRuntime, type RpcEndpointHandle } from '../../../src/plugin-services/rpc-runtime';
 
@@ -11,7 +12,7 @@ function gate<T>() { let resolve!: (value: T) => void; const promise = new Promi
 function request(callerToken: object, input: string) { return { target, caller: { subject: 'shared-plugin', scope: 'global' as const }, callerToken, purpose: 'background' as const, input }; }
 
 describe('host-private concrete caller lifetime identity', () => {
-  test('revokes and drains one origin without touching another instance of the same logical plugin', async () => {
+  test('revokes and drains one origin without touching another instance of the same logical plugin', () => withFakeTimers(async clock => {
     const a = Object.freeze({}); const b = Object.freeze({});
     const workA = gate<string>(); const workB = gate<string>();
     let endpoint!: RpcEndpointHandle; let releases = 0;
@@ -29,14 +30,16 @@ describe('host-private concrete caller lifetime identity', () => {
     let endedB = false; void callB.terminal.then(() => { endedB = true; });
     runtime.revokeCaller('shared-plugin', a);
     expect((await resultA as RpcInvocationError).code).toBe('revoked');
-    expect(await runtime.drainOwner('shared-plugin', [], { callerToken: a, timeoutMs: 1 })).toEqual({ drained: false, active: 1 });
+    const draining = runtime.drainOwner('shared-plugin', [], { callerToken: a, timeoutMs: 1 });
+    await clock.advance(1);
+    expect(await draining).toEqual({ drained: false, active: 1 });
     expect(runtime.status().active).toBe(2); expect(releases).toBe(0); expect(endedB).toBe(false);
     workA.resolve('a'); await callA.terminal;
     expect(await runtime.drainOwner('shared-plugin', [], { callerToken: a, timeoutMs: 1 })).toEqual({ drained: true, active: 0 });
     expect(runtime.status().active).toBe(1); expect(releases).toBe(1); expect(endedB).toBe(false);
     workB.resolve('b'); expect(await callB.result).toBe('b'); await callB.terminal;
     expect(releases).toBe(2); await runtime.dispose();
-  });
+  }));
 
   test('concrete origin never evades the logical caller capacity budget', async () => {
     const work = gate<string>(); let endpoint!: RpcEndpointHandle;
@@ -70,7 +73,7 @@ describe('host-private concrete caller lifetime identity', () => {
     }
   });
 
-  test('admission assigns the authoritative token instead of the caller hint', async () => {
+  test('admission assigns the authoritative token instead of the caller hint', () => withFakeTimers(async clock => {
     const canonical = Object.freeze({}); const hint = Object.freeze({}); const work = gate<string>();
     let endpoint!: RpcEndpointHandle;
     const runtime = new RpcServiceRuntime({ admit: () => ({ endpoint, callee: null, callerToken: canonical, release() {} }) });
@@ -80,11 +83,13 @@ describe('host-private concrete caller lifetime identity', () => {
     expect(await runtime.drainOwner('shared-plugin', [], { callerToken: hint, timeoutMs: 1 })).toEqual({ drained: true, active: 0 });
     expect(runtime.status().active).toBe(1);
     runtime.revokeCaller('shared-plugin', canonical); expect((await rejected as RpcInvocationError).code).toBe('revoked');
-    expect(await runtime.drainOwner('shared-plugin', [], { callerToken: canonical, timeoutMs: 1 })).toEqual({ drained: false, active: 1 });
+    const draining = runtime.drainOwner('shared-plugin', [], { callerToken: canonical, timeoutMs: 1 });
+    await clock.advance(1);
+    expect(await draining).toEqual({ drained: false, active: 1 });
     work.resolve('late'); await call.terminal; await runtime.dispose();
-  });
+  }));
 
-  test('legacy subject-wide revocation still includes every concrete origin', async () => {
+  test('legacy subject-wide revocation still includes every concrete origin', () => withFakeTimers(async clock => {
     const work = gate<string>(); let endpoint!: RpcEndpointHandle;
     const runtime = new RpcServiceRuntime({ admit: () => ({ endpoint, callee: null, release() {} }) });
     endpoint = runtime.register({ provider: 'provider', contract, binding, handler: { echo: () => work.promise } }); runtime.markReady(endpoint);
@@ -92,11 +97,13 @@ describe('host-private concrete caller lifetime identity', () => {
     const resultA = a.result.catch(error => error); const resultB = b.result.catch(error => error);
     runtime.revokeCaller('shared-plugin');
     expect((await resultA as RpcInvocationError).code).toBe('revoked'); expect((await resultB as RpcInvocationError).code).toBe('revoked');
-    expect(await runtime.drainOwner('shared-plugin', [], { timeoutMs: 1 })).toEqual({ drained: false, active: 2 });
+    const draining = runtime.drainOwner('shared-plugin', [], { timeoutMs: 1 });
+    await clock.advance(1);
+    expect(await draining).toEqual({ drained: false, active: 2 });
     work.resolve('late'); await Promise.all([a.terminal, b.terminal]); await runtime.dispose();
-  });
+  }));
 
-  test('the canonical adapter binds its real owner token and refuses forged token/subject/scope tuples', async () => {
+  test('the canonical adapter binds its real owner token and refuses forged token/subject/scope tuples', () => withFakeTimers(async clock => {
     let runs = 0; let observedToken: object | undefined;
     const slow = gate<string>();
     const adapter = new HostRpcAdapter({ process: 'control', limits: { drainTimeoutMs: 1 }, resolvePlacement: () => null, resolveJournal: () => null,
@@ -124,11 +131,13 @@ describe('host-private concrete caller lifetime identity', () => {
     // canonical owner; admission must stamp its identity so disposal joins it.
     const legacy = adapter.runtime.invokeTracked({ ...invoke, input: 'slow' });
     const legacyResult = legacy.result.catch(error => error);
-    expect(await owner.dispose()).toEqual({ drained: false, active: 1 });
+    const draining = owner.dispose();
+    await clock.advance(1);
+    expect(await draining).toEqual({ drained: false, active: 1 });
     expect((await legacyResult as RpcInvocationError).code).toBe('revoked');
     expect(adapter.runtime.status().active).toBe(1);
     slow.resolve('late'); await legacy.terminal;
     expect(await owner.dispose()).toEqual({ drained: true, active: 0 });
     await provider.dispose(); await adapter.dispose();
-  });
+  }));
 });

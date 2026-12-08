@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../tests/helpers/fake-timers';
 import {
   CodexModelCache,
   CodexModelsError,
@@ -187,7 +188,7 @@ describe('Codex model source', () => {
     await expect(wrongType.load()).rejects.toMatchObject({ kind: 'invalid_content_type' });
   });
 
-  test('cancels a response that arrives after the deadline', async () => {
+  test('cancels a response that arrives after the deadline', () => withFakeTimers(async clock => {
     // Bun 1.4.2 on Windows stalls `.rejects` matchers on unsettled timer-driven
     // promises; capture the rejection with a plain await instead.
     const captureRejection = async (promise: Promise<unknown>): Promise<unknown> => {
@@ -200,14 +201,19 @@ describe('Codex model source', () => {
       identity: identity('acct-late'), timeoutMs: 5,
       execute: async () => new Promise<Response>((r) => { resolve = r; }),
     });
-    const pending = source.load();
-    const error = await captureRejection(pending);
-    expect(error).toMatchObject({ kind: 'timeout' });
+    let settled = false;
+    const result = captureRejection(source.load()).then(error => { settled = true; return error; });
+    await clock.flush();
+    expect(resolve).toBeFunction();
+    await clock.advance(4);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await result).toMatchObject({ kind: 'timeout' });
     const body = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
     resolve(new Response(body, { headers: { 'content-type': 'application/json' } }));
-    await new Promise((r) => setTimeout(r, 0));
+    await clock.flush();
     expect(cancelled).toBe(true);
-  });
+  }));
 
   test('rejects malformed, oversized, and unauthorized responses', async () => {
     expect(() => parseCodexModelsBody('{bad')).toThrowError(new CodexModelsError('invalid_json'));

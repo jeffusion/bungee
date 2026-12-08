@@ -1,5 +1,6 @@
 // Deterministic protocol fixtures only: these tests never call a real account endpoint.
 import { describe, expect, spyOn, test } from 'bun:test';
+import { withFakeTimers } from '../../../../tests/helpers/fake-timers';
 import {
   CODEX_DEVICE_TOKEN_URL,
   CODEX_DEVICE_USER_CODE_URL,
@@ -116,7 +117,7 @@ describe('Codex OAuth protocol', () => {
     await expect(pollDeviceToken({ deviceAuthId: 'd', userCode: 'u', intervalMs: 1000 }, { fetchImpl, signal: controller.signal })).rejects.toMatchObject({ kind: 'cancelled' });
   });
 
-  test('fetch and streaming body failures are redacted, including cancellation failures', async () => {
+  test('fetch and streaming body failures are redacted, including cancellation failures', () => withFakeTimers(async clock => {
     const secretBodyError = new Error('BODY_SECRET');
     const bodyErrorFetch = async (): Promise<Response> => new Response(new ReadableStream({ start: (stream) => stream.error(secretBodyError) }), { status: 200 });
     let error: unknown;
@@ -140,34 +141,44 @@ describe('Codex OAuth protocol', () => {
             ? Promise.reject(new Error('CANCEL_SECRET'))
             : new Promise(() => undefined)
       }), { status: 200 });
-      const settled = await Promise.race([
-        requestDeviceCode({ fetchImpl: oversized, maxBodyBytes: 2, timeoutMs: 10 }).catch((caught) => caught),
-        new Promise((resolve) => setTimeout(() => resolve('TEST_TIMEOUT'), 80))
-      ]);
-      expect(settled).toMatchObject({ kind: 'body_limit' });
-      expect((settled as Error).message).not.toContain('CANCEL_SECRET');
+      let failure: unknown;
+      const result = requestDeviceCode({ fetchImpl: oversized, maxBodyBytes: 2, timeoutMs: 10 });
+      void result.catch(caught => { failure = caught; });
+      await clock.flush();
+      expect(failure).toMatchObject({ kind: 'body_limit' });
+      expect((failure as Error).message).not.toContain('CANCEL_SECRET');
     }
-  });
+  }));
 
-  test('a pending body read ends on timeout and external abort', async () => {
+  test('a pending body read ends on timeout and external abort', () => withFakeTimers(async clock => {
     // Bun 1.4.2 on Windows stalls `.rejects` matchers on unsettled timer-driven
     // promises; capture the rejection with a plain await instead.
     const captureRejection = async (promise: Promise<unknown>): Promise<unknown> => {
       try { await promise; } catch (error) { return error; }
       throw new Error('expected the promise to reject');
     };
-    const pendingBody = async (): Promise<Response> => new Response(new ReadableStream({ start: () => undefined }), { status: 200 });
-    const error = await captureRejection(requestDeviceCode({ fetchImpl: pendingBody, timeoutMs: 10 }));
-    expect(error).toMatchObject({ kind: 'timeout' });
+    let reading = false, settled = false;
+    const pendingBody = async (): Promise<Response> => new Response(new ReadableStream({
+      pull() { reading = true; },
+    }, { highWaterMark: 0 }), { status: 200 });
+    const failure = captureRejection(requestDeviceCode({ fetchImpl: pendingBody, timeoutMs: 10 }))
+      .then(error => { settled = true; return error; });
+    await clock.flush();
+    expect(reading).toBe(true);
+    await clock.advance(9);
+    expect(settled).toBe(false);
+    await clock.advance(1);
+    expect(await failure).toMatchObject({ kind: 'timeout' });
 
     const controller = new AbortController();
-    const abortingBody = async (): Promise<Response> => {
-      setTimeout(() => controller.abort(), 5);
-      return new Response(new ReadableStream({ start: () => undefined }), { status: 200 });
-    };
-    const cancelledError = await captureRejection(requestDeviceCode({ fetchImpl: abortingBody, signal: controller.signal, timeoutMs: 1000 }));
-    expect(cancelledError).toMatchObject({ kind: 'cancelled' });
-  });
+    reading = false;
+    const cancelled = captureRejection(requestDeviceCode({ fetchImpl: pendingBody, signal: controller.signal, timeoutMs: 1000 }));
+    await clock.flush();
+    expect(reading).toBe(true);
+    controller.abort();
+    await clock.flush();
+    expect(await cancelled).toMatchObject({ kind: 'cancelled' });
+  }));
 
   test('PKCE and auth URL use S256 and Codex flags', () => {
     const pkce = createPKCE((size) => new Uint8Array(size).fill(7));

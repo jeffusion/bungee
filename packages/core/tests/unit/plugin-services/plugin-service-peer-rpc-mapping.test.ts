@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../../tests/helpers/fake-timers';
 import { deriveSupervisionProcessKey } from '../../../src/supervision';
 import {
   HostRpcAdapter,
@@ -1455,34 +1456,49 @@ describe('P4 native/plugin-peer RPC DTO mapping', () => {
       }
     });
 
-    test('holds the lease across caller cancellation and deadline without faking completion', async () => {
+    test('holds the lease across caller cancellation and deadline without faking completion', () => withFakeTimers(async clock => {
       for (const mode of ['cancel', 'deadline'] as const) {
         const work = gateVoid();
-        const h = harness({ echo: () => work.promise.then(() => 'late') });
+        let started = false;
+        const h = harness({ echo: () => { started = true; return work.promise.then(() => 'late'); } });
+        const settleMicrotasks = async () => {
+          await pump(h.wire.state, h.sender, h.receiver);
+          await clock.flush();
+          await pump(h.wire.state, h.sender, h.receiver);
+        };
         try {
           const controller = new AbortController();
           const call = mode === 'cancel'
             ? h.invoke({ input: 'x', signal: controller.signal })
             : h.invoke({ input: 'x', timeoutMs: 30 });
-          await settle(h.wire.state, h.sender, h.receiver);
+          let settled = false;
+          const failure = rejection(call.result).then(error => { settled = true; return error; });
+          await settleMicrotasks();
+          expect(started).toBe(true);
           if (mode === 'cancel') controller.abort();
-          const error = await rejection(call.result);
-          expect(error.code).toBe(mode === 'cancel' ? 'cancelled' : 'timeout');
-          await settle(h.wire.state, h.sender, h.receiver);
+          else {
+            await clock.advance(29);
+            expect(settled).toBe(false);
+            await clock.advance(1);
+          }
+          await settleMicrotasks();
+          expect((await failure).code).toBe(mode === 'cancel' ? 'cancelled' : 'timeout');
           expect(h.records.callerReleases).toBe(0);
           expect(h.callerRuntime.status().active).toBe(1);
 
           work.resolve();
-          await settle(h.wire.state, h.sender, h.receiver);
+          await settleMicrotasks();
           await call.terminal;
           expect(h.records.callerReleases).toBe(1);
           expect(h.callerRuntime.status().active).toBe(0);
         } finally {
           work.resolve();
-          await h.dispose();
+          const disposal = h.dispose();
+          await clock.advance(1);
+          await disposal;
         }
       }
-    });
+    }));
 
     test('forwards command execute/query-result/reconcile with the operation id and never retries', async () => {
       const h = harness();

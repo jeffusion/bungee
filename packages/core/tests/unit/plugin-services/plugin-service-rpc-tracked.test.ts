@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { withFakeTimers } from '../../../../../tests/helpers/fake-timers';
 import { RpcInvocationError, RpcServiceRuntime, type RpcCommandExecutor, type RpcEndpointHandle, type RpcProxyExecutor } from '../../../src/plugin-services/rpc-runtime';
 
 const contract = { id: 'tracked.task', version: 1, methods: {
@@ -25,16 +26,26 @@ async function rejected(promise: Promise<unknown>) {
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
 
 describe('native provider actual task observation', () => {
-  test('a timed-out non-cooperative query emits terminal only after actual work and lease cleanup', async () => {
-    const work = gate<string>(); const made = fixture(() => work.promise);
+  test('a timed-out non-cooperative query emits terminal only after actual work and lease cleanup', () => withFakeTimers(async clock => {
+    const work = gate<string>();
+    let started = false;
+    const made = fixture(() => { started = true; return work.promise; });
     const tracked = made.runtime.invokeTracked({ ...made.request(), timeoutMs: 2 });
-    let ended = false; void tracked.terminal.then(() => { ended = true; });
-    expect((await rejected(tracked.result)).code).toBe('timeout');
+    const failure = rejected(tracked.result);
+    let ended = false, timedOut = false;
+    void tracked.terminal.then(() => { ended = true; });
+    void tracked.result.catch(() => { timedOut = true; });
+    expect(started).toBe(true);
+    await clock.advance(1);
+    expect(timedOut).toBe(false);
+    expect(ended).toBe(false); expect(made.runtime.status().active).toBe(1); expect(made.releases()).toBe(0);
+    await clock.advance(1);
+    expect((await failure).code).toBe('timeout');
     expect(ended).toBe(false); expect(made.runtime.status().active).toBe(1); expect(made.releases()).toBe(0);
     work.resolve('finished'); await tracked.terminal;
     expect(made.runtime.status().active).toBe(0); expect(made.releases()).toBe(1);
     await made.runtime.dispose();
-  });
+  }));
 
   test('command executor early return does not hide actual business from terminal observation', async () => {
     const work = gate<string>(), started = gate<void>();
