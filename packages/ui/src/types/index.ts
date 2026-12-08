@@ -105,6 +105,24 @@ export interface UpstreamOutcomeStats extends UpstreamStatusCodeStats {
   transportCounts?: TransportCounts;
 }
 
+export interface RouteUpstreamAttemptStats {
+  routePath: string;
+  upstream: string;
+  totalAttempts: number;
+  successAttempts: number;
+  failedAttempts: number;
+  cancelledAttempts: number;
+  pendingAttempts: number;
+  successRate: number | null;
+  failureRate: number | null;
+}
+export interface RouteUpstreamAttemptsSnapshot {
+  rows: RouteUpstreamAttemptStats[];
+  truncated: boolean;
+  limit: number;
+  unattributedAttempts: number;
+}
+
 export interface DashboardStats {
   avgResponseTime: number;
   requestCounts: RequestCounts;
@@ -116,6 +134,7 @@ export interface DashboardStats {
   successRate: number | null;
   failureRate: number | null;
   connectionUpstreams: UpstreamOutcomeStats[];
+  routeUpstreams: RouteUpstreamAttemptsSnapshot;
   startTime: number;
   endTime: number;
   range: TimeRange;

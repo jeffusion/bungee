@@ -150,6 +150,7 @@
 	);
 
 	let sizeClass = $derived(size === "large" ? "min-h-control-lg" : size === "small" ? "min-h-control-sm" : "min-h-control-md");
+	let triggerSize = $derived<'sm' | 'default' | 'lg'>(size === "large" ? "lg" : size === "small" ? "sm" : "default");
 	let statusClass = $derived(
 		status === "error"
 			? "border-red-500 focus-visible:ring-red-500"
@@ -240,7 +241,7 @@
 
 <div
 	role="presentation"
-	class={cn("relative", width || "w-full", className)}
+	class={cn("relative", width || (autoWidth ? "w-auto shrink-0" : "w-full"), className)}
 	onmouseenter={() => (hovering = true)}
 	onmouseleave={() => (hovering = false)}
 >
@@ -378,11 +379,8 @@
 						{disabled}
 						hideIcon
 						aria-invalid={status === "error" ? "true" : undefined}
-						class={cn(
-							"items-center justify-between gap-1 px-2 py-1 w-full",
-							sizeClass,
-							statusClass
-						)}
+						size={triggerSize}
+						class={cn("items-center justify-between gap-1 px-2 w-full", statusClass)}
 					>
 						{#if loading}
 							<Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-zinc-500" />

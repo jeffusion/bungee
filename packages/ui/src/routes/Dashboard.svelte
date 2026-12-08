@@ -5,8 +5,9 @@
   import { runtimeUpstreams, publicationRecovery, unresolvedPublication } from '$stores/runtime';
   import { publicationMessage } from '$components/domain/config/publication-state';
   import type { RuntimeUpstreamsResponse } from '$api/runtime';
+  import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
-  import type { StatsHistoryV2, TimeRange } from '$types';
+  import type { RouteUpstreamAttemptsSnapshot, StatsHistoryV2, TimeRange, UpstreamOutcomeStats } from '$types';
   import DashboardBoard from '$components/dashboard/DashboardBoard.svelte';
   import TrendChart from '$components/dashboard/TrendChart.svelte';
   import Sparkline from '$components/dashboard/Sparkline.svelte';
@@ -14,7 +15,6 @@
   import { bucketTrend, completedBuckets } from '$components/dashboard/trends';
   import { GRID_COLUMNS, type CardDefinition, type KpiMetric } from '$components/dashboard/layout';
   import { getDashboardStats } from '$api/stats';
-  import type { UpstreamOutcomeStats } from '$types';
   import Plug from 'lucide-svelte/icons/plug';
   import PluginHost from '$components/shell/PluginHost.svelte';
   import { pluginList, refreshPlugins } from '$stores/plugins';
@@ -46,6 +46,7 @@
 
   let history: StatsHistoryV2 | null = $state(null);
   let upstreamStats: UpstreamOutcomeStats[] = $state([]);
+  let routeUpstreamSnapshot: RouteUpstreamAttemptsSnapshot | null = $state(null);
   let refreshing = $state(false);
   let statsError = $state(false);
   let configError = $state(false);
@@ -133,13 +134,14 @@
       history = snapshot.history;
       calculatedStats = dashboardMetrics(snapshot);
       upstreamStats = snapshot.upstreams;
+      routeUpstreamSnapshot = snapshot.routeUpstreams && Array.isArray(snapshot.routeUpstreams.rows) ? snapshot.routeUpstreams : null;
       lastUpdated = snapshot.endTime;
       statsStartTime = snapshot.startTime;
       statsError = false;
     } catch {
       if (version !== requestVersion || disposed || layoutEditing) return;
       statsError = true;
-      history = null; calculatedStats = null; upstreamStats = [];
+      history = null; calculatedStats = null; upstreamStats = []; routeUpstreamSnapshot = null;
     }
     refreshing = false;
   }
@@ -249,7 +251,7 @@
     selectedRange;
     untrack(() => {
       requestVersion++;
-      history = null; calculatedStats = null; upstreamStats = [];
+      history = null; calculatedStats = null; upstreamStats = []; routeUpstreamSnapshot = null;
       loadStatistics();
     });
   });
@@ -519,6 +521,9 @@
             definition.id === 'kpi.rpm' ? 'M13 10V3L4 14h7v7l9-11h-7z' : definition.id === 'kpi.latency' ? 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z' :
             definition.id === 'kpi.success' ? 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z' : 'M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4'} />
         </svg>
+      {:else if definition.id === 'health.topology'}
+        <span class="nx-panel-head-tag">{selectedRange}</span>
+        {#if configError}<StatusBadge variant="standby">{$_('routeTopology.configUnavailable')}</StatusBadge>{/if}
       {:else if definition.group === 'health'}
         {@const status = definition.id === 'health.services' ? healthyStatus : routesOverviewStats.unknown > 0 || routesOverviewStats.total === 0 ? 'idle' : routesOverviewStats.missing > 0 ? 'danger' : routesOverviewStats.hasIssue ? 'warn' : 'ok'}
         <StatusBadge variant={status === 'ok' ? 'active' : status === 'danger' ? 'fault' : status === 'warn' ? 'standby' : 'muted'} dot>
@@ -628,6 +633,9 @@
             {#if !rows.length}<div class="dashboard-no-data">{$_('dashboard.noData')}</div>{/if}
           {/if}
         </div>
+      {:else if definition.id === 'health.topology'}
+        <RouteTopologyGraph routes={routesData} services={servicesData} runtime={$runtimeUpstreams}
+          routeUpstreams={routeUpstreamSnapshot} range={selectedRange} statsLoading={refreshing && !history} statsUnavailable={statsError} />
       {:else if definition.id === 'health.services'}
         <div class="flex h-full min-h-0 flex-col">
           <div class="dashboard-health-summary flex shrink-0 flex-wrap gap-x-4 gap-y-1.5 border-b border-carbon-600 pb-2.5"><span class="dashboard-stat">{$_('nav.services')} <b>{servicesStats?.totalServices ?? '—'}</b></span><span class="dashboard-stat">{$_('dashboardLayout.health.healthy')} <b>{servicesStats?.healthyServices ?? '—'}</b></span><span class="dashboard-stat">{$_('dashboardLayout.endpoints')} <b>{servicesStats?.healthyEndpoints ?? '—'}/{servicesStats?.totalEndpoints ?? '—'}</b></span></div>
