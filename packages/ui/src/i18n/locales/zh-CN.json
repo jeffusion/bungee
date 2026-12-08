@@ -217,7 +217,7 @@
     "activeRequests": "进行中请求"
   },
   "common": {
-    "backToList": "返回列表",
+    "back": "返回",
     "error": "错误",
     "loading": "加载中...",
     "save": "保存",

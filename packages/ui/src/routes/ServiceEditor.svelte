@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
-  import { pop, querystring } from 'svelte-spa-router';
+  import { get } from 'svelte/store';
+  import { location, pop, querystring } from 'svelte-spa-router';
   import { sortBy } from 'lodash-es';
   import { ServicesAPI, ServiceStaleError, type Service, type ServiceBaseline } from '$api/services';
   import { ConfigurationStaleError } from '$api/config';
@@ -54,6 +55,20 @@ import { Button } from '$components/ui/button';
   let activeSection = $state<SectionId>('identity');
   function isSection(value: string | null): value is SectionId {
     return value !== null && ['identity', 'transport', 'endpoints', 'availability', 'consumers', 'plugins', 'review'].includes(value);
+  }
+  function selectSection(section: SectionId) {
+    activeSection = section;
+    if (typeof window === 'undefined' || lifetime.signal.aborted) return;
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    const path = queryStart < 0 ? hash : hash.slice(0, queryStart);
+    if (path !== '/services/new' && !path.startsWith('/services/edit/')) return;
+    const search = new URLSearchParams(queryStart < 0 ? '' : hash.slice(queryStart + 1));
+    if (search.get('section') === section) return;
+    search.set('section', section);
+    const nextHash = `#${path}?${search.toString()}`;
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+    if (path === get(location)) window.dispatchEvent(new Event('hashchange'));
   }
   $effect(() => {
     const section = new URLSearchParams($querystring).get('section');
@@ -138,7 +153,7 @@ let service = $state<Service>({
       if (field?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="combobox"], [role="spinbutton"]')) return;
       const target = navItems[Number(event.key) - 1]?.id;
       if (target) {
-        activeSection = target;
+        selectSection(target);
         event.preventDefault();
       }
     }
@@ -221,7 +236,7 @@ let service = $state<Service>({
   async function handleSave() {
     if (!isValid || saving || loading || reloading || conflictMessage || saveBlocked) return;
     if (service.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
-      activeSection = 'plugins';
+      selectSection('plugins');
       toast.show($_('plugin.completeBeforeSave'), 'error');
       return;
     }
@@ -263,8 +278,11 @@ let service = $state<Service>({
 
   function replaceEditorPath(name: string) {
     const target = `/services/edit/${encodeURIComponent(name)}`;
-    if (window.location.hash.slice(1).split('?')[0] === target) return;
-    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${target}`);
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    if ((queryStart < 0 ? hash : hash.slice(0, queryStart)) === target) return;
+    const query = queryStart < 0 ? '' : hash.slice(queryStart);
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${target}${query}`);
   }
 
   function handleCancel() {
@@ -340,7 +358,7 @@ let service = $state<Service>({
         if (JSON.stringify(service) !== before) throw new Error('草稿已变化，未覆盖你的修改。请重新选择账号。');
         service = result.service;
         focusIndex = result.index;
-        activeSection = 'endpoints';
+        selectSection('endpoints');
         toast.show(result.duplicate ? '该账号已在此服务中使用，已定位已有上游。' : '已加入未保存的上游草稿，请检查后保存服务。', 'success');
       } catch (error: any) { if (!lifetime.signal.aborted) toast.show(error.message, 'error'); }
     }
@@ -434,7 +452,7 @@ let service = $state<Service>({
       <EditorNavigation
         items={navItems}
         {activeSection}
-        onselect={(section: SectionId) => (activeSection = section)}
+        onselect={selectSection}
         title={$_('serviceEditor.navigation.title')}
         testId="service-builder-nav"
         itemTestIdPrefix="service-nav"
@@ -676,7 +694,7 @@ let service = $state<Service>({
 
         <div class="flex items-center justify-end gap-2">
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="service-editor-back">
-            {dirty ? $_('common.cancel') : $_('common.backToList')}
+            {$_('common.back')}
           </Button>
           <Button variant="default" disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="service-save-button">
             {#if saving}

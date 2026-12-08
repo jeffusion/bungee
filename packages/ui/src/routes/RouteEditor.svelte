@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
   import { onMount, onDestroy, tick } from 'svelte';
-  import { pop, querystring } from 'svelte-spa-router';
+  import { get } from 'svelte/store';
+  import { location, pop, querystring } from 'svelte-spa-router';
   import { sortBy } from 'lodash-es';
   import { RoutesAPI, RouteStaleError } from '$api/routes';
   import { ConfigurationStaleError } from '$api/config';
@@ -82,6 +83,20 @@
   function isRouteEditorSection(value: string | null): value is RouteEditorSection {
     const valid: RouteEditorSection[] = ['match', 'target', 'forward', 'processing', 'policy', 'response', 'plugins', 'review'];
     return value !== null && (valid as string[]).includes(value);
+  }
+
+  function selectSection(section: RouteEditorSection) {
+    activeSection = section;
+    if (typeof window === 'undefined' || !currentEditor()) return;
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    const path = queryStart < 0 ? hash : hash.slice(0, queryStart);
+    const search = new URLSearchParams(queryStart < 0 ? '' : hash.slice(queryStart + 1));
+    if (search.get('section') === section) return;
+    search.set('section', section);
+    const nextHash = `#${path}?${search.toString()}`;
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+    if (path === get(location)) window.dispatchEvent(new Event('hashchange'));
   }
 
   $effect(() => {
@@ -170,7 +185,7 @@
     if (event.key === 'Escape') handleCancel();
     if (event.key >= '1' && event.key <= '8' && isModifierPressed(event) && !event.altKey) {
       const target = navItems[parseInt(event.key) - 1]?.id;
-      if (target && !(event.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="combobox"]')) { activeSection = target; event.preventDefault(); }
+      if (target && !(event.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="combobox"]')) { selectSection(target); event.preventDefault(); }
     }
   }
   function cancelPendingRestoreOnNavigation() {
@@ -223,7 +238,7 @@
     }
     // What the user saw when they submitted; later edits stay unsaved and dirty.
     if (route.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
-      activeSection = 'plugins';
+      selectSection('plugins');
       toast.show($_('plugin.completeBeforeSave'), 'error');
       return;
     }
@@ -233,7 +248,7 @@
       // Debounced form validation may not have run for the latest keystroke.
       await performValidation();
       if (!isValid) {
-        if (allErrors.some((error) => error.field.startsWith('timeouts.'))) activeSection = 'forward';
+        if (allErrors.some((error) => error.field.startsWith('timeouts.'))) selectSection('forward');
         return;
       }
       const hasDirectResponse = route.direct_response?.enabled || route.redirect?.enabled;
@@ -280,8 +295,11 @@
 
   function replaceEditorPath(path: string) {
     const target = `/routes/edit/${encodeURIComponent(path)}`;
-    if (window.location.hash.slice(1).split('?')[0] === target) return;
-    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${target}`);
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    if ((queryStart < 0 ? hash : hash.slice(0, queryStart)) === target) return;
+    const query = queryStart < 0 ? '' : hash.slice(queryStart);
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${target}${query}`);
     editorPath = target;
   }
 
@@ -397,7 +415,7 @@
         if (JSON.stringify(route) !== before) throw new RouteSourceHandoffError('route_changed');
         route = normalizeRoute(result.route);
         focusIndex = result.index;
-        activeSection = 'target';
+        selectSection('target');
         handoffMessage = handoffText(result.duplicate ? 'ui.routeDraftExisting' : 'ui.routeDraftAdded');
       } catch (error) {
         if (currentEditor()) handoffError = error;
@@ -516,7 +534,7 @@
       <EditorNavigation
         items={navItems}
         {activeSection}
-        onselect={(section: RouteEditorSection) => (activeSection = section)}
+        onselect={selectSection}
         title={$_('routeEditor.builderTitle')}
         tag={$_('routeEditor.builderNavTag')}
         testId="builder-nav"
@@ -552,19 +570,14 @@
           </PanelCard>
 
         {:else if activeSection === 'target'}
-          <PanelCard
-            title={$_('routeEditor.builder.target')}
-            tag={`EP·${route.endpoints?.length ?? 0} SVC·${route.service_references?.length ?? 0}`}
-          >
-            <div data-testid="route-target-section" data-testid-section="target" class="space-y-4">
-              <UpstreamTargetSection
-                bind:route
-                {errors}
-                {weightErrors}
-                bind:services
-              />
-            </div>
-          </PanelCard>
+          <div data-testid="route-target-section" data-testid-section="target" class="space-y-4">
+            <UpstreamTargetSection
+              bind:route
+              {errors}
+              {weightErrors}
+              bind:services
+            />
+          </div>
 
         {:else if activeSection === 'forward'}
           <div data-testid="section-forward" class="space-y-4">
@@ -605,11 +618,9 @@
           </div>
 
         {:else if activeSection === 'response'}
-          <PanelCard title={$_('routeEditor.builder.response')} tag={(route.direct_response?.enabled || route.redirect?.enabled) ? 'BYPASS' : 'PASSTHRU'}>
-            <div data-testid="section-response">
-              <DirectResponseSection bind:route />
-            </div>
-          </PanelCard>
+          <div data-testid="section-response">
+            <DirectResponseSection bind:route />
+          </div>
 
         {:else if activeSection === 'plugins'}
           <PluginEditor bind:plugins={route.plugins} scope="route" title={$_('routeEditor.builder.plugins')}
@@ -788,7 +799,7 @@
 
         <div class="flex items-center justify-end gap-2">
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="route-editor-back">
-            {dirty ? $_('common.cancel') : $_('common.backToList')}
+            {$_('common.back')}
           </Button>
           <Button disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="route-save-button">
             {#if saving}
