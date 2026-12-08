@@ -2,10 +2,9 @@
   import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { location, push, querystring } from 'svelte-spa-router';
-  import ArrowDown from 'lucide-svelte/icons/arrow-down';
-  import ArrowDownUp from 'lucide-svelte/icons/arrow-down-up';
-  import ArrowUp from 'lucide-svelte/icons/arrow-up';
+  import ArrowRight from 'lucide-svelte/icons/arrow-right';
   import Download from 'lucide-svelte/icons/download';
+  import Plug from 'lucide-svelte/icons/plug';
   import Upload from 'lucide-svelte/icons/upload';
   import { _, isLoading } from '$i18n';
   import { resolveRouteEndpoints, RoutesAPI } from '$api/routes';
@@ -16,25 +15,33 @@
   import { findRuntimeUpstream, runtimeAvailabilityKey } from '$api/runtime';
   import { runtimeUpstreams } from '$stores/runtime';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
+  import { getPluginBindingName } from '$components/domain/plugin/plugin-binding-model';
   import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
   import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
-  import ServiceTargets from '$components/domain/service/ServiceTargets.svelte';
+  import EntityCardActions from '$components/domain/service/EntityCardActions.svelte';
+  import HealthSummary from '$components/domain/service/HealthSummary.svelte';
+  import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
+  import { dotStatus, statusLabelKey } from '$components/domain/service/ServiceTargetPreviewList.svelte';
+  import TargetsDrawer from '$components/domain/service/TargetsDrawer.svelte';
   import { toast } from '$stores/toast';
   import {
     getRouteTargetSummary,
     getRouteFeatureBadges,
     getRouteHealthAggregate,
+    summarizeServiceTargets,
   } from '$utils/route-service-view-model';
   import type {
     RouteTargetSummaryKind,
     RouteFeatureBadgeSection,
     RouteFeatureBadgeDescriptor,
     ServiceHealthAggregate,
+    ServiceEndpointPreviewGroup,
+    ServiceReferencePreviewItem,
   } from '$utils/route-service-view-model';
 	import {
 		PanelCard,
+		StatusBadge,
 		StatusDot,
-		IconButton,
 		LoadingIndicator,
 		BSelect,
 		SegmentedControl,
@@ -49,10 +56,10 @@
   let services: Service[] = $state([]);
   let loading = $state(true);
   let error: string | null = $state(null);
-  const targetKinds = ['service', 'custom_endpoints', 'mixed', 'direct_response', 'missing_service', 'empty'] as const satisfies readonly RouteTargetSummaryKind[];
+  const targetKinds = ['service', 'mixed', 'custom_endpoints', 'direct_response', 'missing_service', 'empty'] as const satisfies readonly RouteTargetSummaryKind[];
   const featureSections = ['websocket', 'cors', 'rateLimit', 'retry', 'directResponse', 'plugins', 'modification'] as const satisfies readonly RouteFeatureBadgeSection[];
   const healthOrder = ['unhealthy', 'degraded', 'mixed', 'unknown', 'empty', 'neutral', 'healthy'] as const satisfies readonly ServiceHealthAggregate['state'][];
-  type SortKey = 'route' | 'health';
+  type RouteSort = 'default' | 'path-asc' | 'path-desc' | 'health-asc' | 'health-desc';
   type ViewMode = 'list' | 'topology';
 
   const initialQuery = new URLSearchParams(typeof window === 'undefined' ? '' : get(querystring));
@@ -64,8 +71,7 @@
   let filterTargetType = $state(initialFacet('target', targetKinds));
   let filterFeature = $state(initialFacet('feature', featureSections));
   let filterHealth = $state(initialFacet('health', healthOrder));
-  let sortKey = $state<SortKey | null>(null);
-  let sortDir = $state<'asc' | 'desc'>('asc');
+  let sortBy = $state<RouteSort>('default');
 
   $effect(() => {
     const filters = {
@@ -97,6 +103,14 @@
   let deletingPaths = $state(new Set<string>());
   let duplicatingPaths = $state(new Set<string>());
   let importing = $state(false);
+  let openMenuFor = $state<string | null>(null);
+  let showTargetsDrawer = $state(false);
+  let selectedRoutePath = $state<string | null>(null);
+  let targetsDrawerTrigger = $state<HTMLElement | null>(null);
+  const selectedRouteForTargets = $derived(routes.find(route => route.path === selectedRoutePath));
+  $effect(() => {
+    if (showTargetsDrawer && !selectedRouteForTargets) showTargetsDrawer = false;
+  });
   let topologyStats = $state<RouteUpstreamAttemptsSnapshot | null>(null);
   let topologyStatsLoading = $state(false);
   let topologyStatsUnavailable = $state(false);
@@ -165,7 +179,31 @@
     push('/routes/new');
   }
 
-  async function handleDelete(route: Route) {
+  function handleEdit(path: string) {
+    openMenuFor = null;
+    push(`/routes/edit/${encodeURIComponent(path)}`);
+  }
+
+  function openTargetsDrawer(route: Route, trigger: HTMLButtonElement) {
+    targetsDrawerTrigger = trigger;
+    selectedRoutePath = route.path;
+    showTargetsDrawer = true;
+  }
+
+  function handleWindowClick(event: MouseEvent) {
+    if (openMenuFor !== null && !(event.target instanceof Element && event.target.closest('[data-row-menu]'))) openMenuFor = null;
+  }
+
+  function handleMenuEscape(event: KeyboardEvent) {
+    if (event.key === 'Escape' && openMenuFor !== null) {
+      event.stopPropagation();
+      openMenuFor = null;
+    }
+  }
+
+  function handleDelete(route: Route) {
+    openMenuFor = null;
+    if (deletingPaths.has(route.path)) return;
     routeToDelete = route;
     showDeleteDialog = true;
   }
@@ -192,6 +230,8 @@
   }
 
   async function handleDuplicate(route: Route) {
+    openMenuFor = null;
+    if (duplicatingPaths.has(route.path)) return;
     duplicatingPaths.add(route.path);
     duplicatingPaths = new Set(duplicatingPaths);
     try {
@@ -259,12 +299,30 @@
   // ------------------------------------------------------------------
   // Derived data
   // ------------------------------------------------------------------
-  const routeRows = $derived(routes.map(route => ({
-    route,
-    target: getRouteTargetSummary(route, services),
-    badges: getRouteFeatureBadges(route),
-    healthAgg: getRouteHealthAggregate(route, services, $runtimeUpstreams),
-  })));
+  const routeRows = $derived(routes.map(route => {
+    const badges = getRouteFeatureBadges(route);
+    const { items } = summarizeServiceTargets(route, services, $runtimeUpstreams, Number.MAX_SAFE_INTEGER);
+    return {
+      route,
+      target: getRouteTargetSummary(route, services),
+      badges,
+      policyBadges: badges.filter(badge => badge.section !== 'plugins'),
+      pluginBindings: (route.plugins ?? []).map(binding => ({
+        name: getPluginBindingName(binding),
+        disabled: typeof binding !== 'string' && binding.enabled === false,
+      })),
+      healthAgg: getRouteHealthAggregate(route, services, $runtimeUpstreams),
+      serviceTargets: items.filter((item): item is ServiceReferencePreviewItem => item.kind === 'service'),
+      endpointTargets: items.filter((item): item is ServiceEndpointPreviewGroup => item.kind === 'endpoint'),
+      activity: collectRouteRuntimeActivity([route], services, $runtimeUpstreams),
+      response: {
+        status: route.direct_response?.enabled ? route.direct_response.status : undefined,
+        redirect: route.redirect?.enabled ? { status: route.redirect.status ?? 302, target: redirectTargetLabel(route.redirect.url) } : undefined,
+        ruleCount: route.response_rules?.filter(rule => rule.enabled).length ?? 0,
+      },
+      pathRewrites: Object.entries(route.path_rewrite ?? {}),
+    };
+  }));
 
   const filteredRoutes = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -280,9 +338,9 @@
   });
 
   const displayRoutes = $derived.by(() => {
-    if (sortKey === null) return filteredRoutes;
-    const direction = sortDir === 'asc' ? 1 : -1;
-    return [...filteredRoutes].sort((a, b) => direction * (sortKey === 'health'
+    if (sortBy === 'default') return filteredRoutes;
+    const direction = sortBy.endsWith('-asc') ? 1 : -1;
+    return [...filteredRoutes].sort((a, b) => direction * (sortBy.startsWith('health-')
       ? healthOrder.indexOf(a.healthAgg.state) - healthOrder.indexOf(b.healthAgg.state)
       : a.route.path.localeCompare(b.route.path)));
   });
@@ -293,13 +351,13 @@
     { value: 'topology', label: $_('routes.views.topology') },
   ]);
 
-  function toggleSort(key: SortKey) {
-    if (sortKey !== key) {
-      sortKey = key;
-      sortDir = 'asc';
-    } else if (sortDir === 'asc') sortDir = 'desc';
-    else sortKey = null;
-  }
+  const sortOptions = $derived($isLoading ? [] : [
+    { value: 'default', label: $_('routes.sort.default') },
+    { value: 'path-asc', label: $_('routes.sort.pathAsc') },
+    { value: 'path-desc', label: $_('routes.sort.pathDesc') },
+    { value: 'health-asc', label: $_('routes.sort.healthIssuesFirst') },
+    { value: 'health-desc', label: $_('routes.sort.healthHealthyFirst') },
+  ]);
 
   const healthChipOrder = ['healthy', 'degraded', 'unhealthy', 'mixed', 'unknown', 'neutral', 'empty'] as const;
   const healthDistribution = $derived.by(() => {
@@ -317,9 +375,9 @@
     .filter(state => state === 'healthy' || healthDistribution[state] > 0 || filterHealth === state)
     .map(state => ({ state, count: healthDistribution[state], label: healthLabel(state) })));
 
-  const runtimeActivity = $derived.by(() => {
+  function collectRouteRuntimeActivity(targetRoutes: Route[], allServices: Service[], runtime: typeof $runtimeUpstreams) {
     const endpoints = new Map<string, { ownerUid: string; endpointUid: string | undefined }>();
-    const servicesById = new Map(services.map(service => [service._uid, service]));
+    const servicesById = new Map(allServices.map(service => [service._uid, service]));
     const seenServices = new Set<string>();
     function collect(owner: Pick<Route, '_uid' | 'endpoints' | 'service_references'>) {
       const ownerUid = owner._uid ?? '';
@@ -335,9 +393,8 @@
         collect(service);
       }
     }
-    for (const route of routes) collect(route);
+    for (const route of targetRoutes) collect(route);
     if (!endpoints.size) return { status: 'none' } as const;
-    const runtime = $runtimeUpstreams;
     if (runtime?.availability !== 'complete') return { status: 'unavailable', reason: runtimeAvailabilityKey(runtime) } as const;
     let activeRequests = 0;
     let activeEndpoints = 0;
@@ -348,7 +405,8 @@
       if (count > 0) activeEndpoints++;
     }
     return { status: 'complete', activeRequests, activeEndpoints } as const;
-  });
+  }
+  const runtimeActivity = $derived(collectRouteRuntimeActivity(routes, services, $runtimeUpstreams));
 
   let anyFiltersActive =
     $derived(!!searchQuery ||
@@ -356,14 +414,17 @@
     filterFeature !== 'all' ||
     filterHealth !== 'all');
 
+  const targetKindLabels = {
+    service: 'routes.filters.targetType.service',
+    mixed: 'routes.filters.targetType.mixed',
+    custom_endpoints: 'routes.filters.targetType.custom',
+    direct_response: 'routes.filters.targetType.direct',
+    missing_service: 'routes.filters.targetType.missing',
+    empty: 'routes.filters.targetType.empty',
+  } satisfies Record<RouteTargetSummaryKind, string>;
   const targetFilterOptions = $derived($isLoading ? [] : [
     { value: 'all', label: $_('routes.filters.targetType.all') },
-    { value: 'service', label: $_('routes.filters.targetType.service') },
-    { value: 'mixed', label: $_('routes.filters.targetType.mixed') },
-    { value: 'custom_endpoints', label: $_('routes.filters.targetType.custom') },
-    { value: 'direct_response', label: $_('routes.filters.targetType.direct') },
-    { value: 'missing_service', label: $_('routes.filters.targetType.missing') },
-    { value: 'empty', label: $_('routes.filters.targetType.empty') },
+    ...targetKinds.map(value => ({ value, label: $_(targetKindLabels[value]) })),
   ]);
   const featureFilterOptions = $derived($isLoading ? [] : [
     { value: 'all', label: $_('routes.filters.feature.all') },
@@ -410,8 +471,7 @@
   }
 
   function gotoFeature(routePath: string, section: string) {
-    const targetSection = getEditorSectionForFeature(section);
-    push(`/routes/edit/${encodeURIComponent(routePath)}?section=${targetSection}`);
+    gotoEditorSection(routePath, getEditorSectionForFeature(section));
   }
 
   // ------------------------------------------------------------------
@@ -427,15 +487,41 @@
     neutral: 'idle',
     empty: 'idle',
   };
-  const healthTextClass: Record<HealthState, string> = {
-    healthy: 'text-emerald-300',
-    degraded: 'text-amber-300',
-    mixed: 'text-amber-300',
-    unknown: 'text-zinc-400',
-    unhealthy: 'text-red-300',
-    neutral: 'text-zinc-500',
-    empty: 'text-zinc-500',
-  };
+  function cardStripe(kind: RouteTargetSummaryKind, state: HealthState) {
+    if (kind === 'direct_response') return 'orange';
+    if (kind === 'missing_service' || state === 'unhealthy') return 'red';
+    if (state === 'degraded' || state === 'mixed') return 'amber';
+    return state === 'healthy' ? 'emerald' : 'zinc';
+  }
+
+  const modeBadgeVariants = {
+    service: 'info', mixed: 'info', direct_response: 'online', missing_service: 'fault',
+    custom_endpoints: 'muted', empty: 'muted',
+  } as const satisfies Record<RouteTargetSummaryKind, 'info' | 'online' | 'fault' | 'muted'>;
+  const routeFlowStripe = {
+    service: 'border-l-carbon-400', mixed: 'border-l-carbon-400', custom_endpoints: 'border-l-carbon-400',
+    direct_response: 'border-l-nexus-500', missing_service: 'border-l-red-500/80', empty: 'border-dashed border-l-carbon-500',
+  } satisfies Record<RouteTargetSummaryKind, string>;
+  const cardActionClass = 'shrink-0 font-mono text-2xs text-nexus-300 hover:text-nexus-200 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500';
+  const flowActionClass = 'flex w-full min-w-0 items-center gap-2 text-left font-mono text-xs text-zinc-300 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500';
+
+  function gotoEditorSection(path: string, section: string) {
+    push(`/routes/edit/${encodeURIComponent(path)}?section=${section}`);
+  }
+
+  // Show the destination without user information, query values or fragments.
+  function redirectTargetLabel(target: string): string {
+    const base = 'https://redirect.invalid';
+    try {
+      const url = new URL(target, base);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+      if (url.origin === base) return url.pathname;
+      return `${url.protocol}//${url.host}${url.pathname}`;
+    } catch {
+      return '';
+    }
+  }
+
   function healthLabel(s: HealthState): string {
     if (s === 'healthy') return $_('upstreamsModal.statusHealthy');
     if (s === 'degraded') return $_('serviceReferences.degraded');
@@ -469,24 +555,15 @@
     ariaLabel={$_('routes.tableHeaders.features')} {autoWidth} size="small" class="min-w-0 {filterFeature !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
   <BSelect options={healthFilterOptions} bind:value={filterHealth} placeholder={$_('routes.filters.health.all')}
     ariaLabel={$_('routes.tableHeaders.health')} {autoWidth} size="small" class="min-w-0 {filterHealth !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
+  {#if viewMode === 'list'}
+    <BSelect options={sortOptions} bind:value={sortBy} placeholder={$_('routes.sort.default')}
+      ariaLabel={$_('routes.sort.label')} {autoWidth} size="small" class="min-w-0 {sortBy !== 'default' ? 'ring-1 ring-nexus-500' : ''}" />
+  {/if}
 {/snippet}
 
 {#snippet resetFilters()}
   {#if anyFiltersActive}
     <Button variant="ghost" size="sm" onclick={clearFilters} class="shrink-0">{$_('common.reset')}</Button>
-  {/if}
-{/snippet}
-
-{#snippet targetPreview(route: Route, kind: RouteTargetSummaryKind)}
-  {#if route.endpoints?.length || route.service_references?.length}
-    <ServiceTargets service={route} {services} compact inline onshowall={() => push(`/routes/edit/${encodeURIComponent(route.path)}?section=target`)} />
-  {:else if kind === 'direct_response'}
-    <div class="flex items-center gap-2">
-      <StatusDot status="accent" />
-      <span class="font-mono text-sm text-nexus-300">{$_('routes.targetTypes.directResponse')}</span>
-    </div>
-  {:else}
-    <span class="text-sm text-zinc-400">— {$_('routes.targetTypes.empty')}</span>
   {/if}
 {/snippet}
 
@@ -498,39 +575,6 @@
   </div>
 {/snippet}
 
-{#snippet healthSummary(kind: RouteTargetSummaryKind, health: ServiceHealthAggregate)}
-  {#if kind === 'direct_response'}
-    <div class="inline-flex items-center gap-2" title={$_('routes.health.directResponseTooltip')}>
-      <StatusDot status="idle" />
-      <span class="font-mono text-label text-zinc-400">{$_('routes.health.notApplicable')}</span>
-    </div>
-  {:else}
-    {@const activeCount = health.total - health.disabled}
-    <div class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5" title={$_('services.referenceHealthCounts', { values: { ...health } })}>
-      <span class="inline-flex items-center gap-1.5">
-        <StatusDot status={healthDotStatus[health.state]} />
-        <span class="font-mono text-label {healthTextClass[health.state]}">{healthLabel(health.state)}</span>
-      </span>
-      {#if activeCount > 0}
-        <span class="font-mono text-2xs tabular-nums text-zinc-400">· {health.healthy}/{activeCount}</span>
-      {/if}
-    </div>
-  {/if}
-{/snippet}
-
-{#snippet sortHeader(key: SortKey, label: string, title: string)}
-  <button type="button" class="inline-flex items-center gap-1.5 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500" {title} onclick={() => toggleSort(key)}>
-    {label}
-    {#if sortKey !== key}
-      <ArrowDownUp class="h-3 w-3 text-zinc-400" aria-hidden="true" />
-    {:else if sortDir === 'asc'}
-      <ArrowUp class="h-3 w-3 text-nexus-300" aria-hidden="true" />
-    {:else}
-      <ArrowDown class="h-3 w-3 text-nexus-300" aria-hidden="true" />
-    {/if}
-  </button>
-{/snippet}
-
 {#snippet summaryChip(label: string, count: number, selected: boolean, onclick: () => void, dot: (typeof healthDotStatus)[HealthState])}
   <button type="button" aria-pressed={selected} {onclick}
     class="inline-flex items-center gap-1.5 whitespace-nowrap border px-2 py-0.5 font-mono text-2xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {selected ? 'border-nexus-500 bg-nexus-500/10 text-zinc-100' : 'border-carbon-600 bg-carbon-900/60 text-zinc-400 hover:border-carbon-500 hover:text-zinc-200'}">
@@ -538,6 +582,8 @@
     {label} <span class="tabular-nums">{count}</span>
   </button>
 {/snippet}
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleMenuEscape} />
 
 <div class="nx-page py-5 space-y-5" data-testid="page-routes">
   <!-- ===== Page header ============================================= -->
@@ -636,7 +682,7 @@
             {@render routeSearch('routes-mobile-search')}
             {@render resetFilters()}
           </div>
-          <div class="grid grid-cols-3 gap-2">
+          <div class="grid gap-2 {viewMode === 'list' ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}">
             {@render routeFilters(false)}
           </div>
         </div>
@@ -654,170 +700,177 @@
             statsUnavailable={topologyStatsUnavailable} autoHeight partialGraph={anyFiltersActive || topologyRoutes.length < routes.length} />
         </div>
       {:else}
-        <!-- ===== Desktop table ========================== -->
-        <div class="hidden overflow-x-auto xl:block">
-          <table class="w-full min-w-[60rem] table-fixed" data-testid="route-rules-table">
-            <colgroup>
-              <col class="w-[20%]" />
-              <col />
-              <col class="w-52" />
-              <col class="w-36" />
-              <col class="w-32" />
-            </colgroup>
-            <thead class="border-b border-carbon-600 bg-carbon-900/60">
-              <tr>
-                <th scope="col" class="text-left nx-label font-bold py-2.5 px-4 first:pl-6 whitespace-nowrap"
-                  aria-sort={sortKey === 'route' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
-                  {@render sortHeader('route', $_('routes.tableHeaders.route'), $_('routes.sortByRoute'))}
-                </th>
-                <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.target')}</th>
-                <th class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap">{$_('routes.tableHeaders.features')}</th>
-                <th scope="col" class="text-left nx-label font-bold py-2.5 px-4 whitespace-nowrap"
-                  aria-sort={sortKey === 'health' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
-                  {@render sortHeader('health', $_('routes.tableHeaders.health'), $_('routes.sortByHealth'))}
-                </th>
-                <th class="text-right nx-label font-bold py-2.5 px-4 last:pr-6 whitespace-nowrap">{$_('routes.tableHeaders.actions')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each displayRoutes as { route, target, badges, healthAgg } (route._uid ?? route.path)}
-                <tr
-                  class="group border-b border-carbon-600/70 hover:bg-carbon-700/40 transition-colors"
-                  data-testid="route-row"
-                >
-                  <!-- Path -->
-                  <td class="py-2.5 px-4 first:pl-6 align-middle">
-                    <button
-                      class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500"
-                      onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                      title={route.path}
-                      data-testid="route-path-link"
-                    >
-                      <span class="nx-caret-left shrink-0" aria-hidden="true"></span>
-                      <span class="truncate">{route.path}</span>
+        <div class="grid grid-cols-1 gap-3 bg-carbon-950/60 p-3 md:grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))]" data-testid="routes-board">
+          {#each displayRoutes as { route, target, healthAgg, policyBadges, pluginBindings, serviceTargets, endpointTargets, activity, response, pathRewrites } (route._uid ?? route.path)}
+            {@const endpointLimit = serviceTargets.length ? 1 : 2}
+            {@const endpointCount = target.endpointCount}
+            <PanelCard title={route.path} titleClass="font-mono normal-case tracking-tight" stripe={cardStripe(target.kind, healthAgg.state)}
+              variant="flat" corners={false} fillBody>
+              <svelte:fragment slot="actions">
+                <EntityCardActions
+                  open={openMenuFor === route.path}
+                  editTitle={$_('common.edit')}
+                  moreTitle={$_('common.show')}
+                  copyLabel={$_('common.copy')}
+                  deleteLabel={$_('common.delete')}
+                  copyDisabled={duplicatingPaths.has(route.path)}
+                  deleteDisabled={deletingPaths.has(route.path)}
+                  onedit={() => handleEdit(route.path)}
+                  ontoggle={() => (openMenuFor = openMenuFor === route.path ? null : route.path)}
+                  oncopy={() => handleDuplicate(route)}
+                  ondelete={() => handleDelete(route)}
+                />
+              </svelte:fragment>
+              <div class="flex flex-1 flex-col gap-3" data-testid="route-card">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <StatusBadge variant={modeBadgeVariants[target.kind]}>{$_(targetKindLabels[target.kind])}</StatusBadge>
+                  {#if target.kind === 'direct_response'}
+                    <button type="button" class={cardActionClass} onclick={() => gotoEditorSection(route.path, 'response')}>
+                      {$_('routes.card.editResponse')} <span aria-hidden="true">→</span>
                     </button>
-                  </td>
-
-                  <!-- Target -->
-                  <td class="px-4 py-2.5 align-middle" data-testid="target-cell">
-                    {@render targetPreview(route, target.kind)}
-                  </td>
-
-                  <!-- Features -->
-                  <td class="px-4 py-2.5 align-middle" data-testid="feature-cell">
-                    {#if badges.length > 0}
-                      {@render featureBadges(route, badges)}
-                    {:else}
-                      <span class="font-mono text-label text-zinc-500">—</span>
-                    {/if}
-                  </td>
-
-                  <!-- Health -->
-                  <td class="px-4 py-2.5 align-middle" data-testid="health-cell">
-                    {@render healthSummary(target.kind, healthAgg)}
-                  </td>
-
-                  <!-- Actions -->
-                  <td class="py-2.5 px-4 last:pr-6 text-right align-middle whitespace-nowrap">
-                    <div
-                      class="inline-flex flex-nowrap gap-1"
-                      data-testid="action-controls"
-                    >
-                      <IconButton
-                        size="sm"
-                        title={$_('common.edit')}
-                        on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                      >
-                        <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                        </svg>
-                      </IconButton>
-                      <IconButton
-                        size="sm"
-                        title={$_('routeCard.duplicate')}
-                        disabled={duplicatingPaths.has(route.path)}
-                        on:click={() => handleDuplicate(route)}
-                      >
-                        {#if duplicatingPaths.has(route.path)}
-                          <LoadingIndicator label="" size="xs" centered={false} />
-                        {:else}
-                          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" />
-                          </svg>
-                        {/if}
-                      </IconButton>
-                      <IconButton
-                        size="sm"
-                        variant="danger"
-                        title={$_('common.delete')}
-                        disabled={deletingPaths.has(route.path)}
-                        on:click={() => handleDelete(route)}
-                      >
-                        {#if deletingPaths.has(route.path)}
-                          <LoadingIndicator label="" size="xs" centered={false} />
-                        {:else}
-                          <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                          </svg>
-                        {/if}
-                      </IconButton>
+                  {:else if target.kind === 'empty'}
+                    <button type="button" class={cardActionClass} onclick={() => gotoEditorSection(route.path, 'target')}>
+                      {$_('routes.card.configureTarget')} <span aria-hidden="true">→</span>
+                    </button>
+                  {:else}
+                    <button type="button" data-testid="view-all-endpoints" class={cardActionClass} onclick={(event) => openTargetsDrawer(route, event.currentTarget)}>
+                      {$_('services.viewTargets')} <span aria-hidden="true">→</span>
+                    </button>
+                  {/if}
+                </div>
+                <div class="min-w-0 space-y-2 border border-carbon-600/90 border-l-2 bg-carbon-950/60 px-3 py-2.5 {routeFlowStripe[target.kind]}" data-testid="route-flow">
+                  {#if pathRewrites.length}
+                    {@const [pattern, replacement] = pathRewrites[0]}
+                    <div class="border-b border-dashed border-carbon-600 pb-2">
+                      <button type="button" class={flowActionClass} onclick={() => gotoEditorSection(route.path, 'match')}
+                        title={pathRewrites.map(([from, to]) => `${from} → ${to}`).join('\n')}>
+                        <span class="nx-label-sm shrink-0">{$_('routes.card.rewriteTag')}</span>
+                        <code class="min-w-0 truncate">{pattern} → {replacement}</code>
+                        {#if pathRewrites.length > 1}<span class="shrink-0 text-2xs text-zinc-400">+{pathRewrites.length - 1}</span>{/if}
+                      </button>
                     </div>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-
-        <!-- ===== Mobile cards ============================ -->
-        <div class="xl:hidden divide-y divide-carbon-600" data-testid="route-rules-list">
-          {#each displayRoutes as { route, target, badges, healthAgg } (route._uid ?? route.path)}
-            <div class="px-4 py-3 space-y-3" data-testid="route-row">
-              <div class="flex items-start justify-between gap-3">
-                <button
-                  class="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono text-sm text-nexus-300 hover:text-nexus-200 hover:underline tracking-tight"
-                  onclick={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}
-                  title={route.path}
-                  data-testid="route-path-link"
-                >
-                  <span class="nx-caret-left shrink-0"></span>
-                  <span class="truncate">{route.path}</span>
-                </button>
-                <div class="inline-flex shrink-0 gap-1" data-testid="action-controls">
-                  <IconButton size="sm" title={$_('common.edit')}  on:click={() => push(`/routes/edit/${encodeURIComponent(route.path)}`)}>
-                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
-                  </IconButton>
-                  <IconButton size="sm" title={$_('routeCard.duplicate')} on:click={() => handleDuplicate(route)} disabled={duplicatingPaths.has(route.path)}>
-                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2" /></svg>
-                  </IconButton>
-                  <IconButton size="sm" variant="danger" title={$_('common.delete')} on:click={() => handleDelete(route)} disabled={deletingPaths.has(route.path)}>
-                    <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                  </IconButton>
+                  {/if}
+                  {#if target.kind === 'direct_response'}
+                    <button type="button" class={flowActionClass} onclick={() => gotoEditorSection(route.path, 'response')} title={$_('routes.card.editResponse')}>
+                      <ArrowRight class="h-3.5 w-3.5 shrink-0 text-nexus-400" aria-hidden="true" />
+                      <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        {#if response.status !== undefined}<span>HTTP {response.status}</span>{/if}
+                        {#if response.redirect}
+                          <span class="min-w-0 break-all">{$_('routeEditor.redirectMode')} · HTTP {response.redirect.status}{response.redirect.target ? ` → ${response.redirect.target}` : ''}</span>
+                        {/if}
+                        {#if response.ruleCount}<span>{$_('routes.card.responseRulesCount', { values: { count: response.ruleCount } })}</span>{/if}
+                      </span>
+                    </button>
+                  {:else if target.kind === 'empty'}
+                    <button type="button" class={flowActionClass} onclick={() => gotoEditorSection(route.path, 'target')} title={$_('routes.card.configureTarget')}>
+                      <ArrowRight class="h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
+                      <span>{$_('routes.card.noTargetConfigured')}</span>
+                    </button>
+                  {:else}
+                    {#if serviceTargets.length}
+                      <div class="flex min-w-0 items-start gap-2">
+                        <ArrowRight class="mt-1 h-3.5 w-3.5 shrink-0 text-nexus-400" aria-hidden="true" />
+                        <div class="flex min-w-0 flex-wrap items-center gap-1">
+                          {#each serviceTargets.slice(0, 3) as item (item.key)}
+                            {#if item.name !== undefined}
+                              <span class="inline-flex min-w-0 max-w-full items-center gap-1.5 border border-carbon-600 bg-carbon-900 px-1.5 py-0.5" class:opacity-55={item.state === 'disabled'}>
+                                <span class="inline-flex shrink-0" title={$_(statusLabelKey[item.state])}><StatusDot status={dotStatus[item.state]} /></span>
+                                <RelationshipLink type="service" name={item.name} className="min-w-0 max-w-full" />
+                              </span>
+                            {:else}
+                              {@const warning = $_('services.brokenServiceWarning', { values: { name: item.serviceId } })}
+                              <span class="inline-flex min-w-0 max-w-full items-center gap-1.5 border border-red-500/40 bg-red-500/10 px-1.5 py-0.5 font-mono text-xs text-red-300" class:opacity-55={item.state === 'disabled'} title={warning}>
+                                <StatusDot status="danger" /><span class="truncate">{warning}</span>
+                              </span>
+                            {/if}
+                          {/each}
+                          {#if serviceTargets.length > 3}
+                            {@const count = serviceTargets.length - 3}
+                            <button type="button" class={cardActionClass} aria-label={$_('services.targetsOverflow', { values: { count } })}
+                              onclick={(event) => openTargetsDrawer(route, event.currentTarget)}>+{count}</button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/if}
+                    {#each endpointTargets.slice(0, endpointLimit) as item (item.key)}
+                      <button type="button" class={flowActionClass} class:opacity-55={item.state === 'disabled'} onclick={(event) => openTargetsDrawer(route, event.currentTarget)}
+                        title={$_('services.endpointGroupTooltip', { values: { target: item.target, count: item.count, healthy: item.healthy, unhealthy: item.unhealthy, disabled: item.disabledCount } })}>
+                        {#if serviceTargets.length}
+                          <span aria-hidden="true" class="w-3.5 shrink-0 text-center text-zinc-500">+</span>
+                        {:else}
+                          <ArrowRight class="h-3.5 w-3.5 shrink-0 text-nexus-400" aria-hidden="true" />
+                        {/if}
+                        <span class="inline-flex shrink-0" title={$_(statusLabelKey[item.state])}><StatusDot status={dotStatus[item.state]} /></span>
+                        <code class="min-w-0 flex-1 truncate">{item.target}</code>
+                        <span class="flex shrink-0 items-center gap-1.5 text-2xs tabular-nums text-zinc-400">
+                          {#if item.state === 'disabled'}<span>{$_('upstream.disabled')}</span>
+                          {:else if item.unhealthy > 0}<span class="text-red-300" title={$_('upstreamsModal.statusUnhealthy')}>{item.unhealthy}/{item.enabledCount}</span>
+                          {:else if item.disabledCount > 0}<span>{$_('services.disabledCount', { values: { count: item.disabledCount } })}</span>{/if}
+                          {#if item.count > 1}<span>×{item.count}</span>{/if}
+                        </span>
+                      </button>
+                    {/each}
+                    {#if endpointTargets.length > endpointLimit}
+                      {@const rest = endpointTargets.slice(endpointLimit)}
+                      <button type="button" class="ml-5 {cardActionClass}" onclick={(event) => openTargetsDrawer(route, event.currentTarget)}>
+                        {$_('services.targetsOverflowSummary', { values: { groups: rest.length, total: rest.reduce((count, item) => count + item.count, 0) } })} <span aria-hidden="true">→</span>
+                      </button>
+                    {/if}
+                  {/if}
                 </div>
+                {#if policyBadges.length || pluginBindings.length}
+                  <div class="space-y-2">
+                    {#if policyBadges.length}{@render featureBadges(route, policyBadges)}{/if}
+                    {#if pluginBindings.length}
+                      <div class="flex min-w-0 items-start gap-2" title={$_('routeEditor.builder.plugins')}>
+                        <Plug class="mt-1 h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
+                        <div class="flex min-w-0 flex-wrap items-center gap-1">
+                          {#each pluginBindings.slice(0, 3) as binding}
+                            <button type="button" class="nx-feature-tag-interactive min-w-0 max-w-full truncate normal-case"
+                              class:line-through={binding.disabled} class:opacity-55={binding.disabled}
+                              title={binding.disabled ? `${binding.name} · ${$_('upstream.disabled')}` : binding.name}
+                              onclick={() => gotoEditorSection(route.path, 'plugins')}>{binding.name}</button>
+                          {/each}
+                          {#if pluginBindings.length > 3}
+                            <button type="button" class={cardActionClass} title={pluginBindings.map(binding => binding.name).join(', ')}
+                              onclick={() => gotoEditorSection(route.path, 'plugins')}>+{pluginBindings.length - 3}</button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
               </div>
-
-              <div class="grid min-w-0 gap-2">
-                <div class="min-w-0" data-testid="target-cell">
-                  <span class="nx-label mb-1 block">{$_('routes.tableHeaders.target')}</span>
-                  {@render targetPreview(route, target.kind)}
-                </div>
-                <div class="flex items-center justify-between gap-2" data-testid="health-cell">
-                  <span class="nx-label">{$_('routes.tableHeaders.health')}</span>
-                  {@render healthSummary(target.kind, healthAgg)}
-                </div>
+              <div slot="foot" class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                {#if target.kind === 'direct_response'}
+                  <span class="inline-flex items-center gap-2 font-mono text-label uppercase tracking-command text-nexus-300" title={$_('routes.health.directResponseTooltip')}>
+                    <StatusDot status="accent" />{$_('routes.filters.targetType.direct')}
+                  </span>
+                {:else}
+                  <HealthSummary aggregate={healthAgg} />
+                {/if}
+                {#if serviceTargets.length || endpointCount}
+                  <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-2xs tabular-nums text-zinc-400">
+                    {#if serviceTargets.length}<span>{serviceTargets.length} {$_('services.serviceLabel')}</span>{/if}
+                    {#if serviceTargets.length && endpointCount}<span aria-hidden="true">·</span>{/if}
+                    {#if endpointCount}<span>{endpointCount} {$_('services.endpointLabel')}</span>{/if}
+                    {#if activity.status === 'complete' && activity.activeRequests > 0}
+                      <span class="font-semibold text-nexus-300" title={$_('routes.cardActiveTooltip')}>
+                        {$_('routeTopology.active', { values: { count: activity.activeRequests } })}
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
               </div>
-              {#if badges.length > 0}
-                <div data-testid="feature-cell">
-                  <span class="nx-label mb-1 block">{$_('routes.tableHeaders.features')}</span>
-                  {@render featureBadges(route, badges)}
-                </div>
-              {/if}
-            </div>
+            </PanelCard>
           {/each}
         </div>
       {/if}
     </PanelCard>
   {/if}
+
+  <TargetsDrawer bind:open={showTargetsDrawer} owner={selectedRouteForTargets}
+    title={selectedRouteForTargets?.path ?? ''} {services} trigger={targetsDrawerTrigger} />
 
   <!-- ===== Delete confirm dialog ================================= -->
   <ConfirmDialog

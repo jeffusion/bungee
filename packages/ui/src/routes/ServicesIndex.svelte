@@ -1,38 +1,85 @@
 <script lang="ts">
 
-  import { onMount, onDestroy } from 'svelte';
-  import { push } from 'svelte-spa-router';
-  import { _ } from '$i18n';
+  import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
+  import { location, push, querystring } from 'svelte-spa-router';
+  import Search from 'lucide-svelte/icons/search';
+  import { _, isLoading } from '$i18n';
   import { ServiceReferencedError, ServicesAPI, type Service } from '$api/services';
   import { duplicateEditorService } from '$api/config-adapters';
   import { RoutesAPI, type Route } from '$api/routes';
-  import { runtimeAvailabilityKey } from '$api/runtime';
+  import { findRuntimeUpstream, runtimeAvailabilityKey } from '$api/runtime';
   import { runtimeUpstreams } from '$stores/runtime';
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
+  import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
-  import ServiceTargets from '$components/domain/service/ServiceTargets.svelte';
+  import EntityCardActions from '$components/domain/service/EntityCardActions.svelte';
+  import ServiceTargetPreviewList, { dotStatus, statusLabelKey } from '$components/domain/service/ServiceTargetPreviewList.svelte';
+  import TargetsDrawer from '$components/domain/service/TargetsDrawer.svelte';
   import {
     getServiceConsumers,
+    getServiceFeatureBadges,
     getServiceHealthAggregate,
+    summarizeServiceTargets,
+    type ServiceHealthAggregate,
+    type ServiceTargetPreviewState,
   } from '$utils/route-service-view-model';
   import { toast } from '$stores/toast';
   import {
     PanelCard,
-    KpiCard,
+    BSelect,
     StatusDot,
     IconButton,
     LoadingIndicator,
   } from '$components/industrial';
   import { Input } from '$components/ui/input';
-  import { Button, buttonVariants } from '$components/ui/button';
-  import * as Sheet from '$components/ui/sheet';
+  import { Button } from '$components/ui/button';
 
   // ----- state ---------------------------------------------------------
   let services: Service[] = $state([]);
   let routes: Route[] = $state([]);
   let loading = $state(true);
   let error: string | null = $state(null);
-  let searchQuery = $state('');
+  type HealthState = ServiceHealthAggregate['state'];
+  const healthStates = ['healthy', 'degraded', 'unhealthy', 'mixed', 'unknown', 'neutral', 'empty'] as const satisfies readonly HealthState[];
+  const usageStates = ['referenced', 'unreferenced'] as const;
+  const features = [
+    { id: 'failover', labelKey: 'serviceFeatures.failover' },
+    { id: 'health-check', labelKey: 'serviceFeatures.healthCheck' },
+    { id: 'load-balancing', labelKey: 'serviceFeatures.loadBalancing' },
+    { id: 'plugins', labelKey: 'routeFeatures.plugins' },
+  ] as const;
+  const initialQuery = new URLSearchParams(typeof window === 'undefined' ? '' : get(querystring));
+  function initialFacet<T extends string>(key: string, values: readonly T[]): T | 'all' {
+    return values.find(value => value === initialQuery.get(key)) ?? 'all';
+  }
+  let searchQuery = $state(initialQuery.get('q') ?? '');
+  let filterUsage = $state(initialFacet('usage', usageStates));
+  let filterFeature = $state(initialFacet('feature', features.map(feature => feature.id)));
+  let filterHealth = $state(initialFacet('health', healthStates));
+
+  $effect(() => {
+    const filters = {
+      q: searchQuery || null,
+      usage: filterUsage === 'all' ? null : filterUsage,
+      feature: filterFeature === 'all' ? null : filterFeature,
+      health: filterHealth === 'all' ? null : filterHealth,
+    };
+    if (typeof window === 'undefined' || get(location) !== '/services') return;
+    const hash = window.location.hash.slice(1);
+    const queryStart = hash.indexOf('?');
+    if ((queryStart < 0 ? hash : hash.slice(0, queryStart)) !== '/services') return;
+    const currentQuery = queryStart < 0 ? '' : hash.slice(queryStart + 1);
+    const params = new URLSearchParams(currentQuery);
+    for (const [key, value] of Object.entries(filters)) {
+      if (value === null) params.delete(key);
+      else params.set(key, value);
+    }
+    const query = params.toString();
+    if (query === currentQuery) return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(window.history.state, '', `${pathname}${search}#/services${query ? `?${query}` : ''}`);
+  });
   let isInitialLoad = true;
 
   // Delete confirmation state (custom modal due to friction-input)
@@ -47,12 +94,16 @@
 
   // Endpoint drawer
   let showEndpointsDrawer = $state(false);
-  let selectedServiceForEndpoints: Service | null = $state(null);
+  let selectedServiceName: string | null = $state(null);
+  const selectedServiceForEndpoints = $derived(services.find(service => service.name === selectedServiceName));
+  $effect(() => {
+    if (showEndpointsDrawer && !selectedServiceForEndpoints) showEndpointsDrawer = false;
+  });
   let endpointsDrawerTrigger = $state<HTMLElement | null>(null);
 
   let deletingNames = $state(new Set<string>());
 
-  // Open state per row for the industrial action menu
+  let duplicatingNames = $state(new Set<string>());
   let openMenuFor: string | null = $state(null);
 
   async function loadData(silent = false) {
@@ -71,19 +122,20 @@
     }
   }
 
-  async function handleDelete(service: Service) {
+  function handleDelete(service: Service) {
+    openMenuFor = null;
     serviceToDelete = service;
     deleteConfirmationInput = '';
     showDeleteDialog = true;
-    openMenuFor = null;
   }
 
   async function confirmDelete() {
-    if (!serviceToDelete || isReferenced) return;
-    deletingNames.add(serviceToDelete.name);
+    if (!serviceToDelete || !canConfirmDelete || deletingNames.has(serviceToDelete.name)) return;
+    const name = serviceToDelete.name;
+    deletingNames.add(name);
     deletingNames = new Set(deletingNames);
     try {
-      await ServicesAPI.delete(serviceToDelete.name);
+      await ServicesAPI.delete(name);
       toast.show($_('services.deleted'), 'success');
       showDeleteDialog = false;
       await loadData();
@@ -96,10 +148,8 @@
         toast.show(e instanceof Error ? e.message : $_('services.deleteFailed'), 'error');
       }
     } finally {
-      if (serviceToDelete) {
-        deletingNames.delete(serviceToDelete.name);
-        deletingNames = new Set(deletingNames);
-      }
+      deletingNames.delete(name);
+      deletingNames = new Set(deletingNames);
       serviceToDelete = null;
       deleteConfirmationInput = '';
     }
@@ -115,12 +165,14 @@
     push('/services/new');
   }
 
-  function handleEdit(name: string) {
-    push(`/services/edit/${encodeURIComponent(name)}`);
+  function handleEdit(name: string, section?: string) {
+    push(`/services/edit/${encodeURIComponent(name)}${section ? `?section=${section}` : ''}`);
   }
 
   async function handleDuplicate(service: Service) {
     openMenuFor = null;
+    if (duplicatingNames.has(service.name)) return;
+    duplicatingNames = new Set(duplicatingNames).add(service.name);
     try {
       const newName = `${service.name}-copy`;
       const duplicatedService = { ...duplicateEditorService(service), name: newName };
@@ -129,70 +181,172 @@
       await loadData();
     } catch (e: any) {
       toast.show(e.message, 'error');
+    } finally {
+      duplicatingNames.delete(service.name);
+      duplicatingNames = new Set(duplicatingNames);
     }
   }
 
   function openEndpointsDrawer(service: Service) {
     endpointsDrawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    selectedServiceForEndpoints = service;
+    selectedServiceName = service.name;
     showEndpointsDrawer = true;
   }
 
-  let serviceViewModels = $derived(services.map((service) => {
+
+  function getServiceActivity(service: Service, runtime: typeof $runtimeUpstreams) {
+    const enabled = service.endpoints.filter(endpoint => !endpoint.is_disabled);
+    if (enabled.length === 0) return { status: 'none' } as const;
+    if (runtime?.availability !== 'complete') return { status: 'unavailable', reason: runtimeAvailabilityKey(runtime) } as const;
+    let activeRequests = 0;
+    for (const endpoint of enabled) {
+      const count = findRuntimeUpstream(runtime, service._uid ?? '', endpoint._uid)?.active_request_count;
+      if (count == null || count > Number.MAX_SAFE_INTEGER - activeRequests) return { status: 'unavailable', reason: 'runtime.unavailable' } as const;
+      activeRequests += count;
+    }
+    return { status: 'complete', activeRequests } as const;
+  }
+
+  const serviceViewModels = $derived(services.map(service => {
     const consumers = getServiceConsumers(service._uid ?? '', routes, services);
     const health = getServiceHealthAggregate(service, $runtimeUpstreams, services);
-    return { service, consumers, health, isUnreferenced: consumers.count === 0 };
+    const consumerLinks: { type: 'service' | 'route'; name: string }[] = [
+      ...consumers.services.map(item => ({ type: 'service' as const, name: item.name })),
+      ...consumers.routes.map(route => ({ type: 'route' as const, name: route.path })),
+    ];
+    return { service, consumerLinks, health, activity: getServiceActivity(service, $runtimeUpstreams), badges: getServiceFeatureBadges(service),
+      preview: summarizeServiceTargets(service, services, $runtimeUpstreams), isUnreferenced: consumers.count === 0 };
   }));
 
-  let summary = $derived({
-    totalServices: services.length,
-    healthy: serviceViewModels.filter((vm) => vm.health.state === 'healthy').length,
-    degraded: serviceViewModels.filter((vm) => vm.health.state === 'degraded').length,
-    unhealthy: serviceViewModels.filter((vm) => vm.health.state === 'unhealthy').length,
-    empty: serviceViewModels.filter((vm) => vm.health.state === 'empty').length,
-    unknown: serviceViewModels.filter((vm) => vm.health.state === 'unknown').length,
-    mixed: serviceViewModels.filter((vm) => vm.health.state === 'mixed').length,
-    totalEndpoints: services.reduce((acc, s) => acc + s.endpoints.length, 0),
-    referenced: serviceViewModels.filter((vm) => !vm.isUnreferenced).length,
-    unreferenced: serviceViewModels.filter((vm) => vm.isUnreferenced).length,
+  const summary = $derived.by(() => {
+    const counts: Record<HealthState, number> = { healthy: 0, degraded: 0, unhealthy: 0, mixed: 0, unknown: 0, neutral: 0, empty: 0 };
+    let unreferenced = 0;
+    for (const vm of serviceViewModels) {
+      counts[vm.health.state]++;
+      if (vm.isUnreferenced) unreferenced++;
+    }
+    return { counts, unreferenced };
+  });
+  const healthSegments = $derived([
+    { count: summary.counts.healthy, color: 'bg-emerald-500' },
+    { count: summary.counts.degraded + summary.counts.mixed, color: 'bg-amber-400' },
+    { count: summary.counts.unhealthy, color: 'bg-red-500' },
+    { count: summary.counts.unknown + summary.counts.neutral + summary.counts.empty, color: 'bg-zinc-600' },
+  ]);
+  const healthChips = $derived($isLoading ? [] : healthStates
+    .filter(state => state === 'healthy' || summary.counts[state] > 0 || filterHealth === state)
+    .map(state => ({ state, count: summary.counts[state], label: $_(statusLabelKey[state]) })));
+
+  const filteredViewModels = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return serviceViewModels.filter(({ service, health, badges, consumerLinks, isUnreferenced }) => {
+      const matchesSearch = !q || service.name.toLowerCase().includes(q) ||
+        (service.description?.toLowerCase().includes(q) ?? false) ||
+        (service.service_references ?? []).some(reference => (services.find(item => item._uid === reference.service_id)?.name ?? reference.service_id).toLowerCase().includes(q)) ||
+        consumerLinks.some(link => link.name.toLowerCase().includes(q)) ||
+        service.endpoints.some(endpoint => endpoint.target.toLowerCase().includes(q));
+      return matchesSearch &&
+        (filterUsage === 'all' || (filterUsage === 'unreferenced') === isUnreferenced) &&
+        (filterFeature === 'all' || badges.some(badge => badge.id === filterFeature)) &&
+        (filterHealth === 'all' || health.state === filterHealth);
+    });
+  });
+  const anyFiltersActive = $derived(!!searchQuery || filterUsage !== 'all' || filterFeature !== 'all' || filterHealth !== 'all');
+  const usageFilterOptions = $derived($isLoading ? [] : [
+    { value: 'all', label: $_('services.filters.usage.all') },
+    { value: 'referenced', label: $_('services.filters.usage.referenced') },
+    { value: 'unreferenced', label: $_('services.filters.usage.unreferenced') },
+  ]);
+  const featureFilterOptions = $derived($isLoading ? [] : [
+    { value: 'all', label: $_('services.filters.feature.all') },
+    ...features.map(feature => ({ value: feature.id, label: $_(feature.labelKey) })),
+  ]);
+  const healthFilterOptions = $derived($isLoading ? [] : [
+    { value: 'all', label: $_('services.filters.health.all') },
+    ...healthStates.map(state => ({ value: state, label: $_(statusLabelKey[state]) })),
+  ]);
+  function clearFilters() {
+    searchQuery = '';
+    filterUsage = 'all';
+    filterFeature = 'all';
+    filterHealth = 'all';
+  }
+
+  const runtimeActivity = $derived.by(() => {
+    const endpoints = new Map<string, { ownerUid: string; endpointUid: string | undefined }>();
+    for (const service of services) {
+      const ownerUid = service._uid ?? '';
+      for (const endpoint of service.endpoints) {
+        if (!endpoint.is_disabled) endpoints.set(JSON.stringify([ownerUid, endpoint._uid]), { ownerUid, endpointUid: endpoint._uid });
+      }
+    }
+    if (!endpoints.size) return { status: 'none' } as const;
+    const runtime = $runtimeUpstreams;
+    if (runtime?.availability !== 'complete') return { status: 'unavailable', reason: runtimeAvailabilityKey(runtime) } as const;
+    let activeRequests = 0;
+    let activeEndpoints = 0;
+    for (const { ownerUid, endpointUid } of endpoints.values()) {
+      const count = findRuntimeUpstream(runtime, ownerUid, endpointUid)?.active_request_count;
+      if (count == null || count > Number.MAX_SAFE_INTEGER - activeRequests) return { status: 'unavailable', reason: 'runtime.unavailable' } as const;
+      activeRequests += count;
+      if (count > 0) activeEndpoints++;
+    }
+    return { status: 'complete', activeRequests, activeEndpoints } as const;
   });
 
-  let filteredViewModels = $derived(serviceViewModels.filter((vm) => {
-    const q = searchQuery.toLowerCase();
-    return (
-      vm.service.name.toLowerCase().includes(q) ||
-      (vm.service.description?.toLowerCase().includes(q) ?? false) ||
-      (vm.service.service_references ?? []).some(reference => (services.find(service => service._uid === reference.service_id)?.name ?? reference.service_id).toLowerCase().includes(q)) ||
-      vm.consumers.services.some(service => service.name.toLowerCase().includes(q)) ||
-      vm.service.endpoints.some((e) => e.target.toLowerCase().includes(q)) ||
-      vm.consumers.routePaths.some((p) => p.toLowerCase().includes(q))
-    );
-  }));
-
-  let refreshInterval: any;
   onMount(() => {
     loadData();
-    refreshInterval = setInterval(() => loadData(true), 5000);
-  });
-  onDestroy(() => {
-    if (refreshInterval) clearInterval(refreshInterval);
+    const refreshInterval = setInterval(() => loadData(true), 5000);
+    return () => clearInterval(refreshInterval);
   });
 
-  // Close any open dropdown when clicking outside
   function handleDocClick(e: MouseEvent) {
-    if (openMenuFor && !(e.target as HTMLElement).closest('[data-row-menu]')) {
+    if (openMenuFor && !(e.target instanceof Element && e.target.closest('[data-row-menu]'))) {
       openMenuFor = null;
     }
   }
 
   function handleEsc(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (e.key !== 'Escape') return;
+    if (openMenuFor) {
       e.stopPropagation();
-      if (openMenuFor) openMenuFor = null;
-      else if (showDeleteDialog) cancelDelete();
+      openMenuFor = null;
+    } else if (showDeleteDialog) {
+      e.stopPropagation();
+      cancelDelete();
     }
   }
 </script>
+
+{#snippet serviceSearch(id: string)}
+  <div class="relative min-w-0 flex-1">
+    <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
+    <Input {id} type="search" size="sm" placeholder={$_('services.searchPlaceholder')} aria-label={$_('services.searchPlaceholder')} class="pl-8" bind:value={searchQuery} />
+  </div>
+{/snippet}
+
+{#snippet serviceFilters(autoWidth: boolean)}
+  <BSelect options={usageFilterOptions} bind:value={filterUsage} placeholder={$_('services.filters.usage.all')}
+    ariaLabel={$_('services.filters.usage.all')} {autoWidth} size="small" class="min-w-0 {filterUsage !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
+  <BSelect options={featureFilterOptions} bind:value={filterFeature} placeholder={$_('services.filters.feature.all')}
+    ariaLabel={$_('routes.tableHeaders.features')} {autoWidth} size="small" class="min-w-0 {filterFeature !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
+  <BSelect options={healthFilterOptions} bind:value={filterHealth} placeholder={$_('services.filters.health.all')}
+    ariaLabel={$_('routes.tableHeaders.health')} {autoWidth} size="small" class="min-w-0 {filterHealth !== 'all' ? 'ring-1 ring-nexus-500' : ''}" />
+{/snippet}
+
+{#snippet resetFilters()}
+  {#if anyFiltersActive}
+    <Button variant="ghost" size="sm" onclick={clearFilters} class="shrink-0">{$_('common.reset')}</Button>
+  {/if}
+{/snippet}
+
+{#snippet summaryChip(label: string, count: number, selected: boolean, onclick: () => void, dot: (typeof dotStatus)[ServiceTargetPreviewState])}
+  <button type="button" aria-pressed={selected} {onclick}
+    class="inline-flex items-center gap-1.5 whitespace-nowrap border px-2 py-0.5 font-mono text-2xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {selected ? 'border-nexus-500 bg-nexus-500/10 text-zinc-100' : 'border-carbon-600 bg-carbon-900/60 text-zinc-400 hover:border-carbon-500 hover:text-zinc-200'}">
+    <StatusDot status={dot} />
+    {label} <span class="tabular-nums">{count}</span>
+  </button>
+{/snippet}
 
 <svelte:window onclick={handleDocClick} onkeydown={handleEsc} />
 
@@ -218,292 +372,179 @@
     </div>
   </div>
 
-  <!-- ===== KPI strip =============================================== -->
-  <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-    <KpiCard label={$_('services.summary.totalServices')} value={summary.totalServices} unit="UNITS">
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
-      </svg>
-      <div slot="foot" class="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
-          <StatusDot status="ok" />
-          <span class="text-emerald-300">{summary.healthy}</span>
-        </span>
-        {#if summary.degraded > 0}
-          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
-            <StatusDot status="warn" />
-            <span class="text-amber-300">{summary.degraded}</span>
-          </span>
-        {/if}
-        {#if summary.unhealthy > 0}
-          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
-            <StatusDot status="danger" />
-            <span class="text-red-300">{summary.unhealthy}</span>
-          </span>
-        {/if}
-        {#if summary.empty > 0}
-          <span class="flex items-center gap-1.5 font-mono text-2xs uppercase tracking-command">
-            <StatusDot status="idle" />
-            <span class="text-zinc-500">{summary.empty}</span>
-          </span>
-        {/if}
-        {#if summary.unknown > 0}
-          <span class="text-sm text-zinc-400">{$_('upstreamsModal.statusUnknown')}: {summary.unknown}</span>
-        {/if}
-        {#if summary.mixed > 0}
-          <span class="text-sm text-amber-400">{$_('runtime.mixed')}: {summary.mixed}</span>
-        {/if}
-      </div>
-    </KpiCard>
-
-    <KpiCard label={$_('services.summary.totalEndpoints')} value={summary.totalEndpoints} unit="EP">
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2" />
-      </svg>
-    </KpiCard>
-
-    <KpiCard
-      label={$_('services.summary.referenced')}
-      value={summary.referenced}
-      unit="LINKED"
-      tone="accent"
-    >
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-nexus-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
-      </svg>
-    </KpiCard>
-
-    <KpiCard
-      label={$_('services.summary.unreferenced')}
-      value={summary.unreferenced}
-      unit="ORPHAN"
-      tone={summary.unreferenced > 0 ? 'warn' : 'auto'}
-      stripe={summary.unreferenced > 0 ? 'amber' : 'orange'}
-    >
-      <svg slot="icon-head" viewBox="0 0 24 24" class="h-3.5 w-3.5 text-zinc-500" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-      </svg>
-    </KpiCard>
-  </section>
-
-  <!-- ===== Filter panel =========================================== -->
-  <PanelCard title={$_('routes.filters.label')} tag="FILTER" flush>
-    <div class="px-4 py-3">
-      <label class="block">
-        <span class="nx-field-label block mb-1.5">// {$_('common.search')}</span>
-        <div class="relative">
-          <svg class="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-500 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <Input
-            type="text"
-            placeholder={$_('common.search')}
-            class="pl-9"
-            bind:value={searchQuery}
-          />
-        </div>
-      </label>
-    </div>
-  </PanelCard>
-
-  <!-- ===== Content ================================================ -->
-  <p class="text-sm text-zinc-400" role="status">{$_(runtimeAvailabilityKey($runtimeUpstreams))}</p>
   {#if loading}
-    <PanelCard title={$_('services.title')} tag="LOADING">
-      <LoadingIndicator label="LOADING SERVICE INVENTORY" />
+    <PanelCard title={$_('services.listTitle')}>
+      <LoadingIndicator label={$_('common.loading')} />
     </PanelCard>
   {:else if error}
-    <PanelCard title={$_('common.error')} tag="ERR" stripe="red">
-      <p class="font-mono text-xs uppercase tracking-command text-red-300">{error}</p>
+    <PanelCard title={$_('common.error')} stripe="red">
+      <p class="text-sm text-red-300">{error}</p>
     </PanelCard>
-  {:else if serviceViewModels.length === 0}
-    <PanelCard title={$_('services.noServices')} tag="EMPTY" stripe="zinc">
-      <div class="py-10 text-center space-y-4">
-        <p class="text-sm text-zinc-400 max-w-md mx-auto">
-          {$_('services.noServicesMessage')}
-        </p>
-      <Button onclick={handleCreate} data-testid="service-new-button">
-          <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4">
+  {:else if services.length === 0}
+    <PanelCard title={$_('services.noServices')} stripe="zinc">
+      <div class="space-y-4 py-10 text-center">
+        <p class="mx-auto max-w-md text-sm text-zinc-400">{$_('services.noServicesMessage')}</p>
+        <Button onclick={handleCreate} data-testid="service-new-button">
+          <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
           </svg>
           {$_('services.createFirst')}
         </Button>
       </div>
     </PanelCard>
-  {:else if filteredViewModels.length === 0}
-    <PanelCard title={$_('routes.noMatchingRoutes')} tag="NO MATCH" stripe="amber">
-      <div class="py-10 text-center">
-        <p class="text-sm text-zinc-400 max-w-md mx-auto">
-          {$_('routes.noMatchingMessage')}
-        </p>
-      </div>
-    </PanelCard>
   {:else}
-    <!-- Summary header (also doubles as a section label) -->
-    <div class="grid grid-cols-1 md:grid-cols-[repeat(auto-fit,minmax(min(100%,360px),1fr))] gap-3" data-testid="services-board">
-      {#each filteredViewModels as vm (vm.service.name)}
-        <PanelCard
-          title={vm.service.name}
-          stripe={vm.health.state === 'unhealthy' ? 'red' : vm.health.state === 'degraded' || vm.health.state === 'mixed' ? 'amber' : vm.health.state === 'healthy' ? 'emerald' : 'zinc'}
-          corners={false}
-          class="flex flex-col"
-        >
-          <!-- top-right actions overlay -->
-          <svelte:fragment slot="actions">
-            <div class="flex items-center gap-1" data-row-menu>
-              <IconButton size="sm" title={$_('common.edit')}  on:click={() => handleEdit(vm.service.name)}>
-                <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                </svg>
-              </IconButton>
-              <div class="relative">
-                <IconButton
-                  size="sm"
-                  title={$_('common.show')}
-                  on:click={() => (openMenuFor = openMenuFor === vm.service.name ? null : vm.service.name)}
-                >
-                  <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8">
-                    <circle cx="12" cy="5" r="1.5" fill="currentColor" /><circle cx="12" cy="12" r="1.5" fill="currentColor" /><circle cx="12" cy="19" r="1.5" fill="currentColor" />
-                  </svg>
-                </IconButton>
-                {#if openMenuFor === vm.service.name}
-                  <div class="absolute right-0 top-full mt-1 w-40 border border-carbon-500 bg-carbon-900 shadow-industrial-lg p-1 z-30">
-                    <button
-                      class="w-full text-left px-3 py-1.5 font-mono text-label uppercase tracking-command text-zinc-300 hover:text-nexus-300 hover:bg-carbon-800 transition-colors flex items-center gap-2"
-                      onclick={() => handleDuplicate(vm.service)}
-                    >
-                      <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="1.8">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                      </svg>
-                      <span>{$_('common.copy')}</span>
-                    </button>
-                    <button
-                      class="w-full text-left px-3 py-1.5 font-mono text-label uppercase tracking-command text-red-300 hover:text-red-200 hover:bg-red-500/10 transition-colors flex items-center gap-2"
-                      onclick={() => handleDelete(vm.service)}
-                      disabled={deletingNames.has(vm.service.name)}
-                    >
-                      <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="1.8">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                      </svg>
-                      <span>{$_('common.delete')}</span>
-                    </button>
-                  </div>
-                {/if}
-              </div>
-            </div>
-          </svelte:fragment>
-
-          <div class="flex flex-col gap-3" data-testid="service-card">
-            <!-- description -->
-            {#if vm.service.description}
-              <p class="text-xs text-zinc-500 line-clamp-2" title={vm.service.description}>
-                {vm.service.description}
-              </p>
-            {/if}
-
-            <!-- stats row -->
-            <div
-              class="flex flex-wrap items-center justify-between gap-3 border border-carbon-600 bg-carbon-950/60 px-3 py-2"
-              data-testid="service-stats"
-            >
-              <HealthSummary aggregate={vm.health} />
-              <div class="flex flex-wrap items-center gap-4 font-mono">
-                <div class="flex flex-col items-end gap-1">
-                  <span class="text-xs text-zinc-400">{$_('services.endpointLabel')}</span>
-                  <span class="text-sm text-zinc-200 tabular-nums">{vm.service.endpoints.length}</span>
-                </div>
-                <div class="flex flex-col items-end gap-1">
-                  <span class="text-xs text-zinc-400">{$_('services.serviceLabel')}</span>
-                  <span class="text-sm text-zinc-200 tabular-nums">{vm.service.service_references?.length ?? 0}</span>
-                </div>
-                <div class="flex flex-col items-end gap-1">
-                  <span class="text-xs text-zinc-400">{$_('services.consumerLabel')}</span>
-                  <span class="text-sm text-zinc-200 tabular-nums">{vm.consumers.count}</span>
-                </div>
-                {#if vm.service.plugins && vm.service.plugins.length > 0}
-                  <div class="flex flex-col items-end gap-1">
-                    <span class="text-xs text-zinc-400">{$_('services.pluginLabel')}</span>
-                    <span class="text-sm text-nexus-300 tabular-nums">{vm.service.plugins.length}</span>
-                  </div>
-                {/if}
-              </div>
-            </div>
-
-            <!-- direct upstream targets -->
-            <div>
-              <div class="flex justify-between items-center mb-1.5">
-                <span class="nx-label">// {$_('services.targetsPreview')}</span>
-                {#if vm.service.endpoints.length + (vm.service.service_references?.length ?? 0) > 0}
-                  <button
-                    class="font-mono text-2xs uppercase tracking-command text-nexus-300 hover:text-nexus-200 hover:underline transition-colors"
-                    onclick={() => openEndpointsDrawer(vm.service)}
-                    data-testid="view-all-endpoints"
-                  >
-                    {$_('services.viewTargets')} →
-                  </button>
-                {/if}
-              </div>
-              <ServiceTargets service={vm.service} {services} compact onshowall={() => openEndpointsDrawer(vm.service)} />
-            </div>
-
-            <!-- referenced-by -->
-            <div class="pt-3 border-t border-carbon-600">
-              <span class="nx-label block mb-1.5">// {$_('services.referencedBy')}</span>
-              <div class="flex flex-wrap gap-1.5" data-testid="consumer-tags">
-                {#each vm.consumers.services as consumer}<RelationshipLink type="service" name={consumer.name} />{/each}
-                {#each vm.consumers.routes as route}
-                  <RelationshipLink type="route" name={route.path} className="text-label" />
-                {:else}
-                  {#if !vm.consumers.services.length}<span class="font-mono text-2xs uppercase tracking-command text-zinc-600">— {$_('services.noReferences')}</span>{/if}
-                {/each}
-              </div>
-            </div>
+    <PanelCard title={$_('services.listTitle')}
+      class="[&>.nx-panel-head]:flex-wrap [&>.nx-panel-head]:gap-y-2 [&>.nx-panel-head>div:last-child]:ml-auto [&_.nx-panel-head-title]:basis-auto [&_.nx-panel-head-title]:flex-wrap [&_.nx-panel-head-title>.truncate]:shrink-0"
+      flush>
+      <div slot="title-extra" class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-normal normal-case tracking-normal"
+        role="group" aria-label={$_('services.summary.label')} data-testid="service-summary-strip">
+        <span class="whitespace-nowrap border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-zinc-300">{anyFiltersActive ? `${filteredViewModels.length} / ${services.length}` : services.length}</span>
+        <div class="hidden h-1.5 w-12 shrink-0 overflow-hidden bg-carbon-700 sm:flex" aria-hidden="true">
+          {#each healthSegments as segment (segment.color)}
+            <span class={segment.color} style:width={`${segment.count / services.length * 100}%`}></span>
+          {/each}
+        </div>
+        {#each healthChips as chip (chip.state)}
+          {@render summaryChip(chip.label, chip.count, filterHealth === chip.state, () => { filterHealth = filterHealth === chip.state ? 'all' : chip.state; }, dotStatus[chip.state])}
+        {/each}
+        {#if summary.unreferenced > 0 || filterUsage === 'unreferenced'}
+          {@render summaryChip($_('services.summary.unreferenced'), summary.unreferenced, filterUsage === 'unreferenced', () => { filterUsage = filterUsage === 'unreferenced' ? 'all' : 'unreferenced'; }, 'warn')}
+        {/if}
+      </div>
+      <div slot="actions" class="flex flex-wrap items-center gap-x-2 gap-y-1"
+        title={$_('services.summary.activeTooltip') + (runtimeActivity.status === 'unavailable' ? ` ${$_(runtimeActivity.reason)}` : '')}>
+        <span class="nx-label">{$_('services.summary.activeRequests')}</span>
+        {#if runtimeActivity.status === 'complete'}
+          <span class="font-mono text-sm tabular-nums {runtimeActivity.activeRequests > 0 ? 'font-semibold text-nexus-300' : 'text-zinc-200'}">{runtimeActivity.activeRequests}</span>
+          {#if runtimeActivity.activeEndpoints > 0}
+            <span class="font-mono text-2xs text-zinc-400">· {$_('services.summary.activeEndpoints', { values: { count: runtimeActivity.activeEndpoints } })}</span>
+          {/if}
+        {:else}
+          <span class="font-mono text-sm text-zinc-400" aria-label={$_(runtimeActivity.status === 'none' ? 'runtime.notApplicable' : runtimeActivity.reason)}>—</span>
+        {/if}
+      </div>
+      <div class="border-b border-carbon-600 bg-carbon-900/40 px-4 py-2.5" role="group" aria-label={$_('common.filter')}>
+        <div class="hidden flex-wrap items-center gap-2 lg:flex">
+          {@render serviceSearch('services-search')}
+          {@render serviceFilters(true)}
+          {@render resetFilters()}
+        </div>
+        <div class="space-y-2 lg:hidden">
+          <div class="flex items-center gap-2">
+            {@render serviceSearch('services-mobile-search')}
+            {@render resetFilters()}
           </div>
-        </PanelCard>
-      {/each}
-    </div>
+          <div class="grid grid-cols-3 gap-2">{@render serviceFilters(false)}</div>
+        </div>
+      </div>
+      {#if filteredViewModels.length === 0}
+        <div class="space-y-2 px-4 py-8 text-center">
+          <h2 class="text-base font-semibold text-zinc-100">{$_('services.noMatchingServices')}</h2>
+          <p class="text-sm text-zinc-400">{$_('services.noMatchingMessage')}</p>
+          <Button variant="ghost" size="sm" onclick={clearFilters}>{$_('services.resetFilters')}</Button>
+        </div>
+      {:else}
+        <div class="grid grid-cols-1 gap-3 bg-carbon-950/60 p-3 md:grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))]" data-testid="services-board">
+          {#each filteredViewModels as { service, health, activity, badges, preview, consumerLinks, isUnreferenced } (service._uid ?? service.name)}
+            {@const childCount = service.service_references?.length ?? 0}
+            {@const pluginCount = service.plugins?.length ?? 0}
+            <PanelCard
+              title={service.name}
+              stripe={health.state === 'unhealthy' ? 'red' : health.state === 'degraded' || health.state === 'mixed' ? 'amber' : health.state === 'healthy' ? 'emerald' : 'zinc'}
+              variant="flat"
+              corners={false}
+              fillBody
+            >
+              <svelte:fragment slot="actions">
+                <EntityCardActions
+                  open={openMenuFor === service.name}
+                  editTitle={$_('common.edit')}
+                  moreTitle={$_('common.show')}
+                  copyLabel={$_('common.copy')}
+                  deleteLabel={$_('common.delete')}
+                  copyDisabled={duplicatingNames.has(service.name)}
+                  deleteDisabled={deletingNames.has(service.name)}
+                  onedit={() => handleEdit(service.name)}
+                  ontoggle={() => (openMenuFor = openMenuFor === service.name ? null : service.name)}
+                  oncopy={() => handleDuplicate(service)}
+                  ondelete={() => handleDelete(service)}
+                />
+              </svelte:fragment>
+              <div class="flex flex-1 flex-col gap-3" data-testid="service-card">
+                {#if service.description}
+                  <p class="line-clamp-2 text-xs text-zinc-400" title={service.description}>{service.description}</p>
+                {/if}
+                <div class="flex flex-wrap items-center justify-between gap-3 border border-carbon-600 bg-carbon-950/60 px-3 py-2" data-testid="service-stats">
+                  <HealthSummary aggregate={health} />
+                  <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 font-mono">
+                    <div class="flex flex-col items-end gap-0.5">
+                      <span class="text-xs text-zinc-400">{$_('services.endpointLabel')}</span>
+                      <span class="text-sm tabular-nums text-zinc-200">{service.endpoints.length}</span>
+                    </div>
+                    {#if childCount > 0}
+                      <div class="flex flex-col items-end gap-0.5">
+                        <span class="text-xs text-zinc-400">{$_('services.serviceLabel')}</span>
+                        <span class="text-sm tabular-nums text-zinc-200">{childCount}</span>
+                      </div>
+                    {/if}
+                    {#if consumerLinks.length > 0}
+                      <div class="flex flex-col items-end gap-0.5">
+                        <span class="text-xs text-zinc-400">{$_('services.consumerLabel')}</span>
+                        <span class="text-sm tabular-nums text-zinc-200">{consumerLinks.length}</span>
+                      </div>
+                    {/if}
+                    {#if pluginCount > 0}
+                      <div class="flex flex-col items-end gap-0.5">
+                        <span class="text-xs text-zinc-400">{$_('services.pluginLabel')}</span>
+                        <span class="text-sm tabular-nums text-nexus-300">{pluginCount}</span>
+                      </div>
+                    {/if}
+                    {#if activity.status === 'complete' && activity.activeRequests > 0}
+                      <div class="flex flex-col items-end gap-0.5" title={$_('services.cardActiveTooltip')}>
+                        <span class="text-xs text-zinc-400">{$_('services.summary.activeRequests')}</span>
+                        <span class="text-sm tabular-nums font-semibold text-nexus-300">{activity.activeRequests}</span>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+                {#if badges.length}
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each badges as badge (badge.id)}
+                      <FeatureBadge {badge} className="shrink-0 whitespace-nowrap" onclick={() => handleEdit(service.name, badge.section)}
+                        title={$isLoading || !badge.labelKey ? badge.label : $_('routes.featureJumpTooltip', { values: { feature: $_(badge.labelKey) } })} />
+                    {/each}
+                  </div>
+                {/if}
+                <ServiceTargetPreviewList {preview} onopen={() => openEndpointsDrawer(service)} />
+              </div>
+              <div slot="foot" class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1" data-testid="consumer-tags">
+                {#if isUnreferenced}
+                  <span class="inline-flex items-center gap-1.5 font-mono text-label text-amber-300"><StatusDot status="warn" />{$_('services.unreferenced')}</span>
+                {:else}
+                  <span class="nx-label shrink-0">// {$_('services.referencedBy')}</span>
+                  {#each consumerLinks.slice(0, 4) as { type, name } (`${type}:${name}`)}
+                    <RelationshipLink {type} {name} className="min-w-0 max-w-full text-label" />
+                  {/each}
+                  {#if consumerLinks.length > 4}
+                    <span class="font-mono text-label tabular-nums text-zinc-400" title={consumerLinks.map(link => link.name).join(', ')}>+{consumerLinks.length - 4}</span>
+                  {/if}
+                {/if}
+              </div>
+            </PanelCard>
+          {/each}
+        </div>
+      {/if}
+    </PanelCard>
   {/if}
 
   <!-- ===== Endpoints drawer ===================================== -->
-  <Sheet.Root bind:open={showEndpointsDrawer} preventScroll closeFocus={() => endpointsDrawerTrigger}>
-    <Sheet.Content
-      side="right"
-      class="flex !h-dvh !w-full !max-w-5xl !gap-0 !p-0 flex-col overflow-hidden border-carbon-600 bg-carbon-950 shadow-industrial-lg"
-      closeLabel={$_('common.close')}
-      closeClass="!right-5 !top-3 flex h-8 w-8 items-center justify-center border border-carbon-500 text-zinc-400 !opacity-100"
-      aria-label={$_('services.targetsTitle')}
-    >
-      {#if selectedServiceForEndpoints}
-        <header class="flex shrink-0 items-center justify-between px-5 py-3 pr-16 border-b border-carbon-600 bg-carbon-900">
-          <div class="flex min-w-0 items-center gap-2.5">
-            <span class="nx-stripe" aria-hidden="true"></span>
-            <div class="flex min-w-0 flex-col leading-tight">
-              <span class="nx-label-sm">// {$_('services.targetsTitle')}</span>
-              <Sheet.Title class="nx-display truncate text-base font-normal text-zinc-50" title={selectedServiceForEndpoints.name}>{selectedServiceForEndpoints.name}</Sheet.Title>
-            </div>
-          </div>
-        </header>
-
-        <div class="shrink-0 px-5 py-3 border-b border-carbon-600 bg-carbon-900/60 space-y-2">
-          <span class="font-mono text-label uppercase tracking-command text-zinc-400">
-            {$_('services.targetsCount', { values: { endpoints: selectedServiceForEndpoints.endpoints.length, services: selectedServiceForEndpoints.service_references?.length ?? 0 } })}
-          </span>
-          <Sheet.Description class="text-sm text-zinc-400">{$_('services.targetsHelp')}</Sheet.Description>
-          {#if selectedServiceForEndpoints.service_references?.length}
-            <p class="text-sm text-zinc-400">{$_('services.referenceHealthHelp')}</p>
-          {/if}
-        </div>
-
-        <div class="min-h-0 flex-1 overflow-auto">
-          <ServiceTargets service={selectedServiceForEndpoints} {services} />
-        </div>
-
-        <footer class="shrink-0 px-5 py-3 border-t border-carbon-600 bg-carbon-900 flex justify-end">
-          <Sheet.Close class={buttonVariants({ variant: 'default' })}>{$_('common.close')}</Sheet.Close>
-        </footer>
-      {/if}
-    </Sheet.Content>
-  </Sheet.Root>
+  <TargetsDrawer
+    bind:open={showEndpointsDrawer}
+    owner={selectedServiceForEndpoints}
+    title={selectedServiceForEndpoints?.name ?? ''}
+    {services}
+    trigger={endpointsDrawerTrigger}
+  />
 
   <!-- ===== Delete confirmation (custom modal — has friction input) ==== -->
   {#if showDeleteDialog && serviceToDelete}
@@ -555,7 +596,7 @@
             </p>
 
             <label class="block space-y-1.5">
-              <span class="nx-label">// {$_('services.deleteUnreferencedFriction')}</span>
+              <span class="nx-field-label">{$_('services.deleteUnreferencedFriction')}</span>
               <Input
                 type="text"
                 value={deleteConfirmationInput}

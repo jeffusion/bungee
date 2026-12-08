@@ -280,6 +280,14 @@
     "editService": "Edit Service"
   },
   "services": {
+    "listTitle": "Service List",
+    "searchPlaceholder": "Search services, targets, or consumers...",
+    "noMatchingServices": "No matching services",
+    "noMatchingMessage": "Try adjusting your search or filter criteria",
+    "resetFilters": "Reset Filters",
+    "targetsOverflowSummary": "{groups} more target group(s) ({total} total)",
+    "endpointGroupTooltip": "{target} · {count} instance(s) (healthy {healthy} · unhealthy {unhealthy} · disabled {disabled})",
+    "disabledCount": "{count} disabled",
     "title": "Services",
     "subtitle": "Define reusable endpoint pools shared across routes",
     "newService": "New Service",
@@ -299,7 +307,6 @@
     "deleteUnreferencedFriction": "Please type the service name to confirm:",
     "brokenServiceWarning": "Service \"{name}\" does not exist.",
     "referencedBy": "Referenced by",
-    "noReferences": "No routes reference this service",
     "noUsageRecord": "Never used",
     "justNow": "just now",
     "minutesAgo": "{count} min ago",
@@ -307,18 +314,27 @@
     "daysAgo": "{count} day ago",
     "monthsAgo": "{count} mo ago",
     "summary": {
-      "totalServices": "Total Services",
-      "healthy": "Healthy",
-      "degraded": "Degraded",
-      "unhealthy": "Unhealthy",
-      "empty": "Empty",
-      "totalEndpoints": "Total Endpoints",
-      "referenced": "Referenced",
-      "unreferenced": "Unreferenced"
+      "label": "Service status summary",
+      "unreferenced": "Unreferenced",
+      "activeRequests": "In-flight",
+      "activeEndpoints": "{count} active endpoints",
+      "activeTooltip": "Live in-flight requests across all unique enabled direct service endpoints (shown only when runtime observation is complete)."
+    },
+    "filters": {
+      "usage": {
+        "all": "All reference states",
+        "referenced": "Referenced",
+        "unreferenced": "Unreferenced"
+      },
+      "feature": {
+        "all": "All features"
+      },
+      "health": {
+        "all": "All health states"
+      }
     },
     "unreferenced": "Unreferenced",
     "targetsCount": "{endpoints} endpoints · {services} services",
-    "consumersCount": "{count} consumers",
     "viewTargets": "View All",
     "endpointLabel": "Endpoints",
     "serviceLabel": "Services",
@@ -329,6 +345,7 @@
     "targetsHelp": "Direct targets only, including disabled entries.",
     "referenceHealthHelp": "Services show child service health, without aggregated request metrics.",
     "referenceHealthTooltip": "Summarized child service health, not this target's own circuit state.",
+    "cardActiveTooltip": "Live in-flight requests across this service's enabled direct endpoints (excluding referenced child services; shown only when runtime observation is complete).",
     "referenceHealthCounts": "Healthy {healthy}/{total} · Half-open {halfOpen} · Mixed {mixed} · Unknown {unknown} · Unhealthy {unhealthy} · Disabled {disabled}",
     "missingReference": "Missing service",
     "pluginLabel": "Plugins"
@@ -548,8 +565,22 @@
     },
     "resetFilters": "Reset Filters",
     "importAllFailed": "{failed} route(s) failed to import",
-    "sortByRoute": "Sort by route path",
-    "sortByHealth": "Sort by health status",
+    "cardActiveTooltip": "Live in-flight requests across unique enabled upstream endpoints reachable from this route (deduplicated across service references; shown only when runtime observation is complete).",
+    "sort": {
+      "label": "Sort",
+      "default": "Default order",
+      "pathAsc": "Path: A → Z",
+      "pathDesc": "Path: Z → A",
+      "healthIssuesFirst": "Health: issues first",
+      "healthHealthyFirst": "Health: healthy first"
+    },
+    "card": {
+      "responseRulesCount": "{count} response rule(s)",
+      "rewriteTag": "Rewrite",
+      "editResponse": "Response",
+      "configureTarget": "Set target",
+      "noTargetConfigured": "No forwarding target configured"
+    },
     "featureJumpTooltip": "Open {feature} settings",
     "summary": {
       "label": "Route status summary",
@@ -594,11 +625,9 @@
       "unhealthy": "Has Issues"
     },
     "tableHeaders": {
-      "route": "Route",
       "target": "Target",
       "features": "Features",
-      "health": "Health",
-      "actions": "Actions"
+      "health": "Health"
     },
     "filters": {
       "label": "Filter",
@@ -626,13 +655,10 @@
     "targetTypes": {
       "service": "Service",
       "customEndpoints": "Custom Endpoints",
-      "directResponse": "Direct Response",
       "missingService": "Missing Service",
-      "empty": "Empty",
       "endpointCount": "endpoints"
     },
     "health": {
-      "notApplicable": "N/A",
       "directResponseTooltip": "Direct response routes do not require upstream health checks"
     }
   },

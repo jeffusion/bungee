@@ -280,6 +280,14 @@
     "editService": "编辑服务"
   },
   "services": {
+    "listTitle": "服务列表",
+    "searchPlaceholder": "搜索服务名、目标或引用方...",
+    "noMatchingServices": "没有匹配的服务",
+    "noMatchingMessage": "请尝试调整搜索或筛选条件",
+    "resetFilters": "重置筛选",
+    "targetsOverflowSummary": "还有 {groups} 组目标（共 {total} 项）",
+    "endpointGroupTooltip": "{target} · 共 {count} 个实例（健康 {healthy} · 异常 {unhealthy} · 禁用 {disabled}）",
+    "disabledCount": "禁用 {count}",
     "title": "服务管理",
     "subtitle": "定义可在多个路由间共享的可重用端点池",
     "newService": "新建服务",
@@ -299,7 +307,6 @@
     "deleteUnreferencedFriction": "请输入服务名称以确认：",
     "brokenServiceWarning": "服务 \"{name}\" 不存在。",
     "referencedBy": "引用自",
-    "noReferences": "暂无路由引用此服务",
     "noUsageRecord": "无记录",
     "justNow": "刚刚",
     "minutesAgo": "{count} 分钟前",
@@ -307,18 +314,27 @@
     "daysAgo": "{count} 天前",
     "monthsAgo": "{count} 个月前",
     "summary": {
-      "totalServices": "服务总数",
-      "healthy": "健康",
-      "degraded": "亚健康",
-      "unhealthy": "不健康",
-      "empty": "无端点",
-      "totalEndpoints": "端点总数",
-      "referenced": "已引用",
-      "unreferenced": "未引用"
+      "label": "服务状态摘要",
+      "unreferenced": "未引用",
+      "activeRequests": "进行中请求",
+      "activeEndpoints": "{count} 个活跃端点",
+      "activeTooltip": "所有服务的唯一已启用直属端点的实时进行中请求数（仅在运行观测完整时展示）。"
+    },
+    "filters": {
+      "usage": {
+        "all": "全部引用状态",
+        "referenced": "已引用",
+        "unreferenced": "未引用"
+      },
+      "feature": {
+        "all": "全部功能"
+      },
+      "health": {
+        "all": "全部健康状况"
+      }
     },
     "unreferenced": "未引用",
     "targetsCount": "{endpoints} 个端点 · {services} 个服务",
-    "consumersCount": "{count} 个消费者",
     "viewTargets": "查看全部",
     "endpointLabel": "端点",
     "serviceLabel": "服务",
@@ -329,6 +345,7 @@
     "targetsHelp": "仅显示直接目标，包含禁用项。",
     "referenceHealthHelp": "服务显示子服务健康，不汇总请求指标。",
     "referenceHealthTooltip": "状态来自子服务健康汇总，不代表当前目标自身的熔断状态。",
+    "cardActiveTooltip": "当前服务已启用直属端点的实时进行中请求数（不含引用的子服务；仅在运行观测完整时展示）。",
     "referenceHealthCounts": "健康 {healthy}/{total} · 半开恢复中 {halfOpen} · 状态不一致 {mixed} · 未知 {unknown} · 异常 {unhealthy} · 禁用 {disabled}",
     "missingReference": "服务缺失",
     "pluginLabel": "插件"
@@ -548,8 +565,22 @@
     },
     "resetFilters": "重置筛选",
     "importAllFailed": "共 {failed} 个路由导入失败",
-    "sortByRoute": "按路由路径排序",
-    "sortByHealth": "按健康状况排序",
+    "cardActiveTooltip": "当前路由可达的唯一已启用上游端点的实时进行中请求数（跨服务引用已去重；仅在运行观测完整时展示）。",
+    "sort": {
+      "label": "排序",
+      "default": "默认顺序",
+      "pathAsc": "路径 A → Z",
+      "pathDesc": "路径 Z → A",
+      "healthIssuesFirst": "健康：异常优先",
+      "healthHealthyFirst": "健康：健康优先"
+    },
+    "card": {
+      "responseRulesCount": "{count} 条响应规则",
+      "rewriteTag": "重写",
+      "editResponse": "响应配置",
+      "configureTarget": "配置目标",
+      "noTargetConfigured": "未配置转发目标"
+    },
     "featureJumpTooltip": "前往「{feature}」配置",
     "summary": {
       "label": "路由状态摘要",
@@ -594,11 +625,9 @@
       "unhealthy": "有异常"
     },
     "tableHeaders": {
-      "route": "路由",
       "target": "目标",
       "features": "功能",
-      "health": "健康状况",
-      "actions": "操作"
+      "health": "健康状况"
     },
     "filters": {
       "label": "筛选",
@@ -626,13 +655,10 @@
     "targetTypes": {
       "service": "服务",
       "customEndpoints": "自定义端点",
-      "directResponse": "直接响应",
       "missingService": "缺失服务",
-      "empty": "空",
       "endpointCount": "个端点"
     },
     "health": {
-      "notApplicable": "不适用",
       "directResponseTooltip": "直接响应路由不需要上游健康检查"
     }
   },
