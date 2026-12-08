@@ -1,3 +1,10 @@
+# [6.25.0](https://github.com/jeffusion/bungee/compare/v6.24.0...v6.25.0) (2026-12-08)
+
+
+### Features
+
+* **token-metering:** 支持 Gemini v1internal 封装协议统计与测速 ([25aea17](https://github.com/jeffusion/bungee/commit/25aea1715bbcc22b30836736e820ae5b60d5002b))
+
 # [6.24.0](https://github.com/jeffusion/bungee/compare/v6.23.0...v6.24.0) (2026-12-07)
 
 
