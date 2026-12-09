@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { createProgram } from '../../src/index';
 
-function command(name: string) {
-  const result = createProgram().commands.find((candidate) => candidate.name() === name);
+function command(name: string, root = createProgram()) {
+  const commands = name === 'export' || name === 'import' ? root.commands.find(candidate => candidate.name() === 'config')!.commands : root.commands;
+  const result = commands.find((candidate) => candidate.name() === name);
   if (result === undefined) throw new Error(`Command ${name} is not registered`);
   return result;
 }
@@ -22,18 +23,13 @@ describe('management command registration', () => {
   for (const name of ['ui', 'export', 'import']) {
     test(`${name} parses the Management server default port`, async () => {
       const cli = createProgram();
-      const registered = cli.commands.find((candidate) => candidate.name() === name);
-      if (registered === undefined) throw new Error(`Command ${name} is not registered`);
+      const registered = command(name, cli);
       let parsed: Record<string, string | undefined> | undefined;
       registered.action((options: Record<string, string | undefined>) => {
         parsed = options;
       });
 
-      const args = name === 'export'
-        ? ['node', 'bungee', name, '--file', '/tmp/config.json']
-        : name === 'import'
-          ? ['node', 'bungee', name, '--file', '/tmp/config.json']
-          : ['node', 'bungee', name];
+      const args = name === 'ui' ? ['node', 'bungee', name] : ['node', 'bungee', 'config', name, '--file', '/tmp/config.json'];
       await cli.parseAsync(args);
       expect(parsed?.port).toBe('8089');
     });
@@ -47,6 +43,18 @@ describe('management command registration', () => {
       expect(registered.helpInformation()).toContain('Management server port');
       expect(registered.helpInformation()).toContain('Management server host');
     }
+  });
+  test('groups config commands, starts only in the background, and selects error logs', () => {
+    const cli = createProgram();
+    expect(cli.commands.map(entry => entry.name()).sort()).toEqual([
+      'config', 'init', 'logs', 'oauth-callback', 'recover', 'restart', 'start', 'status', 'stop', 'ui', 'upgrade',
+    ]);
+    expect(command('config', cli).commands.map(entry => entry.name()).sort()).toEqual(['export', 'import']);
+    expect(command('start', cli).options.some(option => option.long === '--detach')).toBeFalse();
+    for (const name of ['start', 'restart']) {
+      expect(command(name, cli).options.find(option => option.long === '--workers')?.defaultValue).toBeUndefined();
+    }
+    expect(command('logs', cli).options.find(option => option.long === '--error')?.short).toBe('-e');
   });
   test('help exposes optional administrator recovery and removes management-key rotation', () => {
     expect(command('recover').helpInformation()).not.toContain('management-key');

@@ -50,7 +50,7 @@ export class UpdateController {
     this.store = null;
     this.unavailable = null;
     const platform = options.platform ?? process.platform;
-    if (!options.offline && platform !== 'linux' && platform !== 'darwin') this.unavailable = 'windows_runtime';
+    if (!options.offline && platform !== 'linux' && platform !== 'darwin') this.unavailable = 'unsupported_platform';
     else if (!options.offline && !options.compiled) this.unavailable = 'source_runtime';
     else if (!options.root) this.unavailable = 'install_unavailable';
     else {

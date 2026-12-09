@@ -41,6 +41,8 @@ These plugins ship with Bungee but are not required for ordinary reverse proxyin
 
 ### CLI
 
+The npm CLI manages local Linux and macOS runtimes. For container deployments, use the separate Docker Compose workflow below.
+
 ```bash
 npx @jeffusion/bungee@latest upgrade
 npx @jeffusion/bungee@latest init

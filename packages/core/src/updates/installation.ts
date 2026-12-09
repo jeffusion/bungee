@@ -9,18 +9,19 @@ export const ACTIVE_UPDATE_PHASES = new Set<UpdateOperation['phase']>(['download
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 export function installationRoot(path: string): string {
+  if (process.platform !== 'linux' && process.platform !== 'darwin') throw new UpdateError('unsupported_platform');
   if (!isAbsolute(path)) throw new UpdateError('install_unavailable');
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const stat = lstatSync(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== 'win32'
-    && (stat.uid !== process.getuid!() || (stat.mode & 0o022) !== 0))) throw new UpdateError('install_unavailable');
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid!()
+    || (stat.mode & 0o022) !== 0) throw new UpdateError('install_unavailable');
   return realpathSync(path);
 }
 
 export function readPrivateText(path: string, limit = 16_384): string {
   const stat = lstatSync(path);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > limit
-    || (process.platform !== 'win32' && (stat.uid !== process.getuid!() || (stat.mode & 0o022) !== 0))) throw new UpdateError('install_unavailable');
+    || stat.uid !== process.getuid!() || (stat.mode & 0o022) !== 0) throw new UpdateError('install_unavailable');
   return readFileSync(path, 'utf8');
 }
 
@@ -32,10 +33,8 @@ export function atomicWrite(path: string, value: string): void {
   finally { closeSync(fd); }
   try { renameSync(temporary, path); }
   finally { if (existsSync(temporary)) unlinkSync(temporary); }
-  if (process.platform !== 'win32') {
-    const directory = openSync(dirname(path), 'r');
-    try { fsyncSync(directory); } finally { closeSync(directory); }
-  }
+  const directory = openSync(dirname(path), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 export function selectedVersion(root: string): string | null {

@@ -20,7 +20,7 @@ export type ProcessTreeSnapshot = Readonly<{
 const BOOT_PREFIX = '--bungee-daemon-boot=';
 const PROBE_TIMEOUT_MS = 5_000;
 const execFile = promisify(nodeExecFile);
-const PS_OPTIONS = { timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' as const, maxBuffer: 64 * 1024, windowsHide: true, env: { ...process.env, LC_ALL: 'C', LANG: 'C' } };
+const PS_OPTIONS = { timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' as const, maxBuffer: 64 * 1024, env: { ...process.env, LC_ALL: 'C', LANG: 'C' } };
 export type DarwinSnapshotOptions = Readonly<{
   readonly execFile?: typeof execFile;
   readonly liveness?: (pid: number) => Promise<ProcessAliveProbe>;

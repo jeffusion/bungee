@@ -5,7 +5,7 @@ import { PluginJournalRecovery } from './plugin-journal-recovery';
 import { kernelMonotonicNowNs, readKernelDeadlineClockId } from './kernel-monotonic-clock';
 import {ComponentRecoveryStopped, type ComponentRecovery} from './component-recovery';
 import type {HeldProcessLifetimeGuardFacts} from '../supervision/process-lifetime-guard';
-import {resolvePublicationPolicy, type DaemonMetadataV1, type Sha256Digest} from '@jeffusion/bungee-types';
+import {resolvePublicationPolicy, type DaemonMetadataV1, type DaemonRuntimeStatus, type Sha256Digest} from '@jeffusion/bungee-types';
 import type { AsyncConfigRepository, AsyncConfigRepositoryOptions } from '../config-storage/async-config-repository';
 import { PluginStateClient, type PluginStateOpenOptions } from '../plugin-state/client';
 import { PLUGIN_STORAGE_OPERATIONS, type PluginStorageOperation } from '../plugin-state/storage-rpc';
@@ -112,6 +112,7 @@ import { createMasterPluginCatalogApi } from './master-plugin-catalog-api';
 import { reconcilePluginDependencies } from './reconcile-plugin-dependencies';
 import { createMasterUIHandler } from '../ui/server';
 import { createDaemonShutdownHandler } from '../daemon-control';
+import { CORE_HOST_VERSION } from '../core-version';
 import type { DaemonBootstrap } from '../daemon-control/bootstrap';
 
 export type MasterProcessContext = {
@@ -551,7 +552,7 @@ export async function startMasterComposition(
   let handlerReady = false;
   let diskPublished = false;
   let shutdownRequested = false;
-  let updateReadiness = (): { management: boolean; data: boolean } => ({ management: false, data: false });
+  let updateReadiness = (): DaemonRuntimeStatus['health'] => ({ live: true, management: false, data: false, degraded: true });
   let daemonArmPromise: Promise<void> | null = null;
   let controlApi: ReturnType<typeof createConfigControlApi> | null = null;
   let masterUIHandler: ((request: Request) => Promise<Response | null>) | null = null;
@@ -3012,6 +3013,14 @@ export async function startMasterComposition(
     ));
     daemonControl = daemonBootstrap === null ? null : createDaemonShutdownHandler({
       updates: dependencies.updates,
+      status: () => ({
+        running_version: CORE_HOST_VERSION,
+        management_host: options.managementHost,
+        management_port: resources.listener?.port ?? options.managementPort,
+        proxy_host: options.host,
+        proxy_port: options.port,
+        health: updateReadiness(),
+      }),
       metadata: () => daemonMetadata!,
       isReady: () => handlerReady,
       onShutdownRequested: () => { dependencies.updates?.cancel(); return requestShutdown(); },

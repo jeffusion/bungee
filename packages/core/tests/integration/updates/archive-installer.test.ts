@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { installBinaryArchive, parseTarListing } from '../../../src/updates/archive-installer';
+import { installBinaryArchive } from '../../../src/updates/archive-installer';
 
 const roots: string[] = [];
 
@@ -25,11 +25,6 @@ afterEach(() => {
 });
 
 describe('installBinaryArchive', () => {
-  test.skipIf(process.platform !== 'win32')('normalizes CRLF and Windows separators in Windows tar listings', () => {
-    expect(parseTarListing('.\\bungee-windows.exe\r\n.\\plugins\\\r\nplugins\\example\\index.js\r\n'))
-      .toEqual(['bungee-windows.exe', 'plugins/', 'plugins/example/index.js']);
-  });
-
   test('extracts a real archive into a versioned executable layout', () => {
     // Given
     const root = mkdtempSync(join(tmpdir(), 'bungee-binary-install-'));
@@ -49,7 +44,7 @@ describe('installBinaryArchive', () => {
     expect(existsSync(join(root, 'bin', '4.2.0', 'plugins', 'example', 'index.js'))).toBe(true);
   });
 
-  test.skipIf(process.platform === 'win32')('executes the installed POSIX fixture', () => {
+  test('executes the installed POSIX fixture', () => {
     const root = mkdtempSync(join(tmpdir(), 'bungee-binary-executable-'));
     roots.push(root);
     const binaryName = 'bungee-linux';
@@ -104,7 +99,7 @@ describe('installBinaryArchive', () => {
     })).toThrow(/Unexpected binary archive entry|Invalid plugin artifact/);
   });
 
-  test.skipIf(process.platform === 'win32')('rejects a hostile literal backslash filename on POSIX', () => {
+  test('rejects a hostile literal backslash filename on POSIX', () => {
     const root = mkdtempSync(join(tmpdir(), 'bungee-binary-backslash-'));
     roots.push(root);
     const binaryName = 'bungee-linux';

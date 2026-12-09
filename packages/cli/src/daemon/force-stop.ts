@@ -1,20 +1,14 @@
-import { execFile as nodeExecFile } from 'node:child_process';
+import { assertSupportedLocalPlatform } from '../config/platform';
 import { realpathSync } from 'node:fs';
-import { join, win32 } from 'node:path';
-import { promisify } from 'node:util';
 import type { DaemonMetadataV1 } from '@jeffusion/bungee-types';
 import { captureDarwinProcessTree, captureProcessTree, processTreeDepth, readDarwinProcessSnapshot, readProcessTreeSnapshot, sameProcessTreeSnapshot, type ProcessTreeSnapshot } from './process-tree';
-import type { MarkerProbe, ProcessIdentity, ProcessProbe } from './process-identity';
+import type { ProcessIdentity, ProcessProbe } from './process-identity';
 
-const execFile = promisify(nodeExecFile);
-const TASKKILL_OPTIONS = { timeout: 5_000, killSignal: 'SIGKILL' as const, maxBuffer: 64 * 1024, windowsHide: true };
 
 export type ForceStopDependencies = Readonly<{
   platform: NodeJS.Platform;
   probeProcess: (pid: number, identity: ProcessIdentity, bootNonce: string) => Promise<ProcessProbe>;
-  findProcess: (bootNonce: string) => Promise<MarkerProbe>;
   kill: (pid: number, signal: NodeJS.Signals | number) => void | boolean;
-  taskkill?: (pid: number) => Promise<void>;
   now?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
   forceWaitMs?: number;
@@ -24,33 +18,10 @@ export type ForceStopDependencies = Readonly<{
   readSnapshot?: (pid: number, expectedExecutable?: string) => Promise<ProcessTreeSnapshot>;
 }>;
 
-function identityOf(metadata: DaemonMetadataV1): ProcessIdentity { return { executable: metadata.executable, entrypoint: metadata.entrypoint }; }
 function pidOf(metadata: DaemonMetadataV1): number {
   const pid = metadata.pid;
   if (pid === null || !Number.isSafeInteger(pid) || pid <= 0) throw new Error('daemon PID is unavailable for force stop');
   return pid;
-}
-
-export function canonicalTaskkillPath(): string {
-  const root = process.env.SystemRoot;
-  if (root === undefined || root.length === 0) throw new Error('Windows SystemRoot is unavailable');
-  const canonicalRoot = (() => { try { return realpathSync.native(root); } catch { throw new Error('Windows SystemRoot is unavailable'); } })();
-  const expected = join(canonicalRoot, 'System32', 'taskkill.exe');
-  let actual: string;
-  try { actual = realpathSync.native(expected); }
-  catch { throw new Error('Windows taskkill executable is unavailable'); }
-  const normalize = (value: string) => win32.normalize(value).replaceAll('\\', '/').toLowerCase();
-  if (normalize(actual) !== normalize(expected) || !normalize(actual).endsWith('/system32/taskkill.exe')) throw new Error('Windows taskkill executable is invalid');
-  return actual;
-}
-
-export function taskkillInvocation(pid: number): { readonly file: string; readonly args: readonly string[]; readonly options: typeof TASKKILL_OPTIONS } {
-  return { file: canonicalTaskkillPath(), args: ['/PID', String(pid), '/T', '/F'], options: TASKKILL_OPTIONS };
-}
-
-async function taskkill(pid: number): Promise<void> {
-  const invocation = taskkillInvocation(pid);
-  await execFile(invocation.file, [...invocation.args], invocation.options);
 }
 
 function missing(error: unknown): boolean { return error instanceof Error && error.name === 'TargetProcessMissingError'; }
@@ -293,7 +264,7 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
       throw new Error('daemon process did not resume in time');
     };
     const resumeTree = [...stoppedCandidates.values()].sort((left, right) => {
-      const byPid = new Map(stoppedCandidates.values().map((snapshot) => [snapshot.pid, snapshot]));
+      const byPid = new Map([...stoppedCandidates.values()].map((snapshot) => [snapshot.pid, snapshot]));
       return processTreeDepth(right, byPid) - processTreeDepth(left, byPid);
     });
     for (const expected of resumeTree) {
@@ -307,20 +278,6 @@ async function forcePosix(metadata: DaemonMetadataV1, options: ForceStopDependen
 }
 
 export async function forceStopDaemon(metadata: DaemonMetadataV1, options: ForceStopDependencies): Promise<void> {
-  const pid = pidOf(metadata);
-  const identity = identityOf(metadata);
-  if (options.platform === 'win32') {
-    const before = await options.probeProcess(pid, identity, metadata.boot_nonce);
-    if (before === 'unknown') throw new Error('daemon process identity is unknown');
-    if (before !== 'exact') return;
-    let taskkillError: unknown;
-    try { await (options.taskkill ?? taskkill)(pid); }
-    catch (error) { taskkillError = error; }
-    const after = await options.probeProcess(pid, identity, metadata.boot_nonce);
-    if (after === 'unknown') throw taskkillError ?? new Error('forced daemon process identity is unknown');
-    if (after === 'exact') throw taskkillError ?? new Error('forced daemon process did not disappear');
-    if (await options.findProcess(metadata.boot_nonce) !== 'none') throw taskkillError ?? new Error('daemon boot is still present');
-    return;
-  }
+  assertSupportedLocalPlatform(options.platform);
   await forcePosix(metadata, options);
 }

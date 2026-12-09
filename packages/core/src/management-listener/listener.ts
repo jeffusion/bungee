@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
 import { logger } from '../logger';
-import { DAEMON_UPDATES_PATH } from '@jeffusion/bungee-types';
+import { DAEMON_STATUS_PATH, DAEMON_UPDATES_PATH } from '@jeffusion/bungee-types';
 import { PLUGIN_STORAGE_RPC_PATH } from '../data-admission/rpc';
 import { isConfigurationMutationRequest } from '../master-runtime/control-api';
 import { logCleanupMethod, LOG_CLEANUP_WAIT_MS } from '../api/handlers/logs';
@@ -145,7 +145,7 @@ export async function handleManagementRequest(
   const profile = options.profile;
   if (profile === 'master-control') {
     if (isReservedDaemonPath(url.pathname)) {
-      if (![DAEMON_SHUTDOWN_PATH, DAEMON_UPDATES_PATH, `${DAEMON_UPDATES_PATH}/check`].includes(url.pathname) || options.daemonControl === undefined) return notFound();
+      if (![DAEMON_SHUTDOWN_PATH, DAEMON_STATUS_PATH, DAEMON_UPDATES_PATH, `${DAEMON_UPDATES_PATH}/check`].includes(url.pathname) || options.daemonControl === undefined) return notFound();
       return options.daemonControl.handle(request, context);
     }
     if (url.pathname === PLUGIN_STORAGE_RPC_PATH) return await options.controlApi.handle(request) ?? notFound();

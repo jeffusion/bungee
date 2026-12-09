@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { assertWindowsOwnerOnlyFileAcl, secureWindowsOwnerOnlyFileAcl, type WindowsAclAdapter } from '@jeffusion/bungee-types/daemon-file';
+import { assertSupportedLocalPlatform } from './platform';
 
-type FileOptions = { platform?: NodeJS.Platform; windowsAcl?: WindowsAclAdapter };
+type FileOptions = { platform?: NodeJS.Platform };
 const UNSAFE_FILE = 'Plugin secrets key must be an owner-only regular file containing a canonical Base64 key for 32 bytes';
 
 export function pluginSecretsKeyPath(configDbPath: string): string {
@@ -27,18 +27,17 @@ function validateKey(value: string): string {
 }
 
 async function readKeyFile(path: string, options: FileOptions): Promise<string> {
-  const platform = options.platform ?? process.platform;
+  assertSupportedLocalPlatform(options.platform);
   const before = await lstat(path);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error(UNSAFE_FILE);
-  const file = await open(path, constants.O_RDONLY | (platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = await file.stat();
     const verify = (item: typeof opened) => {
       if (!item.isFile() || item.nlink !== 1 || item.dev !== before.dev || item.ino !== before.ino || item.size !== 44
-        || (platform !== 'win32' && ((item.mode & 0o777) !== 0o600 || (process.geteuid && item.uid !== process.geteuid())))) throw new Error(UNSAFE_FILE);
+        || (item.mode & 0o777) !== 0o600 || (process.geteuid && item.uid !== process.geteuid())) throw new Error(UNSAFE_FILE);
     };
     verify(opened);
-    if (platform === 'win32') await assertWindowsOwnerOnlyFileAcl(path, options.windowsAcl);
     const value = await file.readFile('utf8');
     verify(await file.stat());
     const after = await lstat(path);
@@ -58,6 +57,7 @@ export async function readPluginSecretsKey(configDbPath: string, options: FileOp
 
 /** Initialization is the only writer. Existing keys are never replaced. */
 export async function initializePluginSecretsKey(configDbPath: string, suppliedKey?: string, options: FileOptions = {}): Promise<string> {
+  assertSupportedLocalPlatform(options.platform);
   if (suppliedKey !== undefined) validateKey(suppliedKey);
   const path = pluginSecretsKeyPath(configDbPath);
   try {
@@ -80,8 +80,7 @@ export async function initializePluginSecretsKey(configDbPath: string, suppliedK
   const file = await open(path, 'wx', 0o600);
   const created = await file.stat();
   try {
-    if ((options.platform ?? process.platform) === 'win32') await secureWindowsOwnerOnlyFileAcl(path, options.windowsAcl);
-    else await file.chmod(0o600);
+    await file.chmod(0o600);
     await file.writeFile(key);
     await file.sync();
   } catch (error) {

@@ -73,7 +73,7 @@ export async function dispatchProcessRole(
 export async function runMain(): Promise<void> {
   if (process.argv[2] === '--version' && process.argv.length === 3) { console.log(CORE_HOST_VERSION); return; }
   const role = process.env.BUNGEE_ROLE ?? 'master';
-  if (role === 'master') dotenv.config();
+  if (role === 'master' && process.env.DAEMON_MODE !== 'true' && !process.env.BUNGEE_INSTALL_ROOT) dotenv.config();
   let bootNonce: string | null = null;
   try {
     const initIndex = process.argv.indexOf('--initialize-config');

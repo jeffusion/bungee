@@ -177,7 +177,7 @@ test('real page update awaits confirmation before replacing the running binary',
   copyInitialDatabases(data,join(data,'bungee.db'));
   let child:ChildProcess|undefined;
   const manager=new DaemonManager((file,args,options)=>child=spawn(file,[...args],options),undefined,{configDirectory:instance,dataDirectory:data,logsDirectory:logs,runtimeDirectory:run,
-    pidFile:join(instance,'bungee.pid'),logFile:join(logs,'daemon.log'),errorLogFile:join(logs,'daemon-error.log'),
+    logFile:join(logs,'daemon.log'),errorLogFile:join(logs,'daemon-error.log'),
     inheritedEnvironment:env,directLaunch:{executable,entrypoint:null}});
   const endpoint=`http://127.0.0.1:${managementPort}`;
   const metadataPath=join(run,'daemon.json');

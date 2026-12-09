@@ -10,7 +10,7 @@ Bungee stores configuration in SQLite. A configuration storage Worker owns `data
 | Plugin state and secrets | `data/plugin-state.db` | Sibling of the configuration database |
 | Telemetry | `logs/access.db` | `BUNGEE_ACCESS_DB_PATH` |
 
-The configuration and telemetry overrides must be absolute paths. `CONFIG_PATH`, YAML, and JSON configuration files are unsupported.
+Use absolute paths for configuration and telemetry overrides. The [npm CLI](cli.md#persistent-local-environment) resolves its relative overrides against the invocation directory before launching the native runtime. `CONFIG_PATH`, YAML, and JSON configuration files are unsupported.
 
 ## Authentication
 
@@ -262,8 +262,8 @@ LLM / 长连接场景的起始建议（5 / 300 / 10 秒）：
 ## Import And Export
 
 ```bash
-bungee export --file bungee-snapshot.json
-bungee import --file bungee-snapshot.json
+bungee config export --file bungee-snapshot.json
+bungee config import --file bungee-snapshot.json
 ```
 
 With management authentication enabled, add `--token "$SESSION"` using a current Bearer administrator session. Imports do not replace Keys, the administrator, sessions or budget ledgers. Imports replace the complete aggregate; merge import and automatic rollback are intentionally unsupported.

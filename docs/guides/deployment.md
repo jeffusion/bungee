@@ -2,6 +2,8 @@
 
 ## CLI
 
+Use the npm CLI to manage a local Linux or macOS instance. See the [CLI reference](../reference/cli.md) for architecture and tool requirements. Docker follows the separate workflow below.
+
 ```bash
 npx @jeffusion/bungee@latest upgrade
 npx @jeffusion/bungee@latest init
@@ -15,6 +17,7 @@ CLI state lives under `~/.bungee/` by default. Set `BUNGEE_INSTALL_ROOT` to use 
 
 ```text
 ~/.bungee/
+├── .env                  # optional
 ├── version.txt
 ├── bin/<version>/
 ├── run/daemon.json
@@ -24,13 +27,12 @@ CLI state lives under `~/.bungee/` by default. Set `BUNGEE_INSTALL_ROOT` to use 
 │   └── plugin-secrets.key
 ├── logs/access.db
 ├── bungee.log
-├── bungee.error.log
-└── bungee.pid
+└── bungee.error.log
 ```
 
 `version.txt` selects the executable and adjacent plugins in `bin/<version>/`.
-`run/daemon.json` records daemon identity and status; use the CLI commands rather
-than editing it. `bungee.db` stores configuration, `plugin-state.db` stores plugin business state and secrets, and `access.db` stores telemetry. CLI initialization generates and persists the encryption key in the owner-only `plugin-secrets.key` file beside the configuration database. For a supplied key, initialization parameters and precedence are documented in the [CLI reference](../reference/cli.md#bungee-init). Later CLI commands read this file; retain it with database backups. Runtime lock files are separate from these databases; do not delete lock files while Bungee is running.
+`run/daemon.json` records daemon identity and control information; use the CLI commands rather
+than editing it. `bungee.db` stores configuration, `plugin-state.db` stores plugin business state and secrets, and `access.db` stores telemetry. CLI initialization generates and persists the encryption key in the owner-only `plugin-secrets.key` file beside the configuration database. For a supplied key, initialization parameters and precedence are documented in the [CLI reference](../reference/cli.md#bungee-init). Later CLI commands read this file; retain it with database backups. Runtime lock files are separate from these databases; do not delete lock files while Bungee is running. Store repeatable launch settings in the optional [installation environment file](../reference/cli.md#persistent-local-environment).
 
 Storage Workers validate schema and migration prefixes before serving. The observation Worker selects and checks the journal mode using the SQLite runtime actually loaded by Bun; installing a separate sqlite3 CLI does not change that runtime. If an existing WAL database conflicts with the selected mode, startup fails before migrations. Stop the whole instance and back up SQLite side files before offline conversion; never delete a WAL file as a conversion method. See [storage contracts](../architecture/storage.md) and [journal selection](../../packages/core/src/access-database.ts).
 
@@ -124,4 +126,4 @@ Management APIs are anonymous by default, or require the selected administrator 
 
 ## Backup
 
-For a consistent backup, stop the entire instance and preserve `data/` and `logs/`, including all three databases and any SQLite side files. Preserve any separately configured body, header and file-log directories, and keep the stable plugin secrets encryption key separately. Restore the matching data, logs and key before restarting; do not delete runtime lock files as part of database maintenance. Configuration-level rollback uses a previously exported snapshot with `bungee import --file`; there is no automatic rollback API.
+For a consistent backup, stop the entire instance and preserve `data/` and `logs/`, including all three databases and any SQLite side files. Preserve any separately configured body, header and file-log directories, and keep the stable plugin secrets encryption key separately. Restore the matching data, logs and key before restarting; do not delete runtime lock files as part of database maintenance. Configuration-level rollback uses a previously exported snapshot with `bungee config import --file`; there is no automatic rollback API.

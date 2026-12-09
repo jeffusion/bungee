@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { DEFAULT_MANAGEMENT_PORT } from './management';
 
 export type ConfigIoOptions = {
@@ -16,10 +18,6 @@ function endpoint(options: ConfigIoOptions, path: string): string {
   const host = options.host ?? 'localhost';
   const port = options.port ?? DEFAULT_MANAGEMENT_PORT;
   return `http://${host}:${port}/api/config${path === '' ? '' : `/${path}`}`;
-}
-
-async function writeFile(path: string, content: string): Promise<void> {
-  await Bun.write(path, content);
 }
 
 function headers(token: string | undefined): Record<string, string> {
@@ -66,12 +64,12 @@ export async function exportCommand(options: ConfigIoOptions): Promise<void> {
     const body = await response.text();
     throw new Error(`Export failed: ${response.status} ${body}`);
   }
-  await writeFile(options.file, await response.text());
+  await writeFile(options.file, await response.text(), { mode: 0o600 });
   console.log(`Config exported to ${options.file}`);
 }
 
 export async function importCommand(options: ConfigIoOptions): Promise<void> {
-  const snapshot = await Bun.file(options.file).text();
+  const snapshot = await readFile(options.file, 'utf8');
   let envelope: unknown;
   try {
     envelope = JSON.parse(snapshot);
@@ -97,7 +95,7 @@ export async function importCommand(options: ConfigIoOptions): Promise<void> {
     throw new Error('Import failed: current revision response is invalid');
   }
 
-  const mutationId = crypto.randomUUID();
+  const mutationId = randomUUID();
   const response = await fetch(endpoint(options, 'import'), {
     method: 'POST',
     headers: { ...headers(options.token), 'content-type': 'application/json' },

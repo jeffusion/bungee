@@ -100,7 +100,7 @@
     catch { return null; }
   });
   const reasonKeys: Record<string, string> = {
-    source_runtime: 'source', windows_runtime: 'platform',
+    source_runtime: 'source',
     install_unavailable: 'installation', not_writable: 'writable', unsupported_platform: 'platform', unsupported_architecture: 'platform',
     update_busy: 'busy', asset_not_ready: 'asset', version_conflict: 'stale',
     unauthorized: 'unauthorized', forbidden: 'forbidden',

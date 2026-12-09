@@ -12,14 +12,10 @@
     "build": "bun build src/index.ts --outdir dist --target node",
     "test": "bun test"
   },
-  "dependencies": {
+  "devDependencies": {
     "@jeffusion/bungee-core": "workspace:*",
     "@jeffusion/bungee-types": "workspace:*",
-    "cli-progress": "^3.12.0",
     "commander": "^14.0.1"
-  },
-  "devDependencies": {
-    "@types/cli-progress": "^3.11.6"
   },
   "keywords": [
     "reverse-proxy",
