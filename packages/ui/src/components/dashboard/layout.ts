@@ -61,30 +61,57 @@ export interface KpiMetric {
 export const LAYOUT_TEMPLATES = ['api', 'llm'] as const;
 export type LayoutTemplate = typeof LAYOUT_TEMPLATES[number];
 const KPI_IDS = ['kpi.requests', 'kpi.rpm', 'kpi.success', 'kpi.latency', 'kpi.cluster'];
-const TOKEN_IDS = ['plugin:native:token-stats:token-stats-overview', 'plugin:native:token-stats:token-stats-time'];
+const LLM_TEMPLATE_PLUGIN_IDS = [
+  'plugin:native:llm-tps:llm-tps-overview',
+  'plugin:native:token-stats:token-stats-overview',
+  'plugin:native:chatgpt-oauth:chatgpt-quota-usage',
+  'plugin:native:token-stats:token-stats-time',
+  'plugin:native:llm-tps:llm-tps-endpoints',
+  'plugin:native:llm-tps:llm-tps-models',
+] as const;
+export const LLM_TEMPLATE_PLUGIN_COUNT = LLM_TEMPLATE_PLUGIN_IDS.length;
+
 /** Templates are curated starting points; the library still contains every card. */
 export function templateLayout(template: LayoutTemplate, plugins: CardDefinition[] = []): DashboardLayout {
   if (template === 'llm') {
-    const [overview, time] = TOKEN_IDS.map(id => plugins.find(definition => definition.id === id && definition.enabled !== false));
-    const cards: LayoutCard[] = ['kpi.rpm', 'kpi.success', 'kpi.latency'].map((id, index) => ({
-      id, x: index * (overview ? 6 : 10), y: 0, w: overview ? 6 : 10, h: 2,
-    }));
-    if (overview) cards.push({ id: overview.id, x: 18, y: 0, w: 12, h: 2, title: overview.title, pluginName: overview.pluginName });
-    cards.push({ id: 'health.services', x: 0, y: 2, w: 10, h: time ? 8 : 4 });
-    if (time) cards.push({ id: time.id, x: 10, y: 2, w: 20, h: 4, title: time.title, pluginName: time.pluginName });
-    const chartY = time ? 6 : 2;
-    cards.push({ id: 'chart.requests', x: 10, y: chartY, w: 10, h: 4 }, { id: 'chart.latency', x: 20, y: chartY, w: 10, h: 4 },
-      { id: 'health.routes', x: 0, y: chartY + 4, w: 10, h: 8 },
-      { id: 'chart.success', x: 10, y: chartY + 4, w: 10, h: 4 }, { id: 'chart.errors', x: 20, y: chartY + 4, w: 10, h: 4 },
-      { id: 'chart.upstreams', x: 10, y: chartY + 8, w: 10, h: 4 }, { id: 'chart.status', x: 20, y: chartY + 8, w: 10, h: 4 });
-    cards.push({ id: 'health.topology', x: 0, y: chartY + 12, w: GRID_COLUMNS, h: 5 });
-    return finerRows(cards);
+    const [tpsOverview, tokenOverview, quota, tokenTime, tpsEndpoints, tpsModels] = LLM_TEMPLATE_PLUGIN_IDS.map(
+      id => plugins.find(definition => definition.id === id && definition.enabled !== false),
+    );
+    const cards: LayoutCard[] = [];
+    function add(card: string | CardDefinition, x: number, y: number, w: number, h: number) {
+      cards.push(typeof card === 'string' ? { id: card, x, y, w, h }
+        : { id: card.id, x, y, w, h, title: card.title, pluginName: card.pluginName });
+    }
+    const kpiWidth = tokenOverview ? 6 : 10;
+    add('kpi.rpm', 0, 0, kpiWidth, 4);
+    add('kpi.success', kpiWidth, 0, kpiWidth, 4);
+    add(tpsOverview ?? 'kpi.latency', 2 * kpiWidth, 0, kpiWidth, 4);
+    if (tokenOverview) add(tokenOverview, 18, 0, 12, 4);
+    if (quota) add(quota, 0, 4, tokenTime ? 10 : GRID_COLUMNS, 6);
+    if (tokenTime) add(tokenTime, quota ? 10 : 0, 4, quota ? 20 : GRID_COLUMNS, 6);
+
+    const topologyY = quota || tokenTime ? 10 : 4;
+    add('health.topology', 0, topologyY, GRID_COLUMNS, 13);
+    const gridY = topologyY + 13;
+    const left = [tpsEndpoints, tpsModels].filter(card => card !== undefined);
+    const leftCards = [...left, 'health.services'];
+    if (left.length < 2) leftCards.push('health.routes');
+    const leftHeight = 24 / leftCards.length;
+    const charts = [
+      ['chart.requests', 'chart.latency'],
+      ['chart.success', 'chart.errors'],
+      ['chart.upstreams', 'chart.status'],
+    ];
+    leftCards.forEach((card, row) => add(card, 0, gridY + row * leftHeight, 10, leftHeight));
+    charts.forEach((pair, row) => pair.forEach((card, column) => add(card, 10 + column * 10, gridY + row * 8, 10, 8)));
+    cards.sort((a, b) => a.y - b.y || a.x - b.x);
+    return { version: 5, cards, mobile: cards.map(card => ({ id: card.id, height: 'standard' })) };
   }
   const cards: LayoutCard[] = KPI_IDS.map((id, i) => ({ id, x: i * 6, y: 0, w: 6, h: 2 }));
-  const y = 2;
-  cards.push({ id: 'chart.requests', x: 0, y, w: 15, h: 4 }, { id: 'chart.latency', x: 15, y, w: 15, h: 4 });
-  cards.push({ id: 'health.services', x: 0, y: 6, w: 15, h: 6 }, { id: 'health.routes', x: 15, y: 6, w: 15, h: 6 },
-    { id: 'health.topology', x: 0, y: 12, w: GRID_COLUMNS, h: 5 },
+  cards.push(
+    { id: 'health.topology', x: 0, y: 2, w: GRID_COLUMNS, h: 5 },
+    { id: 'chart.requests', x: 0, y: 7, w: 15, h: 4 }, { id: 'chart.latency', x: 15, y: 7, w: 15, h: 4 },
+    { id: 'health.services', x: 0, y: 11, w: 15, h: 6 }, { id: 'health.routes', x: 15, y: 11, w: 15, h: 6 },
     { id: 'chart.failures', x: 0, y: 17, w: GRID_COLUMNS, h: 4 });
   return finerRows(cards);
 }
