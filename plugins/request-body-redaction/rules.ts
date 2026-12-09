@@ -6,8 +6,73 @@ export const MAX_REDACTION_FIELD_LENGTH = 4096;
 export const DEFAULT_REDACTION_REPLACEMENT = '[REDACTED]';
 
 export type RedactionRule = { type: 'literal' | 'regex'; pattern: string; replacement?: string };
-export type CompiledRedactionRule = { matcher: RE2JS; replacement: string };
+export type CompiledReplacementPart = string | number;
+export type CompiledRedactionRule = {
+  matcher: RE2JS;
+  replacement: string;
+  parts: readonly CompiledReplacementPart[] | null;
+};
 type RuleError = 'invalidType' | 'invalidPattern' | 'invalidReplacement' | 'invalidRule';
+
+function appendLiteralPart(parts: CompiledReplacementPart[], text: string): void {
+  if (!text) return;
+  const last = parts[parts.length - 1];
+  if (typeof last === 'string') parts[parts.length - 1] = last + text;
+  else parts.push(text);
+}
+
+function compileReplacementTemplate(replacement: string, groupCount: number, namedGroups: Record<string, number>):
+  Pick<CompiledRedactionRule, 'replacement' | 'parts'> {
+  if (!replacement.includes('$')) return { replacement, parts: null };
+  const parts: CompiledReplacementPart[] = [];
+  let hasGroup = false;
+  let cursor = 0;
+  for (let dollar = replacement.indexOf('$'); dollar !== -1; dollar = replacement.indexOf('$', cursor)) {
+    appendLiteralPart(parts, replacement.slice(cursor, dollar));
+    cursor = dollar + 1;
+    const next = replacement[cursor];
+    let group: number | undefined;
+    if (next === '$') {
+      appendLiteralPart(parts, '$');
+      cursor++;
+      continue;
+    }
+    if (next === '&') {
+      group = 0;
+      cursor++;
+    } else if (next === '<') {
+      const close = replacement.indexOf('>', cursor + 1);
+      if (close > cursor + 1) {
+        const name = replacement.slice(cursor + 1, close);
+        if (Object.hasOwn(namedGroups, name)) {
+          group = namedGroups[name]!;
+          cursor = close + 1;
+        }
+      }
+    } else {
+      const first = replacement.charCodeAt(cursor) - 48;
+      if (first >= 1 && first <= 9 && first <= groupCount) {
+        group = first;
+        cursor++;
+        while (cursor < replacement.length) {
+          const digit = replacement.charCodeAt(cursor) - 48;
+          const candidate: number = group * 10 + digit;
+          if (digit < 0 || digit > 9 || candidate > groupCount) break;
+          group = candidate;
+          cursor++;
+        }
+      }
+    }
+    if (group === undefined) appendLiteralPart(parts, '$');
+    else {
+      parts.push(group);
+      hasGroup = true;
+    }
+  }
+  appendLiteralPart(parts, replacement.slice(cursor));
+  return hasGroup ? { replacement, parts }
+    : { replacement: typeof parts[0] === 'string' ? parts[0] : '', parts: null };
+}
 
 function compileRule(value: unknown): CompiledRedactionRule | RuleError {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -16,11 +81,14 @@ function compileRule(value: unknown): CompiledRedactionRule | RuleError {
   if (type !== 'literal' && type !== 'regex') return 'invalidType';
   if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > MAX_REDACTION_FIELD_LENGTH) return 'invalidPattern';
   if (typeof replacement !== 'string' || replacement.length > MAX_REDACTION_FIELD_LENGTH) return 'invalidReplacement';
+  let matcher: RE2JS;
   try {
-    return { matcher: RE2JS.compile(type === 'literal' ? RE2JS.quote(pattern) : pattern), replacement };
+    matcher = RE2JS.compile(type === 'literal' ? RE2JS.quote(pattern) : pattern);
   } catch {
     return 'invalidPattern';
   }
+  return type === 'literal' ? { matcher, replacement, parts: null }
+    : { matcher, ...compileReplacementTemplate(replacement, matcher.groupCount(), matcher.namedGroups()) };
 }
 
 export function validateRedactionRule(value: unknown): RuleError | null {
@@ -53,10 +121,35 @@ export function applyRedactionRulesInPlace(body: unknown, rules: CompiledRedacti
       do {
         const start = matches.start();
         const end = matches.end();
-        growthBudget -= Math.max(0, rule.replacement.length - (end - start));
+        const parts = rule.parts;
+        let expandedLength = rule.replacement.length;
+        if (parts) {
+          // Check the budget before copying captures into the replacement.
+          expandedLength = 0;
+          for (const part of parts) {
+            if (typeof part === 'string') expandedLength += part.length;
+            else {
+              const groupStart = matches.start(part);
+              if (groupStart >= 0) expandedLength += matches.end(part) - groupStart;
+            }
+          }
+        }
+        growthBudget -= Math.max(0, expandedLength - (end - start));
         if (growthBudget < 0) return null;
-        if (rule.replacement.length !== end - start || !text.startsWith(rule.replacement, start)) replacements++;
-        result += text.slice(cursor, start) + rule.replacement;
+
+        let expanded = rule.replacement;
+        if (parts) {
+          expanded = '';
+          for (const part of parts) {
+            if (typeof part === 'string') expanded += part;
+            else {
+              const groupStart = matches.start(part);
+              if (groupStart >= 0) expanded += text.slice(groupStart, matches.end(part));
+            }
+          }
+        }
+        if (expanded.length !== end - start || !text.startsWith(expanded, start)) replacements++;
+        result += text.slice(cursor, start) + expanded;
         cursor = end;
       } while (matches.find());
       text = result + text.slice(cursor);

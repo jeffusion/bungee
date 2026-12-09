@@ -109,12 +109,49 @@ describe('request-body-redaction rules & plugin', () => {
       { type: 'literal', pattern: '[REDACTED] ', replacement: '' },
     ];
     expect(previewRedactionJson('{"secret":["secret acct-123",true]}', rules)).toEqual({
-      ok: true, output: JSON.stringify({ secret: ['$1', true] }, null, 2), replacements: 3,
+      ok: true, output: JSON.stringify({ secret: ['acct', true] }, null, 2), replacements: 3,
     });
     expect(previewRedactionJson('{', rules)).toEqual({ ok: false, error: 'invalid_json' });
     expect(previewRedactionJson('null', [{ type: 'regex', pattern: '(' }])).toEqual({ ok: false, error: 'invalid_rules' });
     expect(previewRedactionJson(JSON.stringify('a'.repeat(600)), [{ type: 'literal', pattern: 'a', replacement: 'x'.repeat(2048) }]))
       .toEqual({ ok: false, error: 'redaction_output_too_large' });
+  });
+
+  test.each([
+    ['phone prefix and suffix', '(\\d{3})\\d{4}(\\d{4})', '$1****$2', '13812345678', '138****5678'],
+    ['case-insensitive matching', '(?i)(api_key=)\\S+', '$1[REDACTED]', 'API_KEY=example', 'API_KEY=[REDACTED]'],
+    ['longest valid group', '(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)', '$10/$123', 'abcdefghijkl', 'j/l3'],
+    ['group followed by a digit', '(a)', '$10', 'a', 'a0'],
+    ['optional group did not match', '(a)(b)?', '$1[$2]', 'a', 'a[]'],
+    ['named group and whole match', '(?<prefix>acct-)[0-9]+', '$<prefix>[$&]', 'acct-123', 'acct-[acct-123]'],
+    ['RE2 named group', '(?P<prefix>acct-)[0-9]+', '$<prefix>[REDACTED]', 'acct-123', 'acct-[REDACTED]'],
+    ['unknown and unsupported tokens', '(?<prefix>a)', "$<missing>|$<toString>|$2|$0|$01|$`|$'|$x|$", 'left a right', "left $<missing>|$<toString>|$2|$0|$01|$`|$'|$x|$ right"],
+    ['unclosed name before a reference', '(?<prefix>a)', '$<prefix $1', 'a', '$<prefix a'],
+    ['escaped dollars and groups', '(?<prefix>a)', '$$|$$1|$$$1|$$&|$$<prefix>', 'a', '$|$1|$a|$&|$<prefix>'],
+    ['escaped dollars without group references', '(a)', '$$1', 'a', '$1'],
+    ['UTF-16 capture boundaries', '(🔒)\\([^)]*\\)(🎉)', '$2[REDACTED]$1', '中文🔒(secret)🎉', '中文🎉[REDACTED]🔒'],
+  ])('expands regex replacements: %s', (_case, pattern, replacement, input, output) => {
+    expect(previewRedactionJson(JSON.stringify(input), [{ type: 'regex', pattern, replacement }]))
+      .toEqual({ ok: true, output: JSON.stringify(output), replacements: 1 });
+  });
+
+  test('leaves literal replacements unchanged and does not count identical expansions', () => {
+    const replacement = '$1|$$|$&|$<prefix>';
+    expect(previewRedactionJson('"secret"', [{ type: 'literal', pattern: 'secret', replacement }]))
+      .toEqual({ ok: true, output: JSON.stringify(replacement), replacements: 1 });
+    expect(previewRedactionJson('"acct-123"', [{ type: 'regex', pattern: '(acct)-([0-9]+)', replacement: '$1-$2' }]))
+      .toEqual({ ok: true, output: '"acct-123"', replacements: 0 });
+  });
+
+  test('rejects growth from repeated captures in preview and before forwarding', () => {
+    const rules = [{ type: 'regex', pattern: '(.+)', replacement: '$1'.repeat(1026) }];
+    const body = 'a'.repeat(1024);
+    expect(previewRedactionJson(JSON.stringify(body), rules))
+      .toEqual({ ok: false, error: 'redaction_output_too_large' });
+    const { handler } = tapPlugin({ rules });
+    expect(() => handler({ method: 'POST', body })).toThrow(
+      expect.objectContaining({ status: 422, code: 'redaction_output_too_large' }),
+    );
   });
 
   test('stats recorder marks incomplete on failed observation write and control returns 503 when unavailable', async () => {
