@@ -1,10 +1,10 @@
 # 管理认证与访问控制使用指南
 
-Bungee 是个人反向代理。基础功能是 Route、Service 和上游转发；管理入口默认匿名，代理路由默认公开。需要限制访问时，按下文初始化用户认证，并在插件中心按需启用“访问控制”。两者独立，Route 与 Service 编辑器不配置认证。
+Bungee 是反向代理，可按需启用随发行版交付的 AI／LLM 网关插件。核心提供 Route、Service 和上游转发；管理入口默认匿名，代理路由默认公开。需要限制访问时，初始化“用户认证”以保护管理面，并在插件中心按需启用“访问控制”以保护代理路由。两者独立，Route 与 Service 编辑器不配置认证。
 
 ## 初始化
 
-先执行 `bungee init`，再执行 `bungee start`。初始化创建 SQLite 配置库和插件状态库，不生成凭证、不建立管理员。原生入口使用 `--initialize-config <配置库绝对路径>`。`BUNGEE_CONFIG_DB_PATH` 可指定配置库，初始化、启动和恢复必须使用同一路径。
+先执行 `bungee init`，再执行 `bungee start`。CLI 初始化创建 SQLite 配置库和插件状态库，并在配置库旁持久化插件秘密存储加密密钥；不创建管理员、会话或代理 API Key。原生入口使用 `--initialize-config <配置库绝对路径>`。`BUNGEE_CONFIG_DB_PATH` 可指定配置库，初始化、启动和恢复必须使用同一路径。
 
 数据库要求符合[当前基线](../architecture/storage.md#数据库基线与升级)，配置不接受全局／路由 `auth` 字段。未选择管理 provider 时可直接进入 Dashboard；需要保护管理入口时按下述步骤启用用户认证。
 
@@ -12,7 +12,7 @@ Bungee 是个人反向代理。基础功能是 Route、Service 和上游转发�
 
 “用户认证”（`user-auth`）提供多用户管理、本地密码、Google、Microsoft、GitHub 及自定义 OIDC 连接和会话。
 
-1. 使用公开管理地址打开插件中心，启用“用户认证”。浏览器地址必须与配置的 `BUNGEE_PUBLIC_ORIGIN` 一致。
+1. 使用管理地址打开插件中心，启用“用户认证”。配置了 `BUNGEE_PUBLIC_ORIGIN` 时，浏览器 Origin 必须与其一致。
 2. 首次启用时，弹窗填写账号、密码和确认密码。账号名为 1–64 个 ASCII 字符，只允许字母、数字和 `_ . @ -`，首字符必须为字母或数字，保存为小写。密码为 5–32 个 Unicode 码点，允许空格，不做裁剪。
 3. 提交后创建首个账号并启用管理保护，弹窗自动建立 Cookie 会话。平台使用 Cookie-only `GET /api/auth/verify` 核验后，才初始化 Dashboard、导航与插件 API。已有账号时，弹窗只要求账号和密码进行验证。
 4. 若首个账号已保存而后续配置提交失败，账号不会回滚；重新检查状态后使用已有账号验证继续启用。若配置已提交但会话或发布未确认，按弹窗提示恢复并核验，不能将账号创建成功视为启用全部完成。
@@ -39,7 +39,7 @@ CLI 可向 `POST /api/auth/login` 发送 `{username,password,transport:"bearer"}
 
 ## 访问控制与 Key
 
-插件 `key-access` 显示为“访问控制”，设置页统一提供“API Key”和“路由访问”两个入口。
+启用 `key-access` 后，默认导航中的“访问管理 → 访问控制”（`/#/extensions/key-access/settings`）提供“API Key”和“路由访问”两个入口。
 
 1. 创建 Key 时填写名称、可选到期时间及允许路由。Key 明文通过插件 SecretStore 加密保存，可在列表操作列点击“查看”后复制；只有摘要而没有秘密记录的 Key 无法还原明文。
 2. 创建、编辑或快捷关联 Key 只修改 Key 授权，不改变路由公开状态。在“路由访问”中单独调整“是否公开”（打开为公开，关闭为需要 Key）；已有 Key 授权也可以将路由设为公开。
@@ -62,7 +62,7 @@ CLI 可向 `POST /api/auth/login` 发送 `{username,password,transport:"bearer"}
 | `user-auth`（用户认证） | 多用户、本地密码、第三方登录与会话，与代理 Key 独立 |
 | `key-access`（访问控制） | Key 生命周期、受保护路由集合、每 Key 路由与最终模型范围 |
 | `key-rate-limit`（Key 请求限速） | 每 Key 的全实例速率和突发容量，依赖访问控制 |
-| `token-budget`（Key Token 预算） | 日／周／月／累计 Token 或 USD 额度，依赖访问控制、计量与统计定价服务 |
+| `token-budget`（Token预算） | 日／周／月／累计 Token 或 USD 额度，依赖访问控制、计量与统计定价服务 |
 | `token-stats`（Token 统计） | 统计和估算费用，依赖计量与 models-dev 目录，可用于公开路由 |
 | `token-metering` | 全局计量服务，不能绑定 Route、Service 或上游 |
 
@@ -72,7 +72,7 @@ Key 限速或预算停用后，切换点之后的新请求取消对应限制，�
 
 ## 预算与不完整计量
 
-预算可选 tokens 或 usd。Token 额度为正安全整数，美元额度最多六位小数；Token 消耗为 input + output，缓存与 reasoning 不重复累加。预算耗尽返回 429，只阻止新请求；已接纳请求继续，最终用量可能超额。周期可选累计、UTC 日、UTC 周（周一起）或 UTC 月，跨周期流记接纳时的周期。切换模式和单位不重置账本。
+启用 `token-budget` 后，在默认导航的“用量与预算 → Token预算”（`/#/extensions/token-budget/settings`）维护各 Key 的策略和查看额度。预算可选 tokens 或 usd。Token 额度为正安全整数，美元额度最多六位小数；Token 消耗为 input + output，缓存与 reasoning 不重复累加。预算耗尽返回 429，只阻止新请求；已接纳请求继续，最终用量可能超额。周期可选累计、UTC 日、UTC 周（周一起）或 UTC 月，跨周期流记接纳时的周期。切换模式和单位不重置账本。
 
 预算覆盖受保护路由上以该 Key 接纳的调用，不追溯计入公开请求、停用期间请求或无预算请求。实际发送并产生用量的失败及故障转移 attempt 也计入；内部故障转移不重复扣外部请求速率。
 

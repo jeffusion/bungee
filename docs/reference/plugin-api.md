@@ -13,24 +13,38 @@
 | `name`, `version` | 唯一名称、SemVer 版本；与导出构造器元数据一致 |
 | `artifactKind` | runtime 插件为 `runtime-plugin` |
 | `main` | worker 插件入口 |
+| `builtin` | 可选布尔标记；原生静态设置组件要求 `true`，不代表插件已激活 |
 | `runtimeScope` | `scoped`（缺省）、`global` 或 `global-and-scoped`；双作用域插件自动发布全局服务，显式绑定运行自身配置，详见 [LLM 协议适配器](llm-protocol-adapter.md) |
 | `bindingScopes` | 允许直接绑定的作用域：`route`、`service`、`upstream`（Endpoint）。显式声明必须为非空、无重复的列表；`scoped` 和 `global-and-scoped` 缺省允许三者，`global` 不允许声明此字段或直接绑定到这些作用域。 |
 | `bindingConfigMode` | `inline`（缺省）按 `configSchema` 编辑，无字段时不提供编辑操作。`settings-page` 只用于作用域绑定，要求 `contributes.settings` 显式声明静态路径，或在没有设置路径时提供唯一一个静态 `contributes.navigation` 入口。 |
-| `capabilities` | 实际使用的能力，例如 hooks、api、dynamicRuntimeLoad、controlPlane；由严格 parser 校验 |
+| `capabilities` | 运行、控制面及 UI 能力，见下表 |
 | `engines.bungee` | 可运行的宿主版本范围 |
 | `control.entry`, `control.rpc` | 控制面入口、声明的 bound-attempt RPC |
 | `ingress.entry` | ingress 入口，不自动加载 worker 全部代码 |
 | `dependencies` | 必需插件及版本范围，加入自动激活闭包 |
 | `optionalDependencies` | 不支持；依赖图拒绝该字段 |
-| `services` | 提供／消费的 ID、整数契约版本、进程及服务种类 |
+| `services` | 提供／消费的 ID、正整数契约版本、进程及服务种类，见[插件通信](#持久化和插件通信) |
 | `configSchema` | 插件选项字段；类型、默认值、验证和显示规则见类型定义 |
+| `configConstraints` | 跨字段约束；`allowed-tuples` 按 `fields` 顺序列出允许的 `tuples`，可附 `message`。至少引用两个不同、无 `fieldTransform` 的已声明标量字段；`tuples` 至少包含一个不重复的元组，每个元组长度与 `fields` 相同且各值符合对应字段的 schema |
+| `permissions` | 可选且不重复的权限标记：`network`、`filesystem`、`database`、`storage`、`ui:modals`、`ui:popups`、`ui:forms`、`ui:navigation`、`api:routes`、`api:plugins`、`api:logs`。不代替管理 API 授权 |
+| `metadata` | 可选展示字段 `name`、`description`、`icon`；不改变插件身份 |
 | `uiExtensionMode` | none、native-static 或 sandbox-iframe |
 | `ui.components` | 构建期原生组件名称及相对入口 |
-| `contributes` | API、导航、widgets、设置及资源扩展声明 |
+| `contributes` | API、导航、widgets、设置、上游来源及资源扩展等声明，见[贡献声明](#apiui-与资源扩展) |
 | `management.loginComponent`, `management.setupComponent` | 已声明的原生登录、首次账号初始化组件名称 |
 | `translations` | 按语言组织的插件 namespace 翻译 |
 
-完整可运行例子见[最小插件](../guides/plugin-development.md#创建插件)。严格字段和组合约束由 [manifest parser](../../packages/core/src/plugin-manifest-catalog/manifest-parser.ts)维护。声明能力是 Host 授权边界，不是 JavaScript 代码安全沙箱。
+| 能力 | 声明条件 |
+| --- | --- |
+| `hooks` | 插件注册 worker Hook；运行时插件必须至少声明 `hooks` 或 `api` 之一。 |
+| `api` | `contributes.api` 必须声明此能力，并同时声明 `controlPlane` 和 `control` 入口；实际调用仍按当前管理身份授权。 |
+| `nativeWidgetsStatic` | 与 `uiExtensionMode: "native-static"` 成对出现；组件在构建阶段注册。 |
+| `sandboxUiExtension` | 与 `uiExtensionMode: "sandbox-iframe"` 成对出现；iframe 通过受限宿主动作交互。 |
+| `dynamicRuntimeLoad` | 所有 runtime 插件必需，不代表可动态注入原生 UI 组件。 |
+| `controlPlane` | 当且仅当声明 `control` 入口时使用。 |
+| `requestLogging` | 同时要求 `runtimeScope: "global"`、`hooks` 和 `ingress.entry`；见[请求日志扩展](#请求日志扩展)。 |
+
+完整可运行例子见[最小插件](../guides/plugin-development.md#创建插件)。严格字段和组合约束由 [manifest parser](../../packages/core/src/plugin-manifest-catalog/manifest-parser.ts)维护。声明能力是 Host 授权边界，不是 JavaScript 代码安全沙箱。iframe 的权限标记如何对应宿主动作，见[沙箱策略](../../packages/core/src/ui/plugin-sandbox-policy.ts)。
 
 ## 插件实例
 
@@ -81,22 +95,27 @@ worker 初始化的 `PluginInitContext.signal?` 传递宿主关闭／候选取�
 | `onBeforeRequest` | 串行瀑布 | 返回修改后的 MutableRequestContext |
 | `onValidateOutbound` | 串行瀑布 | 读取最终深冻结的 OutboundValidationContext，发送前校验 |
 | `onInterceptRequest` | 串行 Bail | 返回 InterceptResult 或不拦截 |
+| `onDispatchRequest` | 串行 Bail | 返回编译目标、协议及可选准备回调，或不接管；见[内部调度](#内部调度与准备) |
 | `onResponse` | 串行瀑布，参数为 Response、ResponseContext | 返回 Response |
 | `onRawResponse` | 原始响应边界 | 返回 RawResponseResult；严格完成／错误契约见类型 |
 | `onStreamChunk` | 串行 Map | 封套数组；null 或空数组过滤，多个输出为 N:M |
 | `onFlushStream` | 串行瀑布 | 返回剩余 SSEEnvelope 数组 |
 | `onError`, `onFinally` | 并行通知 | 错误观察、清理与完成通知 |
+| `onAttemptObservation` | 独立有界的只读并行观察 | 接收 `AttemptObservationEvent`，不改写请求或决定重试；异步回调须遵守 `isActive` 租约 |
+| `onWebSocketSessionMode` | 入口路由级串行 Bail，参数为请求 `URL` | 返回 `responses` 选择宿主管理的 Responses 会话；不选择则走直通路径 |
 | `onWebSocketHandshake` | 握手瀑布 | 握手上下文，不处理 HTTP body |
 | `onWebSocketObservation` | 独立有界只读观察 | 遵守 isActive 租约 |
 | `onRequestLog` | 全局同步 Bail | 声明 `requestLogging` 的采集插件返回 `true` |
 | `onRequestLogBody` | 入口路由优先的同步 Bail | 返回正文解析函数或流式解析器，`null` 跳过，`undefined` 继续匹配 |
 | `onRequestLogApplication` | 入口路由级同步 Bail | 返回本次访问的应用协议观察器 |
 
-网关阶段 Hook（`onGateway*`）、准入与 attempt 观察的全部签名见 Hook 定义。平台装配要求必需网关阶段恰好一个 provider；普通 scoped 插件不应重复注册核心阶段提供者。
+网关阶段 Hook（`onGateway*`）、准入与观察的全部签名见 Hook 定义。`onAttemptObservation` 提供尝试身份和 `selected`、`request`、`response`、`incomplete`、`end`、`request-end` 等生命周期事件；每次 `await` 后及更新观察者自身状态前检查 `isActive()`。平台装配要求必需网关阶段恰好一个 provider；普通 scoped 插件不应重复注册核心阶段提供者。
 
 请求顺序为 Global → Route → 外层 Service → 内层 Service → Endpoint。同层 stage 与同名覆盖保持各自作用域语义。每个响应 Hook 家族按 Endpoint → 内层 Service → 外层 Service → Route → Global → dispatch adapter 运行。Service 请求 Hook 每个调用帧执行一次，Endpoint 请求 Hook 每次物理尝试执行；Service 切换不重跑祖先请求 Hook。
 
 `RawResponseContext` 与 `ResponseContext` 的必填可写字段 `responseOrigin` 标识当前响应结果的语义来源（`upstream` 或 `gateway`）。解码、脱敏和保留原结果含义的协议转换继承来源；插件提供独立的本地结果时，必须在返回前设为 `gateway`。来源跨响应 Hook 与作用域继承，不能因创建 `new Response`、状态码变化或正文表示变化自行推断，也不能将网关结果重新标为上游结果。
+
+`RawResponseContext.redactDiagnostic?(message)` 脱敏宿主为该尝试获取的凭据，不向插件暴露秘密。先提取必要的有界诊断，再用该函数处理；它不是任意秘密探测器，也不能让原始正文或堆栈变得适合写入诊断。没有该函数时仍不得附带未经检查的上游内容。
 
 本地适配或视图校验失败应通过既有结构化 completion 报告失败及原因；包装成协议错误 JSON 不会使其成为上游协议终态。真实上游响应码仍属于对应 attempt，不因本地替换而修改。
 
@@ -242,7 +261,17 @@ worker 的远程 KV 无本地缓存；`flush()` 等待调用前本能力已受�
 
 `AttemptObservationEvent`、`WebSocketObservationEvent` 的 `observedAtMonotonicMs` 在 Host 产生事件时、观察队列入队前捕获。只在同一 attempt 内计算差值，不能跨进程比较绝对值。`TokenMeteringResult.generationDurationMs` 仅对完整成功流提供：从上游转换前首个非空文本、推理或工具参数输出，到所有已观察输出分支的完成标记；没有完整完成标记时使用正常流 EOF。此字段要求 Host 正常完成，且无明确协议失败、响应错误或观察丢失；`generationOutput` 提供对应输出的 `tokens` 和 `source`（official 或 estimated），不要求输入用量已知。生成观测独立于既有会计 `outcome`、`observationIncomplete` 和用量字段：会计层仍可因缺少协议完成标记或完整官方用量判为 failed 或 incomplete，预算与原有 Token 统计继续使用会计字段。非流式、未观察到首输出、缺少时间或非正耗时不提供生成耗时；输出未知或部分估算时不提供 `generationOutput`。
 
-同进程服务通过 `context.services.consume` 使用已声明的 provider、ID 和版本；跨进程使用声明的 RPC，事件、snapshot 和可靠 channel 使用各自契约。消费另一个插件的 namespace 不是通信接口。声明例子可查 [model-mapping manifest](../../plugins/model-mapping/manifest.json)和[插件服务类型](../../packages/core/src/plugin-services.ts)。
+`services.provides` 和 `services.consumes` 使用 `id`、正整数契约 `version`、`process`（`worker`、`control` 或 `ingress`）与 `kind` 声明服务。消费方额外指定提供插件 `plugin`。`scope` 仅支持 `global`（默认）；不支持可选服务。使用以下 SDK 能力，不直接读取另一个插件的状态命名空间：
+
+| `kind` | `context.services` 接口与用途 |
+| --- | --- |
+| `local`（默认） | `publish` / `consume`：同进程受控对象门面。 |
+| `rpc` | `rpc`：声明式异步数据调用，不能传递进程内句柄。 |
+| `events` | `events`：瞬时通知与持久化至少一次交付的主题。 |
+| `snapshot` | `snapshot`：带摘要校验的不可变版本快照。 |
+| `stream` | `stream`：有界、可取消的分块字节通道。 |
+
+使用可选的 RPC 或通道能力前，先检查宿主是否已授予。声明例子可查 [model-mapping manifest](../../plugins/model-mapping/manifest.json)和[插件服务类型](../../packages/core/src/plugin-services.ts)。
 
 Stream 的读信用 `creditBytes` 和 duplex 的 `readCreditBytes` 均以字节计，默认及最大值为 245760（240 KiB，即四个 60 KiB chunk），超限以 `invalid` 拒绝。消费数据后只等量返还信用；绝对窗口为恢复偏移加已消费字节数加固定信用额度，心跳重发不会增加额度。写信用上限仍为 491520（480 KiB）。这些是插件通信的流控预算，与公共 WebSocket 消息大小限制无关。
 
@@ -250,7 +279,16 @@ Stream 的读信用 `creditBytes` 和 duplex 的 `readCreditBytes` 均以字节�
 
 ## API、UI 与资源扩展
 
-插件 API 声明 path、methods、handler、execution 和 capability；Host 按当前 management subject 授权后调用。不得从请求 JSON 自行信任 principal。资源 collection／extension reader 只取得 get/list，不启动停用插件，不授予写能力。
+插件 API 声明 `path`、`methods`、`handler`、`execution: "control"` 及 `capability` 或 `methodCapabilities`。Host 按当前 management subject 授权后调用。不得从请求 JSON 自行信任 principal。资源 collection／extension reader 只取得 get/list，不启动停用插件，不授予写能力。
+
+| `contributes` 字段 | 声明与限制 |
+| --- | --- |
+| `upstreamSources` | `id`、`label`、`listAccounts`、`createDraft` 和 `credentialPolicy`。`listAccounts` 和 `createDraft` 分别引用 `contributes.api` 中的 GET 和 POST control handler，不能另外指定路径。创建的是上游配置草稿，保存后才发布。 |
+| `nativeWidgets` | `id`、`title`、`size`（`small`、`medium`、`large` 或 `full`）和 `component`，可选 `presentation: "kpi"` 与 `props`。组件名来自 `ui.components`，要求 `native-static`。 |
+| `nativeSettingsComponent` | 设置页组件名，必须同时声明 `contributes.settings`、`builtin: true` 和 `native-static`，并在 `ui.components` 注册组件。 |
+| `commands` | 命令元数据：`command`、`title`，可选 `category`、`icon`。声明不等于注册可执行处理器。 |
+
+公开 `CredentialPolicy` 声明托管上游可使用凭据的精确 HTTPS origin（`allowedOrigins`）、路径与方法组合（`allowedRequests`）及凭据请求头名称（`allowedHeaderNames`）。目标必须符合声明；请求条目可提供 `outboundHeaders`，指定透传头 `passthrough` 和宿主设置的固定头 `set`。配置草稿使用插件绑定选项，不携带秘密值；托管账户的具体实现见 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json)。
 
 在线激活 control 插件时，模块通过 `supportsOnlinePreparation: true` 声明加载、`createControl` 和 `start` 可以先于配置保存执行。这些步骤完成必需的读取、校验和服务注册。宿主在准备阶段限制存储写入，插件把恢复写入、外部请求和后台调度注册到 `ControlHostContext.afterActivation`。配置确认持久化并结束 ingress 切换临界区后，宿主执行这些回调。准备失败或撤销会释放候选实例并丢弃回调。缺少声明的 control 插件可以在已保存配置的启动路径加载，在线新启用会拒绝保存。
 
@@ -316,6 +354,8 @@ async function submitLogin(context: ManagementLoginContext, payload: unknown): P
 ```
 
 登录组件负责凭据输入、认证步骤、错误与恢复帮助；平台负责通用页面框架、路由、会话验证及登录后的初始化导航。静态翻译必须在登录前可用，并放在插件自己的 namespace 中。不要依赖登录事件、导入 Dashboard 的 `$api`／`$stores`、自行恢复宿主会话，或通过公开插件 catalog 查找登录组件；组件缺失时平台应显示不可用状态，不能退回匿名管理。
+
+`@bungee/plugin-sdk` 的 `isManagementLoginStaleError(error)` 识别 `code: 'management_login_stale'`：新登录、注销、模式变化或页面失效使旧操作无效。组件不应把此类过期结果显示为当前登录失败；此函数不识别或吞掉其他认证错误。
 
 登录上下文提交请求时会绑定当前 provider。provider 已变化时请求以 `409 authentication_provider_changed` 拒绝；未携带绑定 header 的 API 调用不具有该 provider 变化检查。浏览器交接只接受 Cookie 会话；请求代次保护只能避免过期结果污染当前 UI 状态，不能撤销已创建的服务端会话，也不能消除浏览器全部 Cookie 竞态。
 

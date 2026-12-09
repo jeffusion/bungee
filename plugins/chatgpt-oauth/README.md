@@ -62,6 +62,8 @@ Codex OAuth 账号支持用量查询、重置卡展示和使用。每个账号�
 
 SIWC 账号提供 [ChatGPT](https://chatgpt.com) 用量入口，不通过 Codex 接口查询用量或重置额度，也不提供自动重置。
 
+插件提供仪表板「ChatGPT 额度」卡片（`chatgpt-quota-usage`）。卡片显示 Codex OAuth 账号的额度窗口和重置卡余量，以及 SIWC 账号的 ChatGPT 用量链接。打开卡片后每 60 秒刷新一次，也可从卡片标题栏手动刷新。额度设置和重置卡操作仍在账号管理页。
+
 ## 插件开发与验证
 
 插件 server 通过公开 `@jeffusion/bungee-core/plugin` SDK 使用 Bungee 的共享 BodyHandle。模型列表和经转换的 HTTP 错误使用 `bodyHandle.json()`，Responses 流式转换和非流式聚合使用 `bodyHandle.events()`。代理正文读取、解压和 SSE 分帧遵循 [插件正文契约](../../docs/reference/plugin-api.md#正文与-sse)，插件不为代理正文建立独立读取链路。

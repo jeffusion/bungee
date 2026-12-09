@@ -1,7 +1,7 @@
 {
   "name": "@jeffusion/bungee-core",
   "version": "6.26.1",
-  "description": "Bungee reverse proxy core engine",
+  "description": "Bungee multi-process reverse proxy runtime, management plane, and plugin host.",
   "main": "./dist/main.js",
   "types": "./dist/main.d.ts",
   "scripts": {
@@ -45,7 +45,9 @@
   "keywords": [
     "reverse-proxy",
     "proxy-server",
-    "bun"
+    "bun",
+    "gateway",
+    "plugin-sdk"
   ],
   "files": [
     "dist",

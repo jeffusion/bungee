@@ -49,6 +49,8 @@ Bungee 的基础层负责个人反代的 Route、Service、上游及通用插件
 
 以上插件全部按需启用，官方随发行版提供不等于自动开启。model-mapping 使用 scoped 模型；llm-protocol-adapter 使用 global-and-scoped，同时提供自动全局服务与显式协议转换绑定。路由级限流与可选的 Key 限速分别生效。
 
+[`agy-router`](../../plugins/agy-router/README.md) 是按入口路由绑定的 scoped 插件，依赖 `models-dev` 与 `llm-protocol-adapter`，消费 `llm-protocol-adapter.conversion.v1`。独立原生设置页 `/#/plugins/agy-router/settings` 可从插件管理进入；在路由编辑器的插件区添加并保存绑定后，点击「前往设置」会附带 `?route=<ID>`，直接选中该入口路由。[`codex-router`](../../plugins/codex-router/README.md) 没有独立设置页，在 Responses 入口路由的插件表单中编辑和保存绑定。
+
 ```mermaid
 flowchart TD
     B[Bungee 基础代理与匿名入口] --> H[通用插件 Host]
@@ -60,10 +62,12 @@ flowchart TD
     R --> K
     Q --> K
     Q --> M[token-metering 服务]
+    Q -->|定价服务| T
     T --> M
+    T --> D[models-dev 目录服务]
 ```
 
-业务插件直接依赖平台 SDK 不算插件依赖。统计和预算不得导入彼此的内部代码、共享彼此的数据库表，或各自再解析一次响应；它们消费 token-metering 的公开服务。计量插件内部仍可使用已有 `packages/llms` 解析器，这是它的内部实现，不把解析器变成消费者的业务接口。
+业务插件直接依赖平台 SDK 不算插件依赖。统计和预算共享 token-metering 的计量结果；预算通过 token-stats 的公开定价服务估算费用，不读取统计数据库或依赖报表队列。二者不导入彼此的内部代码，不共享业务账本，也不各自重复解析响应。计量插件内部可以使用 `packages/llms` 的解析器，不把解析器变成消费者的业务接口。
 
 ## 依赖图与激活语义
 
@@ -102,13 +106,17 @@ manifest 的 `services` 声明提供和消费的服务 ID、整数契约版本�
 ```json
 {
   "name": "token-budget",
-  "dependencies": { "key-access": "^1.0.0", "token-metering": "^1.0.0" },
-  "services": { "consumes": [{
-    "plugin": "token-metering",
-    "id": "token-metering.v1",
-    "version": 1,
-    "process": "worker"
-  }] }
+  "dependencies": {
+    "key-access": "^1.0.0",
+    "token-metering": "^1.0.0",
+    "token-stats": "^4.0.0"
+  },
+  "services": {
+    "consumes": [
+      { "plugin": "token-metering", "id": "token-metering.v1", "version": 1, "process": "worker" },
+      { "plugin": "token-stats", "id": "token-stats.pricing.v1", "version": 1, "process": "worker" }
+    ]
+  }
 }
 ```
 

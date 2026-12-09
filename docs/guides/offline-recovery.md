@@ -64,13 +64,15 @@ bungee recover < recovery.json
 
 ### 恢复预算账务
 
-核验上游证据后，对待恢复 attempt 提交替换总数：
+核验上游证据后，对待恢复 attempt 提交替换总数。示例只恢复 Token：
 
 ```json
 {"kind":"plugin-state","plugin":"token-budget","payload":{"keyId":"KEY_ID","requestId":"REQUEST_ID","attemptId":"ATTEMPT_ID","inputTokens":100,"outputTokens":200,"reason":"已核验上游用量"}}
 ```
 
-按差额更新原周期，相同补记幂等、内容冲突拒绝；正常已结算记录不能人工改写。金额恢复与独立 unknown 轴见[预算集成契约](../../plugins/token-budget/INTEGRATION.md#离线金额人工补记)。
+`inputTokens` 与 `outputTokens` 必须成对提交。若费用也待恢复，可同时提供 `costUsd`；若只恢复费用，则只提供 `costUsd` 并省略两个 Token 字段。`costUsd` 是非负 JSON 数值，最多六位小数；只有核验结果确为零时才填 `0`。Token 和费用独立检查待恢复状态，只恢复 Token 不会解除未知费用的阻塞。
+
+补记按差额计入原周期；相同补记幂等、内容冲突拒绝。正常已结算的轴不能人工改写。详见[预算集成契约](../../plugins/token-budget/INTEGRATION.md#离线金额人工补记)。
 
 ## 完成判断
 
@@ -89,3 +91,7 @@ bun packages/core/dist/main.js --prepare-runtime-upgrade /path/to/data/bungee.db
 上例适用于源码构建产物；官方 Docker 镜像使用 `./docker-entrypoint.sh --prepare-runtime-upgrade /usr/app/data/bungee.db`，并遵循上述停止实例、版本匹配和原数据卷要求。
 
 命令持有停止锁，执行配置库连续迁移，并分页规范化已有 executor 证明。缺失的进程寿命证据仍为未知；它不制造退出证明、不执行业务命令、不删除 pending 或 unknown 结果。格式或身份损坏时事务回滚并报错。成功后启动候选实例，确认实际版本、管理与数据健康以及目标 revision 的代理请求。新实例开始业务写入后，不得直接覆盖恢复旧数据库。
+
+### Docker 停机切换
+
+若未完成的配置发布绑定了原插件目录，使用[部署指南中的 Docker 停机切换](deployment.md#docker-compose)。在 `--prepare-runtime-upgrade <配置库路径>` 后加 `--stopped-docker-container <完整容器 ID>`，进入单独的切换流程，而不是上述 executor 证明转换。ID 必须是 64 位小写十六进制字符串，不能用短 ID 或容器名。先从 Docker 主机确认原容器已停止（PID 为 0）、不会重启，且没有其他运行实例占用同一数据卷。命令在实例锁下记录操作者的确认，不会替操作者检查 Docker；对同一 ID 重试返回原切换记录。

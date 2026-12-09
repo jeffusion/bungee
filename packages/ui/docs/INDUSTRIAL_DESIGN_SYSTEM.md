@@ -185,12 +185,12 @@ import {
   IndustrialToggle,
 } from '$components/industrial';
 
-// Domain-level support components live in src/components/domain/:
-import PluginIcon from '$components/domain/plugin/PluginIcon.svelte';
+// Shell and domain support components have their own entry points:
+import PluginIcon from '$components/shell/PluginIcon.svelte';
+import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
 import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
 import HealthSummary from '$components/domain/service/HealthSummary.svelte';
-import RelationshipLink from '$components/domain/route/RelationshipLink.svelte';
-import ConfirmDialog from '$components/domain/config/ConfirmDialog.svelte';
+import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
 ```
 
 For every component the **prop signature, default behaviour, and
@@ -214,7 +214,13 @@ top-of-file comment. Read the source — it's the spec.
 | `HudClock`       | Display-style clock for the top bar                       | Top bar only (don't duplicate elsewhere)            |
 | `SystemAlertBar` | Full-width attention strip with action                    | Bottom of a page; maintenance notices               |
 | `IconButton`     | Square hardware-key button for icon-only actions          | Toolbars; header controls                           |
-| `IndustrialToggle` | Flat hard-edged ON/OFF switch with embedded OFF/ON text | Anywhere you'd reach for legacy round switch. Replaces it everywhere on dark surfaces. |
+| `IndustrialToggle` | Hard-edged switch with explicit OFF/ON text | Settings that need a visible state label inside the track (see §4.6) |
+| `LoadingIndicator` | Loading status with a size-scaled motif | Inline, button, panel, or page loading states |
+| `BSegmentedControl` | Bindable single selection using `SegmentedControl` | Toolbars, range pickers, and compact filters |
+| `BDropdownAction` | Shared trigger and dropdown action menu | Compact menus for row or toolbar actions |
+| `BCheckbox` | Labeled checkbox with optional description and indeterminate state | Independent options or partial selection |
+| `BRadioGroup` | Labeled single-choice group with optional descriptions | Mutually exclusive choices in forms |
+| `BSwitch` | Switch with optional label and description | Binary settings in forms |
 | `BCarouselList` | Measured rows grouped into horizontal carousel pages | Dashboard overview and quota lists that must fit a fixed card height |
 | `BCarousel` | Content-first rotation with subtle indicators and contextual navigation | Notices, feature tours, or grouped summaries inside a PanelCard |
 | `BSelect` searchable single mode | Field-integrated local filtering or remote incremental loading | Model catalogs, recorded client models and editable aliases |
@@ -360,17 +366,17 @@ remains scrollable; information is never compressed or clipped to fit more rows.
 Its existing host header and
 60-second quota-data refresh remain unchanged. Reduced motion disables sliding.
 
-**Domain support components (also industrialized):**
+**Shell and domain support components:**
 
 | Component             | Location                              | Purpose                                                       |
 |-----------------------|---------------------------------------|---------------------------------------------------------------|
 | `FeatureBadge`        | `src/components/domain/route/FeatureBadge.svelte`  | Capability chip for routes (auth/cors/etc.); zinc → orange on hover |
 | `HealthSummary`       | `src/components/domain/service/HealthSummary.svelte` | Status dot + uppercase label (HEALTHY/DEGRADED/FAULT/N/A/EMPTY) |
-| `RelationshipLink`    | `src/components/domain/route/RelationshipLink.svelte` | Mono link to a related route/service editor; red if broken |
-| `ConfirmDialog`       | `src/components/domain/config/ConfirmDialog.svelte` | Modal for destructive actions; auto-maps `confirmClass` to industrial buttons |
+| `RelationshipLink`    | `src/components/domain/service/RelationshipLink.svelte` | Mono link to a related route/service editor; red if broken |
+| `ConfirmDialog`       | `src/components/shell/ConfirmDialog.svelte` | Modal for destructive actions; auto-maps `confirmClass` to industrial buttons |
 | `Toast`/`ToastContainer` | `src/components/shell/Toast.svelte` etc. | Floating top-right notifications with 4 canonical tones      |
 | `EndpointQuickPreview`| `src/components/domain/service/EndpointQuickPreview.svelte` | Compact preview of a service's first N endpoints       |
-| `PluginIcon`          | `src/components/domain/plugin/PluginIcon.svelte`    | Renders a plugin's `metadata.icon` ligature (transform/shield/wrench/...) as an inline Lucide-style SVG. Falls back to first-letter glyph for unknown ligatures. **No external icon font required.** |
+| `PluginIcon`          | `src/components/shell/PluginIcon.svelte`    | Renders a plugin's `metadata.icon` ligature (transform/shield/wrench/...) as an inline Lucide-style SVG. Falls back to first-letter glyph for unknown ligatures. **No external icon font required.** |
 
 **Utility classes (in `app.css`) backing the above:**
 
@@ -378,8 +384,7 @@ Its existing host header and
 - `.nx-stripe` / `.nx-stripe-amber|red|emerald|zinc` — panel-head accent bar
 - `.nx-corner` + `.nx-corner-tl/tr/bl/br` — corner brackets
 - `.nx-bracketed` — opt-in hover/focus contract for bracketed panels
-- `.nx-toggle` + `.nx-toggle-track` + `.nx-toggle-knob` — hard-edged industrial toggle (see §4.6)
-- `.nx-pager-btn` — segmented pagination buttons (see §4.7)
+- `.nx-pager-btn` — segmented pagination buttons (see §4.4)
 
 ### 3.2 The `nx-bracketed` contract
 
@@ -469,10 +474,10 @@ Bungee UI uses a strict multi-layer architecture for component organization. Thi
 #### 3.4.1 The Multi-Layer Architecture
 
 1. **Primitive Layer (`components/ui/`)**: This is the industrial-styled shadcn-svelte5 primitive library. It uses the Bits UI version pinned by this package and Tailwind CSS. These components are domain-neutral. They must not contain Bungee domain terms like Route, Service, Upstream, Plugin, or ModelMapping. Every component here is customized immediately to match the carbon and nexus industrial style.
-2. **Semantic & Wrapper Layer (`components/industrial/`)**: This layer contains wrapped, encapsulated B* semantic components. These components are product-specific and encapsulate product semantics; business data and API logic belong to domain components. All new wrapped components here use the `B*` prefix.
-3. **Business Layer (`components/domain/`)**: This layer contains business-specific components organized by domain: `route`, `service`, `plugin`, `log`, `config`, and `model-mapping`.
+2. **Semantic & Wrapper Layer (`components/industrial/`)**: This layer contains shared semantic components such as `PanelCard`, `KpiCard` and `MetricBar`. Business data and API logic belong to domain components. All new wrapped components here use the `B*` prefix.
+3. **Business Layer (`components/domain/`)**: This layer contains business-specific components organized by domain: `codex-router`, `config`, `credentials`, `log`, `menu`, `model-mapping`, `plugin`, `route`, `service`, and `system`.
 4. **Shell Layer (`components/shell/`)**: This layer contains layout and shell components like the top bar, navigation, and HUD.
-5. **Charts Layer (`components/charts/`)**: This layer contains chart components like LineChart and MetricBar.
+5. **Charts Layer (`components/charts/`)**: This layer contains `BarChart`, `LineChart`, `PieChart`, and `ChartTooltip`.
 6. **Native Widgets Layer (`components/native-widgets/`)**: This layer contains plugin-contributed widgets that are auto-imported.
 
 #### 3.4.2 Forbidden and Deprecated Layers
@@ -649,29 +654,11 @@ Form inputs are components, not utility classes: `<Input size="sm|default|lg">`,
 
 ### 4.6 Toggle switch
 
-Legacy round switch controls are hard to see on the dark carbon surfaces.
-We replace it with a hard-edged industrial switch that carries explicit
-`OFF` / `ON` mono-text labels inside the track:
-
-| Class              | Effect                                                    |
-|--------------------|-----------------------------------------------------------|
-| `nx-toggle`        | The clickable label wrapper                               |
-| `nx-toggle-track`  | The 52×24 carbon track; flips to orange when checked      |
-| `nx-toggle-knob`   | The 20×20 slider; carbon-500 → near-black when checked    |
-
-```html
-<label class="nx-toggle">
-  <input type="checkbox" bind:checked={enabled} />
-  <span class="nx-toggle-track">
-    <span class="nx-toggle-knob"></span>
-  </span>
-</label>
-```
-
-Prefer the **`<IndustrialToggle>`** component for Svelte. Its API is
-`checked` (bindable), `onchange(checked)`, `disabled`, `id`, and a required
-accessible `label`. The ON/OFF track sits inside a 44px touch target
-(40px on desktop); its `role="switch"` key supports Space and Enter.
+Use **`<IndustrialToggle>`** for a hard-edged switch with explicit `OFF` /
+`ON` labels inside the track. Its API is `checked` (bindable),
+`onchange(checked)`, `disabled`, `id`, and a required accessible `label`.
+The track sits inside a 44px touch target (40px on desktop); its
+`role="switch"` button supports Space and Enter.
 
 ### 4.7 Plugin icons (special case)
 
@@ -698,7 +685,7 @@ Tailwind `max-w-screen-xl` is a fixed `1280px`.
 
 | Utility | Contract | Use |
 |---------|----------|-----|
-| `.nx-page` | Standard `1280px` centered container, full width below the cap, with `px-4 sm:px-6` | All pages |
+| `.nx-page` | Standard `1280px` centered container, full width below the cap, with `px-4 sm:px-6` | Standard pages (see §5.1) |
 
 The utility keeps the title, KPI strip, controls, and body on one shared
 content axis. Do not introduce other page-width tiers.
@@ -716,10 +703,10 @@ response-rule lists and editors wrap when their own content area cannot fit both
 
 Use `.nx-page` for `Dashboard`, `ServicesIndex`, `ServiceEditor`,
 `RoutesIndex`, `RouteEditor`, `Configuration`, `Plugins`, `PluginDetailLayout`,
-`DesignSystem`, `Logs`, and the extension `PluginHost`.
+`DesignSystem`, `Menus`, and the extension `PluginHost`.
 
-`Login` and `NotFound` are excluded because they use purpose-built narrow
-layouts. Every other page uses the single standard width.
+`Login`, `Setup`, and `NotFound` use purpose-built narrow layouts rather than
+`.nx-page`.
 
 The page title, KPI strip, controls, and body must share one content axis.
 
@@ -804,8 +791,8 @@ Built-in, plugin and administration pages share one instance-wide menu catalog
 and layout. Top-level pages and one-level groups can be reordered, hidden and
 assigned icons in Menu Management. The preset orders Dashboard, Gateway
 (Routes, Services), Usage & Budget (Token Statistics, Token Budget, ChatGPT Accounts), Access
-(Key Access, Users), Request Logs, and System (Global Settings, Plugins,
-Menu Management, Profile). Include only available pages and omit empty groups;
+(Key Access, Users), the Request Logs plugin page, and System (Global Settings,
+Plugins, Menu Management, Profile). Include only available pages and omit empty groups;
 append other contributions after System. Default groups use translated titles
 and semantic icons until overridden. Apply the preset only without a saved
 layout or when resetting a draft; retain saved arrangements. All groups are editable.
@@ -991,9 +978,9 @@ the resource's plugin section. Neither action uninstalls the plugin.
   no light theme.
 - **Don't hand-edit `packages/core/src/ui/assets.ts`** — it's
   regenerated by `bun run bundle:ui`.
-- **Don't use legacy round switch on dark surfaces.** Its disabled
-  state is nearly invisible. Use `<IndustrialToggle>` (or the
-  `.nx-toggle` utility classes) — they carry explicit OFF/ON text.
+- **Don't use the legacy round switch or recreate the ON/OFF switch with
+  utility classes.** Use `<IndustrialToggle>` when the track needs explicit
+  OFF/ON text.
 - **Don't load the `material-icons` font** (or any external icon font)
   to render plugin icons. Use `<PluginIcon>` with the built-in ligature
   → SVG mapping. External fonts conflict with the orange-only palette
@@ -1030,20 +1017,16 @@ which kills the entire SPA (blank body).
 
 ### 7.1 In templates
 
-The root `App.svelte` already wraps the routed area in
-`{#if $isLoading}…{:else}…{/if}`. Anything inside that branch is safe.
+The root `App.svelte` waits for `$isLoading` to be false before rendering the
+routed area, login, or setup templates.
 
-### 7.2 In `<script>` reactive statements
+### 7.2 In `<script>` reactive computations
 
-If you compute something with `$_()` inside a `$:` reactive block, that
-block runs **before** i18n is ready and will crash. Guard it:
+A `$derived` computation can run before translations are ready. Check
+`$isLoading` before calling `$_()`:
 
 ```ts
-// ❌ wrong — crashes on first run
-$: navItems = [{ label: $_('nav.dashboard') }, …];
-
-// ✅ correct
-$: navItems = $isLoading ? [] : [{ label: $_('nav.dashboard') }, …];
+const navItems = $derived($isLoading ? [] : [{ label: $_('nav.dashboard') }]);
 ```
 
 ### 7.3 In `onMount` and event handlers

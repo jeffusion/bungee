@@ -18,7 +18,9 @@ Management surface:
 - `/` serves the dashboard shell; hash routes such as `/#/design` and
   `/#/plugins` are handled by the SPA.
 - `/api/*` is forwarded to the management API router.
-- `/plugins/*` serves plugin static assets.
+- `/plugins/*` serves assets only for active plugins that declare `sandbox-iframe`
+  mode and the `sandboxUiExtension` capability. Native plugin pages are part of
+  the dashboard, not served from this path.
 - `/health` separates live, management, data and degraded; use `/health/management` or `/health/data` for readiness.
 - The data listener at `0.0.0.0:8088` is proxy-only; it has no management
   paths.
@@ -35,6 +37,14 @@ Management surface:
 - Optional management account authentication and plugin-owned Key/route access control
 - Plugin management and plugin API integration
 - Log query/stream/export and cleanup operations
+
+### Copy a route
+
+Use **Duplicate** in **Gateway → Routes** to create a route with a `-copy`
+suffix (or `-copy-2`, `-copy-3`, and so on when needed). The copy gets new
+route, endpoint and binding IDs. It still references the same Services, if
+any. Bungee refuses to duplicate a protected route rather than creating a
+public copy. Check the serving revision before using the new route.
 
 ### Route and Service targets
 
@@ -61,9 +71,9 @@ explicitly. Adding a direct endpoint does not create a Service.
 
 ## Management And Access Plugins
 
-- The plugin center preserves the existing BSwitch appearance. Dependencies or guards disable the switch and show the exact reason.
-- 用户认证 (`user-auth`) is initialized in its activation dialog with a username, password and password confirmation, then establishes a Cookie session. Existing accounts use password verification. The independent `/#/setup` page accepts the account and confirmed password when the selected provider is uninitialized, then returns to login. Cookie-only verification gates the existing Dashboard, navigation and plugin APIs. All logins have full management access; there are no registration, member or role screens. Online disabling cannot release protection; use the offline `release-auth` action.
-- 访问控制 provides API Key and route-protection tabs in its settings page. Creating, editing, or applying a Key saves its allowed routes without changing public access. The route switch controls public access independently, including routes with Key grants; revoking the final Key keeps routes protected.
+- Plugin switches are disabled when dependencies or guards prevent the change. The plugin center shows the reason.
+- 用户认证 (`user-auth`) is initialized in its activation dialog with a username, password and password confirmation, then establishes a Cookie session. Existing accounts use password verification. The independent `/#/setup` page accepts the account and confirmed password when the selected provider is uninitialized, then returns to login. Cookie-only verification gates the existing Dashboard, navigation and plugin APIs. All logins have full management access. User administration is available, but there is no role-based authorization or local self-registration. Online disabling cannot release protection; use the offline `release-auth` action. See [authentication](authentication.md).
+- With `key-access` active, open **Access → Access Control** (`/#/extensions/key-access/settings`) for the API Key and route-protection tabs. Creating, editing, or applying a Key saves its allowed routes without changing public access. The route switch controls public access independently, including routes with Key grants; revoking the final Key keeps routes protected.
 - Route and Service editors contain proxy configuration only. Public requests remain anonymous even when carrying a Key, and do not consume Key rate or token budgets.
 - Key rate limits depend on access control; token budgets depend on access control, metering and statistics pricing; statistics depend on metering and models-dev. Metering is a global service and cannot bind to routes or services.
 - Plugin resource extensions show retained policies read-only when disabled. Publication-pending messages distinguish persisted state from confirmed enforcement.
@@ -90,17 +100,28 @@ The default order groups pages by task:
 | --- | --- |
 | Dashboard | Direct link |
 | Gateway | Routes, Services |
-| Usage & Budget | Token Statistics, Token Budget |
-| Access | Key Access, Users |
+| Usage & Budget | Token Statistics, Token Budget, ChatGPT accounts |
+| Access | Access Control, Users |
 | Request Logs | Direct link |
-| System | Global Settings, Plugins, Menu Management, Profile |
+| System | Global Settings, Plugins, Menu Management, User profile |
 
 Plugin pages appear only when their plugin is active. Empty groups are omitted;
 other plugin pages append after System in catalog order. This preset applies
 when no layout is saved and when resetting a draft. Saved layouts keep their
 order, names, icons and visibility; newly available pages append without
-regrouping existing entries. Default group titles follow the selected language
+regrouping existing entries. For example, **Request Redaction** adds a
+standalone native page at `/#/extensions/request-body-redaction/settings`
+when its plugin is active. Default group titles follow the selected language
 until renamed.
+
+[Antigravity Router](../../plugins/agy-router/README.md) has no default top-bar
+entry. Open its native settings page at `/#/plugins/agy-router/settings` from
+Plugin Management. For Antigravity Router or
+[Request Redaction](../../plugins/request-body-redaction/README.md), add and save
+a binding in the route's plugin section, then use **Open settings** to open the
+plugin page with `?route=<ID>` preselecting that route.
+[Codex Router](../../plugins/codex-router/README.md) has no separate settings
+page; configure its binding in the Responses entry route's plugin section.
 
 Click a group name to collapse or expand its children. Rename through its action
 menu; Enter or blur finishes a valid name, Escape cancels, and invalid names are
@@ -131,20 +152,35 @@ and proxy configuration publication.
 ### Dashboard cards
 
 With no saved layout, the dashboard starts with the **LLM gateway** template.
-Its top row contains RPM, success rate, average latency (6 columns each), and
-Token overview (12 columns). Service and route health occupy the 10-column
-left rail. On the right, Token trend spans 20 columns, followed by request /
-latency trends, success / failure trends, and upstream distribution / HTTP
-status charts in 10-column pairs. Only available, enabled Token Statistics
-cards are included. If unavailable, the three top metrics fill the row and
-the chart rows close the gap. Plugin metadata loaded after the dashboard
-updates this initial template only until a user saves a layout.
+With [LLM TPS](../../plugins/llm-tps/README.md),
+[Token Statistics](../../plugins/token-stats/README.md), and
+[ChatGPT OAuth](../../plugins/chatgpt-oauth/README.md) cards available, the
+complete template contains 16 cards on a 30-column grid:
 
-**API gateway** remains available with five core metrics, request/latency
-trends, service/route health, and upstream failures. Other plugin cards are
-never automatically added; all built-in and plugin cards remain in the
-library. Existing saved layouts, including intentionally empty layouts,
-are preserved.
+| Row | Cards, left to right | Column widths |
+| --- | --- | --- |
+| 1 | RPM, success rate, LLM generation speed, Token overview | 6 / 6 / 6 / 12 |
+| 2 | ChatGPT quota, Token trend | 10 / 20 |
+| 3 | Traffic topology | 30 |
+| 4 | Endpoint generation speed, request trend, latency trend | 10 / 10 / 10 |
+| 5 | Model generation speed, success rate trend, failure rate trend | 10 / 10 / 10 |
+| 6 | Service health, upstream distribution, HTTP status codes | 10 / 10 / 10 |
+
+If the LLM generation speed card is unavailable, average latency takes its
+place. Without Token overview, the three top metrics share the row equally.
+A lone quota or Token trend card spans row 2; if neither is available, the
+topology moves up. Below the topology, the left column lists the available
+generation breakdowns and service health. If either breakdown is unavailable,
+route health is added after service health, and the cards share the column evenly.
+The template does not activate plugins. Plugin cards that load asynchronously
+update the default only while there is no saved layout and the user is not
+editing. Saved layouts, including intentionally empty ones, are preserved.
+
+**API gateway** remains available with five core metrics on top, full-width
+traffic topology on row 2, followed by request and latency trends, service and
+route health, and upstream failures.
+Other plugin cards are not added automatically; available cards remain in the
+card library.
 
 KPIs extend the existing industrial cards with
 sparklines and the change between the latest two completed time buckets, using
@@ -178,6 +214,11 @@ It shares the time-series request with Token trend and compares the latest two
 completed server buckets (5 minutes, 1 hour, or 2 hours for the selected range).
 Unknown usage or prices show a dash; activity after a zero baseline shows New.
 
+Request success and failure rates share the denominator `succeeded + failed + incomplete + unconfirmed`.
+Running and cancelled requests do not affect the rates; cancelled requests still
+count toward the total and appear in `requestCounts.cancelled`. Upstream attempts
+have their own counts and rates. See [request statistics](../reference/statistics.md).
+
 Statistics refresh every 30 seconds and pause during layout editing. Runtime
 health and configuration recovery continue to use the shared runtime stores.
 Failed data reads display an alert and can be retried from the refresh control.
@@ -190,6 +231,29 @@ Review dashboard interactions with the [manual UI checklist](../../packages/ui/d
 
 ---
 
+## Request Logs
+
+With [Request Logs](../../plugins/request-logs/README.md) active, open its
+standalone page at `/#/extensions/request-logs/logs`. The list distinguishes
+requests from WebSocket connections. In a request detail, **Input** and
+**Output** show canonical content where available. Load native evidence
+separately when a distinct, safely captured representation is available. A
+body that was not captured is not an empty body. The processing timeline
+shows timings by request and upstream attempt; it is separate from the
+protocol content and does not imply that a failed or unconfirmed request
+completed.
+
+## Binary updates
+
+Open the version control in the top bar and select **Check for updates**.
+When the installation supports updates and a release is available, confirm
+**Download update**. Once the package is ready, separately confirm **Install and
+restart**. Expect a brief interruption. After the dashboard reloads, verify
+the running version and check management and data readiness. If the result
+is unconfirmed, check the existing operation before retrying. See the
+[deployment update notes](deployment.md#docker-compose) for container
+persistence and the [binary update lifecycle](../architecture/runtime.md#binary-updates).
+
 ## 4) API Surface (served under `/api/*`)
 
 Major endpoint groups:
@@ -198,7 +262,9 @@ Major endpoint groups:
 - Config: `/api/config`, `/api/config/export`, `/api/config/import`, `/api/config/operations/:id`
 - Upstream state: `/api/upstreams/:uuid/enabled`
 - Stats: `/api/stats*`
-- System: `/api/system`
+- Binary updates: `GET /api/system/updates` for status, `POST /api/system/updates`
+  to request a download, `POST /api/system/updates/check` to check for a release,
+  and `POST /api/system/updates/confirm` to install and restart.
 - Plugins: `/api/plugins*`
 - Logs: `/api/logs*`
 - Navigation and offline icons: `/api/ui/menus`, `/api/ui/icons/*`

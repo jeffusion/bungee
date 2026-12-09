@@ -7,7 +7,7 @@
 ## 行为
 
 - `GET /catalog` 返回分页模型目录（`provider`/`search`/`page`），数据来自 models-dev；models-dev 不可用时返回 `catalog_unavailable`，不回退到离线或静态目录。
-- 目录刷新在 models-dev 设置页进行，本插件不提供刷新接口。
+- 插件详情的模型目录页可手动刷新：页面调用 models-dev 的 `POST /catalog/refresh`，等待其状态接口报告刷新完成后重新加载目录。自动刷新设置仍由 models-dev 管理；本插件不提供独立的刷新接口或缓存。
 - 请求钩子在 worker 同步执行映射与归一化：目标名称采用 `provider:model` 格式且 provider 存在于目录时，去掉该前缀。请求期不访问网络或数据库。
 
 ## 上游名称和目录身份
