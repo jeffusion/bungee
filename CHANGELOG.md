@@ -1,3 +1,16 @@
+# [6.27.0](https://github.com/jeffusion/bungee/compare/v6.26.1...v6.27.0) (2026-12-09)
+
+
+### Bug Fixes
+
+* **core:** 解耦存储客户端 open 超时与业务请求超时 ([73fbad1](https://github.com/jeffusion/bungee/commit/73fbad1f2288075f34f76c84a508d90da26e60bb))
+* **core:** 解耦观测存储客户端 open 超时与业务请求超时 ([b91172b](https://github.com/jeffusion/bungee/commit/b91172b93dd1383a9ffdd6c789fdd704037b9d7a))
+
+
+### Features
+
+* **ui:** 调整大模型网关与 API 网关默认仪表板布局模板 ([6ae299b](https://github.com/jeffusion/bungee/commit/6ae299b17698a625794548ec6afcdcb9fd9c5d02))
+
 ## [6.26.1](https://github.com/jeffusion/bungee/compare/v6.26.0...v6.26.1) (2026-12-09)
 
 

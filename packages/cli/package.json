@@ -1,6 +1,6 @@
 {
   "name": "@jeffusion/bungee",
-  "version": "6.26.1",
+  "version": "6.27.0",
   "description": "Install Bungee releases and manage the reverse proxy and AI gateway daemon.",
   "type": "module",
   "bin": {
