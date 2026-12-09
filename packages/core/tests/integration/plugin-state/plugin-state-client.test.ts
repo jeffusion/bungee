@@ -477,6 +477,22 @@ describe('explicit offline executor proof preparation',()=>{
   });
 });
 
+test('storage open uses its own bounded deadline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'plugin-state-open-')); dirs.push(dir);
+  const dbPath = copyStateDatabase(dir, 'state.db');
+  const workerUrl = new URL('../../fixtures/plugin-state-fault-worker.ts', import.meta.url);
+  await expect(PluginStateClient.open(dbPath, { openTimeoutMs: 0 })).rejects.toThrow('plugin_state_limit_invalid');
+
+  const { result, expirations } = captureTimers([4321, 25], () => failure(PluginStateClient.open(dbPath, {
+    initialize: true, workerUrl, openTimeoutMs: 4321, requestTimeoutMs: 25,
+  })));
+  const openDeadlines = expirations.get(4321);
+  for (const callbacks of expirations.values()) for (const expire of callbacks) expire();
+  expect(openDeadlines).toHaveLength(1);
+  expect(expirations.has(25)).toBe(false);
+  expect(await result).toMatchObject({ code: 'request_timeout' });
+});
+
 describe('public admission while production capability creation is silent',()=>{
   test('waiting capability methods occupy request slots immediately, including their deadlines',async()=>{
     const dir=mkdtempSync(join(tmpdir(),'silent-capability-'));dirs.push(dir);

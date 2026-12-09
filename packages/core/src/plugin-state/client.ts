@@ -37,6 +37,7 @@ interface PendingStateRequest {
 export interface PluginStateOpenOptions {
   readonly maxPendingRequests?: number;
   readonly maxPendingBytes?: number;
+  readonly openTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
   readonly progressTimeoutMs?:number;
@@ -107,12 +108,14 @@ export class PluginStateClient {
   #cleanupBytes=0;
   #maxPending:number;
   #maxBytes:number;
+  readonly #openTimeout:number;
   #requestTimeout:number;
   #closeTimeout:number;
   private constructor(url:string|URL,private readonly options:PluginStateOpenOptions) {
     const bounded=(value:number|undefined,fallback:number,max:number)=>{const n=value??fallback;if(!Number.isSafeInteger(n)||n<1||n>max)throw new Error('plugin_state_limit_invalid');return n;};
     this.#maxPending=bounded(options.maxPendingRequests,128,4096);
     this.#maxBytes=bounded(options.maxPendingBytes,8*1024*1024,64*1024*1024);
+    this.#openTimeout=bounded(options.openTimeoutMs,30000,300000);
     this.#requestTimeout=bounded(options.requestTimeoutMs,30000,300000);
     this.#closeTimeout=bounded(options.closeTimeoutMs,10000,300000);
     this.#progressTimeout=bounded(options.progressTimeoutMs,30000,300000);
@@ -238,7 +241,9 @@ export class PluginStateClient {
       if(this.#cleanupPending>=this.#maxPending||bytes>1024){const error=new PluginStateError('cleanup_overloaded');this.#fail(error);return Promise.reject(error);}
     } else if(methodClass!=='close'&&(this.#pending.size-this.#cleanupPending>=this.#maxPending||bytes>this.#maxBytes-(this.#pendingBytes-this.#cleanupBytes)))return Promise.reject(new PluginStateError('queue_full',operationId));
     let ownedArgs:readonly unknown[];try{ownedArgs=structuredClone(args);}catch{return Promise.reject(new PluginStateError('request_failed',operationId));}
-    const id=++this.#sequence,createdAt=Date.now(),deadlineAt=deadline??createdAt+(methodClass==='close'?this.#closeTimeout:cleanup?this.#cleanupTimeout:this.#requestTimeout);
+    const opening=target==='host'&&method==='open';
+    const timeout=methodClass==='close'?this.#closeTimeout:cleanup?this.#cleanupTimeout:opening?this.#openTimeout:this.#requestTimeout;
+    const id=++this.#sequence,createdAt=Date.now(),deadlineAt=deadline??createdAt+timeout;
     if(!Number.isFinite(deadlineAt)||deadlineAt<=createdAt)return Promise.reject(new PluginStateError('request_timeout',operationId));
     return new Promise<T>((resolve,reject)=>{
       const timer=setTimeout(()=>{
@@ -253,13 +258,13 @@ export class PluginStateClient {
       const pending:PendingStateRequest={resolve,reject,timer,bytes,cleanup,sent:false,writing,operationId,settled:false,responded:false,physical:false,
         createdAt,deadlineAt,methodClass,resource:stateCreatedResource(target,method),token};
       this.#pending.set(id,pending);this.#pendingBytes+=bytes;if(cleanup){this.#cleanupPending++;this.#cleanupBytes+=bytes;}
-      if(!cleanup&&methodClass!=='close') {
+      if(!opening&&!cleanup&&methodClass!=='close') {
         pending.debt=setTimeout(()=>{if(this.#pending.has(id))this.#fail(new PluginStateError('worker_failed'));},Math.max(0,deadlineAt-createdAt)+this.#cleanupTimeout);
       }
       void Promise.all([this.#ready,target]).then(([,resolvedTarget])=>{
         if(!this.#pending.has(id)||pending.settled)return;
         try{this.#worker.postMessage({type:'request',id,target:resolvedTarget,method,args:ownedArgs,deadlineAt});pending.sent=true;pending.sentAt=Date.now();
-          if(!cleanup&&methodClass!=='close')pending.suspect=setTimeout(()=>void this.#checkProgress(id,pending),this.#progressTimeout);}
+          if(!opening&&!cleanup&&methodClass!=='close')pending.suspect=setTimeout(()=>void this.#checkProgress(id,pending),this.#progressTimeout);}
         catch{this.#take(id);reject(new PluginStateError('request_failed',operationId));}
       },error=>{if(!this.#take(id))return;reject(this.#failure??(error instanceof PluginStateError?error:new PluginStateError('request_failed',operationId)));});
     });

@@ -18,6 +18,7 @@ export type AsyncConfigRepositoryOptions = Pick<ConfigRepositoryOptions, 'compil
   readonly workerUrl?: string | URL;
   readonly maxPendingRequests?: number;
   readonly maxPendingBytes?: number;
+  readonly openTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
   readonly probeTimeoutMs?: number;
@@ -53,6 +54,7 @@ export class AsyncConfigRepository {
   private readonly worker: ConfigurationStorageWorker;
   private readonly maxPending: number;
   private readonly maxBytes: number;
+  private readonly openTimeout: number;
   private readonly requestTimeout: number;
   private readonly closeTimeout: number;
   private readonly probeTimeout: number;
@@ -68,6 +70,7 @@ export class AsyncConfigRepository {
     }
     const bounded=(value:number|undefined,fallback:number,max:number)=>{const n=value??fallback;if(!Number.isSafeInteger(n)||n<1||n>max)throw new ConfigRepositoryError('invalid_command','storage limit is invalid');return n;};
     this.maxBytes=bounded(options.maxPendingBytes,8*1024*1024,64*1024*1024);
+    this.openTimeout=bounded(options.openTimeoutMs,30000,300000);
     this.requestTimeout=bounded(options.requestTimeoutMs,30000,300000);
     this.closeTimeout=bounded(options.closeTimeoutMs,10000,300000);
     this.probeTimeout=bounded(options.probeTimeoutMs,5000,300000);
@@ -212,12 +215,14 @@ export class AsyncConfigRepository {
     if (!Number.isSafeInteger(id)) return Promise.reject(new ConfigRepositoryError('repository_failure', 'storage request IDs exhausted'));
     const mutationId = method === 'commitPrepared' ? (args[0] as { mutationId: string }).mutationId
       : method === 'setManagementProviderOffline' ? args[1] as string : undefined;
+    const deadlineKind = method === 'open' || method === 'close' ? method : 'request';
+    const timeout = deadlineKind === 'open' ? this.openTimeout : deadlineKind === 'close' ? this.closeTimeout : this.requestTimeout;
     return new Promise((resolve, reject) => {
       const request: Pending = { method, mutationId, resolve, reject, timer: undefined as unknown as ReturnType<typeof setTimeout>, bytes, sent: false, settled: false };
       const timer = setTimeout(() => {
         if (this.failure || request.settled) return;
         if (method === 'open' || method === 'close' || !READ_METHODS.has(method)) {
-          this.fail(new ConfigRepositoryError('repository_failure', `configuration storage ${method === 'close' ? 'close' : 'request'} deadline exceeded`));
+          this.fail(new ConfigRepositoryError('repository_failure', `configuration storage ${deadlineKind} deadline exceeded`));
           this.worker.terminate();
           return;
         }
@@ -230,7 +235,7 @@ export class AsyncConfigRepository {
           this.worker.terminate();
         }, this.cleanupTimeout);
         void this.checkProgress(id);
-      }, method === 'close' ? this.closeTimeout : this.requestTimeout);
+      }, timeout);
       (request as { timer: ReturnType<typeof setTimeout> }).timer = timer;
       this.pending.set(id, request); this.pendingBytes += bytes;
       try { this.worker.postMessage({ id, method, args }); request.sent = true; }

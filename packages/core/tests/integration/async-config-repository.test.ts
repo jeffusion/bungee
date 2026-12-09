@@ -276,6 +276,54 @@ describe('configuration storage execution boundary', () => {
 
 describe('real configuration storage deadline and close failure evidence',()=>{
   const silentUrl=new URL('../fixtures/config-storage-silent-worker.ts',import.meta.url);
+
+  test('open uses its own bounded deadline and terminates a silent Worker', async () => {
+    const dbPath = path();
+    await expect(AsyncConfigRepository.open(dbPath, { openTimeoutMs: 0 })).rejects.toMatchObject({ code: 'invalid_command' });
+
+    class SilentOpenWorker extends FakeWorker {
+      terminated = false;
+      override postMessage(request: { method: string }): void {
+        if (request.method !== 'open') super.postMessage(request);
+      }
+      override terminate(): void {
+        this.terminated = true;
+        super.terminate();
+      }
+    }
+    const worker = new SilentOpenWorker();
+    const expirations = new Map<number, Array<() => void>>();
+    const originalSetTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(originalSetTimeout, {
+      apply(target, thisArg, args) {
+        const handle = Reflect.apply(target, thisArg, args);
+        const [callback, delay, ...callbackArgs] = args;
+        if (typeof callback === 'function' && (delay === 4321 || delay === 25)) {
+          clearTimeout(handle);
+          const callbacks = expirations.get(delay) ?? [];
+          callbacks.push(() => callback(...callbackArgs));
+          expirations.set(delay, callbacks);
+        }
+        return handle;
+      },
+    }));
+    try {
+      const result = AsyncConfigRepository.open(dbPath, {
+        workerFactory: () => worker, openTimeoutMs: 4321, requestTimeoutMs: 25,
+      }).catch(error => error);
+      const openDeadlines = expirations.get(4321);
+      for (const callbacks of expirations.values()) for (const expire of callbacks) expire();
+      expect(openDeadlines).toHaveLength(1);
+      expect(expirations.has(25)).toBe(false);
+      expect(await result).toMatchObject({
+        code: 'repository_failure', message: 'configuration storage open deadline exceeded',
+      });
+      expect(worker.terminated).toBe(true);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   test('silence bounds the production queue and expires reads before failing on unsettled debt without reporting database release',async()=>{
     let notifications=0;
     const readDeadlines: Array<() => void> = [];
@@ -303,7 +351,7 @@ describe('real configuration storage deadline and close failure evidence',()=>{
       const read=client.getOperation('silent').catch(error=>error).finally(() => { settled = true; });
       await expect(client.getCurrentRecovery()).rejects.toMatchObject({code:'queue_full'});
       expect(settled).toBe(false);expect(notifications).toBe(0);
-      expect(readDeadlines).toHaveLength(2);readDeadlines[1]!();
+      expect(readDeadlines).toHaveLength(1);readDeadlines[0]!();
       // Read expiry rejects only the caller and keeps queue capacity charged until physical settlement or debt expiry.
       expect(await read).toMatchObject({code:'repository_failure'});expect(notifications).toBe(0);
       await expect(client.getCurrentRecovery()).rejects.toMatchObject({code:'queue_full'});
@@ -357,8 +405,8 @@ describe('real configuration storage deadline and close failure evidence',()=>{
       });
       clients.push(client);
       const slowRead = client.getOperation('slow').catch(error => error);
-      expect(readDeadlines).toHaveLength(2);
-      readDeadlines[1]!();
+      expect(readDeadlines).toHaveLength(1);
+      readDeadlines[0]!();
       expect(await slowRead).toMatchObject({ code: 'repository_failure' });
       expect(notifications).toBe(0);
       await expect(client.getOperation('blocked-by-debt')).rejects.toMatchObject({ code: 'queue_full' });
