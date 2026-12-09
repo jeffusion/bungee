@@ -21,6 +21,7 @@ This guide covers the current monorepo workflow for Bungee.
 │   ├── llms/    # protocol conversion facade
 │   ├── types/   # shared TS types
 │   └── ui/      # dashboard frontend
+├── plugins/    # bundled, independently activated plugins
 ├── docs/
 ├── scripts/
 └── docker-compose.yml
@@ -29,10 +30,11 @@ This guide covers the current monorepo workflow for Bungee.
 Package roles:
 
 - `core`: master-worker runtime, request handling, plugin runtime, API/UI handlers
-- `cli`: operational commands (`start/stop/status/logs/ui/upgrade`)
+- `cli`: installation, initialization, offline recovery, daemon and configuration commands; see the [CLI reference](../reference/cli.md)
 - `llms`: reusable protocol conversion and public plugin facade
 - `types`: shared contract types used by core and tooling
 - `ui`: Svelte dashboard build artifacts bundled into core
+- `plugins/`: separately declared plugin manifests and server/control/ingress or UI entries; build output ships alongside the runtime
 
 ---
 
@@ -42,7 +44,8 @@ Root scripts from `package.json`:
 
 | Script | Purpose |
 |---|---|
-| `bun dev` | run core in watch mode |
+| `bun run start` | run core from source without watch mode |
+| `bun run dev` | run core from source in watch mode |
 | `bun run test` | build current artifacts, then run unit and integration regressions |
 | `bun run test:plan --base <ref>` | print the cumulative changed-file scope as JSON; no build or tests |
 | `bun run test:affected --base <ref>` | build if required, then run all unit tests and selected integration files |
@@ -51,27 +54,29 @@ Root scripts from `package.json`:
 | `bun run benchmark` | measure synthetic body resource usage |
 | `bun run build` | build types + llms + widgets + UI + bundled UI + core + CLI |
 | `bun run build:full` | build + binary packaging |
+| `bun run build:clean` | remove workspace `dist` directories, local `bin/bungee-*` outputs and bundled UI source |
 | `bun run build:types` | build shared types package |
+| `bun run build:llms` | build protocol conversion package and plugin facade |
+| `bun run generate:widgets` | generate the native widget registry from plugin manifests |
 | `bun run build:ui` | build UI package |
+| `bun run bundle:ui` | embed built dashboard assets in core |
 | `bun run build:core` | build core package |
 | `bun run build:cli` | build CLI package |
 | `bun run build:binaries` | build standalone binaries |
+| `bun run check:architecture` | run architecture and test-hygiene checks and their unit tests |
 
 ---
 
 ## 4) Local Development Workflow
 
-```bash
-# 1) Install dependencies
-bun install
+Follow [Run from source](../../README.md#from-source) to install dependencies,
+run the initial full `bun run build`, and initialize isolated SQLite storage
+with a stable plugin secrets key. Keep the same paths and key when starting
+Bungee. Use `bun run dev` for watch mode or `bun run start` without watching
+files. Rebuild when generated UI, shared packages or compiled plugin entries
+change.
 
-# 2) Initialize isolated storage, then run in watch mode
-bun packages/core/src/main.ts --initialize-config /tmp/bungee-dev/data/bungee.db
-BUNGEE_CONFIG_DB_PATH=/tmp/bungee-dev/data/bungee.db BUNGEE_ACCESS_DB_PATH=/tmp/bungee-dev/logs/access.db bun run dev
-
-# 3) Run the complete regression
-bun run test
-```
+To run the complete regression, use `bun run test` from the repository root.
 
 Dashboard default endpoint:
 
@@ -80,7 +85,7 @@ http://localhost:8089/
 ```
 
 The public listener at `0.0.0.0:8088` is proxy-only. The management API is
-under `/api`, plugin static assets under `/plugins`, and health under
+under `/api`, active sandbox iframe plugin assets under `/plugins`, and health under
 `/health`. The design page is `http://localhost:8089/#/design`.
 
 ---
@@ -123,7 +128,10 @@ Use a descriptive kebab-case `<behavior>.test.ts`; the directory identifies its 
 
 `bun run test` builds before the two test categories. Run an initial build before using category commands directly, and rebuild whenever the tested SDK or artifact changes. Bun discovers categories by path substring, with helper, fixture, manual and generated directories excluded in `bunfig.toml`; there is no separate test list.
 
-The build command only builds; architecture assertions run with unit tests. `bun run check:architecture` remains available for focused checks.
+The build command only builds. Unit tests include assertions for the check
+tools; `bun run check:architecture` explicitly runs the [gateway architecture](../../scripts/checks/check-gateway-architecture.ts)
+and [test hygiene](../../scripts/checks/check-test-hygiene.ts) checks and their
+unit tests.
 
 ### Changed-file validation
 
@@ -159,12 +167,12 @@ The rules and dependency discovery live in [test-selection.ts](../../scripts/che
 
 ### CI and releases
 
-Development branches submit PRs directly to `main`. CI runs on pull
-requests targeting `main`, including subsequent updates, and as the reusable full-validation workflow invoked by Release.
+Development branches submit PRs directly to `main`. The [CI workflow](../../.github/workflows/ci.yml) runs on pull
+requests targeting `main`, including subsequent updates, and as the reusable full-validation workflow invoked by [Release](../../.github/workflows/release.yml).
 The Linux and macOS test jobs must pass before a PR can merge into `main`,
 and its branch must be up to date with `main`. Windows CI is disabled; the active matrix covers Linux and macOS.
 
-PR planning compares the PR base SHA with the actual checked-out test commit, covering the entire PR rather than the latest push. Each Linux/macOS workspace builds once and completes all fast tests. Integration runs serially with `--isolate` in a separate job. Jobs own independent workspaces and ports; artifacts are bound to their platform and code tree, including the generated UI assets, offline icon resources and widget registry sources. The final checks verify native executed-file records: missing, failed, cancelled or unexpectedly skipped work cannot pass.
+PR planning compares the PR base SHA with the actual checked-out test commit, covering the entire PR rather than the latest push. Each Linux/macOS workspace builds once and completes all fast tests. Integration runs serially with `--isolate` in a separate job. Jobs own independent workspaces and ports; artifacts are bound to their platform and code tree, including the generated UI assets, offline icon resources and widget registry sources. The final checks verify native executed-file records: missing, failed, cancelled or unexpectedly skipped work cannot pass. For a plan that is not documentation-only, the Linux Docker job builds the production image without pushing it and verifies its selected version, executable and adjacent plugin directory. The final proof also requires this job to succeed when it is planned.
 
 `testCommit` and `tree` identify the tested checkout; `head` and `pr` identify the source PR; `runId` and `runAttempt` identify the execution producing the proof. Proof generation takes the source SHA from the test plan. Release checks it against the PR head independently obtained from GitHub. These identities need not share a commit SHA: PR CI can test a merge commit, and a rebase merge can produce different commits with the same tree.
 
@@ -180,13 +188,19 @@ For full release validation, the checkout and comparison baseline both use the r
 
 Keep the required checks `test (ubuntu-latest)` and `test (macos-latest)` bound
 to GitHub Actions, with strict status checks enabled. Do not require
-`test (windows-latest)` while the Windows job is disabled. The current
-administrator bypass is needed by `GH_TOKEN` for
-semantic-release to commit package versions and `CHANGELOG.md`; the release
-verification above also applies when an administrator bypasses merge rules.
-Release metadata commits include `[skip ci]` to avoid triggering another run.
-Release also serializes publishing and checks that remote `main` still points
-to the selected commit before invoking semantic-release.
+`test (windows-latest)` while the Windows job is disabled. Release uses a
+repository-scoped GitHub App installation token for semantic-release to commit
+package versions and `CHANGELOG.md` and create the GitHub release. The release
+verification also applies when an administrator bypasses merge rules. npm
+publishing uses Trusted Publishing via GitHub Actions OIDC (`id-token: write`),
+not the GitHub App token or a stored npm publishing token. Release metadata
+commits include `[skip ci]`. Release serializes publishing and checks that remote
+`main` still points to the selected commit before invoking semantic-release.
+
+When semantic-release publishes a new version, separate jobs check out the
+published release commit and verify its version. They push version and `latest`
+tags to GHCR and build and upload standalone binary archives to the GitHub
+release. They do not publish these artifacts when no new version is released.
 
 Recommended local pre-PR checks:
 
@@ -249,7 +263,7 @@ Run commands from the repository root unless a tool specifies otherwise. Permane
 | Location | Entry | Inputs, outputs and side effects |
 | --- | --- | --- |
 | `scripts/build/` | Root build commands | Sources/manifests → dist, generated widgets, bundled UI and binary archives; overwrites generated artifacts |
-| `scripts/checks/` | `bun run check:architecture` | Source AST and UI source scan → diagnostics and nonzero exit on violations; no product writes |
+| `scripts/checks/` | `bun run check:architecture`, `test:plan`, `test:affected` | Source AST and UI source scans, plus changed-file test selection; [CI proof](../../scripts/checks/test-proof.ts) verifies recorded execution |
 | `scripts/runtime/` | Docker entrypoint and health check | Container environment → process launch or management-readiness exit status |
 | `scripts/release/` | `version:sync`, `publish:dry`, `publish`, `release:binaries` | Version, registry/GitHub credentials and artifacts → version changes or external publication; publishing needs authorization |
 | `tests/benchmarks/` | Body resource measurement | Synthetic payloads → resource/latency metrics; no production data |

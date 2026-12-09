@@ -1,6 +1,23 @@
 # 请求统计口径
 
-仪表盘通过 `GET /api/stats/dashboard?range=1h|12h|24h` 读取数据。一次响应中的趋势和上游统计来自同一时间窗口、同一个 SQLite 只读事务；时间范围为 `[startTime, endTime)`。
+仪表盘通过 `GET /api/stats/dashboard` 读取请求与连接统计。一次响应中的趋势和上游统计来自同一时间窗口、同一个 SQLite 只读事务；时间范围为 `[startTime, endTime)`。
+
+## 统计接口
+
+以下 GET 接口由管理面提供，需要 `logs.read`。历史查询不依赖当前采集是否启用；没有采集数据时，接口不能据此证明没有流量。
+
+| 路径 | 查询参数与结果 |
+| --- | --- |
+| `/api/stats` | 保留数据中的请求汇总；`requestsPerSecond` 使用上一个完整分钟的请求数除以 60。 |
+| `/api/stats/history` | 截止最近已完成时间桶的一小时累计序列；`interval` 为 `10s`（默认）、`1m` 或 `5m`。`requests`、`errors` 和平均耗时从窗口起点累计。 |
+| `/api/stats/history/v2` | 按 `range` 返回逐桶、非累计的请求数、六态与原生计数、完成率、失败率和平均耗时。 |
+| `/api/stats/dashboard` | 按 `range` 返回同窗的请求与连接汇总、请求趋势和分 scope 上游尝试。 |
+| `/api/stats/upstream-stats` | 按 `range` 和 `type` 返回请求 scope 的上游尝试统计；`type` 可取 `all`（默认）、`success` 或 `failure`，按选中类型的尝试数排序。 |
+| `/api/stats/upstream-distribution` | 按 `range` 返回请求 scope 的上游尝试数与占比；`total` 是返回项的 `count` 之和，不一定是计算占比的全量分母。 |
+| `/api/stats/upstream-failures` | 按 `range` 返回请求 scope 的上游尝试诊断，按失败率降序。 |
+| `/api/stats/upstream-status-codes` | 按 `range` 返回请求 scope 的上游尝试诊断，包括真实 HTTP 状态码分组。 |
+
+接受 `range` 的接口默认为 `1h`，另可取 `12h` 或 `24h`。Dashboard 与 `/api/stats/history/v2` 的对应时间粒度为 `1h` → 1 分钟、`12h` → 30 分钟、`24h` → 1 小时。支持的枚举参数重复、为空或取值无效时返回 `400`。独立上游接口最多返回 10 个上游，不接受自定义数量参数；Dashboard 不截断。
 
 ## 请求结果与原生事实
 
@@ -42,8 +59,6 @@ WebSocket worker 的下游是 ingress 私有连接，操作通过同连接的输
 
 例如一次普通 HTTP 请求先访问上游 A 完整返回 503，重试上游 B 完整返回 200 并满足结算条件：客户端总览增加一个成功请求；上游统计增加两个尝试，一个 HTTP 5xx、一个 HTTP 2xx，两个传输完成。最终请求成功不会把上游 A 的失败尝试改成成功。API 使用单位字段区分请求与尝试。
 
-仪表盘保留所有上游，避免各面板分别截取前十名后出现遗漏。独立上游接口仍保留原有默认数量限制。
-
 主请求耗时覆盖实际请求生命周期，不以日志写入时刻或 SQLite 排队时间代替结束时刻。主记录与尝试通过身份关联，不从“最后一条尝试”重新拼接主结果。
 
 ## API 计数与筛选
@@ -67,7 +82,23 @@ Dashboard 的 `totalRequests`、`requestCounts` 和 `upstreams` 只包含请求�
 
 上游 `httpStatusCounts` 只统计 HTTP 尝试，WebSocket 不计入 `statusOther`；`transportCounts` 保留全部尝试的原始传输事实，不因协议成功而改写。每次尝试按失败、成功、取消、进行中、其他的顺序归入第一个匹配的类别。成功率和失败率的分母排除归类为取消或进行中的尝试；分母为零时返回 `null`。`cancelledRequests` 记录归类为取消的尝试数；`totalRequests` 和流量占比仍按全部尝试计算。
 
-日志查询和导出使用单值 `resultState` 筛选六态，`status` 与 `transportType` 筛选原生事实，`scope=request|connection` 区分请求和连接；非法值返回 400。省略 scope 时返回两类主记录，分页总数表示记录数，不是请求数。尝试从同 scope 的关联详情读取，连接详情不卷入其上各个操作的尝试。时间窗口为 `[startTime, endTime)`。JSON/CSV 导出与列表使用相同筛选。
+### 日志筛选
+
+`GET /api/logs` 和 `GET /api/logs/export`（JSON/CSV）使用相同的筛选。时间窗口为 `[startTime, endTime)`，时间戳使用 Unix 毫秒。
+
+| 参数 | 取值或含义 |
+| --- | --- |
+| `resultState` | 按主记录六态筛选。旧参数 `success` 无论取何值均返回 `400`。 |
+| `scope` | `request` 或 `connection`；省略时同时读取两类主记录。 |
+| `status` | HTTP 状态码 `100`–`599`，可重复传参来匹配多个状态码。 |
+| `transportType` | `http` 或 `websocket`。 |
+| `transportOutcome` | 按 HTTP 传输事实筛选：`pending`、`completed`、`failed`、`cancelled` 或 `unknown`。WebSocket 主记录保存交付状态而非此字段。 |
+| `recordKind` | `access`、`operation` 或 `attempt`。列表和导出仍只查询主记录；`attempt` 不会展开尝试。 |
+| `hasRetry` | `true` 或 `false`；检查是否存在尝试编号大于 1 的同 scope 关联尝试。 |
+| `sortBy` | `timestamp`（默认）、`duration` 或 `status`。 |
+| `sortOrder` | `desc`（默认）或 `asc`。 |
+
+表中除 `status` 外均接受单值；非法值返回 `400`。分页总数是匹配的主记录数，不是请求数。尝试从同 scope 的关联详情读取，连接详情不卷入其上各个操作的尝试。
 
 实时更新使用持久单调的 `changeId` 游标；同一 `requestId` 从进行中变为终态时更新原行，不追加第二个请求。
 
@@ -75,7 +106,7 @@ JSONL 只异步输出同一归约器已提交的终态投影，不在生产者�
 
 JSONL 为尽力写入；SQLite 提交与文件落盘不是原子事务，进程在两者之间退出可能缺失文件投影，不能将其作为完整请求账本。
 
-统计只解释已有观测，不修改路由、重试或超时策略。
+统计只解释已有观测，不修改路由、重试或超时策略。Token 用量及费用和流式生成速度不属于本页的请求指标，分别见可选的 [Token 统计插件](../../plugins/token-stats/README.md)和 [LLM TPS 插件](../../plugins/llm-tps/README.md)。
 
 ## 协议依据
 

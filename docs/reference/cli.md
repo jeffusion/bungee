@@ -1,6 +1,6 @@
 # CLI Reference
 
-This document is aligned with `packages/cli/src/index.ts` and `packages/cli/src/config/paths.ts`.
+Command options are defined in the [CLI entry point](../../packages/cli/src/index.ts); default paths come from [CLI configuration paths](../../packages/cli/src/config/paths.ts).
 
 The npm package is `@jeffusion/bungee`; its executable is named `bungee`. Use `npx @jeffusion/bungee@latest <command>` without a global installation, or install it with `npm install -g @jeffusion/bungee@latest` to use the `bungee` commands below directly.
 
@@ -11,6 +11,7 @@ The npm package is `@jeffusion/bungee`; its executable is named `bungee`. Use `n
 | Command | Description |
 |---|---|
 | `bungee init` | Initialize SQLite storage and persist the plugin secrets encryption key |
+| `bungee oauth-callback` | Capture one local browser callback for a ChatGPT OAuth SIWC login |
 | `bungee recover` | Manage identity accounts or release management protection locally; recover plugin state offline |
 | `bungee start` | Start proxy server as daemon |
 | `bungee stop` | Stop daemon |
@@ -34,6 +35,12 @@ Creates the SQLite configuration database and its sibling `plugin-state.db` idem
 - The final key is always persisted. The file is owner-only (`0600` on Linux/macOS, restricted ACL on Windows); command output shows its path, never the key.
 - Repeated `init` reuses the existing key. A different supplied key, a malformed key or an unsafe key file is rejected without replacement. If either the configuration database or `plugin-state.db` exists without a key file, `init` requires the original key; no replacement key is generated for either database.
 - `start`, `restart` and `recover` read only the persisted key. Their environment cannot override it, and they never generate a missing key. Back up this file with the databases and restore the matching key before use.
+
+### `bungee oauth-callback`
+
+Run this command on the machine where you open the SIWC authorization URL from the optional [ChatGPT OAuth plugin](../../plugins/chatgpt-oauth/README.md#登录与绑定). It listens only on `127.0.0.1:1455` and exits after one valid `GET /auth/callback`, cancellation, or the five-minute timeout. It takes no command options for the address or timeout and does not exchange or store tokens.
+
+The command prints the full callback URL to stdout and operational messages to stderr. The URL contains a sensitive one-time code: paste it only into your Bungee login window, with all query parameters intact. Do not redirect it into logs or share it. If the port is occupied or the command times out, resolve the local issue and start a new login.
 
 ### `bungee recover`
 
@@ -65,7 +72,7 @@ Structured `kind: plugin-state` recovery reads bounded JSON through stdin or `--
 ### `bungee restart`
 
 - `-p, --port <port>`: set the public proxy/Ingress port
-- `-w, --workers <count>`
+- `-w, --workers <count>`: worker process count (default `2`)
 
 ### `bungee logs`
 
@@ -117,6 +124,8 @@ CLI-managed default directory:
 ├── bungee.pid
 ├── bungee.log
 ├── bungee.error.log
+├── run/
+│   └── daemon.json
 ├── bin/
 │   └── <version>/
 │       ├── bungee-<platform>
@@ -128,7 +137,7 @@ CLI-managed default directory:
 └── logs/access.db
 ```
 
-`bungee.db` stores configuration, `plugin-state.db` stores plugin state and secrets, and `access.db` stores telemetry. Runtime lock files are separate from these databases; do not delete lock files while Bungee is running.
+`bungee.db` stores configuration, `plugin-state.db` stores plugin state and secrets, and `access.db` stores telemetry. The CLI uses `run/daemon.json` for daemon ownership and control; `bungee.pid` alone is not proof of ownership. Runtime lock files are separate from the databases; do not delete them while Bungee is running.
 
 ---
 
@@ -163,11 +172,25 @@ npx @jeffusion/bungee@latest ui --host localhost --port 8089
 
 ---
 
-## 5) Runtime Notes
+## 5) Native Runtime Commands
+
+These arguments are interpreted by the [native runtime entry point](../../packages/core/src/main.ts), not the npm CLI. `<runtime>` denotes the release executable or `bun packages/core/dist/main.js` for a source build.
+
+| Invocation | Behavior |
+|---|---|
+| `<runtime> --version` | Print the runtime version without starting the service. The npm CLI's `bungee --version` prints the CLI package version instead. |
+| `<runtime> --initialize-config <absolute-db-path>` | Initialize SQLite storage for a stopped instance. The native entry point reads `BUNGEE_PLUGIN_SECRETS_KEY` when supplied but does not generate or persist a key file. For Docker, follow the [deployment guide](../guides/deployment.md#docker-compose). |
+| `<runtime> --recover <absolute-db-path>` | Read a structured plugin-state request from stdin for a stopped instance. |
+| `<runtime> --recover <absolute-db-path> --plugin <name> --action <action>` | Run an interactive offline recovery action in a local terminal. |
+| `<runtime> --prepare-runtime-upgrade <absolute-db-path>` | Prepare the stopped instance's persisted runtime evidence for a version cutover. Use the target version and matching data and key; this is not a command for downloading or selecting releases. |
+| `<runtime> oauth-callback` | Run the same browser-local SIWC callback helper without the npm CLI. |
+
+See the [offline recovery guide](../guides/offline-recovery.md) for prerequisites, the [runtime evidence upgrade procedure](../guides/offline-recovery.md#准备运行时证明格式升级), and the [Docker Compose procedure](../guides/deployment.md#docker-compose) for the `--stopped-docker-container` variant.
+
+## 6) Runtime Notes
 
 Management is anonymous by default. After initializing 用户认证 (`user-auth`) in the plugin-center activation dialog, obtain a Bearer session using `POST /api/auth/login` with `{username,password,transport:"bearer"}`, then pass it through `--token` for export/import. The CLI does not save sessions. Only offline `release-auth` restores anonymous management; online disabling and imports cannot release protection.
 
-- `start` and `restart` use stable absolute SQLite paths under `~/.bungee/data`.
+- `start` and `restart` use absolute SQLite paths. The default configuration path is `~/.bungee/data/bungee.db`; the default telemetry path is `~/.bungee/logs/access.db`.
 - Release downloads are `.tar.gz` archives containing the executable and strict built-in plugin artifacts.
-- Daemon metadata and logs are managed under `~/.bungee/`.
-- `status` reports daemon PID state. Use management `/health/management` for management readiness and `/health/data` for confirmed data readiness; data-plane `/health` is an ordinary proxy path subject to its route protection. The CLI `--port` option does not change the management listener.
+- `status` reports daemon process state and identity, not listener readiness. If the state is unknown, do not start another daemon. Use management `/health/management` for management readiness and `/health/data` for confirmed data readiness; data-plane `/health` is an ordinary proxy path subject to its route protection. The CLI `--port` option does not change the management listener.

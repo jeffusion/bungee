@@ -27,6 +27,13 @@ curl -i http://127.0.0.1:8089/health/data
 
 成功判断是目标配置成为实际服务版本并处理受控代理请求；数据库提交或进程存活都不是该判断。
 
+| 信号 | 含义与处理 |
+| --- | --- |
+| `control_readiness_failed` | 写入返回 503 时，候选控制能力或发布准备未通过，该次写入未提交；若已保存操作的 `error_code` 为此值，则该 revision 已提交，但发布或恢复未能通过控制面就绪检查。查看 operation、serving revision 和控制插件初始化日志，区分两种情况。 |
+| `control_recovering` | 503：控制面暂不接纳此次配置写入。查看响应 `reason`（若有）和 `/api/config/runtime`，等待恢复或处理阻塞原因；这不表示旧的接流版本已停止。 |
+| `plugin_inactive` | 503：插件的 control API 被当前配置的 activation 门禁拒绝。检查插件是否已启用；不要把它当成上游 503 或插件 handler 已运行。 |
+| `result_unknown` | 503：配置写入结果未能确认，不等于未提交。保留 `mutation_id`，用 `GET /api/config/operations/:id` 和运行状态对账；不要换 ID 自动重发。插件业务写入则检查相应插件的结果查询或恢复入口。 |
+
 ## 插件未执行
 
 1. 插件中心确认全局 activation 已提交并发布。
@@ -35,6 +42,14 @@ curl -i http://127.0.0.1:8089/health/data
 4. 检查服务 readiness 与调用范围。未选中 endpoint 的内容需求不执行；没有计量消费者时计量插件不解析正文。
 
 开发产物检查可使用 `bun run build`、`bun run generate:widgets` 和 `bun run check:architecture`，它们应在开发环境执行。具体接口见[SDK 参考](../reference/plugin-api.md)。
+
+## 请求日志或统计异常
+
+访问日志写入、日志与统计查询、日志清理分别由观测 Worker 执行。清理使用自己的 SQLite 连接，长扫描不占用管理请求处理线程；各连接仍共享 `access.db` 及其写入锁。只看到日志或统计错误时，先分别核验代理转发、管理健康和观测查询，不把缺失记录当成没有流量。
+
+访问日志写入 Worker 通信失败后，会先确认旧 Worker 已退出，再退避并重建连接。结果未知的在途批次不重放，队列达到上限时也可能丢记录。检查 `access log delivery failed`、`access log admission lost entries` 或 `access log worker exit unconfirmed; recovery halted`。连接恢复后用新请求核验记录，不能据此推断旧记录已补齐；这不是查询或清理 Worker 的统一自愈承诺。
+
+周期清理在管理面与数据面就绪后启动。用管理界面或 `GET /api/logs/cleanup/config` 检查状态，按需使用 `POST /api/logs/cleanup`。`observability_unavailable` 表示清理当前不可用；`log_cleanup_result_unknown` 表示等待超时，原清理可能仍在运行。先检查日志和保留期结果，再决定是否重试；不要删除数据库或 SQLite 侧文件来清理。
 
 ## 数据库或关闭故障
 

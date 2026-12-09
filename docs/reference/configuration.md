@@ -14,7 +14,7 @@ The configuration and telemetry overrides must be absolute paths. `CONFIG_PATH`,
 
 ## Authentication
 
-Management is anonymous and proxy routes are public by default. The optional 用户认证 (`user-auth`) plugin creates the first account in its online activation dialog using a username, password and password confirmation; an existing account is verified instead. Mandatory management protection persists independently of ordinary configuration export and import; use offline `release-auth` to explicitly restore anonymous management. Startup removes records for plugins absent from the installed catalog, including a removed management-provider selection; see [storage contracts](../architecture/storage.md#管理能力与健康). 访问控制 (`key-access`) owns API Keys and the protected-route set in its plugin settings. Route and Service editors have no authentication fields. See [authentication and plugin usage](../guides/authentication.md).
+Management is anonymous and proxy routes are public by default. The optional 用户认证 (`user-auth`) plugin creates the first account in its online activation dialog using a username, password and password confirmation; an existing account is verified instead. Mandatory management protection persists independently of ordinary configuration export and import; use offline `release-auth` to explicitly restore anonymous management. Startup removes records for plugins absent from the installed catalog, including a removed management-provider selection; see [storage contracts](../architecture/storage.md#管理能力与健康). The optional Access Control (`key-access`) plugin owns API Keys and the protected-route set. In the default navigation, open **Access → Access Control** (`/#/extensions/key-access/settings`) to manage them. Route and Service editors have no authentication fields. See [authentication and plugin usage](../guides/authentication.md).
 
 Key permissions and route protection are separate: selecting allowed routes does not protect them; protection is edited separately. Revoking the final Key does not remove protection. Public requests stay anonymous even if they carry a Key and do not consume that Key's rate or token budget. Disabling access control requires explicitly removing all route protections and satisfying plugin dependencies.
 
@@ -26,13 +26,18 @@ Keys, administrator sessions and plugin ledgers are durable runtime state outsid
 |---|---|
 | Read current revision | `GET /api/config` |
 | Replace aggregate | `PUT /api/config` |
+| Validate an aggregate or preview an import | `POST /api/config/validate` |
+| Duplicate a route | `POST /api/routes/duplicate` |
 | Poll publication | `GET /api/config/operations/:id` |
 | Retry degraded publication or stopped active cleanup | `POST /api/config/operations/:id/retry` |
 | Export snapshot | `GET /api/config/export` |
 | Import snapshot | `POST /api/config/import` |
-| Runtime workers | `GET /api/config/runtime` |
+| Runtime workers and publication status | `GET /api/config/runtime` |
+| Committed route body-processing plans | `GET /api/runtime/routes` |
+| Upstream state observed from active workers | `GET /api/runtime/upstreams` |
+| Enable or disable an upstream | `POST` or `PUT /api/upstreams/:id/enabled` |
 
-Online writes use optimistic concurrency with `expected_revision`. The master waits for the candidate workers and ingress policy to prepare, then returns `202` and an operation ID after durable storage confirms the write. The same operation tracks ingress cutover and old-worker drain. A stale revision returns `409`. Read the current revision before updating your changes.
+Configuration reads require `config.read`; configuration POST and PUT requests require `config.write` and the management write checks. `PUT /api/config` and import use optimistic concurrency with `expected_revision`. For a configuration change the master waits for the candidate workers and ingress policy to prepare, then returns `202` and an operation ID after durable storage confirms the write. The same operation tracks ingress cutover and old-worker drain. A stale revision returns `409`. Read the current revision before updating your changes.
 
 If candidate preparation fails, the API returns `503 control_readiness_failed` and the current revision and active ingress stay in place. If the publication queue is blocked by recovery or missing admission evidence, it returns `503 control_recovering` before saving. The editor keeps unsaved changes after either response.
 
@@ -49,6 +54,37 @@ For stopped cleanup of an active `draining` operation, the same endpoint returns
 `GET /api/config/runtime` includes authoritative `publication` state: the current operation and recovery records, `retryable`, `serving_complete`, `serving_revision`, and `target_revision`.
 
 The response also includes typed dependency freshness, component recovery budget and retirement cleanup facts. Current serving health is independent of historical terminal publication errors; stale observations are not treated as current health. Physical exit and cleanup success are separate member fields.
+
+- Validation accepts exactly one of `{ "aggregate": ... }` or `{ "envelope": ... }`. It checks the candidate and management transition without saving or publishing. For aggregate schema errors it returns `{ "valid": false, "errors": [...] }`. A malformed import envelope or invalid hash returns `400`; an invalid imported configuration returns `422`. A successful import preview returns `valid: true` and the parsed `aggregate`.
+- Route duplication takes `{ "path": "/v1", "mutation_id": "<lowercase UUID>" }` and uses the current committed configuration. The copy gets fresh entity and binding IDs, a path such as `/v1-copy` (or `/v1-copy-2` on collision), and keeps the referenced Service targets. An unknown path returns `404`; reuse of a committed mutation ID returns `409`; protected routes cannot be duplicated (`422 route_copy_protected`). Poll the original operation if the response is lost.
+- Route body plans describe committed configuration, not the rules observed on live traffic. Check the returned publication evidence before treating that revision as serving. The upstream runtime read reports observations from the active worker set and can return incomplete or unknown state when current observations are missing.
+- The upstream toggle accepts exactly `{ "enabled": true }` or `{ "enabled": false }` for an Endpoint ID. It writes `is_disabled` with the opposite value. An unknown Endpoint returns `404`; an unchanged setting returns `200` unless publication of the current revision is still active, in which case the response tracks that operation with `202`.
+
+### Plugin inventory and activation
+
+| Operation | Endpoint | Conditions |
+|---|---|---|
+| List installed plugins and activation/readiness | `GET /api/plugins` | Includes disabled plugins. |
+| Read option schemas | `GET /api/plugins/schemas` | `enabledOnly=true` limits results to activated plugins. Optional `scope` is `global`, `route`, `service` or `upstream`; non-global scopes exclude global-only plugins. |
+| Read installed plugin translations | `GET /api/plugin-translations` | Returns messages grouped by locale and plugin, including disabled plugins. |
+| Enable or disable an installed plugin | `POST /api/plugins/:name/enable` or `POST /api/plugins/:name/disable` | Accepts no body or an object with optional `expected_revision`, `mutation_id` and `managementSetup`. |
+
+Reads require `plugins.read`; toggles require `plugins.toggle` and management write checks. Enabling activates required dependencies. Disabling is rejected if active dependents, protected routes or mandatory management protection still require the plugin. A configuration change uses the same publication mechanism as a full write; enabled in the saved configuration does not imply ready on the serving revision.
+
+### API Key resource reads
+
+`GET /api/resources/api-key` returns `{ keys }` from installed plugin resource readers; the host does not create or manage Keys itself. `GET /api/resources/api-key/:id/extensions` returns `{ extensions }` with contributed state and availability for an existing Key. Both require `keys.read`. The extension endpoint returns `404` for an unknown Key; an unavailable collection returns `503`. These reads do not activate plugins or grant write access.
+
+### System updates
+
+| Operation | Endpoint |
+|---|---|
+| Read release and update operation status | `GET /api/system/updates` |
+| Check the latest stable release now | `POST /api/system/updates/check` |
+| Request installation of the target release | `POST /api/system/updates` |
+| Confirm the staged restart | `POST /api/system/updates/confirm` |
+
+These routes require an update controller. Reads require `config.read`; POSTs require `config.write`, management write checks and the public management Origin. Submit `operation_id` (lowercase UUID), `current_version`, and `target_version` for the install and confirmation requests; `force` is an optional boolean. A `202` acknowledges the operation, not a successful restart. When status becomes `awaiting_confirmation`, confirm with the same operation ID and versions. Poll status and health to check the result. Online restart requires a supported installed Linux/macOS binary; source and Windows runtimes can display update information but cannot restart online. See [upgrade safety](cli.md#bungee-upgrade).
 
 ### Instance navigation API
 
@@ -145,9 +181,31 @@ Management writes, imports and Worker compilation use the installed plugin catal
 
 Routes accept `load_balancing` with the same policy and hash-input fields as Services. Route `failover` accepts only `enabled`, `retry_on`, and `retry_on_response`; passive health, recovery, slow start and active health remain Service policies.
 
-At each layer, endpoints and Service references participate in the same priority groups and selection policy. A reference's weight applies to the Service as a whole, not to each reachable endpoint. Selecting a Service enters its own target pool and uses that Service's policies; request selection does not flatten the graph. Physical request attempts share the request's budget across these layers.
+At each layer, endpoints and Service references participate in the same priority groups and selection policy. A reference's weight applies to the Service as a whole, not to each reachable endpoint. Selecting a Service enters its own target pool and uses that Service's policies; request selection does not flatten the graph.
 
-Submit it with a unique mutation ID:
+### Route timeouts and directional rewrites
+
+- `timeouts.request_ms` defaults to `30000`. It sets the configured request budget used by the gateway, not a guarantee that a single deadline covers every phase from ingress through plugin cleanup. A recovery probe can use its own timeout.
+- `timeouts.first_response_ms` is optional and limits the wait for an initial upstream response (response headers for HTTP). Both timeout fields are integer milliseconds, at least `100`. `first_response_ms` must not exceed the effective `request_ms`, including its default. It is not a stream idle deadline.
+- Routes and Endpoints use separate `request` and `response` rewrite blocks, not unqualified `headers`, `body`, or `query` fields. Both directions support `headers` and `body`; only `request` supports `query`. Each rule group supports `add`, `replace`, `default` and `remove`.
+- For `request.body.remove`, an exact top-level key takes precedence. If a dotted key does not match at the top level, it is interpreted as a path through nested JSON objects, not arrays. `response.body.remove` only removes top-level keys. A key explicitly added or replaced in the same rule is not removed.
+- `response.body_formats` selects which bodies are rewritten: `json` for a JSON response, `sse-json` for JSON data in SSE frames. Omit it to select both, or use `[]` to select neither. Values must be unique; other media pass through without body rewriting. Response header expressions cannot depend on `response.body` when SSE is selected; use `request.body` or restrict formats to `json`.
+
+For example, these are fields of a Route or Endpoint:
+
+```json
+{
+  "request": { "body": { "remove": ["metadata.debug"] } },
+  "response": {
+    "body_formats": ["json"],
+    "body": { "remove": ["internal"] }
+  }
+}
+```
+
+### Aggregate writes
+
+Submit the complete aggregate with a unique mutation ID:
 
 ```json
 {
@@ -216,7 +274,11 @@ Configuration values may reference environment variables with `{{ env.NAME }}`. 
 
 ## Strict scalar domains
 
+`websocket_max_connections` is the public ingress limit on concurrent WebSocket connections. It defaults to `512`; use an integer from `1` to `2147483647`, or `null` to remove the connection-count cap. It does not change the message byte limit.
+
 `websocket_max_message_bytes` is a positive integer byte count, defaulting to 16 MiB when omitted. It applies to complete messages in both directions and is independent of the HTTP body limit. The maximum representable value is 2147483647 bytes; buffer budgets grow with the setting. See [WebSocket resource limits](../architecture/websocket.md#资源与关闭).
+
+`logging.body` configures body capture for request logging, not whether the request logs plugin is active. Set `enabled: true` to opt in to body capture; an omitted `enabled` does not enable it. When the object is present, `max_size` (bytes) and `retention_days` (days) are required positive numbers. Without a body policy, cleanup uses a 30-day retention period. Capture can be incomplete or unavailable without changing the proxy result. See the [request logs plugin](../../plugins/request-logs/README.md) and [request statistics](statistics.md).
 
 `log_level` accepts trace, debug, info, warn, error or fatal. `body_parser_limit` uses canonical lowercase positive integer units: b, kb, mb or gb; leading zeroes, decimals, whitespace, uppercase suffixes and zero are rejected. Ordered objects have stable lowercase UUIDs and explicit positions; runtime bindings reference catalog names, not installation paths.
 

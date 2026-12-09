@@ -62,13 +62,15 @@ bun run build
 
 配置需要独立页面时，声明 `bindingConfigMode: "settings-page"` 和明确的静态设置入口。设置页按作用域查询参数和稳定资源 ID 定位绑定；应能处理已保存但未启用、没有参数的待配置绑定。校验通过后在同一绑定写入参数并启用，移除时只删除当前资源的绑定。字段约束见[插件 API](../reference/plugin-api.md)。
 
-构造器接收 binding options；字段定义放 manifest 的 configSchema，静态 configSchema 与其保持一致。验证输入类型和范围，不将 UI 表单校验当成服务端校验。
+构造器接收 binding options；在 manifest 的 `configSchema` 定义字段，静态 `configSchema` 与其保持一致。用 `configConstraints` 声明跨字段约束：例如 [LLM 协议适配器 manifest](../../plugins/llm-protocol-adapter/manifest.json) 用 `allowed-tuples` 列出支持的源、目标协议组合。宿主校验配置，不能用 UI 表单校验替代服务端校验。
 
 需要正文时根据 method、路径和功能声明 json-read/json-write；响应读取使用 bodyHandle，流转换使用 SSEEnvelope。完整边界见[正文契约](../reference/plugin-api.md#正文与-sse)。
 
 需要跨插件能力时，声明 dependencies 与 services，再通过服务句柄消费；参考 [model-mapping](../../plugins/model-mapping/server/index.ts)。需要持久业务状态时添加 control entry，通过异步 durableState 做 CAS；需要幂等外部操作时采用命令日志及结果查询，不用普通 KV 模拟原子账本。
 
-API、管理登录和 UI 贡献均需 manifest 声明。管理登录与一次性初始化由选中的 provider 组件实现，见[登录与初始化组件契约](../reference/plugin-api.md#管理认证登录界面)。API 权限由 Host 门禁执行；声明不能将第三方 JavaScript 代码变成沙箱。
+API、管理登录和 UI 贡献均需 manifest 声明。管理登录与一次性初始化由选中的 provider 组件实现，见[登录与初始化组件契约](../reference/plugin-api.md#管理认证登录界面)。原生导航页通过 `contributes.navigation` 引用 `ui.components` 中声明的组件；设 `layout: "standalone"` 可让该导航页在管理外壳内独立显示，不套用插件详情页布局。参考[请求脱敏 manifest](../../plugins/request-body-redaction/manifest.json)；要贡献仪表板原生卡片，参考 [LLM TPS manifest](../../plugins/llm-tps/manifest.json) 的 `nativeWidgets`。API 权限由宿主门禁执行；声明不能将第三方 JavaScript 代码变成沙箱。
+
+需要让管理界面用插件账号准备托管上游时，在 `contributes.upstreamSources` 声明来源。`listAccounts` 和 `createDraft` 分别引用已声明的 GET 和 POST control API handler，而不是另写 API 路径。`credentialPolicy` 限定精确 HTTPS Origin、请求路径、方法和允许的凭据头。账号选择生成绑定草稿；保存并发布 Route 或 Service 后才会生效。参考 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json) 及其[使用指南](../../plugins/chatgpt-oauth/README.md)。
 
 ## 调试与结果确认
 

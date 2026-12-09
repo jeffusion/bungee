@@ -1,7 +1,7 @@
 {
   "name": "@jeffusion/bungee",
   "version": "6.26.1",
-  "description": "High-performance reverse proxy server CLI",
+  "description": "Install Bungee releases and manage the reverse proxy and AI gateway daemon.",
   "type": "module",
   "bin": {
     "bungee": "./dist/index.js"
@@ -25,7 +25,8 @@
     "reverse-proxy",
     "bun",
     "cli",
-    "daemon"
+    "daemon",
+    "ai-gateway"
   ],
   "files": [
     "dist/",

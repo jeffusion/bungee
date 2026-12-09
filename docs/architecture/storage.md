@@ -85,7 +85,16 @@ user-auth 的状态查询只取得 `get/list`，空命名空间返回未初始�
 | `access.db` | 001 / `current_access_baseline` | 002 | [日志 schema](../../packages/core/src/migrations/schema.ts)、[迁移注册](../../packages/core/src/migrations/index.ts) |
 | `plugin-state.db` | `PRAGMA user_version=1` | 2 | [插件状态 schema](../../packages/core/src/plugin-state/schema.ts) |
 
-日志库迁移 006 添加访问、应用操作和执行尝试的关联字段。HTTP 访问与关联执行组成一条查询链，WS 按已识别的客户端业务请求查询。旧连接和内部执行记录仍可按原记录 ID 查询，默认列表和统计排除这些记录。迁移保留既有行的身份和结果字段，新增字段对既有行为空。
+日志库迁移的记录模型：
+
+| 迁移 | 变更 |
+| --- | --- |
+| 006 `access_log_record_identity` | 添加访问、应用操作和执行尝试的关联字段，保留既有记录身份。 |
+| 007 [`request_log_facts`](../../packages/core/src/migrations/request-log-facts.ts) | 添加按请求 ID 合并的事实、持有者终止及保留边界；`access_logs` 保存查询投影（`record_json`、`result_state`、`main_request`）和增量游标（`change_id`）。 |
+| 008 [`request_log_scope`](../../packages/core/src/migrations/request-log-scope.ts) | 将 `request` 与 `connection` 分开，允许 HTTP 状态为空，添加记录修订和交付关联，保留历史证据。证据不足的历史结果标记为 `unconfirmed`，不从 WebSocket 握手成功推断客户端业务请求成功。 |
+| 009 [`request_body_redaction_stats`](../../packages/core/src/migrations/request-body-redaction-stats.ts) | 创建访问库内的单行累计表，供可选的[请求脱敏插件](../../plugins/request-body-redaction/README.md#脱敏统计)异步汇总。它只记录已完成的规则执行次数、发生替换的执行次数、实际改变文本的替换总数及上报不完整标记，不保存正文或匹配内容。重复执行分别计数，不能当作独立请求数或成功转发数。 |
+
+HTTP 访问主记录使用 `scope='request'`、`main_request=1`，关联的执行尝试不重复计入。WebSocket 连接主记录使用 `scope='connection'`、`main_request=1`；已识别的客户端业务请求单独使用 `scope='request'`、`main_request=1`，没有识别结果的消息不生成业务请求主记录。执行尝试是 `main_request=0` 的诊断记录，可按身份或关联链查询。日志列表可按 scope 筛选主记录；默认请求总计和请求时间序列只计 `scope='request' AND main_request=1`。连接统计单独汇总，上游执行统计以 attempt 为单位。请求结果、HTTP 状态、传输与正文捕获分别记录，详见[统计口径](../reference/statistics.md)。
 
 配置库迁移 9 添加请求日志默认激活的结算记录。安装目录包含 `request-logs` 时，存储通过配置提交事务写入一次默认激活。发布或恢复持有配置时延后，恢复后的发布队列会重新检查。显式保存的激活列表具有优先权。
 

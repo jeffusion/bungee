@@ -1,316 +1,146 @@
-<div align="center">
-  <pre>
- ____   _   _ _   _  ____ _____ _____
-| __ ) | | | | \ | |/ ___| ____| ____|
-|  _ \ | | | |  \| | |  _|  _| |  _|
-| |_) || |_| | |\  | |_| | |___| |___
-|____/  \___/|_| \_|\____|_____|_____|
+# Bungee
 
-  </pre>
-  <h1>Bungee</h1>
-  <p><strong>A high-performance, configurable reverse proxy server built for the Bun runtime.</strong></p>
+**A high-performance reverse proxy with a bundled, plugin-based AI and LLM gateway.**
 
-  <p>
-    <a href="https://github.com/jeffusion/bungee/actions/workflows/ci.yml">
-      <img src="https://github.com/jeffusion/bungee/actions/workflows/ci.yml/badge.svg" alt="CI Status">
-    </a>
-    <a href="https://github.com/jeffusion/bungee/releases">
-      <img src="https://img.shields.io/github/v/release/jeffusion/bungee" alt="GitHub release">
-    </a>
-    <a href="https://github.com/jeffusion/bungee/blob/main/LICENSE">
-      <img src="https://img.shields.io/github/license/jeffusion/bungee" alt="License">
-    </a>
-    <a href="https://github.com/jeffusion/bungee/stargazers">
-      <img src="https://img.shields.io/github/stars/jeffusion/bungee?style=social" alt="GitHub stars">
-    </a>
-  </p>
-</div>
+[![CI status](https://github.com/jeffusion/bungee/actions/workflows/ci.yml/badge.svg)](https://github.com/jeffusion/bungee/actions/workflows/ci.yml) [![GitHub release](https://img.shields.io/github/v/release/jeffusion/bungee)](https://github.com/jeffusion/bungee/releases) [![MIT license](https://img.shields.io/github/license/jeffusion/bungee)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/jeffusion/bungee?style=social)](https://github.com/jeffusion/bungee/stargazers)
 
-**Languages**: **English** | [中文](README_zh.md)
+English | [简体中文](README_zh.md)
 
-![Bungee operations dashboard](docs/showcase/bungee-01-dashboard.png)
+![LLM gateway dashboard with traffic topology, generation speed, Token usage, and upstream distribution](docs/showcase/bungee-01-dashboard.png)
 
----
+## What Bungee does
 
-## 🌟 Overview
+**Reverse proxy core.** Built with Bun and TypeScript, Bungee proxies HTTP and SSE streams, with opt-in WebSocket forwarding per route. Routes can target endpoints directly or reference reusable Services, including nested Services. The core handles request and response rewriting, load balancing, health checks, retries, and failover. Independent ingress, management, and data workers let Bungee publish configuration revisions without replacing the public listener. Connections on draining workers may still need to reconnect.
 
-Bungee is a Bun + TypeScript reverse proxy designed for personal deployments that want high throughput and programmable traffic control in the JS/TS ecosystem.
-It combines hot configuration reloads, multi-process execution, plugin-based request/response transformations, and a built-in web dashboard.
+**AI and LLM gateway.** Bundled plugins add protocol conversion, model routing and mapping, managed upstream accounts, Token metering, budget enforcement, and streaming speed measurement. These capabilities are not core routing requirements: enable and configure the plugins you need. Protocol conversion covers OpenAI Responses and Chat Completions, Anthropic Messages, and Gemini GenerateContent, subject to the [supported conversion paths](docs/reference/llm-protocol-adapter.md).
 
-### Why Bungee?
+## Bundled plugins
 
-- **Developer-native**: Configure and extend gateway behavior in TypeScript-friendly workflows.
-- **Operational controls**: Multi-worker architecture, structured logging, health checks, and failover support.
-- **Extensible by design**: Plugin system for hooks, APIs, dashboard widgets, and AI provider format conversion.
+| Area | Plugins |
+| --- | --- |
+| AI and upstreams | [Protocol adapter](docs/reference/llm-protocol-adapter.md), [Codex Router](plugins/codex-router/README.md), [Antigravity Router](plugins/agy-router/README.md), [Model mapping](plugins/model-mapping/README.md), [models.dev catalog](plugins/models-dev/README.md), [ChatGPT and Codex OAuth upstreams](plugins/chatgpt-oauth/README.md) |
+| Metering and budgets | [Token metering service](plugins/token-metering/manifest.json), [Token statistics and cost estimates](plugins/token-stats/README.md), [Per-Key Token and cost budgets](plugins/token-budget/INTEGRATION.md), [Streaming generation speed](plugins/llm-tps/README.md) |
+| Access and privacy | [Management authentication](plugins/user-auth/README.md), [API Key access](plugins/key-access/manifest.json), [Per-Key rate limits](plugins/key-rate-limit/manifest.json), [Request body redaction](plugins/request-body-redaction/README.md) |
+| Observability | [Request logs and upstream attempt timelines](plugins/request-logs/README.md) |
 
----
+See the [plugin index](docs/README.md#bundled-plugins) for the full catalog.
 
-## ✨ Feature Highlights
+## Core AI and LLM gateway plugins
 
-| Area | Highlights |
-|---|---|
-| **Runtime & Performance** | Bun runtime, multi-worker architecture, rolling configuration publication |
-| **Traffic Control** | Route/upstream layering, load balancing, failover, health checks |
-| **Transformation** | Expression engine, request/response mutation, streaming transform support |
-| **Operations** | Web dashboard, CLI daemon management, structured logging, Docker support |
-| **Extensibility** | Plugin hooks, plugin APIs, native dashboard widget integration |
+These plugins ship with Bungee but are not required for ordinary reverse proxying. Configure the ones your gateway needs.
 
-For technical deep dives, use the docs index in the next section.
+- **[LLM protocol adapter](docs/reference/llm-protocol-adapter.md).** Convert between OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini GenerateContent, including Gemini ↔ Responses. It converts requests and JSON or SSE responses, and passes through same-protocol traffic. Inputs and tools must be representable in the target protocol. The adapter depends on `models-dev` and supports both explicit bindings and a shared conversion service for other plugins.
+- **[Codex Router](plugins/codex-router/README.md).** In the Responses route editor's plugin section, add a non-OpenAI model or replace a native OpenAI model with a binding to a route or Service. Targets can speak any of the four protocols above; the entry accepts Responses, not Chat Completions or Messages. Bindings use the models.dev catalog and can restrict tools (`allowedTools`), opt into lossy continuation, or use a native relay for eligible agent collaboration. API Key mode does not guarantee automatic discovery in the Codex model picker.
+- **[Antigravity Router (AGY)](plugins/agy-router/README.md).** Point Antigravity CLI in Google account mode to the gateway with `CLOUD_CODE_URL`. Open `/#/plugins/agy-router/settings` from Plugin Management or via **Open settings** next to a saved route binding to add `agy-ext-*` models or replace native IDs. Catalog bindings advertise supported thinking levels. Planner and executor selection requires a Google account with Orchestrator model selection enabled. Targets use their own credentials and accept Chat Completions, Gemini GenerateContent, or Responses over HTTP SSE. Unbound native model requests and account or quota requests still go to Cloud Code. The plugin depends on `models-dev` and `llm-protocol-adapter`.
+- **[ChatGPT OAuth](plugins/chatgpt-oauth/README.md).** Use a ChatGPT account as a managed upstream, separate from dashboard sign-in. Sign in with ChatGPT (`chatgpt-siwc`, `api.openai.com`) and Codex OAuth (`chatgpt`, `chatgpt.com`) use distinct, non-interchangeable credentials. The plugin stores tokens encrypted, refreshes them, adapts request paths, and adds a quota card to the dashboard.
+- **Model catalog and mapping.** [models.dev](plugins/models-dev/README.md) shares model capabilities, context windows, and reference prices. [Model mapping](plugins/model-mapping/README.md) rewrites model names at the configured scope and can declare the catalog identity used by metering and protocol conversion.
+- **Usage, budgets, and speed.** [Token metering](plugins/token-metering/manifest.json) provides a shared usage parser. [Token statistics](plugins/token-stats/README.md) breaks down usage by time, model, and Key; costs are estimates, not provider invoices. [Token budgets](plugins/token-budget/INTEGRATION.md) enforce Token or USD limits for Keys on protected routes, with UTC daily, weekly, or monthly periods, or a cumulative limit. [LLM generation speed](plugins/llm-tps/README.md) adds overview, endpoint, and model cards for streaming generation.
+- **Access, privacy, and request logs.** [Management authentication](plugins/user-auth/README.md) is separate from [API Keys and route protection](plugins/key-access/manifest.json) and [per-Key rate limits](plugins/key-rate-limit/manifest.json). [Request redaction](plugins/request-body-redaction/README.md) replaces matching JSON strings before forwarding and offers a local preview; it does not guarantee removal from original request logs. [Request logging](plugins/request-logs/README.md) is enabled by default when the plugin is available and shows request and upstream retry timelines.
 
----
+## Quick start
 
-## 🖥️ Project Showcase
-
-Bungee ships with a built-in **industrial dark dashboard** — a single control surface for routes, services, request logs, plugins, and runtime configuration. The UI runs on a strict industrial design system: hard edges, orange accent on a carbon/zinc palette, Orbitron numerics, corner brackets, no glassmorphism.
-
-<details open>
-<summary><b>Operations Dashboard</b></summary>
-
-![Bungee operations dashboard — runtime KPIs, service health bars, request/response/error trend charts, upstream distribution](docs/showcase/bungee-01-dashboard.png)
-
-- Runtime KPIs: total requests, requests/min, success rate, average latency, cluster summary.
-- Per-provider health bars (Claude / OpenAI / Gemini / NVIDIA / Mistral / DeepSeek) with route bindings underneath.
-- Trend charts for request volume, latency, success rate, and errors over the active window.
-- Upstream request distribution pie + status code distribution bar at the bottom.
-
-</details>
-
-<details>
-<summary><b>Routes</b></summary>
-
-![Bungee route inventory — KPI cards, filter bar, and route inventory table with health and feature badges](docs/showcase/bungee-02-routes.png)
-
-- KPI cards for total routes, mapped services, healthy routes, and routes with features toggled on.
-- Industrial filter bar (BSelect / BDropdownAction) — filter by target type, feature set, health.
-- Route inventory table with health status dot, feature badges, and one-click edit.
-
-<details>
-<summary>Route editor (multi-step builder)</summary>
-
-![Bungee route editor — multi-step builder with left navigation, keyboard shortcuts, and inline validation](docs/showcase/bungee-03-route-editor-new.png)
-
-- Multi-step builder (path match → upstream → request handling) with sidebar navigation.
-- Inline validation, keyboard shortcut palette, and live JSON preview at each step.
-
-</details>
-
-</details>
-
-<details>
-<summary><b>Services</b></summary>
-
-![Bungee services page — service cards with health status, endpoint previews, and reference counts](docs/showcase/bungee-04-services.png)
-
-- KPI cards: service count, endpoint count, referenced, orphaned.
-- Service cards with per-service health dot, endpoint preview, and reference counts.
-
-<details>
-<summary>Service editor (endpoint + healthcheck)</summary>
-
-![Bungee service editor — endpoint and healthcheck builder with form-driven controls](docs/showcase/bungee-05-service-editor.png)
-
-- Endpoint configuration, health check scheduling, failover tuning — all in industrial design language.
-
-</details>
-
-</details>
-
-<details>
-<summary><b>Request Logs</b></summary>
-
-![Bungee request logs page — dense access log table with multi-dimension filter bar, pagination, and export](docs/showcase/bungee-06-logs.png)
-
-- Access log table with timestamp, HTTP method, path, status code, transform type, duration, upstream — at 50 rows/page.
-- Multi-dimension filter bar (method / status / result / more), search by path, auto-refresh, manual refresh, and CSV export.
-- Click any row to open the detail modal below.
-
-<details>
-<summary>Log Detail Modal — Protocol Conversion Inspector</summary>
-
-![Bungee request log detail modal — SegmentedControl tabs for original / transformed / response with industrial key-value header grid and JSON body viewer](docs/showcase/bungee-11-log-detail-json.png)
-
-- SegmentedControl tabs: **原始请求 (Original) / 转换后 (Transformed) / 响应数据 (Response)**.
-- Header grid in industrial KV layout — orange uppercase key labels, mono value cells, divided rows.
-- JsonBodyViewer adapted to industrial dark theme — orange keys, green string literals, blue booleans, muted nulls, with collapsible nodes.
-
-**Transformed request tab** — same request after AI provider protocol conversion:
-
-![Bungee log detail modal — transformed request tab showing protocol-converted payload](docs/showcase/bungee-11-log-detail-json-transformed.png)
-
-**Response data tab** — downstream provider's response, ready for the return trip:
-
-![Bungee log detail modal — response payload with JSON body viewer rendering nested upstream response](docs/showcase/bungee-11-log-detail-json-response.png)
-
-</details>
-
-</details>
-
-<details>
-<summary><b>Configuration Center</b></summary>
-
-![Bungee configuration center — system settings, auth, logging, cleanup, and runtime operations](docs/showcase/bungee-07-config.png)
-
-- System settings: port, worker count, log level, body size limit.
-- Management listening, body logging, max body size and retention days; anonymous management and public routes by default, with optional management account authentication and Key access control described in the [authentication guide](./docs/guides/authentication.md).
-- Manual log cleanup and revisioned configuration editing from one panel.
-
-</details>
-
-<details>
-<summary><b>Plugins</b></summary>
-
-![Bungee plugin management — 8 cards with BSwitch toggle, search, and status filter](docs/showcase/bungee-08-plugins.png)
-
-- Plugin inventory with version, description, and category badges.
-- BSwitch toggle (default size, industrial hard-edge with orange ON / grey OFF) — confirm-before-toggling flow.
-- Search by name, filter by enabled / disabled / all.
-
-</details>
-
-<details>
-<summary><b>Industrial Design System (live reference)</b></summary>
-
-![Bungee industrial design system — color tokens, typography, basic and industrial components, and domain patterns](docs/showcase/bungee-10-design-system.png)
-
-- Carbon / Nexus / Zinc color tokens, Orbitron + DM Mono typography, spacing scale.
-- Basic components (Button / Input / BSelect / Textarea / Switch / BSwitch).
-- Industrial components (PanelCard / KpiCard / StatusDot / StatusBadge / MetricBar / BSegmentedControl / BDropdownAction / HudClock / CornerBrackets).
-- Domain patterns (RouteFeatureBadges / HealthSummary / Toasts / PluginIcon).
-- Live reference: `http://localhost:8089/#/design`.
-
-</details>
-
----
-
-## 📚 Documentation
-
-Documentation index: [docs/README.md](docs/README.md)
-
-### Start Here
-
-- [Authentication And Access Control](./docs/guides/authentication.md)
-- [Configuration Guide](./docs/reference/configuration.md)
-- [Core Capabilities](./docs/architecture/core-capabilities.md)
-- [Architecture](./docs/architecture/runtime.md)
-- [Web Dashboard](./docs/guides/dashboard.md)
-- [CLI Reference](./docs/reference/cli.md)
-- [Deployment (Docker)](./docs/guides/deployment.md)
-- [Development Guide](./docs/guides/development.md)
-
-### Advanced Topics
-
-- [Plugin System](./docs/reference/plugin-api.md)
-- [Plugin Development](./docs/guides/plugin-development.md)
-- [LLM Protocol Adapter](./docs/reference/llm-protocol-adapter.md)
-
----
-
-## 🚀 Quick Start
-
-### Option 1: CLI (Recommended for Production)
+### CLI
 
 ```bash
-# Install and select the latest stable runtime release
 npx @jeffusion/bungee@latest upgrade
-
-# Initialize the SQLite data directory (~/.bungee/data)
 npx @jeffusion/bungee@latest init
-
-# Start daemon
 npx @jeffusion/bungee@latest start
-
-# Check status
 npx @jeffusion/bungee@latest status
 ```
 
-### Configuration model
+`upgrade` selects a runtime release; routine startup does not download one. `init` creates the configuration and plugin-state databases and persists a private plugin encryption key. See the [CLI reference](docs/reference/cli.md) for initialization, import/export, and daemon commands.
 
-CLI installations persist configuration in `~/.bungee/data/bungee.db`, plugin state
-and secrets in `~/.bungee/data/plugin-state.db`, and access logs in `~/.bungee/logs/access.db`. `start` does not read a JSON config file.
+### Docker Compose
 
-`init` generates and persists the plugin encryption key in `~/.bungee/data/plugin-secrets.key`. A key can be supplied only during initialization; later CLI commands read the persisted file. See the [CLI reference](./docs/reference/cli.md#bungee-init) for initialization options and backup requirements.
-
-Background update checks only show reminders. Install and restart explicitly with the version control in the dashboard or `bungee upgrade`; ordinary startup never downloads a release. See [update behavior and recovery limits](./docs/reference/cli.md#bungee-upgrade).
-
-Bungee uses a revisioned configuration aggregate:
-
-- Reusable backend pools live under `services[].endpoints`
-- Persisted routes reference a service UUID with `service_id`
-- Config fields use snake_case, such as `body_parser_limit`, `path_rewrite`, and `retry_on`
-- **Route** owns: path matching and request processing (transformer, headers, body, `timeouts.request_ms`, rate_limit, cors)
-- **Service** owns: endpoints, `load_balancing`, `health_check` and `failover`
-- Configuration changes are CAS commits that produce a new revision and asynchronous publication operation
-- Configuration import/export uses sealed `bungee export --file snapshot.json` / `bungee import --file snapshot.json` snapshots; database upgrades append migrations separately
-
-Management is anonymous and routes are public by default. To require management login, enable **用户认证** (`user-auth`) on the Plugins page and create the first administrator in the activation dialog. Creation enables authentication and signs you in; an initialized plugin instead verifies an existing account. The **用户认证** (`user-auth`) plugin provides management sessions; releasing authentication requires the offline `release-auth` action. Enable **访问控制** (`key-access`) to manage Keys and explicitly protect routes. Route and Service editors do not contain authentication fields. Key permissions and route protection are separate; revoking the last Key keeps protected routes protected.
-
-See [Configuration Guide](./docs/reference/configuration.md) for the current schema and the [authentication guide](./docs/guides/authentication.md) for optional protection.
-
-### Option 2: Docker
-
-Set a stable private `BUNGEE_PLUGIN_SECRETS_KEY`, then follow the [Docker initialization steps](docs/guides/deployment.md#docker-compose).
+Set a stable, privately stored `BUNGEE_PLUGIN_SECRETS_KEY` before initializing:
 
 ```bash
 docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
 docker compose up -d
 ```
 
-The official image runs a release binary. Dashboard updates stay in that container's writable layer; container recreation restores the image version while retaining the data volumes. Check database compatibility before recreating with an older image. See [Docker deployment](docs/guides/deployment.md#docker-compose).
+See the [Docker guide](README.docker.md) for volume paths, health checks, and binary update behavior.
 
-### Option 3: Development Mode
+### From source
+
+Use the Bun version pinned in [package.json](package.json). Run the full build before the first source launch. The example uses a fresh local data directory and loopback listeners. Keep the generated key private; if reusing the data, reuse its original key. If the ports are already in use, select distinct ports for the development instance.
 
 ```bash
 bun install --frozen-lockfile
-bun packages/core/src/main.ts --initialize-config /tmp/bungee-dev/data/bungee.db
-BUNGEE_CONFIG_DB_PATH=/tmp/bungee-dev/data/bungee.db BUNGEE_ACCESS_DB_PATH=/tmp/bungee-dev/logs/access.db bun run dev
+bun run build
+
+export BUNGEE_DEV_DIR="$(mktemp -d)"
+export BUNGEE_PLUGIN_SECRETS_KEY="$(openssl rand -base64 32)"
+export BUNGEE_CONFIG_DB_PATH="$BUNGEE_DEV_DIR/data/bungee.db"
+export BUNGEE_ACCESS_DB_PATH="$BUNGEE_DEV_DIR/logs/access.db"
+export HOST=127.0.0.1 BUNGEE_MANAGEMENT_HOST=127.0.0.1
+bun packages/core/src/main.ts --initialize-config "$BUNGEE_CONFIG_DB_PATH"
+bun run dev
 ```
 
-Dashboard URL (default): `http://localhost:8089/`
+### Listeners, access, and storage
 
-The public listener at `0.0.0.0:8088` is proxy-only. The dashboard is served
-from the management listener at `http://localhost:8089/`; its API is under
-`/api`, plugin static assets under `/plugins`, and health under `/health`.
+- Open the dashboard at `http://127.0.0.1:8089/`. The public proxy uses port `8088` by default and never serves management routes. The default standalone proxy binds all interfaces; the management listener defaults to loopback. The supplied Compose settings also publish management on host loopback.
+- Management starts anonymous and new routes are public unless explicitly protected. Before exposing management, enable [`user-auth`](docs/guides/authentication.md) and create or verify an administrator. For data-plane access, enable `key-access` and set route protection separately from the permissions granted to each Key. Revoking the last Key does not make a protected route public.
+- `bungee.db` holds revisioned configuration, `plugin-state.db` holds plugin state and encrypted credentials, and `access.db` holds telemetry. The CLI stores the first two under `~/.bungee/data/` and telemetry under `~/.bungee/logs/`. Back up the encryption key alongside the databases. Import/export uses validated configuration snapshots, not runtime YAML or JSON files. See [storage](docs/architecture/storage.md) and [deployment](docs/guides/deployment.md).
 
----
+## Dashboard showcase
 
-## 🗺️ Roadmap
+The screenshots use the Simplified Chinese dashboard and local demo data. Plugin pages and widgets depend on the enabled plugins and their configuration.
 
-- [x] Web Dashboard
-- [x] CLI Tool
-- [x] Streaming Support
-- [x] API Transformers
-- [x] Plugin System
-- [x] WebSocket Proxying — opt-in per route, with Responses Token metering ([design and validation boundaries](./docs/architecture/websocket.md))
-- [ ] gRPC Proxying
-- [ ] Automatic TLS/SSL
-- [ ] Prometheus Metrics
-- [x] Route rate limiting and optional Key rate limits
+<details>
+<summary>Routes and services</summary>
 
-Have an idea? [Open an issue](https://github.com/jeffusion/bungee/issues/new/choose).
+![Route inventory with target types, features, and health](docs/showcase/bungee-02-routes.png)
+![Route editor with model mapping, protocol conversion, and generation-speed settings](docs/showcase/bungee-03-route-editor.png)
+![Service inventory with upstream previews, references, and health](docs/showcase/bungee-04-services.png)
+![Service editor showing upstream targets and navigation to traffic scheduling and health checks](docs/showcase/bungee-05-service-editor.png)
 
----
+</details>
 
-## 🤝 Contributing
+<details>
+<summary>Request logs and plugin management</summary>
 
-Contributions are welcome.
+![Request logs with filters, outcomes, and upstream attempts](docs/showcase/bungee-06-logs.png)
+![Request detail timeline showing an upstream 503 followed by a successful 200 retry](docs/showcase/bungee-07-log-detail.png)
+![All 15 bundled plugins, with search, status filters, and activation switches](docs/showcase/bungee-08-plugins.png)
 
-- Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
-- Open an issue before larger feature work
-- Include tests for behavior changes
+</details>
 
----
+<details>
+<summary>AI routing, usage, access, and managed upstreams</summary>
 
-## 📄 License
+![Antigravity Router settings with added and replaced models, planner and executor roles, and a forwarding preview](docs/showcase/bungee-17-agy-router.png)
+![Codex Router editor with added and replaced models, target services, and receiving protocols](docs/showcase/bungee-18-codex-router.png)
+![Token statistics with time trends and model breakdown](docs/showcase/bungee-09-token-stats.png)
+![Token budget policies for API Keys](docs/showcase/bungee-10-token-budget.png)
+![API Key list with a separate tab for route access](docs/showcase/bungee-11-key-access.png)
+![Request redaction editor and a local JSON preview with three replacements](docs/showcase/bungee-12-request-redaction.png)
+![ChatGPT account management before adding an account](docs/showcase/bungee-13-chatgpt-oauth.png)
 
-MIT License. See [LICENSE](LICENSE).
+</details>
 
----
+<details>
+<summary>System settings, menus, and design reference</summary>
 
-<div align="center">
-  <p>Made with ⚡ by the Bungee team</p>
-  <p>
-    <a href="https://github.com/jeffusion/bungee">GitHub</a> •
-    <a href="https://github.com/jeffusion/bungee/issues">Issues</a> •
-    <a href="https://github.com/jeffusion/bungee/discussions">Discussions</a>
-  </p>
-</div>
+![Global request, logging, and WebSocket settings](docs/showcase/bungee-14-config.png)
+![Menu editor with navigation groups and page entries](docs/showcase/bungee-15-menus.png)
+![Live design reference with color tokens, typography, and interface components](docs/showcase/bungee-16-design-system.png)
+
+</details>
+
+## Documentation
+
+- [Documentation index](docs/README.md) and [dashboard guide](docs/guides/dashboard.md)
+- [Configuration and management API](docs/reference/configuration.md), [plugin SDK](docs/reference/plugin-api.md), and [plugin development](docs/guides/plugin-development.md)
+- [Core capabilities](docs/architecture/core-capabilities.md) and [runtime architecture](docs/architecture/runtime.md)
+
+Bungee does not currently provide a dedicated gRPC proxy mode, automatic TLS provisioning, or a Prometheus exporter.
+
+## Contributing
+
+Follow the [development guide](docs/guides/development.md) and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). [Open an issue](https://github.com/jeffusion/bungee/issues/new/choose) before substantial changes, and include tests when changing behavior.
+
+## License
+
+[MIT](LICENSE)
