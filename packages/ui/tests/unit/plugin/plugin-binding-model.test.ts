@@ -7,12 +7,15 @@ import { buildAgyModelDisplayRows, buildRedactionRuleDisplayRows } from '../../.
 import { agyBindingId } from '../../../../../plugins/agy-router/server/config';
 
 const agy: Plugin = { name: 'agy-router', enabled: true, bindingScopes: ['route'], bindingConfigMode: 'settings-page', metadata: { contributes: { settings: '/settings' } } };
-const redaction: Plugin = { name: 'request-body-redaction', enabled: true, bindingScopes: ['route'], bindingConfigMode: 'settings-page', metadata: { contributes: { navigation: [{ label: 'Rules', path: '/settings' }] } } };
+const redaction: Plugin = { name: 'request-body-redaction', enabled: true, bindingScopes: ['route', 'service'], bindingConfigMode: 'settings-page', metadata: { contributes: { settings: '/settings' } } };
+const navOnly: Plugin = { name: 'request-logs', enabled: true, bindingScopes: ['route'], bindingConfigMode: 'settings-page', metadata: { contributes: { navigation: [{ label: 'Logs', path: '/logs' }] } } };
 
 test('links to a declared binding settings page only for a saved and navigable scope', () => {
   const base = { plugin: agy, scope: 'route', scopeId: 'a+b/&', canNavigate: true } as const;
   expect(resolvePluginSettingsHref(base)).toBe('/#/plugins/agy-router/settings?route=a%2Bb%2F%26');
-  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scopeId: 'route-id' })).toBe('/#/extensions/request-body-redaction/settings?route=route-id');
+  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scopeId: 'route-id' })).toBe('/#/plugins/request-body-redaction/settings?route=route-id');
+  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scope: 'service', scopeId: 'service-id' })).toBe('/#/plugins/request-body-redaction/settings?service=service-id');
+  expect(resolvePluginSettingsHref({ ...base, plugin: navOnly })).toBe('/#/extensions/request-logs/logs?route=a%2Bb%2F%26');
   expect(resolvePluginSettingsHref({ ...base, plugin: { ...agy, bindingScopes: ['service'] }, scope: 'service' })).toBe('/#/plugins/agy-router/settings?service=a%2Bb%2F%26');
   expect(resolvePluginSettingsHref({ ...base, scopeId: '' })).toBeNull();
   expect(resolvePluginSettingsHref({ ...base, canNavigate: false })).toBeNull();
@@ -28,7 +31,7 @@ test('offers only enabled, unbound plugins supporting the target scope', () => {
     { name: 'offline', enabled: false, bindingScopes: ['route'] }, { name: 'unverified', enabled: true }];
   const catalog = { plugins, schemas: Object.fromEntries(plugins.map(({ name }) => [name, { name, configSchema: [] }])) };
   expect(filterSelectablePlugins({ scope: 'route', catalog, existingBindings: [agy.name] }).map(plugin => plugin.name)).toEqual([redaction.name, 'dual']);
-  expect(filterSelectablePlugins({ scope: 'service', catalog }).map(plugin => plugin.name)).toEqual(['dual']);
+  expect(filterSelectablePlugins({ scope: 'service', catalog }).map(plugin => plugin.name)).toEqual([redaction.name, 'dual']);
   expect(filterSelectablePlugins({ scope: 'upstream', catalog }).map(plugin => plugin.name)).toEqual(['oauth']);
   expect(filterSelectablePlugins({ scope: 'route', catalog: null })).toEqual([]);
 });

@@ -1,16 +1,22 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { _, isLoading, locale } from 'svelte-i18n';
+  import Info from 'lucide-svelte/icons/info';
   import { requestPluginControl } from '@bungee/plugin-sdk';
-  import { LoadingIndicator, PanelCard, SystemAlertBar } from '$components/industrial';
-  import { Button } from '$components/ui/button';
+  import { MetricBar, PanelCard, SystemAlertBar } from '$components/industrial';
+  import { Button, buttonVariants } from '$components/ui/button';
+  import * as Popover from '$components/ui/popover';
   import { getPluginText } from '$utils/plugin-i18n';
 
-  let { pluginName = 'request-body-redaction', refreshSignal = 0, onbusy }: {
+  let { pluginName = 'request-body-redaction', refreshSignal = 0, onbusy, actions }: {
     pluginName?: string;
     refreshSignal?: number;
     onbusy?: (busy: boolean) => void;
+    actions?: Snippet;
   } = $props();
   const uid = $props.id();
+  const aboutId = `${uid}-about`;
+  let aboutOpen = $state(false);
   const t = (key: string, values?: Record<string, string | number>) =>
     $isLoading ? '' : getPluginText(key, pluginName, (id, options) => $_(id, { ...options, values }));
 
@@ -66,38 +72,56 @@
   }
 </script>
 
-<section aria-labelledby={`${uid}-title`} class="min-w-0 space-y-2" data-testid="request-body-redaction-stats" aria-busy={loading}>
-  <PanelCard headless corners={false} variant="flat" flush>
-    <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 bg-carbon-900/70 px-4 py-2.5">
-      <div class="min-w-0">
-        <h2 id={`${uid}-title`} class="text-sm font-semibold text-zinc-200">{t('stats.title')}</h2>
-        <p class="text-xs text-zinc-400">{t('stats.scope')}</p>
+<section aria-labelledby={`${uid}-title`} class="min-w-0 space-y-2" data-testid="request-body-redaction-stats">
+  <PanelCard headless corners={false} variant="raised" flush>
+    <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-3.5 py-2.5 sm:px-4 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-5">
+      <div class="order-1 flex min-w-0 items-center gap-2 lg:border-r lg:border-carbon-600 lg:pr-4">
+        <span class="nx-stripe shrink-0" aria-hidden="true"></span>
+        <h2 id={`${uid}-title`} class="truncate text-sm font-bold uppercase tracking-command text-zinc-100">{t('stats.title')}</h2>
+        <Popover.Root bind:open={aboutOpen} openFocus={`#${aboutId}`}>
+          <Popover.Trigger class={buttonVariants({ variant: 'ghost', size: 'icon-sm', class: 'border-transparent' })}
+            aria-label={t('stats.about')} aria-expanded={aboutOpen} aria-controls={aboutOpen ? aboutId : undefined}>
+            <Info class="h-3.5 w-3.5" aria-hidden="true" />
+          </Popover.Trigger>
+          <Popover.Content id={aboutId} role="dialog" align="start" sideOffset={6}
+            class="max-w-[calc(100vw-2rem)] border-carbon-600 p-3 text-sm" aria-label={t('stats.about')}>
+            <p class="font-mono text-2xs uppercase tracking-command text-zinc-400">{t('stats.scope')}</p>
+            <p class="mt-1 text-zinc-200">{t('stats.scopeDetail')}</p>
+          </Popover.Content>
+        </Popover.Root>
       </div>
-      {#if failed}
-        <div class="flex flex-wrap items-center gap-2">
-          <p role="alert" class="text-sm text-red-300">{t('stats.error')}</p>
-          <Button variant="ghost" size="sm" onclick={triggerRefresh}>{t('ui.retry')}</Button>
-        </div>
-      {:else if !stats}
-        <LoadingIndicator label={t('stats.loading')} size="sm" height="none" centered={false} />
-      {:else}
-        <dl class="grid min-w-0 grow grid-cols-3 gap-2 sm:grow-0 sm:gap-4">
+
+      <div class="order-2 shrink-0 lg:order-3 lg:border-l lg:border-carbon-600 lg:pl-4">
+        {@render actions?.()}
+      </div>
+
+      <div class="order-3 col-span-2 flex min-w-0 flex-col gap-2.5 border-t border-carbon-600/80 pt-2.5 lg:order-2 lg:col-span-1 lg:flex-row lg:items-center lg:justify-between lg:gap-5 lg:border-t-0 lg:pt-0">
+        <dl aria-busy={loading} class="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-6 sm:gap-y-1.5">
           {#each metrics as key (key)}
-            <div class="min-w-0 border-l border-carbon-600 pl-2 sm:pl-3">
-              <dt class="text-xs text-zinc-400">{t(`stats.${key}`)}</dt>
-              <dd class="nx-display my-1 break-words text-lg tabular-nums text-zinc-50">{stats[key].toLocaleString($locale ?? undefined)}</dd>
-              {#if key === 'redactedRequests' && hitRate}
-                <dd class="text-xs text-zinc-400">{t('stats.rate', { rate: hitRate })}</dd>
-              {:else if key === 'replacements' && average}
-                <dd class="text-xs text-zinc-400">{t('stats.avg', { avg: average })}</dd>
-              {/if}
+            <div class="flex min-w-0 items-baseline justify-between gap-2 sm:justify-start">
+              <dt class="whitespace-nowrap text-xs text-zinc-400">{t(`stats.${key}`)}</dt>
+              <dd class="nx-display whitespace-nowrap text-lg tabular-nums {key === 'redactedRequests' && (stats?.redactedRequests ?? 0) > 0 ? 'text-nexus-300' : 'text-zinc-50'}">{stats?.[key].toLocaleString($locale ?? undefined) ?? '—'}</dd>
             </div>
           {/each}
+          <div class="flex min-w-0 items-baseline justify-between gap-2 sm:justify-start">
+            <dt class="whitespace-nowrap text-xs text-zinc-400">{t('stats.avgLabel')}</dt>
+            <dd class="nx-display whitespace-nowrap text-base tabular-nums {average ? 'text-zinc-200' : 'text-zinc-500'}">{average ? t('stats.avgValue', { avg: average }) : '—'}</dd>
+          </div>
         </dl>
-      {/if}
+        <MetricBar class="w-full shrink-0 lg:w-44 xl:w-48" label={t('stats.hitRate')} value={stats?.redactedRequests ?? 0} max={stats?.processedRequests ?? 0} valueLabel={hitRate ?? '—'} tone={hitRate ? 'accent' : 'neutral'} />
+      </div>
     </div>
+
+    {#if failed}
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-carbon-600 bg-red-950/20 px-3.5 py-2 sm:px-4">
+        <p role="alert" class="text-sm text-red-300">{t(stats ? 'stats.stale' : 'stats.error')}</p>
+        <Button variant="ghost" size="sm" onclick={triggerRefresh}>{t('ui.retry')}</Button>
+      </div>
+    {:else if loading && !stats}
+      <p role="status" class="sr-only">{t('stats.loading')}</p>
+    {/if}
   </PanelCard>
-  {#if !failed && stats?.reportingIncomplete}
+  {#if stats?.reportingIncomplete}
     <SystemAlertBar tone="warn" title={t('stats.incompleteTitle')} subtitle={t('stats.incomplete')} />
   {/if}
 </section>

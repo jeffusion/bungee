@@ -6,12 +6,14 @@
   import ArrowUp from 'lucide-svelte/icons/arrow-up';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
   import FlaskConical from 'lucide-svelte/icons/flask-conical';
+  import Info from 'lucide-svelte/icons/info';
   import Minimize2 from 'lucide-svelte/icons/minimize-2';
   import Plus from 'lucide-svelte/icons/plus';
   import Trash2 from 'lucide-svelte/icons/trash-2';
   import WrapText from 'lucide-svelte/icons/wrap-text';
   import { BDropdownAction, PanelCard, SegmentedControl } from '$components/industrial';
-  import { Button } from '$components/ui/button';
+  import { Button, buttonVariants } from '$components/ui/button';
+  import * as Popover from '$components/ui/popover';
   import { Input } from '$components/ui/input';
   import { Textarea } from '$components/ui/textarea';
   import { getPluginText } from '$utils/plugin-i18n';
@@ -23,14 +25,16 @@
     value: unknown;
     onchange: (rules: unknown[]) => void;
     onvalidate: (invalid: boolean) => void;
-    copySources?: Array<{ id: string; path: string; ruleCount: number }>;
+    copySources?: Array<{ key: string; scope: 'route' | 'service'; label: string; ruleCount: number }>;
     previewOpen?: boolean;
     previewControlsId?: string;
     ontogglepreview?: () => void;
-    oncopyfrom?: (routeId: string) => void;
+    oncopyfrom?: (sourceKey: string) => void;
   } = $props();
 
   const uid = $props.id();
+  const orderHelpId = `${uid}-order-help`;
+  let orderHelpOpen = $state(false);
   const t = (key: string, values?: Record<string, string | number>) =>
     $isLoading ? '' : getPluginText(key, pluginName, (id, options) => $_(id, { ...options, values }));
   const rules = $derived(Array.isArray(value) ? value : []);
@@ -44,8 +48,13 @@
   const customCache: Partial<Record<number, string>> = {};
   const types = $derived(['literal', 'regex'].map(value => ({ value, label: t(`rules.${value}`) })));
   const replacements = $derived(['default', 'custom', 'delete'].map(value => ({ value, label: t(`rules.${value}`) })));
-  const sources = $derived(copySources.map(({ id, path, ruleCount }) => ({
-    value: id, label: t('rules.copySource', { path, rules: t('ui.ruleCount', { count: ruleCount }) }),
+  const sources = $derived(copySources.map(({ key, scope, label, ruleCount }) => ({
+    value: key,
+    label: t('rules.copySource', {
+      scope: t(scope === 'route' ? 'ui.tagRoute' : 'ui.tagService'),
+      path: label,
+      rules: t('ui.ruleCount', { count: ruleCount }),
+    }),
   })));
 
   $effect(() => {
@@ -126,6 +135,16 @@
       <div class="flex items-center gap-2">
         <h3 id={`${uid}-title`} class="nx-field-label">{t('rules.title')}</h3>
         <span class="font-mono text-sm tabular-nums {rules.length > MAX_REDACTION_RULES ? 'text-red-300' : 'text-zinc-400'}">{rules.length} / {MAX_REDACTION_RULES}</span>
+        <Popover.Root bind:open={orderHelpOpen} openFocus={`#${orderHelpId}`}>
+          <Popover.Trigger class={buttonVariants({ variant: 'ghost', size: 'icon-sm', class: 'border-transparent' })}
+            aria-label={t('rules.orderHelp')} aria-expanded={orderHelpOpen} aria-controls={orderHelpOpen ? orderHelpId : undefined}>
+            <Info class="h-3.5 w-3.5" aria-hidden="true" />
+          </Popover.Trigger>
+          <Popover.Content id={orderHelpId} role="dialog" align="start" sideOffset={6}
+            class="max-w-[calc(100vw-2rem)] border-carbon-600 p-3 text-sm" aria-label={t('rules.orderHelp')}>
+            {t('rules.scopeOrder')}
+          </Popover.Content>
+        </Popover.Root>
       </div>
       {#if rules.length > 1}<p class="text-sm text-zinc-400">{t('rules.sequence')}</p>{/if}
     </div>
@@ -135,7 +154,7 @@
         <FlaskConical class="h-3.5 w-3.5" aria-hidden="true" />{t('preview.title')}
       </Button>
       {#if sources.length}
-        <BDropdownAction items={sources} width="w-72 max-w-[calc(100vw-2rem)]" onselect={oncopyfrom}>
+        <BDropdownAction items={sources} width="w-max min-w-40 max-w-[min(18rem,calc(100vw-2rem))]" triggerSize="sm" onselect={oncopyfrom}>
           {#snippet trigger()}
             {t('rules.copy')}
             <ChevronDown class="h-3.5 w-3.5" aria-hidden="true" />
@@ -146,7 +165,7 @@
         <Button variant="ghost" size="sm" class="hover:text-red-300" onclick={clearAll}>{t('rules.clear')}</Button>
       {/if}
       {#if !invalidList}
-        <Button id={`${uid}-add`} variant="outline" size="sm" class="h-control-touch sm:h-control-sm"
+        <Button id={`${uid}-add`} variant="outline" size="sm"
           disabled={rules.length >= MAX_REDACTION_RULES} onclick={add}>
           <Plus class="h-3.5 w-3.5" aria-hidden="true" />{t('rules.add')}
         </Button>
