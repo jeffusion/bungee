@@ -1,3 +1,10 @@
+## [6.26.1](https://github.com/jeffusion/bungee/compare/v6.26.0...v6.26.1) (2026-12-09)
+
+
+### Performance Improvements
+
+* **docker:** 迁移生产镜像至 Alpine musl 并精简构建产物 ([fcad1b5](https://github.com/jeffusion/bungee/commit/fcad1b592fd72f6386d86afcc02b6f6e9694a35e))
+
 # [6.26.0](https://github.com/jeffusion/bungee/compare/v6.25.0...v6.26.0) (2026-12-09)
 
 
