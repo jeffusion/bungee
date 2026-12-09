@@ -1,3 +1,15 @@
+# [6.30.0](https://github.com/jeffusion/bungee/compare/v6.29.0...v6.30.0) (2026-12-09)
+
+
+### Bug Fixes
+
+* **request-body-redaction:** 完善脱敏插件设置页交互并重构全局统计展示 ([4244cea](https://github.com/jeffusion/bungee/commit/4244ceae482777ddac06f65b999a0ae4b34ce2d6))
+
+
+### Features
+
+* **ui:** 为 Button 组件新增 pending 状态与默认三点加载动效 ([49fa874](https://github.com/jeffusion/bungee/commit/49fa874b83f33ef045230961eab6c1a2df4defce))
+
 # [6.29.0](https://github.com/jeffusion/bungee/compare/v6.28.0...v6.29.0) (2026-12-09)
 
 
