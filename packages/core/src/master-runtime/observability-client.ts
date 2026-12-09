@@ -34,8 +34,16 @@ class ObservationTransport {
   private readonly exited: Promise<void>;
   private resolveExit!: () => void;
   private readonly pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout>; method: string; startedAt: number; posted: boolean; endpoint?: string }>();
-  constructor(url: string | URL, private readonly role: 'master-stats' | 'migration' | 'access-log' | 'log-cleanup', private readonly timeoutMs = 30_000) {
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) throw new Error('invalid_observability_timeout');
+  constructor(
+    url: string | URL,
+    private readonly role: 'master-stats' | 'migration' | 'access-log' | 'log-cleanup',
+    private readonly timeoutMs = 30_000,
+    private readonly openTimeoutMs = 30_000,
+  ) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000
+      || !Number.isSafeInteger(openTimeoutMs) || openTimeoutMs < 1 || openTimeoutMs > 300_000) {
+      throw new Error('invalid_observability_timeout');
+    }
     let resolveReady!: () => void;
     let rejectReady!: (error: Error) => void;
     this.ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
@@ -83,6 +91,8 @@ class ObservationTransport {
       }
       // HTTP cleanup requests have a response deadline separate from their Worker RPC.
       const cleanupHttpCall = this.role === 'log-cleanup' && method === 'runCleanup';
+      const opening = method === 'open' || method === 'openCleanup' || method === 'openAccessLog';
+      const callTimeoutMs = opening ? this.openTimeoutMs : this.timeoutMs;
       const timer = cleanupHttpCall ? undefined : setTimeout(() => {
         if (this.failed) return;
         try {
@@ -97,7 +107,7 @@ class ObservationTransport {
           }, 'Observability transport timed out');
         } catch { /* Diagnostics must not delay fail-closed settlement. */ }
         finally { this.fail('observability_result_unknown'); }
-      }, this.timeoutMs);
+      }, callTimeoutMs);
       this.pending.set(id, { resolve, reject, timer, method, startedAt, posted: false, endpoint });
       void this.ready.then(() => {
         if (!this.pending.has(id)) return;
@@ -128,10 +138,11 @@ class ObservationTransport {
     await this.waitForExit();
   }
   async waitForExit(): Promise<void> {
+    const exitTimeoutMs = Math.max(this.timeoutMs, 30_000);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([this.exited, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error('observability_worker_exit_unknown'), { resourceUnreleased: true })), this.timeoutMs);
+        timer = setTimeout(() => reject(Object.assign(new Error('observability_worker_exit_unknown'), { resourceUnreleased: true })), exitTimeoutMs);
       })]);
     } finally { clearTimeout(timer); }
   }
@@ -144,9 +155,9 @@ function matches(path:string):boolean {
     || path === '/api/logs' || path.startsWith('/api/logs/');
 }
 /** Supervision thread only serializes control messages; SQL and scans run in the leaf. */
-export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;requestTimeoutMs?:number;recoverRequestLogBoot?:boolean}={}):Promise<MasterStatsApi> {
+export async function createAsyncMasterStats(path:string,options:{workerUrl?:string|URL;openTimeoutMs?:number;requestTimeoutMs?:number;recoverRequestLogBoot?:boolean}={}):Promise<MasterStatsApi> {
   const workerUrl = options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url);
-  const transport=new ObservationTransport(workerUrl,'master-stats',options.requestTimeoutMs);
+  const transport=new ObservationTransport(workerUrl,'master-stats',options.requestTimeoutMs,options.openTimeoutMs);
   try {await transport.call('open',[path,options.recoverRequestLogBoot===true]);}catch(error){transport.terminate();throw error;}
   const adapters=new Map<string,Readonly<Record<string,(...args:any[])=>Promise<any>>>>();
   const retention = new BigInt64Array(new SharedArrayBuffer(8));
@@ -178,7 +189,7 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
     if (!cleanupOpen) {
       let leaf: ObservationTransport;
       try {
-        leaf = cleanupTransport = new ObservationTransport(workerUrl, 'log-cleanup', options.requestTimeoutMs);
+        leaf = cleanupTransport = new ObservationTransport(workerUrl, 'log-cleanup', options.requestTimeoutMs, options.openTimeoutMs);
       } catch (error) {
         reportCleanupFailure('Log cleanup connection unavailable', error);
         throw unavailable();
@@ -334,6 +345,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
     optionalStorage?: boolean;
     ingressOwner?: { lockId: string; ownerId: string };
     workerUrl?: string | URL;
+    openTimeoutMs?: number;
     requestTimeoutMs?: number;
     reconnectDelayMs?: number;
     signal?: AbortSignal;
@@ -341,7 +353,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
   const signal = options.signal;
   if (signal?.aborted) throw openAbortError(signal);
   const workerUrl = options.workerUrl ?? resolveObservabilityWorkerUrl(import.meta.url);
-  let transport = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs);
+  let transport = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs, options.openTimeoutMs);
   const label = options.role === 'worker' ? 'Worker' : 'Ingress';
   let available: { database: boolean; file: boolean };
   let onAbort: (() => void) | undefined;
@@ -434,7 +446,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
           const delayMs = Math.min(30_000, baseReconnectDelayMs * (2 ** Math.min(reconnectAttempts, 5)));
           await waitReconnectDelay(delayMs);
           if (closing) return;
-          const next = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs);
+          const next = new ObservationTransport(workerUrl, 'access-log', options.requestTimeoutMs, options.openTimeoutMs);
           try {
             const nextAvailable = await next.call<{ database: boolean; file: boolean }>(
               'openAccessLog',

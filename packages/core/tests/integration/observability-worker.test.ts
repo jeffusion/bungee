@@ -663,13 +663,37 @@ test('createAsyncAccessLog recovers after a transport timeout once the old worke
   let writer: RequestLogFactWriter | undefined;
   try {
     await copyFile(templateDb, dbPath);
+    const requestTimeoutMs = 12_345;
     writer = await createAsyncAccessLog(dbPath, root, {
       workerUrl: new URL(`file://${workerPath}`),
-      requestTimeoutMs: 120,
+      requestTimeoutMs,
       reconnectDelayMs: 25,
     });
-    // First batch hits timeout in worker #1 (which gets terminated and replaced by worker #2).
-    beginHttp(writer, 'timed-out-req', 'ingress:boot', 'worker:boot');
+    let expireFirstWrite: (() => void) | undefined;
+    const nativeTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(nativeTimeout, {
+      apply(target, thisArg, args) {
+        const handle = Reflect.apply(target, thisArg, args);
+        const [callback, delay, ...callbackArgs] = args;
+        if (delay === requestTimeoutMs && typeof callback === 'function' && !expireFirstWrite) {
+          clearTimeout(handle);
+          expireFirstWrite = () => callback(...callbackArgs);
+        }
+        return handle;
+      },
+    }));
+    try {
+      beginHttp(writer, 'timed-out-req', 'ingress:boot', 'worker:boot');
+      const deliveryDeadline = Date.now() + 5_000;
+      while ((!existsSync(markerPath) || !expireFirstWrite) && Date.now() < deliveryDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(existsSync(markerPath)).toBe(true);
+      expect(expireFirstWrite).toBeDefined();
+    } finally {
+      timer.mockRestore();
+      expireFirstWrite?.();
+    }
     const deadline = Date.now() + 5_000;
     while (
       !consoleErrorSpy.mock.calls.some(call => call[0] === 'Ingress access log delivery failed:')
@@ -717,6 +741,58 @@ test('createAsyncAccessLog recovers after a transport timeout once the old worke
     logErrorSpy.mockRestore();
     consoleErrorSpy.mockRestore();
     await writer?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('observation open uses its own bounded deadline independent of requestTimeoutMs', async () => {
+  await expect(createAsyncMasterStats('/unused', { openTimeoutMs: 0 })).rejects.toThrow('invalid_observability_timeout');
+  await expect(createAsyncAccessLog('/unused', tmpdir(), { openTimeoutMs: 0 })).rejects.toThrow('invalid_observability_timeout');
+
+  const root = await mkdtemp(join(tmpdir(), 'bungee-observe-open-'));
+  const diagnostic = spyOn(logger, 'error').mockImplementation(() => {});
+  try {
+    const script = join(root, 'silent-open-worker.ts');
+    await writeFile(script, `
+      onmessage = ({ data }) => {
+        if (data?.method !== 'open' && data?.method !== 'openAccessLog') throw new Error('unexpected worker request');
+      };
+      postMessage({ type: 'ready' });
+    `);
+    const options = { workerUrl: new URL(`file://${script}`), openTimeoutMs: 4321, requestTimeoutMs: 25 };
+    for (const open of [
+      () => createAsyncAccessLog(join(root, 'access.db'), root, options),
+      () => createAsyncMasterStats('/unused', options),
+    ]) {
+      const expirations = new Map<number, Array<() => void>>();
+      const nativeTimeout = globalThis.setTimeout;
+      const timer = spyOn(globalThis, 'setTimeout').mockImplementation(new Proxy(nativeTimeout, {
+        apply(target, thisArg, args) {
+          const handle = Reflect.apply(target, thisArg, args);
+          const [callback, delay, ...callbackArgs] = args;
+          if (typeof callback === 'function' && (delay === options.openTimeoutMs || delay === options.requestTimeoutMs)) {
+            clearTimeout(handle);
+            const callbacks = expirations.get(delay) ?? [];
+            callbacks.push(() => callback(...callbackArgs));
+            expirations.set(delay, callbacks);
+          }
+          return handle;
+        },
+      }));
+      const result = open().catch(error => error);
+      try {
+        expect(expirations.get(options.openTimeoutMs)).toHaveLength(1);
+        expect(expirations.has(options.requestTimeoutMs)).toBe(false);
+      } finally {
+        timer.mockRestore();
+        for (const callbacks of expirations.values()) for (const expire of callbacks) expire();
+      }
+      expect(await result).toMatchObject({
+        message: 'observability_result_unknown', code: 'observability_unavailable', resourceUnreleased: true,
+      });
+    }
+  } finally {
+    diagnostic.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });
