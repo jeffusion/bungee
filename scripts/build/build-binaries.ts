@@ -14,6 +14,8 @@ const BUILT_PLUGINS = join(ROOT, 'packages/core/dist/plugins');
 const TARGETS = [
   { binaryName: 'bungee-linux', target: 'bun-linux-x64' },
   { binaryName: 'bungee-linux-arm64', target: 'bun-linux-arm64' },
+  { binaryName: 'bungee-linux-musl', target: 'bun-linux-x64-musl' },
+  { binaryName: 'bungee-linux-arm64-musl', target: 'bun-linux-arm64-musl' },
   { binaryName: 'bungee-macos', target: 'bun-darwin-x64' },
   { binaryName: 'bungee-macos-arm64', target: 'bun-darwin-arm64' },
   { binaryName: 'bungee-windows.exe', target: 'bun-windows-x64' },
@@ -70,7 +72,7 @@ export async function buildBinaries(args: readonly string[] = []): Promise<void>
       const binaryPath = join(staging, target.binaryName);
       console.log(`Building ${target.binaryName} (${target.target})...`);
       await run([
-        process.execPath, 'build', '--compile', `--target=${target.target}`,
+        process.execPath, 'build', '--compile', '--minify', `--target=${target.target}`,
         MAIN_SOURCE, ...STORAGE_WORKERS, '--outfile', binaryPath,
       ], ROOT);
       await createBinaryArchive({

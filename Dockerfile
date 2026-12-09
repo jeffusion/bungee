@@ -4,7 +4,7 @@
 # Multi-stage build:
 #   1. deps: Install workspace dependencies
 #   2. build: Build UI + bundle assets + native release archive
-#   3. production: Binary runtime with bundled plugin dependencies
+#   3. production: Standalone musl release binary and bundled plugins on Alpine
 
 # ---- Base Stage ----
 FROM oven/bun:1.4.2 AS base
@@ -46,7 +46,7 @@ RUN bun run build:types && \
     bun run generate:widgets && \
     bun run build:ui && \
     bun run bundle:ui && \
-    binary_name="$(bun -e 'import { getBinaryName } from "./packages/core/src/updates/names.ts"; console.log(getBinaryName())')" && \
+    binary_name="$(bun -e 'import { getBinaryName } from "./packages/core/src/updates/names.ts"; console.log(getBinaryName("linux", process.arch, "musl"))')" && \
     bun run build:binaries --target "$binary_name" && \
     version="$(bun -e 'console.log(require("./package.json").version)')" && \
     printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' && \
@@ -55,34 +55,21 @@ RUN bun run build:types && \
     printf '%s\n' "$version" > runtime/version.txt
 
 # ---- Production Stage ----
-FROM base AS production
+FROM alpine:3.24 AS production
+WORKDIR /usr/app
 
-# Install wget for health checks and tini for proper PID 1 handling
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends wget tini && \
-    rm -rf /var/lib/apt/lists/*
+# Keep TLS trust and PID 1 supervision. Alpine provides musl and BusyBox tools.
+# Preserve UID/GID 1000 ownership for existing data and log volumes.
+RUN apk add --no-cache ca-certificates libgcc libstdc++ tini && \
+    test -x /sbin/tini && \
+    addgroup -g 1000 bun && \
+    adduser -D -u 1000 -G bun -h /home/bun -s /bin/sh bun && \
+    mkdir -p /usr/app/data /usr/app/logs && \
+    chown bun:bun /usr/app /usr/app/data /usr/app/logs
 
-# Keep Bun and installed dependencies for dynamically loaded plugin artifacts.
-COPY --from=deps /usr/app/node_modules ./node_modules
-
-# Copy built types package (with dist/ containing .d.ts files)
-COPY --from=build /usr/app/packages/types/dist ./packages/types/dist
-COPY --from=build /usr/app/packages/types/package.json ./packages/types/
-
-# Copy the selected release executable and its adjacent plugins.
-COPY --from=build /usr/app/runtime ./runtime
-
-# Copy package metadata for runtime dependency resolution.
-COPY package.json ./
-COPY packages/core/package.json ./packages/core/
-
-# Copy healthcheck script
-COPY scripts/runtime/healthcheck.sh ./
-COPY scripts/runtime/docker-entrypoint.sh ./
-RUN chmod 0755 healthcheck.sh docker-entrypoint.sh
-
-# Create data and logs directories with proper permissions
-RUN mkdir -p data logs && chown -R bun:bun data logs runtime
+# Keep stable scripts separate from the application layer.
+COPY --chmod=0755 scripts/runtime/healthcheck.sh scripts/runtime/docker-entrypoint.sh ./
+COPY --from=build --chown=bun:bun /usr/app/runtime ./runtime
 
 # Set environment variables
 ENV NODE_ENV=production \
@@ -106,7 +93,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD /usr/app/healthcheck.sh
 
 # Use tini as PID 1 to properly handle signals and reap zombie processes
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/sbin/tini", "--"]
 
 # Exec the selected release binary under tini.
 CMD ["./docker-entrypoint.sh"]

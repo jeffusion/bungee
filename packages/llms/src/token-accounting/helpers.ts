@@ -5,7 +5,9 @@ import type {
   TokenAccountingSessionState
 } from './types';
 import { TOKEN_ACCOUNTING_AUTHORITIES } from './types';
-import { getEncoding, type Tiktoken } from 'js-tiktoken';
+import { Tiktoken } from 'js-tiktoken/lite';
+import cl100kBase from 'js-tiktoken/ranks/cl100k_base';
+import o200kBase from 'js-tiktoken/ranks/o200k_base';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -113,7 +115,7 @@ function getEncodingForModel(model: string): EncodingType {
 function getEncodingCached(type: EncodingType): Tiktoken {
   let encoding = encodingCache.get(type);
   if (!encoding) {
-    encoding = getEncoding(type);
+    encoding = new Tiktoken(type === 'o200k_base' ? o200kBase : cl100kBase);
     encodingCache.set(type, encoding);
   }
 

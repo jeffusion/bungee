@@ -217,15 +217,29 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --entrypoint /bin/sh bungee:ci-check -ec '
+            test "$(id -u)" -eq 1000
+            test "$(id -g)" -eq 1000
+            test ! -e /usr/app/node_modules
+            test ! -e /usr/local/bin/bun
+            test -x /sbin/tini
             version="$(cat /usr/app/runtime/version.txt)"
             printf "%s\n" "$version" | grep -Eq "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
             case "$(uname -m)" in
-              x86_64) binary_name=bungee-linux ;;
-              aarch64|arm64) binary_name=bungee-linux-arm64 ;;
+              x86_64)
+                test -e /lib/ld-musl-x86_64.so.1
+                binary_name=bungee-linux-musl ;;
+              aarch64|arm64)
+                test -e /lib/ld-musl-aarch64.so.1
+                binary_name=bungee-linux-arm64-musl ;;
               *) echo "unsupported container architecture: $(uname -m)" >&2; exit 1 ;;
             esac
             test -x "/usr/app/runtime/bin/$version/$binary_name"
             test -d "/usr/app/runtime/bin/$version/plugins"
+            test -z "$(find "/usr/app/runtime/bin/$version/plugins" -name "*.js.map" -print -quit)"
+            test "$(./docker-entrypoint.sh --version)" = "$version"
+            BUNGEE_PLUGIN_SECRETS_KEY="$(head -c 32 /dev/urandom | base64)" \
+              ./docker-entrypoint.sh --initialize-config /tmp/ci-bungee.db
+            test -s /tmp/ci-bungee.db
           '
 
   proof:

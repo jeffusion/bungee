@@ -13,8 +13,20 @@ case "$version" in ''|*[!0-9.]*) fail "invalid selected release version" ;; esac
 printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid selected release version"
 
 case "$(uname -m)" in
-  x86_64) binary_name=bungee-linux ;;
-  aarch64|arm64) binary_name=bungee-linux-arm64 ;;
+  x86_64)
+    if [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/libc.musl-x86_64.so.1 ]; then
+      binary_name=bungee-linux-musl
+    else
+      binary_name=bungee-linux
+    fi
+    ;;
+  aarch64|arm64)
+    if [ -e /lib/ld-musl-aarch64.so.1 ] || [ -e /lib/libc.musl-aarch64.so.1 ]; then
+      binary_name=bungee-linux-arm64-musl
+    else
+      binary_name=bungee-linux-arm64
+    fi
+    ;;
   *) fail "unsupported container architecture" ;;
 esac
 directory="$BUNGEE_INSTALL_ROOT/bin/$version"

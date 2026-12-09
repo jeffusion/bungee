@@ -15,7 +15,8 @@ describe('selectBinaryTargets', () => {
   test('keeps every release target by default and selects one explicit target', () => {
     const all = selectBinaryTargets([]);
     expect(all.map(target => target.binaryName)).toEqual([
-      'bungee-linux', 'bungee-linux-arm64', 'bungee-macos', 'bungee-macos-arm64', 'bungee-windows.exe',
+      'bungee-linux', 'bungee-linux-arm64', 'bungee-linux-musl', 'bungee-linux-arm64-musl',
+      'bungee-macos', 'bungee-macos-arm64', 'bungee-windows.exe',
     ]);
     for (const target of all) expect(selectBinaryTargets(['--target', target.binaryName])).toEqual([target]);
   });
