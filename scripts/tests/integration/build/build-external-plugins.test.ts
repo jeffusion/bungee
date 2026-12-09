@@ -133,6 +133,8 @@ describe('rewriteManifestForBuiltArtifact', () => {
     const record = catalog.get('control-plugin');
     expect(record?.manifest.control?.entry).toBe('control.js');
     expect(record?.controlPath).toBe(await realpath(join(fixture.output, 'control-plugin', 'control.js')));
+    expect(existsSync(join(fixture.output, 'control-plugin', 'index.js.map'))).toBe(false);
+    expect(existsSync(join(fixture.output, 'control-plugin', 'control.js.map'))).toBe(false);
     const ui = join(fixture.output, 'control-plugin/ui');
     expect(readFileSync(join(ui, 'widget.svelte'), 'utf8')).toBe('<div />');
     expect(readFileSync(join(ui, 'helper.ts'), 'utf8')).toBe('export const value = 1;');

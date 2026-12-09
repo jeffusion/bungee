@@ -6,7 +6,7 @@ Set a stable, privately stored `BUNGEE_PLUGIN_SECRETS_KEY`, then initialize stor
 
 ```bash
 docker compose build
-docker compose run --rm --no-deps bungee bun packages/core/dist/main.js --initialize-config /usr/app/data/bungee.db
+docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
 docker compose up -d
 docker compose ps
 docker compose logs -f bungee
