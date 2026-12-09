@@ -12,13 +12,12 @@ const STORAGE_WORKERS = ['config-storage-worker.js','plugin-state-worker.js','ob
 const BUILT_PLUGINS = join(ROOT, 'packages/core/dist/plugins');
 
 const TARGETS = [
-  { binaryName: 'bungee-linux', target: 'bun-linux-x64' },
+  { binaryName: 'bungee-linux', target: 'bun-linux-x64-baseline' },
   { binaryName: 'bungee-linux-arm64', target: 'bun-linux-arm64' },
-  { binaryName: 'bungee-linux-musl', target: 'bun-linux-x64-musl' },
+  { binaryName: 'bungee-linux-musl', target: 'bun-linux-x64-musl-baseline' },
   { binaryName: 'bungee-linux-arm64-musl', target: 'bun-linux-arm64-musl' },
   { binaryName: 'bungee-macos', target: 'bun-darwin-x64' },
   { binaryName: 'bungee-macos-arm64', target: 'bun-darwin-arm64' },
-  { binaryName: 'bungee-windows.exe', target: 'bun-windows-x64' },
 ] as const;
 
 export type BinaryArchiveOptions = {
@@ -36,6 +35,13 @@ export function selectBinaryTargets(args: readonly string[]): readonly (typeof T
   const target = TARGETS.find(target => target.binaryName === args[1]);
   if (!target) throw new Error(`Unknown binary target: ${args[1]}`);
   return [target];
+}
+
+export function compileBinaryArgs(target: (typeof TARGETS)[number], binaryPath: string): readonly string[] {
+  return [
+    process.execPath, 'build', '--compile', '--no-compile-autoload-dotenv', '--minify', `--target=${target.target}`,
+    MAIN_SOURCE, ...STORAGE_WORKERS, '--outfile', binaryPath,
+  ];
 }
 
 async function run(command: readonly string[], cwd?: string): Promise<void> {
@@ -71,10 +77,7 @@ export async function buildBinaries(args: readonly string[] = []): Promise<void>
     try {
       const binaryPath = join(staging, target.binaryName);
       console.log(`Building ${target.binaryName} (${target.target})...`);
-      await run([
-        process.execPath, 'build', '--compile', '--minify', `--target=${target.target}`,
-        MAIN_SOURCE, ...STORAGE_WORKERS, '--outfile', binaryPath,
-      ], ROOT);
+      await run(compileBinaryArgs(target, binaryPath), ROOT);
       await createBinaryArchive({
         binaryPath,
         pluginsDirectory: BUILT_PLUGINS,

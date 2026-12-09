@@ -46,7 +46,7 @@ test.each([
   { startupTimeoutMs: 60_000, readyAt: 35_000, accepted: true },
   { startupTimeoutMs: 60_000, readyAt: 65_000, accepted: false },
 ])('startup budget and readiness: %j', async ({ startupTimeoutMs, readyAt, accepted }) => {
-  const directory = makeCanonicalTempDir('bungee-manager-startup-budget', { daemonSafe: true });
+  const directory = makeCanonicalTempDir('bungee-manager-startup-budget');
   const file = optionsFor(directory);
   const metadataPath = join(directory, 'daemon.json');
   let now = 0;
@@ -54,7 +54,7 @@ test.each([
   try {
     const manager = createTestManager(() => ({ pid: 4242, unref() {} }), undefined, {
       runtimeDirectory: directory, configDirectory: directory, dataDirectory: directory, logsDirectory: directory,
-      pidFile: join(directory, 'bungee.pid'), logFile: join(directory, 'bungee.log'), errorLogFile: join(directory, 'bungee.error.log'),
+      logFile: join(directory, 'bungee.log'), errorLogFile: join(directory, 'bungee.error.log'),
       directLaunch: { executable: process.execPath, entrypoint: null }, startupTimeoutMs,
       probeProcess: async () => 'exact', now: () => now,
       sleep: async ms => {

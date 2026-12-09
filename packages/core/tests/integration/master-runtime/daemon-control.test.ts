@@ -9,6 +9,7 @@ import {
 import {
   DAEMON_SHUTDOWN_PATH,
   DAEMON_METADATA_MAX_BYTES,
+  DAEMON_STATUS_PATH,
   encodeDaemonMetadataV1,
   parseDaemonMetadataV1,
   type DaemonMetadataArmed,
@@ -99,6 +100,56 @@ describe('daemon metadata codec', () => {
     expect(() => parseDaemonMetadataV1(JSON.stringify({ ...metadata, state: 'launching' }))).toThrow();
     expect(() => parseDaemonMetadataV1(JSON.stringify({ ...startingMetadata, pid: null, instance_id: metadata.instance_id }))).toThrow();
     expect(() => parseDaemonMetadataV1(JSON.stringify({ ...launchingMetadata, pid: metadata.pid }))).toThrow();
+  });
+});
+
+describe('daemon status wire contract', () => {
+  test('reports status only to the authenticated armed instance on the private listener', async () => {
+    let current: DaemonMetadataV1 = metadata;
+    let ready = true;
+    let reads = 0;
+    const snapshot = {
+      running_version: '6.27.0', management_host: '127.0.0.1', management_port: 8089,
+      proxy_host: '0.0.0.0', proxy_port: 8088,
+      health: { live: true, management: true, data: false, degraded: true },
+    };
+    const daemonControl = createDaemonShutdownHandler({
+      metadata: () => current,
+      isReady: () => ready,
+      status: () => { reads++; return snapshot; },
+      onShutdownRequested: () => { throw new Error('status must not request shutdown'); },
+    });
+    const headers = shutdownRequest().headers;
+    headers.delete('content-length');
+    const request = (init: RequestInit = {}, path = DAEMON_STATUS_PATH as string) =>
+      new Request(`http://127.0.0.1${path}`, { headers, ...init });
+    const route = (input: Request, profile: 'master-control' | 'management' = 'master-control') =>
+      handleManagementRequest(input, { profile, controlApi: { handle: async () => null }, daemonControl });
+
+    for (const header of [DAEMON_AUTHORIZATION_HEADER, DAEMON_BOOT_HEADER, DAEMON_INSTANCE_HEADER, DAEMON_PID_HEADER]) {
+      const missing = new Headers(headers);
+      missing.delete(header);
+      expect((await route(request({ headers: missing }))).status).toBe(404);
+      missing.set(header, 'incorrect');
+      expect((await route(request({ headers: missing }))).status).toBe(404);
+    }
+    expect((await route(request({ method: 'POST' }))).status).toBe(404);
+    expect((await route(request({}, `${DAEMON_STATUS_PATH}?extra=1`))).status).toBe(404);
+    expect((await route(request(), 'management')).status).toBe(404);
+    current = startingMetadata;
+    expect((await route(request())).status).toBe(404);
+    current = metadata;
+    ready = false;
+    expect((await route(request())).status).toBe(404);
+    expect(reads).toBe(0);
+
+    ready = true;
+    const response = await route(request());
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual(snapshot);
+    expect(reads).toBe(1);
+    expect(daemonControl.accepted).toBe(false);
   });
 });
 

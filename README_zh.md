@@ -41,6 +41,8 @@
 
 ### CLI
 
+npm CLI 管理 Linux 和 macOS 上的本机运行时。容器部署使用下方独立的 Docker Compose 流程。
+
 ```bash
 npx @jeffusion/bungee@latest upgrade
 npx @jeffusion/bungee@latest init

@@ -112,7 +112,7 @@ export type GatewayFixtureOptions = Readonly<{
 }>;
 
 export async function createGatewayFixture(options: GatewayFixtureOptions): Promise<GatewayFixture> {
-  const root = makeCanonicalTempDir(options.prefix, { daemonSafe: true });
+  const root = makeCanonicalTempDir(options.prefix);
   try {
     const pluginsPath = join(root, 'data', 'plugins');
     await Promise.all([
@@ -215,7 +215,7 @@ export async function spawnMaster(
     return owned.child;
   }, undefined, {
     runtimeDirectory, dataDirectory, logsDirectory, configDirectory,
-    pidFile: join(configDirectory, 'bungee.pid'), logFile, errorLogFile,
+    logFile, errorLogFile,
     directLaunch: { executable: process.execPath, entrypoint: CORE_ENTRY },
     inheritedEnvironment: environment,
   });

@@ -60,7 +60,7 @@ async function startWithJoinedBootstraps(
 
 describe('DaemonManager ownership', () => {
   test('deletes the launch record when spawn throws without exposing the secret in arguments', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-spawn', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-spawn');
     directories.push(directory);
     const manager = createTestManager(() => { throw new Error('spawn failed'); }, undefined, {
       runtimeDirectory: directory,
@@ -71,7 +71,7 @@ describe('DaemonManager ownership', () => {
   });
 
   test('passes a direct canonical entrypoint and only the boot marker in argv', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-direct', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-direct');
     directories.push(directory);
     const entrypoint = join(directory, 'master.ts');
     await writeFile(entrypoint, '');
@@ -97,17 +97,17 @@ describe('DaemonManager ownership', () => {
       directLaunch: { executable: process.execPath, entrypoint },
       probeProcess: async () => 'exact',
     });
-    (manager as unknown as { pidFile: string }).pidFile = join(directory, 'bungee.pid');
     await startWithJoinedBootstraps(() => manager.start(), bootstraps);
     expect(launchArgs).toHaveLength(3);
     expect(launchArgs[0]).toBe(entrypoint);
     expect(launchArgs[1]).toMatch(/^--bungee-daemon-boot=[0-9a-f-]{36}$/);
     expect(launchArgs[2]).toBe(launchArgs[1]!.replace('daemon-boot', 'process-identity'));
-    expect((await Bun.file(join(directory, 'bungee.pid')).text())).toBe('4242');
+    expect((await readDaemonMetadataFile(join(directory, 'daemon.json'), optionsFor(directory))).pid).toBe(4242);
+    expect(await Bun.file(join(directory, 'bungee.pid')).exists()).toBeFalse();
   });
 
   test('locks compiled-shaped launch identity to a null entrypoint and marker-only argv', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-compiled', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-compiled');
     directories.push(directory);
     let capturedArgs: readonly string[] = [];
     let capturedEnv: Readonly<Record<string, string | undefined>> = {};
@@ -126,36 +126,8 @@ describe('DaemonManager ownership', () => {
     expect(capturedEnv.BUNGEE_DAEMON_SHUTDOWN_SECRET).toBe(metadata.shutdown_secret);
   });
 
-  test('does not fail an armed start when the compatibility PID mirror fails', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-mirror', { daemonSafe: true });
-    directories.push(directory);
-    const bootstraps: Array<Promise<BootstrapResult>> = [];
-    const manager = createTestManager(() => {
-      const file = optionsFor(directory);
-      ownBootstrap(bootstraps, readDaemonMetadataFile(join(directory, 'daemon.json'), file).then(async (launching) => {
-        const starting: DaemonMetadataV1 = { ...launching, state: 'starting', pid: 4242,
-          instance_id: null, management_host: null, management_port: null };
-        await transitionDaemonMetadataFile(join(directory, 'daemon.json'), {
-          expectedBootNonce: launching.boot_nonce, expectedState: 'launching', expectedShutdownSecret: launching.shutdown_secret, next: starting,
-        }, file);
-        await transitionDaemonMetadataFile(join(directory, 'daemon.json'), {
-          expectedBootNonce: launching.boot_nonce, expectedState: 'starting', expectedShutdownSecret: launching.shutdown_secret,
-          next: { ...starting, state: 'armed', instance_id: '11111111-1111-4111-8111-111111111111', management_host: '127.0.0.1', management_port: 8089 },
-        }, file);
-      }));
-      return { pid: 4242, unref() {} };
-    }, undefined, {
-      runtimeDirectory: directory, directLaunch: { executable: process.execPath, entrypoint: null },
-      probeProcess: async () => 'exact', writePidMirror: async () => { throw new Error('disk full / secret omitted'); },
-    });
-    (manager as unknown as { pidFile: string }).pidFile = join(directory, 'bungee.pid');
-    await expect(startWithJoinedBootstraps(() => manager.start(), bootstraps)).resolves.toBeUndefined();
-    expect(await Bun.file(join(directory, 'daemon.json')).exists()).toBeTrue();
-    expect(await Bun.file(join(directory, 'bungee.pid')).exists()).toBeFalse();
-  });
-
   test('two concurrent starts have one O_EXCL winner and one loser', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-concurrent', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-concurrent');
     directories.push(directory);
     let spawns = 0;
     let winnerArgs: readonly string[] = [];
@@ -189,7 +161,7 @@ describe('DaemonManager ownership', () => {
       ]),
     ];
     for (const item of cases) {
-      const directory = makeCanonicalTempDir('bungee-c1-stale', { daemonSafe: true });
+      const directory = makeCanonicalTempDir('bungee-c1-stale');
       directories.push(directory);
       const oldLauncherPid = item.state === 'launching' ? process.pid + 100_000 : process.pid;
       await seedMetadata(directory, item.state, oldLauncherPid);
@@ -224,13 +196,13 @@ describe('DaemonManager ownership', () => {
   });
 
   test('removes a dead launching record before retrying a transient boot marker', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-launching-stop', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-launching-stop');
     directories.push(directory);
     await seedMetadata(directory, 'launching', process.pid + 100_000);
     let clock = 0;
     let markerCalls = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probePid: async () => 'dead',
       findProcess: async () => (['none', 'found', 'none'] as const)[markerCalls++] ?? 'none',
@@ -242,7 +214,7 @@ describe('DaemonManager ownership', () => {
   });
 
   test('waits for an unref failure child to exit before launch cleanup', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-unref', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-unref');
     directories.push(directory);
     const child = new EventEmitter() as EventEmitter & { pid: number; unref: () => void; kill: () => boolean };
     child.pid = 4242;
@@ -257,7 +229,7 @@ describe('DaemonManager ownership', () => {
 
   test('cleans the owner-specific record when the child exits in launching, starting, or armed', async () => {
     for (const targetState of ['launching', 'starting', 'armed'] as const) {
-      const directory = makeCanonicalTempDir(`bungee-c1-exit-${targetState}`, { daemonSafe: true });
+      const directory = makeCanonicalTempDir(`bungee-c1-exit-${targetState}`);
       directories.push(directory);
       const path = join(directory, 'daemon.json');
       const file = optionsFor(directory);
@@ -300,7 +272,7 @@ describe('DaemonManager ownership', () => {
   });
 
   test('does not delete a replacement record after the old child exits', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-exit-replaced', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-exit-replaced');
     directories.push(directory);
     const path = join(directory, 'daemon.json');
     const file = optionsFor(directory);
@@ -331,7 +303,7 @@ describe('DaemonManager ownership', () => {
   });
 
   test('repairs stale metadata after an armed child crashes before the next status/start', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-crash-repair', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-crash-repair');
     directories.push(directory);
     const path = join(directory, 'daemon.json');
     const file = optionsFor(directory);
@@ -396,7 +368,7 @@ describe('DaemonManager ownership', () => {
   });
 
   test('observes an asynchronous spawn error without an unhandled error or secret leak', async () => {
-    const directory = makeCanonicalTempDir('bungee-c1-async-error', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c1-async-error');
     directories.push(directory);
     const child = new EventEmitter() as EventEmitter & { pid: number; unref: () => void };
     child.pid = 4242;
@@ -414,19 +386,19 @@ describe('DaemonManager ownership', () => {
   });
 
   test('fails closed on corrupt metadata and retains live metadata on timeout', async () => {
-    const corruptDir = makeCanonicalTempDir('bungee-c1-corrupt', { daemonSafe: true });
+    const corruptDir = makeCanonicalTempDir('bungee-c1-corrupt');
     directories.push(corruptDir);
     await writeFile(join(corruptDir, 'daemon.json'), '{not metadata');
     const corrupt = createTestManager(() => { throw new Error('must not spawn'); }, undefined, {
-      runtimeDirectory: corruptDir, pidFile: join(corruptDir, 'bungee.pid'),
+      runtimeDirectory: corruptDir,
       directLaunch: { executable: process.execPath, entrypoint: null },
     });
     await expect(corrupt.start()).rejects.toThrow('Cannot safely inspect');
 
-    const liveDir = makeCanonicalTempDir('bungee-c1-timeout', { daemonSafe: true });
+    const liveDir = makeCanonicalTempDir('bungee-c1-timeout');
     directories.push(liveDir);
     const live = createTestManager(() => ({ pid: 4242, unref() {} }), undefined, {
-      runtimeDirectory: liveDir, pidFile: join(liveDir, 'bungee.pid'),
+      runtimeDirectory: liveDir,
       directLaunch: { executable: process.execPath, entrypoint: null },
       probeProcess: async () => 'exact',
     });

@@ -4,6 +4,8 @@ Command options are defined in the [CLI entry point](../../packages/cli/src/inde
 
 The npm package is `@jeffusion/bungee`; its executable is named `bungee`. Use `npx @jeffusion/bungee@latest <command>` without a global installation, or install it with `npm install -g @jeffusion/bungee@latest` to use the `bungee` commands below directly.
 
+
+Local runtime commands support Linux x64 and arm64 (glibc or musl), and macOS x64 and arm64. Linux x64 archives use Bun's baseline target to lower the CPU instruction requirement; the runtime still requires a compatible CPU, kernel and libc. Install Node.js 18 or later on a supported platform for the npm CLI. `upgrade` needs `tar`, and `logs --follow` needs `tail`. The npm package has no runtime npm dependencies. The `config export`, `config import` and `oauth-callback` commands can run without a local Bungee installation, including on Windows. `ui` prints a URL when the system opener is unavailable.
 ---
 
 ## 1) Command Matrix
@@ -19,8 +21,8 @@ The npm package is `@jeffusion/bungee`; its executable is named `bungee`. Use `n
 | `bungee status` | Show daemon status and health |
 | `bungee logs` | Show daemon logs |
 | `bungee ui` | Open dashboard in browser |
-| `bungee export` | Export configuration to a JSON file |
-| `bungee import` | Save configuration from a JSON file |
+| `bungee config export` | Export configuration to a JSON file |
+| `bungee config import` | Save configuration from a JSON file |
 | `bungee upgrade` | Install the latest stable release and restart a running instance |
 
 ---
@@ -29,10 +31,10 @@ The npm package is `@jeffusion/bungee`; its executable is named `bungee`. Use `n
 
 ### `bungee init`
 
-Creates the SQLite configuration database and its sibling `plugin-state.db` idempotently, and initializes `plugin-secrets.key` beside the configuration database. It does not create an administrator or proxy API Keys. The core launch parameter is `--initialize-config <absolute-db-path>`. The instance must be stopped; initialization holds master and ingress locks.
+Requires an installed runtime (`bungee upgrade`). If no release is installed, it stops before creating storage or a key. Creates the SQLite configuration database and its sibling `plugin-state.db` idempotently, and initializes `plugin-secrets.key` beside the configuration database. It does not create an administrator or proxy API Keys. The core launch parameter is `--initialize-config <absolute-db-path>`. The instance must be stopped; initialization holds master and ingress locks.
 
 - `--plugin-secrets-key <base64>`: supply the encryption key during initialization. It takes precedence over `BUNGEE_PLUGIN_SECRETS_KEY`; when neither is supplied, `init` generates 32 random bytes encoded as canonical Base64.
-- The final key is always persisted. The file is owner-only (`0600` on Linux/macOS, restricted ACL on Windows); command output shows its path, never the key.
+- The final key is always persisted. The file is owner-only (`0600`); command output shows its path, never the key.
 - Repeated `init` reuses the existing key. A different supplied key, a malformed key or an unsafe key file is rejected without replacement. If either the configuration database or `plugin-state.db` exists without a key file, `init` requires the original key; no replacement key is generated for either database.
 - `start`, `restart` and `recover` read only the persisted key. Their environment cannot override it, and they never generate a missing key. Back up this file with the databases and restore the matching key before use.
 
@@ -65,19 +67,27 @@ Structured `kind: plugin-state` recovery reads bounded JSON through stdin or `--
 
 ### `bungee start`
 
+Starts the selected runtime in the background.
+
 - `-p, --port <port>`: set the public proxy/Ingress port
 - `-w, --workers <count>`: worker process count (default `2`)
-- `-d, --detach`: run as daemon (default enabled)
 
 ### `bungee restart`
 
 - `-p, --port <port>`: set the public proxy/Ingress port
 - `-w, --workers <count>`: worker process count (default `2`)
 
+### `bungee status`
+
+Displays the daemon process state and selected runtime version separately from the running version. A running instance reports its management and proxy listener addresses and management/data readiness over the private, authenticated daemon control channel. Wildcard listener addresses describe the bind, not a public URL. If the runtime cannot report details, the CLI prints `unavailable`; process identity does not imply that either plane is ready.
+
 ### `bungee logs`
 
 - `-f, --follow`: stream logs
-- `-n, --lines <number>`: number of lines (default `50`)
+- `-n, --lines <number>`: positive integer number of lines (default `50`)
+- `-e, --error`: read stderr instead of stdout
+
+Without `--follow`, reads at most the last 2 MiB and reports truncation if the requested lines do not fit. The daemon appends to both files and does not rotate them or reopen them when renamed.
 
 ### `bungee ui`
 
@@ -90,18 +100,18 @@ Fetches the latest stable release from GitHub, installs its executable and bundl
 
 - `-f, --force`: explicitly reinstall even when the latest release is already selected
 
-`init`, `start`, `restart` and `recover` use the selected local release without downloading. If no release is installed, run `bungee upgrade` first. Updating the npm CLI alone does not change the selected runtime release. Windows and source deployments show update information but do not support an online runtime restart.
+`init`, `start`, `restart` and `recover` use the selected local release without downloading. If no release is installed, run `bungee upgrade` first. Updating the npm CLI alone does not change the selected runtime release. Only supported native binary deployments can perform an online runtime restart.
 
 Updating interrupts service. Back up the databases and matching encryption key before updating. A failed update never automatically selects an older binary: the newer runtime may already have migrated the databases. If the restart result is unknown, inspect instance status and health before issuing another update.
 
-### `bungee export`
+### `bungee config export`
 
 - `-o, --file <path>`: output file (required)
 - `-p, --port <port>`: management port (default `8089`)
 - `-H, --host <host>`: management host (default `localhost`)
 - `-t, --token <token>`: optional Bearer administrator session
 
-### `bungee import`
+### `bungee config import`
 
 Reports `Config saved from <file>` once the configuration has been saved. Use the management UI to check whether the changes are active. If the import result cannot be confirmed, check the saved configuration before trying again; do not repeatedly import the same file without checking the result.
 
@@ -121,7 +131,7 @@ CLI-managed default directory:
 ```text
 ~/.bungee/
 ├── version.txt
-├── bungee.pid
+├── .env                  # optional
 ├── bungee.log
 ├── bungee.error.log
 ├── run/
@@ -137,8 +147,24 @@ CLI-managed default directory:
 └── logs/access.db
 ```
 
-`bungee.db` stores configuration, `plugin-state.db` stores plugin state and secrets, and `access.db` stores telemetry. The CLI uses `run/daemon.json` for daemon ownership and control; `bungee.pid` alone is not proof of ownership. Runtime lock files are separate from the databases; do not delete them while Bungee is running.
+`bungee.db` stores configuration, `plugin-state.db` stores plugin state and secrets, and `access.db` stores telemetry. `run/daemon.json` is the sole local daemon metadata file; CLI ownership checks also verify the process identity. Runtime lock files are separate from the databases; do not delete them while Bungee is running.
 
+
+### Persistent local environment
+
+`init`, `start`, `restart` and `recover` load the optional `.env` from the installation root. Explicit command flags override process environment values, which override `.env`, then defaults. The file accepts single-line `KEY=VALUE` assignments, optional `export`, `#` comments and single or double quotes. It does not expand variables or execute shell code. Relative database overrides resolve against the working directory of the `bungee` command; use absolute paths for persistent configuration.
+
+Allowed keys:
+
+| Purpose | Keys |
+|---|---|
+| Proxy and workers | `HOST`, `PORT`, `WORKER_COUNT`, `BUNGEE_RATE_LIMIT_PROFILE` |
+| Management | `BUNGEE_MANAGEMENT_HOST`, `BUNGEE_MANAGEMENT_PORT`, `BUNGEE_PUBLIC_ORIGIN`, `BUNGEE_TRUSTED_MANAGEMENT_PROXIES` |
+| Private listeners | `BUNGEE_MASTER_CONTROL_PORT`, `BUNGEE_INGRESS_SUPERVISION_PORT` |
+| Storage and logs | `BUNGEE_CONFIG_DB_PATH`, `BUNGEE_ACCESS_DB_PATH`, `BUNGEE_BODY_LOG_DIR`, `BUNGEE_HEADER_LOG_DIR`, `BUNGEE_FILE_LOG_DIR`, `LOG_LEVEL` |
+| Lifecycle timeouts | `BUNGEE_STARTUP_APPLY_TIMEOUT_MS`, `BUNGEE_DRAIN_TIMEOUT_MS`, `BUNGEE_SHUTDOWN_TIMEOUT_MS` |
+
+The file must be a regular file owned by the current user, with one hard link, no group or other write access, and at most 64 KiB. Symlinks, unknown keys, internal control variables and credentials (including `BUNGEE_PLUGIN_SECRETS_KEY`) are rejected. The native CLI runtime does not also load `.env` from its working directory. `stop`, `status`, `logs`, `upgrade` and remote companion commands do not read the installation file.
 ---
 
 ## 4) Common Operational Workflows

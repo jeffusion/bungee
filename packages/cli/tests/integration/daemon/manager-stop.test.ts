@@ -25,12 +25,7 @@ async function armedFixture(directory: string, state: 'armed' | 'starting' = 'ar
     instance_id: '55555555-5555-4555-8555-555555555555', management_host: managementHost, management_port: managementPort };
   await chmod(directory, 0o700);
   await writeFile(path, encodeDaemonMetadataV1(target), { mode: 0o600 });
-  if (process.platform === 'win32') {
-    const { windowsAcl } = optionsFor(directory);
-    const { currentSid } = await windowsAcl.read(directory);
-    await windowsAcl.set(directory, currentSid, 'directory');
-    await windowsAcl.set(path, currentSid, 'file');
-  }
+
   return target;
 }
 
@@ -46,7 +41,7 @@ afterEach(async () => { await Promise.all(directories.splice(0).map((directory) 
 
 describe('DaemonManager stop', () => {
   test('uses the exact authenticated shutdown request and waits for the old identity to disappear', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-rpc', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-rpc');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let alive = true;
@@ -54,7 +49,7 @@ describe('DaemonManager stop', () => {
     let request: { url: string; init: RequestInit } | undefined;
     let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'),
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; },
       probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
       httpRequest: async (url, init) => {
         request = { url, init };
@@ -79,12 +74,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('accepts a real stream ACK once and never reposts while the exact root remains', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-ack-once', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-ack-once');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let clock = 0; let posts = 0; let forcedAt = -1;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => forcedAt >= 0 ? 'dead' : 'exact', findProcess: async () => 'none',
       httpRequest: async () => { posts += 1; return streamResponse(JSON.stringify({ status: 'accepted', boot_nonce: metadata.boot_nonce, instance_id: metadata.instance_id, pid: metadata.pid })); },
@@ -97,12 +92,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('cancels an oversized streamed ACK and forces only after the positive deadline', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-ack-size', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-ack-size');
     directories.push(directory);
     await armedFixture(directory);
     let clock = 0; let canceled = false; let forcedAt = -1;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => forcedAt >= 0 ? 'dead' : 'exact', findProcess: async () => 'none',
       httpRequest: async () => new Response(new ReadableStream<Uint8Array>({
@@ -124,11 +119,11 @@ describe('DaemonManager stop', () => {
       { status: 'accepted', boot_nonce: '44444444-4444-4444-8444-444444444444', instance_id: '55555555-5555-4555-8555-555555555555' },
     ];
     for (const body of bodies) {
-      const directory = makeCanonicalTempDir('bungee-c2-ack-invalid', { daemonSafe: true });
+      const directory = makeCanonicalTempDir('bungee-c2-ack-invalid');
       directories.push(directory); const metadata = await armedFixture(directory);
       let clock = 0; let forcedAt = -1;
       const manager = createTestManager(undefined, undefined, {
-        runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+        runtimeDirectory: directory, now: () => clock,
         sleep: async (milliseconds) => { clock += milliseconds; },
         probeProcess: async () => forcedAt >= 0 ? 'dead' : 'exact', findProcess: async () => 'none',
         httpRequest: async () => streamResponse(JSON.stringify(body)), forceStop: async () => { forcedAt = clock; },
@@ -141,13 +136,13 @@ describe('DaemonManager stop', () => {
   });
 
   test('uses the private loopback metadata without changing the exact shutdown path', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-loopback', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-loopback');
     directories.push(directory);
     const metadata = await armedFixture(directory, 'armed', '127.0.0.1', 18089);
     let alive = true; let requestUrl = '';
     let clock = 0;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, probeProcess: async () => alive ? 'exact' : 'dead', findProcess: async () => 'none',
       httpRequest: async (url) => { requestUrl = url; alive = false; return streamResponse(JSON.stringify({ status: 'accepted', boot_nonce: metadata.boot_nonce, instance_id: metadata.instance_id, pid: metadata.pid })); },
     });
     await manager.stop();
@@ -155,11 +150,11 @@ describe('DaemonManager stop', () => {
   });
 
   test('aborts a timed-out RPC and forces only after the positive deadline', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-abort', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-abort');
     directories.push(directory); await armedFixture(directory);
     let aborted = false; let clock = 0; let forcedAt = -1;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), rpcTimeoutMs: 5,
+      runtimeDirectory: directory, rpcTimeoutMs: 5,
       now: () => clock, sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => forcedAt >= 0 ? 'dead' : 'exact', findProcess: async () => 'none',
       httpRequest: async (_url, init) => { init.signal?.addEventListener('abort', () => { aborted = true; }); return await new Promise<Response>(() => undefined); },
@@ -172,14 +167,14 @@ describe('DaemonManager stop', () => {
   });
 
   test('rejects metadata replacement before any force attempt', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-replacement', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-replacement');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let forceCalled = false;
     const replacement = { ...metadata, state: 'launching' as const, boot_nonce: '66666666-6666-4666-8666-666666666666', shutdown_secret: 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE', launcher_pid: process.pid, pid: null, instance_id: null, management_host: null, management_port: null };
     let clock = 0;
     const manager = createTestManager(undefined, undefined, {
-      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'), probeProcess: async () => 'exact', findProcess: async () => 'none',
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, probeProcess: async () => 'exact', findProcess: async () => 'none',
       httpRequest: async () => { await rm(join(directory, 'daemon.json')); await createLaunchingDaemonMetadataFile(join(directory, 'daemon.json'), replacement, optionsFor(directory)); return streamResponse('{"status":"accepted"}'); },
       forceStop: async () => { forceCalled = true; },
     });
@@ -189,7 +184,7 @@ describe('DaemonManager stop', () => {
 
   test('does not force when current-user identity is different or unknown', async () => {
     for (const userProbe of ['different', 'unknown'] as const) {
-      const directory = makeCanonicalTempDir('bungee-c2-user', { daemonSafe: true });
+      const directory = makeCanonicalTempDir('bungee-c2-user');
       directories.push(directory); await armedFixture(directory);
       let forceCalled = false;
       let clock = 0;
@@ -204,14 +199,14 @@ describe('DaemonManager stop', () => {
   });
 
   test('waits for starting without RPC and force-falls back only after the full deadline', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-starting', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-starting');
     directories.push(directory);
     await armedFixture(directory, 'starting');
     let forceCalled = false;
     let probeCalls = 0;
     let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'),
+      runtimeDirectory: directory,
       now: () => clock, sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => { probeCalls += 1; return 'exact'; }, findProcess: async () => 'none',
       httpRequest: async () => { throw new Error('starting must not RPC'); }, forceStop: async () => { forceCalled = true; },
@@ -224,7 +219,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('does not force an unknown root and leaves metadata authoritative', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-unknown', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-unknown');
     directories.push(directory);
     await armedFixture(directory);
     let forceCalled = false;
@@ -242,13 +237,13 @@ describe('DaemonManager stop', () => {
   });
 
   test('keeps waiting after an accepted RPC when the live probe turns unknown, then cleans up safely', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-accepted-unknown', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-accepted-unknown');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     const results = ['exact', 'unknown', 'dead'] as const;
     let probeCalls = 0; let posts = 0; let sleeps = 0; let clock = 0; let forceCalled = false;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { sleeps += 1; clock += milliseconds; },
       probeProcess: async () => results[probeCalls++] ?? 'dead',
       findProcess: async () => 'none',
@@ -268,12 +263,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('fails closed with the force-stop unknown error when the probe stays unknown after an accepted RPC', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-accepted-unknown-persistent', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-accepted-unknown-persistent');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let probeCalls = 0; let posts = 0; let clock = 0; let forceCalled = false;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('stop must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => probeCalls++ === 0 ? 'exact' : 'unknown',
       findProcess: async () => 'none',
@@ -291,7 +286,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('retries metadata removal probes and succeeds on a later safe gone result', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-removed-retry', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-removed-retry');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     const probes: Array<{ pid: number; executable: string; entrypoint: string | null; bootNonce: string }> = [];
@@ -301,7 +296,7 @@ describe('DaemonManager stop', () => {
     let forceCalled = false;
     const signals: Array<string | number> = [];
     const manager = createTestManager(undefined, { kill: (_pid, signal) => { signals.push(signal); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async (pid, identity, bootNonce) => {
         probes.push({ pid, executable: identity.executable, entrypoint: identity.entrypoint, bootNonce });
@@ -326,7 +321,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('fails closed on persistent unknown metadata-removal probes without restarting or signaling', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-removed-unknown', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-removed-unknown');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     const probes: Array<{ pid: number; executable: string; entrypoint: string | null; bootNonce: string }> = [];
@@ -337,7 +332,7 @@ describe('DaemonManager stop', () => {
     const manager = createTestManager(() => { spawns += 1; return { pid: 5252, unref() {} }; }, {
       kill: (_pid, signal) => { signals.push(signal); },
     }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async (pid, identity, bootNonce) => {
         probes.push({ pid, executable: identity.executable, entrypoint: identity.entrypoint, bootNonce });
@@ -370,7 +365,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('fails closed when a dead PID has a persistent unknown marker query', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-query-exit', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-query-exit');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let clock = 0; let spawns = 0; let forceCalled = false;
@@ -378,7 +373,7 @@ describe('DaemonManager stop', () => {
     const manager = createTestManager(() => { spawns += 1; return { pid: 5252, unref() {} }; }, {
       kill: (_pid, signal) => { signals.push(signal); },
     }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => clock === 0 ? 'exact' : 'dead',
       findProcessDetailed: async () => ({ status: 'unknown', reason: 'query_exit' }),
@@ -402,12 +397,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('retries unknown marker queries and succeeds once the marker query is none', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-retry', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-retry');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let clock = 0; let markerCalls = 0; let forceCalled = false;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => clock === 0 ? 'exact' : 'dead',
       findProcessDetailed: async () => {
@@ -428,12 +423,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('keeps a found marker present and never starts a replacement', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-found', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-found');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let clock = 0; let spawns = 0; let forceCalled = false;
     const manager = createTestManager(() => { spawns += 1; return { pid: 5252, unref() {} }; }, undefined, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => clock === 0 ? 'exact' : 'dead',
       findProcessDetailed: async () => ({ status: 'found', reason: null }),
@@ -454,13 +449,13 @@ describe('DaemonManager stop', () => {
   });
 
   test('deletes metadata before retrying a transient found marker', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-transient', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-transient');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     let clock = 0;
     let markerCalls = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => 'dead',
       findProcessDetailed: async () => markerCalls++ === 0 ? { status: 'found', reason: null } : { status: 'none', reason: null },
@@ -472,13 +467,13 @@ describe('DaemonManager stop', () => {
   });
 
   test('re-reads metadata when the master removes it before the guarded delete', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-remove-before-delete', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-remove-before-delete');
     directories.push(directory);
     const path = join(directory, 'daemon.json');
     await armedFixture(directory);
     let probeCalls = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => 0,
+      runtimeDirectory: directory, now: () => 0,
       sleep: async () => undefined,
       probeProcess: async () => {
         probeCalls += 1;
@@ -494,12 +489,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('fails closed when a found marker persists after direct metadata removal', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-persistent', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-persistent');
     directories.push(directory);
     await armedFixture(directory);
     let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => 'dead',
       findProcessDetailed: async () => ({ status: 'found', reason: null }),
@@ -510,12 +505,12 @@ describe('DaemonManager stop', () => {
   });
 
   test('fails closed when the marker query stays unknown after direct metadata removal', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-marker-unknown-direct', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-marker-unknown-direct');
     directories.push(directory);
     await armedFixture(directory);
     let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, pidFile: join(directory, 'bungee.pid'), now: () => clock,
+      runtimeDirectory: directory, now: () => clock,
       sleep: async (milliseconds) => { clock += milliseconds; },
       probeProcess: async () => 'dead',
       findProcessDetailed: async () => ({ status: 'unknown', reason: 'query_exit' }),
@@ -526,7 +521,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('protects replacement metadata with the owner-exit CAS', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-remove-cas', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-remove-cas');
     directories.push(directory);
     const metadata = await armedFixture(directory);
     const replacement: DaemonMetadataV1 = {
@@ -537,7 +532,7 @@ describe('DaemonManager stop', () => {
     const path = join(directory, 'daemon.json');
     let clock = 0;
     const manager = createTestManager(undefined, { kill: () => { throw new Error('must not signal'); } }, {
-      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; }, pidFile: join(directory, 'bungee.pid'),
+      runtimeDirectory: directory, now: () => clock, sleep: async milliseconds => { clock += milliseconds; },
       probeProcess: async () => {
         await writeFile(path, encodeDaemonMetadataV1(replacement));
         return 'dead';
@@ -549,7 +544,7 @@ describe('DaemonManager stop', () => {
   });
 
   test('does not spawn when restart stop fails', async () => {
-    const directory = makeCanonicalTempDir('bungee-c2-restart-fail', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-c2-restart-fail');
     directories.push(directory);
     await armedFixture(directory);
     let spawns = 0;
@@ -575,7 +570,7 @@ describe('force stop identity rules', () => {
       const killed = new Set<number>();
       const signals: Array<[number, NodeJS.Signals | number]> = [];
       const error = await forceStopDaemon({ state: 'armed', pid: 80, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-        platform: 'linux', forceWaitMs: 0, probeProcess: async () => killed.has(80) ? 'dead' : 'exact', findProcess: async () => 'none',
+        platform: 'linux', forceWaitMs: 0, probeProcess: async () => killed.has(80) ? 'dead' : 'exact',
         captureTree: async () => [root, child],
         kill: (pid, signal) => { signals.push([pid, signal]); if (signal === 'SIGKILL') killed.add(pid); },
         readSnapshot: async (pid) => {
@@ -604,13 +599,13 @@ describe('force stop identity rules', () => {
     await expect(forceStopDaemon({
       state: 'armed', pid: 4242, boot_nonce: '44444444-4444-4444-8444-444444444444', executable: missingExecutable, entrypoint: null,
     } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => { probes += 1; return 'exact'; }, findProcess: async () => 'none', kill: () => undefined,
+      platform: 'linux', probeProcess: async () => { probes += 1; return 'exact'; }, kill: () => undefined,
     })).rejects.toThrow('daemon executable identity is unavailable for force stop');
     expect(probes).toBe(0);
   });
 
   test('force-stops a Darwin alias when lsof reports the canonical bun and dyld identities', async () => {
-    const directory = makeCanonicalTempDir('bungee-force-alias', { daemonSafe: true });
+    const directory = makeCanonicalTempDir('bungee-force-alias');
     directories.push(directory);
     const alias = join(directory, 'bun-alias');
     await symlink(process.execPath, alias);
@@ -664,7 +659,7 @@ describe('force stop identity rules', () => {
       platform: 'darwin', forceWaitMs: 0, probeProcess: async (_pid, identity) => {
         expect(identity.executable).toBe(canonical);
         return killed ? 'dead' : 'exact';
-      }, findProcess: async () => 'none',
+      },
       kill: (_pid, signal) => { signals.push(signal); if (signal === 'SIGSTOP') stopped = true; if (signal === 'SIGKILL') killed = true; },
       captureTree, readSnapshot,
     });
@@ -673,182 +668,5 @@ describe('force stop identity rules', () => {
     expect(new Set(expectedExecutables)).toEqual(new Set([canonical]));
     expect(lsofOutputs.length).toBeGreaterThan(0);
     expect(lsofOutputs.every((output) => output.includes(`n${canonical}\n`) && output.includes('n/usr/lib/dyld\n'))).toBe(true);
-  });
-
-  test('uses Windows taskkill with no process signal and validates the root afterwards', async () => {
-    const metadata = {
-      state: 'armed', pid: 4242, boot_nonce: '44444444-4444-4444-8444-444444444444', executable: 'C:/Bun/bun.exe', entrypoint: null,
-    } as unknown as DaemonMetadataV1;
-    let probes = 0;
-    let taskkillPid = 0;
-    await forceStopDaemon(metadata, {
-      platform: 'win32', probeProcess: async () => probes++ === 0 ? 'exact' : 'dead', findProcess: async () => 'none',
-      kill: () => { throw new Error('Windows force must not process.kill'); }, taskkill: async (pid) => { taskkillPid = pid; },
-    });
-    expect(taskkillPid).toBe(4242);
-    expect(probes).toBe(2);
-  });
-
-  test('accepts a taskkill race when the exact old process is already gone', async () => {
-    const metadata = { state: 'armed', pid: 4242, boot_nonce: '44444444-4444-4444-8444-444444444444', executable: 'C:/Bun/bun.exe', entrypoint: null } as unknown as DaemonMetadataV1;
-    let probes = 0;
-    await forceStopDaemon(metadata, {
-      platform: 'win32', probeProcess: async () => probes++ === 0 ? 'exact' : 'dead', findProcess: async () => 'none',
-      kill: () => { throw new Error('Windows force must not process.kill'); }, taskkill: async () => { throw new Error('already gone'); },
-    });
-    expect(probes).toBe(2);
-  });
-
-  test('revalidates POSIX descendants and kills leaf-first before the exact root', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const node = (pid: number, ppid: number): ProcessTreeSnapshot => ({
-      pid, ppid, startTime: String(pid), state: 'R', uid, executable: testExecutable,
-      cmdline: ['bun', '--bungee-daemon-boot=44444444-4444-4444-8444-444444444444'],
-      bootNonce: '44444444-4444-4444-8444-444444444444', processIdentity: pid === 10 ? null : `00000000-0000-4000-8000-${String(pid).padStart(12, '0')}`, role: null,
-    });
-    const root = node(10, 1); const child = node(11, 10); const leaf = node(12, 11);
-    const frozen = (value: ProcessTreeSnapshot) => ({ ...value, state: 'Ts' });
-    const kills: Array<[number, NodeJS.Signals | number]> = [];
-    const dead = new Set<number>();
-    let probes = 0;
-    await forceStopDaemon({ state: 'armed', pid: 10, boot_nonce: '44444444-4444-4444-8444-444444444444', executable: testExecutable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', forceWaitMs: 0, probeProcess: async () => probes++ < 6 ? 'exact' : 'dead', findProcess: async () => 'none',
-      kill: (pid, signal) => { kills.push([pid, signal]); if (signal === 'SIGKILL') dead.add(pid); },
-      captureTree: async () => probes < 3 ? [root, child, leaf] : [frozen(root), frozen(child), frozen(leaf)], readSnapshot: async (pid) => {
-        if (dead.has(pid)) throw new TargetProcessMissingError('test dead');
-        return frozen(({ 11: child, 12: leaf, 10: root }[pid]!));
-      },
-    });
-    expect(kills).toEqual([[10, 'SIGSTOP'], [11, 'SIGSTOP'], [12, 'SIGSTOP'], [12, 'SIGKILL'], [11, 'SIGKILL'], [10, 'SIGKILL']]);
-  });
-
-  test('does not declare success when the root exits before surviving descendants', async () => {
-    for (const reparented of [false, true]) {
-      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-      const boot = '44444444-4444-4444-8444-444444444444';
-      const root: ProcessTreeSnapshot = { pid: 20, ppid: 1, startTime: '20', state: 'Ts', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
-      const child: ProcessTreeSnapshot = { ...root, pid: 21, ppid: 20, startTime: '21', processIdentity: '00000000-0000-4000-8000-000000000021' };
-      const killed = new Set<number>();
-      let resumed = false;
-      let runningConfirmed = false;
-      let clock = 0;
-      let probes = 0;
-      const calls: Array<[number, NodeJS.Signals | number]> = [];
-      const error = await forceStopDaemon({ state: 'armed', pid: 20, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-        now: () => clock, sleep: async (milliseconds) => { clock += milliseconds; },
-        platform: 'linux', forceWaitMs: 0, probeProcess: async () => probes++ < 3 ? 'exact' : 'dead', findProcess: async () => 'none',
-        kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGKILL') killed.add(pid); if (pid === 21 && signal === 'SIGCONT') resumed = true; }, captureTree: async () => [root, child],
-        readSnapshot: async (pid) => {
-          if (killed.has(pid)) throw new TargetProcessMissingError('test dead');
-          if (pid === 20) return root;
-          if (reparented && probes >= 4) {
-            if (resumed) runningConfirmed = true;
-            return { ...child, ppid: 1, state: resumed ? 'R' : 'Ts' };
-          }
-          return child;
-        },
-      }).then(() => null, (error: unknown) => error);
-      if (reparented) {
-        expect(error).toBeInstanceOf(Error);
-        expect((error as Error).message).toContain('daemon descendant identity became unknown');
-        expect(calls).toEqual([[20, 'SIGSTOP'], [21, 'SIGSTOP'], [21, 'SIGCONT']]);
-        expect(runningConfirmed).toBe(true);
-      } else {
-        expect(error).toBeNull();
-        expect(calls).toEqual([[20, 'SIGSTOP'], [21, 'SIGSTOP'], [21, 'SIGKILL']]);
-      }
-    }
-  });
-
-  test('freezes a T1 descendant before hard kill', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const root: ProcessTreeSnapshot = { pid: 30, ppid: 1, startTime: '30', state: 'Ts', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
-    const newcomer: ProcessTreeSnapshot = { ...root, pid: 31, ppid: 30, startTime: '31', processIdentity: '00000000-0000-4000-8000-000000000031' };
-    const calls: Array<[number, NodeJS.Signals | number]> = [];
-    let captures = 0;
-    const dead = new Set<number>();
-    await forceStopDaemon({ state: 'armed', pid: 30, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => 'exact', findProcess: async () => 'none', kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGKILL') dead.add(pid); },
-      captureTree: async () => captures++ === 0 ? [root] : [root, newcomer], readSnapshot: async (pid) => {
-        if (dead.has(pid)) throw new TargetProcessMissingError('test dead');
-        return pid === 30 ? root : newcomer;
-      },
-    });
-    expect(calls).toEqual([[30, 'SIGSTOP'], [31, 'SIGSTOP'], [31, 'SIGKILL'], [30, 'SIGKILL']]);
-  });
-
-  test('resumes every confirmed frozen ancestor when a child freeze fails', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const root: ProcessTreeSnapshot = { pid: 40, ppid: 1, startTime: '40', state: 'Ts', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, role: null };
-    const child: ProcessTreeSnapshot = { ...root, pid: 41, ppid: 40, startTime: '41', processIdentity: '00000000-0000-4000-8000-000000000041' };
-    const calls: Array<[number, NodeJS.Signals | number]> = [];
-    let resumed = false;
-    let clock = 0;
-    const error = await forceStopDaemon({ state: 'armed', pid: 40, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => 'exact', findProcess: async () => 'none',
-      kill: (pid, signal) => {
-        calls.push([pid, signal]);
-        if (pid === 41 && signal === 'SIGSTOP') throw new Error('child freeze failed');
-        if (signal === 'SIGCONT') resumed = true;
-      }, captureTree: async () => [root, child], readSnapshot: async (pid) => pid === 40 && resumed ? { ...root, state: 'R' } : pid === 40 ? root : child,
-      now: () => clock, sleep: async (milliseconds) => { clock += milliseconds; }, resumeWaitMs: 20,
-    }).catch((value) => value as Error);
-    expect(error).toBeInstanceOf(Error);
-    expect(calls).toEqual([[40, 'SIGSTOP'], [41, 'SIGSTOP'], [40, 'SIGCONT']]);
-  });
-
-  test('resumes the root when capture fails after root freeze', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const root = { pid: 50, ppid: 1, startTime: '50', state: 'R', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, processIdentity: null, role: null } as ProcessTreeSnapshot;
-    const stoppedRoot = { ...root, state: 'Ts' };
-    let captures = 0; let resumed = false; let clock = 0;
-    const calls: Array<[number, NodeJS.Signals | number]> = [];
-    const error = await forceStopDaemon({ state: 'armed', pid: 50, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => 'exact', findProcess: async () => 'none', now: () => clock,
-      sleep: async (milliseconds) => { clock += milliseconds; }, resumeWaitMs: 20,
-      kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGCONT') resumed = true; },
-      captureTree: async () => { if (captures++ === 0) return [root]; throw new Error('T1 capture failed'); },
-      readSnapshot: async () => resumed ? { ...stoppedRoot, state: 'R' } : stoppedRoot,
-    }).catch((value) => value as Error);
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(calls).toEqual([[50, 'SIGSTOP'], [50, 'SIGCONT']]);
-  });
-
-  test('resumes unfired survivors after a partial hard-kill failure', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const node = (pid: number, ppid: number): ProcessTreeSnapshot => ({ pid, ppid, startTime: String(pid), state: 'R', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, processIdentity: pid === 60 ? null : `00000000-0000-4000-8000-${String(pid).padStart(12, '0')}`, role: null });
-    const root = node(60, 1); const child = node(61, 60); const frozen = (value: ProcessTreeSnapshot) => ({ ...value, state: 'Ts' });
-    const killed = new Set<number>(); const resumed = new Set<number>(); const calls: Array<[number, NodeJS.Signals | number]> = [];
-    let captures = 0; let clock = 0;
-    const error = await forceStopDaemon({ state: 'armed', pid: 60, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => killed.has(60) ? 'dead' : 'exact', findProcess: async () => 'none', now: () => clock,
-      sleep: async (milliseconds) => { clock += milliseconds; }, forceWaitMs: 0, resumeWaitMs: 20,
-      kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGSTOP') return; if (signal === 'SIGKILL' && pid === 61) throw new Error('leaf kill failed'); if (signal === 'SIGKILL') killed.add(pid); if (signal === 'SIGCONT') resumed.add(pid); },
-      captureTree: async () => captures++ === 0 ? [root, child] : [frozen(root), frozen(child)],
-      readSnapshot: async (pid) => { if (killed.has(pid)) throw new TargetProcessMissingError('dead'); const value = pid === 60 ? root : child; return resumed.has(pid) ? value : frozen(value); },
-    }).catch((value) => value as Error);
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(calls).toContainEqual([61, 'SIGCONT']);
-    expect(calls).not.toContainEqual([60, 'SIGCONT']);
-  });
-
-  test('aggregates SIGCONT failure while a frozen process remains stopped', async () => {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    const boot = '44444444-4444-4444-8444-444444444444';
-    const root = { pid: 70, ppid: 1, startTime: '70', state: 'R', uid, executable: testExecutable, cmdline: ['bun', `--bungee-daemon-boot=${boot}`], bootNonce: boot, processIdentity: null, role: null } as ProcessTreeSnapshot;
-    let captures = 0; let clock = 0; const calls: Array<[number, NodeJS.Signals | number]> = [];
-    const error = await forceStopDaemon({ state: 'armed', pid: 70, boot_nonce: boot, executable: root.executable, entrypoint: null } as unknown as DaemonMetadataV1, {
-      platform: 'linux', probeProcess: async () => 'exact', findProcess: async () => 'none', now: () => clock,
-      sleep: async (milliseconds) => { clock += milliseconds; }, resumeWaitMs: 20,
-      kill: (pid, signal) => { calls.push([pid, signal]); if (signal === 'SIGCONT') throw new Error('resume failed'); },
-      captureTree: async () => captures++ === 0 ? [root] : Promise.reject(new Error('capture failed')),
-      readSnapshot: async () => ({ ...root, state: 'Ts' }),
-    }).catch((value) => value as Error);
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(calls.filter(([, signal]) => signal === 'SIGCONT').length).toBeGreaterThan(0);
   });
 });

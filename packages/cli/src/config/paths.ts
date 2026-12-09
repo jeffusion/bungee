@@ -4,7 +4,7 @@ import fs from 'fs';
 
 export class ConfigPaths {
   public static readonly CONFIG_DIR = process.env.BUNGEE_INSTALL_ROOT ?? path.join(os.homedir(), '.bungee');
-  public static readonly PID_FILE = path.join(ConfigPaths.CONFIG_DIR, 'bungee.pid');
+  public static readonly ENV_FILE = path.join(ConfigPaths.CONFIG_DIR, '.env');
   public static readonly LOG_FILE = path.join(ConfigPaths.CONFIG_DIR, 'bungee.log');
   public static readonly ERROR_LOG_FILE = path.join(ConfigPaths.CONFIG_DIR, 'bungee.error.log');
   public static readonly DATA_DIR = path.join(ConfigPaths.CONFIG_DIR, 'data');
@@ -17,15 +17,15 @@ export class ConfigPaths {
    * 确保配置目录存在
    */
   public static ensureConfigDir(): void {
-    fs.mkdirSync(ConfigPaths.CONFIG_DIR, { recursive: true });
+    fs.mkdirSync(ConfigPaths.CONFIG_DIR, { recursive: true, mode: 0o700 });
   }
 
   public static ensureDataDir(): void {
-    fs.mkdirSync(ConfigPaths.DATA_DIR, { recursive: true });
+    fs.mkdirSync(ConfigPaths.DATA_DIR, { recursive: true, mode: 0o700 });
   }
 
   public static ensureLogsDir(): void {
-    fs.mkdirSync(ConfigPaths.LOGS_DIR, { recursive: true });
+    fs.mkdirSync(ConfigPaths.LOGS_DIR, { recursive: true, mode: 0o700 });
   }
 
 }

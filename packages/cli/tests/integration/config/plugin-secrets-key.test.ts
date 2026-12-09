@@ -21,7 +21,7 @@ test('init generates a valid private key once and subsequent reads preserve it',
   expect(await initializePluginSecretsKey(db)).toBe(key);
   expect(await initializePluginSecretsKey(db, key)).toBe(key);
   expect(await readPluginSecretsKey(db)).toBe(key);
-  if (process.platform !== 'win32') expect((await lstat(pluginSecretsKeyPath(db))).mode & 0o777).toBe(0o600);
+  expect((await lstat(pluginSecretsKeyPath(db))).mode & 0o777).toBe(0o600);
 });
 
 test('explicit initialization persists the supplied key and rejects replacement without writing', async () => {
@@ -70,12 +70,8 @@ test('symlinked key files are rejected without modifying their targets', async (
 test('public key files are rejected without repairing their permissions', async () => {
   const db = database();
   await initializePluginSecretsKey(db);
-  if (process.platform === 'win32') {
-    const grant = Bun.spawn(['icacls.exe', pluginSecretsKeyPath(db), '/grant', '*S-1-1-0:(R)'], { stdout: 'pipe', stderr: 'pipe' });
-    await Promise.all([new Response(grant.stdout).text(), new Response(grant.stderr).text()]);
-    expect(await grant.exited).toBe(0);
-  } else await chmod(pluginSecretsKeyPath(db), 0o644);
+  await chmod(pluginSecretsKeyPath(db), 0o644);
   await expect(readPluginSecretsKey(db)).rejects.toThrow();
   await expect(initializePluginSecretsKey(db)).rejects.toThrow();
-  if (process.platform !== 'win32') expect((await lstat(pluginSecretsKeyPath(db))).mode & 0o777).toBe(0o644);
+  expect((await lstat(pluginSecretsKeyPath(db))).mode & 0o777).toBe(0o644);
 });

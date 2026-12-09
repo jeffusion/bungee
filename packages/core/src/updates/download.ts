@@ -39,7 +39,7 @@ export async function stageRelease(root: string, release: UpdateRelease, signal:
     const executable = installBinaryArchive({ archivePath: archive, installRoot: directory,
       version: release.version, binaryName: getBinaryName() });
     const probe = spawnSync(executable, ['--version'], { cwd: directory, timeout: 5_000, maxBuffer: 4096,
-      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, BUNGEE_ROLE: 'master', BUNGEE_CONFIG_DB_PATH: join(directory, 'probe.db') }, encoding: 'utf8' });
+      env: { PATH: process.env.PATH, BUNGEE_ROLE: 'master', BUNGEE_CONFIG_DB_PATH: join(directory, 'probe.db') }, encoding: 'utf8' });
     if (probe.status !== 0 || probe.stdout.trim() !== release.version) throw new UpdateError('binary_version_mismatch');
     return { executable, directory: join(directory, release.version), dispose: () => rmSync(directory, { recursive: true, force: true }) };
   } catch (error) {

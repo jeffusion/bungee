@@ -59,7 +59,6 @@ export async function runStorageAcceptance(binary?: string) {
     dataDirectory: root,
     logsDirectory: root,
     configDirectory: root,
-    pidFile: join(root, 'daemon.pid'),
     logFile: join(root, 'daemon.log'),
     errorLogFile: join(root, 'daemon-error.log'),
     launchDescriptor: { executable: executable[0]!, entrypoint: binary ? null : entry },

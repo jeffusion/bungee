@@ -19,7 +19,6 @@ import { readDaemonMetadataFile } from '../../packages/types/src/daemon-file';
 import { DaemonManager } from '../../packages/cli/src/daemon/manager';
 import { initializePluginSecretsKey } from '../../packages/cli/src/config/plugin-secrets-key';
 import { probeDaemonProcess } from '../../packages/cli/src/daemon/process-identity';
-import { createMemoryWindowsAcl } from '../helpers/daemon-fixture';
 import {
   deriveSupervisionProcessKey, deriveWorkerSupervisionSeed, deriveWorkerSupervisionCredential,
   parseWorkerDescriptor, type WorkerDescriptor,
@@ -348,7 +347,6 @@ async function createDaemonHarness(root: string, lease: PortLease, fixture: Fixt
   const baseEnvironment = options.baseEnvironment ?? (fixture === undefined ? process.env : coreEnvironment(fixture, lease, workers, options.tlsCertPath));
   const configDbPath = baseEnvironment.BUNGEE_CONFIG_DB_PATH ? resolve(baseEnvironment.BUNGEE_CONFIG_DB_PATH) : join(dataDirectory, 'bungee.db');
   await initializePluginSecretsKey(configDbPath, options.pluginSecretsKey ?? Buffer.alloc(32, 9).toString('base64'));
-  const windowsAcl = createMemoryWindowsAcl();
   const manager = new DaemonManager((executable, args, spawnOptions) => {
     const child = spawn(executable, [...args], spawnOptions);
     const output: string[] = [];
@@ -359,8 +357,7 @@ async function createDaemonHarness(root: string, lease: PortLease, fixture: Fixt
     return child;
   }, undefined, {
     runtimeDirectory: runtime, dataDirectory, logsDirectory, configDirectory,
-    pidFile: join(configDirectory, 'bungee.pid'), logFile: logFiles[0], errorLogFile: logFiles[1],
-    windowsAcl,
+    logFile: logFiles[0], errorLogFile: logFiles[1],
     directLaunch: { executable: process.execPath, entrypoint: CORE_ENTRY },
     inheritedEnvironment: {
       ...baseEnvironment, HOME: home, USERPROFILE: home,

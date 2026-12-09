@@ -11,13 +11,16 @@ describe('binary release names', () => {
       ['linux', 'arm64', 'musl', 'bungee-linux-arm64-musl.tar.gz'],
       ['darwin', 'x64', undefined, 'bungee-macos.tar.gz'],
       ['darwin', 'arm64', undefined, 'bungee-macos-arm64.tar.gz'],
-      ['win32', 'x64', undefined, 'bungee-windows.exe.tar.gz'],
     ] as const;
 
     // When / Then
     for (const [platform, architecture, libc, asset] of targets) {
       expect(getAssetName(getBinaryName(platform, architecture, libc))).toBe(asset);
     }
+  });
+
+  test('rejects Windows as an unsupported native target', () => {
+    expect(() => getBinaryName('win32', 'x64')).toThrow('Unsupported platform: win32-x64');
   });
 
   test('uses the running glibc version before looking for correctly named musl loaders', () => {

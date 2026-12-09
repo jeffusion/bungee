@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createBinaryArchive, selectBinaryTargets } from '../../../build/build-binaries';
+import { compileBinaryArgs, createBinaryArchive, selectBinaryTargets } from '../../../build/build-binaries';
 import { parseTarListing } from '../../../../packages/core/src/updates/archive-installer';
 
 const roots: string[] = [];
@@ -16,12 +16,22 @@ describe('selectBinaryTargets', () => {
     const all = selectBinaryTargets([]);
     expect(all.map(target => target.binaryName)).toEqual([
       'bungee-linux', 'bungee-linux-arm64', 'bungee-linux-musl', 'bungee-linux-arm64-musl',
-      'bungee-macos', 'bungee-macos-arm64', 'bungee-windows.exe',
+      'bungee-macos', 'bungee-macos-arm64',
     ]);
+    for (const [name, bunTarget] of [
+      ['bungee-linux', 'bun-linux-x64-baseline'],
+      ['bungee-linux-musl', 'bun-linux-x64-musl-baseline'],
+    ]) {
+      const [target] = selectBinaryTargets(['--target', name]);
+      const args = compileBinaryArgs(target!, name);
+      expect(args).toContain(`--target=${bunTarget}`);
+      expect(args).toContain('--no-compile-autoload-dotenv');
+    }
     for (const target of all) expect(selectBinaryTargets(['--target', target.binaryName])).toEqual([target]);
   });
 
   test('rejects unknown targets and malformed options', () => {
+    expect(() => selectBinaryTargets(['--target', 'bungee-windows.exe'])).toThrow('Unknown binary target');
     for (const args of [['--target', 'linux'], ['--target'], ['bungee-linux'], ['--target', 'bungee-linux', '--force']]) {
       expect(() => selectBinaryTargets(args)).toThrow();
     }

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { SpawnOptions } from 'node:child_process';
@@ -8,26 +8,25 @@ import { basename, isAbsolute, join } from 'node:path';
 import { isIP } from 'node:net';
 import {
   DAEMON_AUTHORIZATION_HEADER, DAEMON_BOOT_HEADER, DAEMON_INSTANCE_HEADER, DAEMON_PID_HEADER, DAEMON_SHUTDOWN_PATH,
-  DAEMON_UPDATES_PATH, type SystemUpdateStatus,
-  encodeDaemonShutdownSecret, type DaemonMetadataV1,
+  DAEMON_STATUS_PATH, DAEMON_UPDATES_PATH, type DaemonRuntimeStatus, type SystemUpdateStatus,
+  encodeDaemonShutdownSecret, type DaemonMetadataArmed, type DaemonMetadataV1,
 } from '@jeffusion/bungee-types';
 import {
   DaemonFileError,
   createLaunchingDaemonMetadataFile,
   deleteDaemonMetadataAfterOwnerExit,
   deleteDaemonMetadataForLauncher,
-  formatDaemonFileAclError,
   readDaemonMetadataFile,
   type DaemonFileOptions,
-  type WindowsAclAdapter,
 } from '@jeffusion/bungee-types/daemon-file';
 import { ConfigPaths } from '../config/paths';
+import { loadInstallEnvFile, mergeDaemonEnvironment } from '../config/env-file';
+import { assertSupportedLocalPlatform } from '../config/platform';
 import { readPluginSecretsKey, withPluginSecretsKey } from '../config/plugin-secrets-key';
 import { BinaryManager } from '../binary/manager';
-import { assertNoUpdate, requestUpdateStop, UpdateStore } from '../../../core/src/updates/installation';
-import { compareVersions } from '../../../core/src/updates/release';
+import { assertNoUpdate, requestUpdateStop, selectedVersion, UpdateStore } from '../../../core/src/updates/installation';
+import { compareVersions, parseVersion } from '../../../core/src/updates/release';
 import { createDaemonRuntime } from './runtime';
-import { deleteLegacyPidFile, readLegacyPidFile, writeLegacyPidMirror } from './pid-mirror';
 import {
   findExactDaemonProcessDetailed,
   probeDaemonProcess,
@@ -48,6 +47,11 @@ export type DaemonStatus = Readonly<{
   running: boolean;
   pid?: number;
   state?: 'starting' | 'running' | 'stopping' | 'unknown';
+  selectedVersion: string | null;
+  runningVersion: string | null;
+  managementUrl: string | null;
+  proxyUrl: string | null;
+  health: DaemonRuntimeStatus['health'] | null;
   configDir: string;
   logFile: string;
   errorLogFile: string;
@@ -74,9 +78,9 @@ export type DaemonManagerDependencies = {
   readonly dataDirectory?: string;
   readonly logsDirectory?: string;
   readonly configDirectory?: string;
-  readonly pidFile?: string;
   readonly logFile?: string;
   readonly errorLogFile?: string;
+  readonly envFile?: string;
   readonly inheritedEnvironment?: Readonly<Record<string, string | undefined>>;
   readonly readPluginSecretsKey?: (configDbPath: string) => Promise<string>;
   readonly directLaunch?: LaunchDescriptor;
@@ -88,18 +92,14 @@ export type DaemonManagerDependencies = {
   readonly probeCurrentUser?: (pid: number) => Promise<ProcessUserProbe>;
   readonly probePid?: (pid: number) => Promise<ProcessAliveProbe>;
   readonly findProcess?: (bootNonce: string) => Promise<MarkerProbe>;
-  readonly findProcessDetailed?: (bootNonce: string, expected?: ProcessIdentity) => Promise<MarkerProbeResult>;
-  readonly writePidMirror?: (path: string, pid: number) => Promise<void>;
+  readonly findProcessDetailed?: (bootNonce: string) => Promise<MarkerProbeResult>;
   readonly httpRequest?: (url: string, init: RequestInit) => Promise<Response>;
-  readonly taskkill?: (pid: number) => Promise<void>;
   readonly forceStop?: (metadata: DaemonMetadataV1) => Promise<void>;
   readonly processPlatform?: NodeJS.Platform;
-  readonly filePlatform?: NodeJS.Platform;
   readonly startupTimeoutMs?: number;
   readonly gracefulDeadlineMs?: number;
   readonly rpcTimeoutMs?: number;
   readonly forceWaitMs?: number;
-  readonly windowsAcl?: WindowsAclAdapter;
 };
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
@@ -190,18 +190,62 @@ export async function resolveCoreLaunchDescriptor(options: Pick<StartOptions, 'd
   catch (error) { throw new Error(`Daemon executable cannot be canonicalized: ${errorText(error)}`); }
 }
 
+function listenerUrl(host: string, port: number): string {
+  const address = isIP(host) === 6 ? `[${host}]` : host;
+  return `http://${address}:${port}/`;
+}
+
+function parseRuntimeStatus(value: unknown): DaemonRuntimeStatus {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid daemon status');
+  const status = value as Record<string, unknown>;
+  const port = (number: unknown): number => {
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || number > 65_535) throw new Error('Invalid daemon port');
+    return number;
+  };
+  const host = (name: unknown, ipOnly: boolean): string => {
+    if (typeof name === 'string' && (isIP(name) !== 0 || (!ipOnly && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?$/u.test(name)))) return name;
+    throw new Error('Invalid daemon address');
+  };
+  if (typeof status.health !== 'object' || status.health === null || Array.isArray(status.health)) throw new Error('Invalid daemon health');
+  const { live, management, data, degraded } = status.health as Record<string, unknown>;
+  if (typeof live !== 'boolean' || typeof management !== 'boolean' || typeof data !== 'boolean' || typeof degraded !== 'boolean') {
+    throw new Error('Invalid daemon health');
+  }
+  return {
+    running_version: parseVersion(status.running_version),
+    management_host: host(status.management_host, true), management_port: port(status.management_port),
+    proxy_host: host(status.proxy_host, false), proxy_port: port(status.proxy_port),
+    health: { live, management, data, degraded },
+  };
+}
+
+function followLogs(path: string, lines: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tail = spawn('tail', ['-f', '-n', String(lines), path], { stdio: 'inherit' });
+    let interrupted = false;
+    const stop = () => { interrupted = true; tail.kill('SIGTERM'); };
+    const cleanup = () => { process.off('SIGINT', stop); process.off('SIGTERM', stop); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    tail.once('error', (error) => { cleanup(); reject(error); });
+    tail.once('exit', (code, signal) => {
+      cleanup();
+      if (interrupted || code === 0) resolve();
+      else reject(new Error(`tail failed (${code ?? signal})`));
+    });
+  });
+}
+
 export class DaemonManager {
   private configDir: string;
-  private pidFile: string;
   private logFile: string;
   private errorLogFile: string;
   private readonly metadataFile: string;
   private readonly runtimeDirectory: string;
-  private readonly windowsAcl?: WindowsAclAdapter;
   private readonly processPlatform: NodeJS.Platform;
-  private readonly filePlatform: NodeJS.Platform;
   private readonly dataDirectory: string;
   private readonly logsDirectory: string;
+  private readonly envFile?: string;
   private readonly inheritedEnvironment: Readonly<Record<string, string | undefined>>;
   private readonly now: () => number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -209,11 +253,10 @@ export class DaemonManager {
   private readonly probeProcess: (pid: number, identity: ProcessIdentity, bootNonce: string) => Promise<ProcessProbe>;
   private readonly probeCurrentUser: (pid: number) => Promise<ProcessUserProbe>;
   private readonly findProcess: (bootNonce: string) => Promise<MarkerProbe>;
-  private readonly findProcessDetailed: (bootNonce: string, expected?: ProcessIdentity) => Promise<MarkerProbeResult>;
+  private readonly findProcessDetailed: (bootNonce: string) => Promise<MarkerProbeResult>;
   private readonly probePid: (pid: number) => Promise<ProcessAliveProbe>;
   private readonly injectedLaunch?: LaunchDescriptor;
   private readonly readSecretsKey: (configDbPath: string) => Promise<string>;
-  private readonly writePidMirror: (path: string, pid: number) => Promise<void>;
   private readonly httpRequest: (url: string, init: RequestInit) => Promise<Response>;
   private readonly forceStop: (metadata: DaemonMetadataV1) => Promise<void>;
   private readonly rpcTimeoutMs: number;
@@ -226,16 +269,15 @@ export class DaemonManager {
     private readonly processControl: ProcessControl = { kill: (pid, signal) => process.kill(pid, signal) },
     dependencies: DaemonManagerDependencies = {},
   ) {
+    this.processPlatform = dependencies.processPlatform ?? process.platform;
+    assertSupportedLocalPlatform(this.processPlatform);
     this.configDir = dependencies.configDirectory ?? ConfigPaths.CONFIG_DIR;
-    this.pidFile = dependencies.pidFile ?? ConfigPaths.PID_FILE;
     this.logFile = dependencies.logFile ?? ConfigPaths.LOG_FILE;
     this.errorLogFile = dependencies.errorLogFile ?? ConfigPaths.ERROR_LOG_FILE;
     this.runtimeDirectory = dependencies.runtimeDirectory ?? ConfigPaths.RUNTIME_DIR;
-    this.windowsAcl = dependencies.windowsAcl;
-    this.processPlatform = dependencies.processPlatform ?? process.platform;
-    this.filePlatform = dependencies.filePlatform ?? process.platform;
     this.dataDirectory = dependencies.dataDirectory ?? ConfigPaths.DATA_DIR;
     this.logsDirectory = dependencies.logsDirectory ?? ConfigPaths.LOGS_DIR;
+    this.envFile = dependencies.envFile ?? (dependencies.inheritedEnvironment === undefined ? join(this.configDir, '.env') : undefined);
     this.inheritedEnvironment = dependencies.inheritedEnvironment ?? process.env;
     this.readSecretsKey = dependencies.readPluginSecretsKey ?? readPluginSecretsKey;
     this.metadataFile = join(this.runtimeDirectory, 'daemon.json');
@@ -252,7 +294,7 @@ export class DaemonManager {
     };
     this.findProcessDetailed = dependencies.findProcessDetailed
       ?? (dependencies.findProcess === undefined
-        ? (bootNonce, expected) => findExactDaemonProcessDetailed(bootNonce, expected, { platform: this.processPlatform })
+        ? (bootNonce) => findExactDaemonProcessDetailed(bootNonce, { platform: this.processPlatform })
         : async (bootNonce) => ({ status: await dependencies.findProcess!(bootNonce), reason: null }));
     this.findProcess = dependencies.findProcess ?? (async (bootNonce) => (await this.findProcessDetailed(bootNonce)).status);
     this.probePid = dependencies.probePid ?? (dependencies.probeProcess === undefined
@@ -265,33 +307,31 @@ export class DaemonManager {
         }
       });
     this.injectedLaunch = dependencies.directLaunch ?? dependencies.launchDescriptor;
-    this.writePidMirror = dependencies.writePidMirror ?? writeLegacyPidMirror;
     this.httpRequest = dependencies.httpRequest ?? ((url, init) => fetch(url, init));
     this.startTimeoutMs = dependencies.startupTimeoutMs ?? 30_000;
     if (!Number.isSafeInteger(this.startTimeoutMs) || this.startTimeoutMs <= 0) throw new Error('daemon startup timing is invalid');
     this.rpcTimeoutMs = dependencies.rpcTimeoutMs ?? 3_000;
     this.forceWaitMs = dependencies.forceWaitMs ?? 1_500;
     this.forceStop = dependencies.forceStop ?? ((metadata) => forceStopDaemon(metadata, {
-      platform: this.processPlatform, probeProcess: this.probeProcess, findProcess: this.findProcess,
-      kill: (pid, signal) => this.processControl.kill(pid, signal), taskkill: dependencies.taskkill,
+      platform: this.processPlatform, probeProcess: this.probeProcess,
+      kill: (pid, signal) => this.processControl.kill(pid, signal),
       now: this.now, sleep: this.sleep, forceWaitMs: this.forceWaitMs,
     }));
     if (!Number.isSafeInteger(this.rpcTimeoutMs) || this.rpcTimeoutMs <= 0
       || !Number.isSafeInteger(this.forceWaitMs) || this.forceWaitMs <= 0) throw new Error('daemon stop timing is invalid');
     if (dependencies.gracefulDeadlineMs !== undefined) this.stopTimeoutMs = dependencies.gracefulDeadlineMs;
 
-    fs.mkdirSync(this.configDir, { recursive: true });
-    fs.mkdirSync(this.dataDirectory, { recursive: true });
-    fs.mkdirSync(this.logsDirectory, { recursive: true });
+    fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.dataDirectory, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.logsDirectory, { recursive: true, mode: 0o700 });
   }
 
   private fileOptions(): DaemonFileOptions {
-    return { runtimeDirectory: this.runtimeDirectory, platform: this.filePlatform, windowsAcl: this.windowsAcl };
+    return { runtimeDirectory: this.runtimeDirectory };
   }
 
   async isRunning(): Promise<boolean> {
-    const status = await this.getStatus();
-    return status.running;
+    return (await this.getPid()) !== null;
   }
 
   async getPid(): Promise<number | null> {
@@ -302,19 +342,11 @@ export class DaemonManager {
         executable: metadata.executable, entrypoint: metadata.entrypoint,
       }, metadata.boot_nonce);
       return probe === 'exact' ? metadata.pid : null;
-    } catch (error) {
-      if (!isMissing(error)) return null;
-      await readLegacyPidFile(this.pidFile);
-      return null;
-    }
+    } catch { return null; }
   }
 
   private async pidAliveStatus(pid: number): Promise<ProcessAliveProbe> {
     return this.probePid(pid);
-  }
-
-  private async pidIsAlive(pid: number): Promise<boolean> {
-    return await this.pidAliveStatus(pid) === 'alive';
   }
 
   private async inspectExisting(): Promise<void> {
@@ -323,22 +355,7 @@ export class DaemonManager {
     catch (error) {
       if (!isMissing(error)) {
         // Invalid and permission-denied metadata are intentionally indistinguishable to start.
-        const aclDiagnostic = formatDaemonFileAclError(error);
-        if (aclDiagnostic !== null) throw new Error(`Cannot safely inspect daemon metadata: ${aclDiagnostic}`);
-        if (error instanceof DaemonFileError && error.code === 'acl') throw new Error('Cannot safely inspect daemon metadata');
         throw new Error(`Cannot safely inspect daemon metadata: ${errorText(error)}`);
-      }
-      const legacy = await readLegacyPidFile(this.pidFile);
-      if (legacy.kind === 'unsafe' || legacy.kind === 'unknown') {
-        throw new Error('Cannot safely inspect the legacy Bungee PID file');
-      }
-      if (legacy.kind === 'valid') {
-        const alive = await this.pidAliveStatus(legacy.pid);
-        if (alive === 'alive') {
-          throw new Error('A legacy Bungee daemon appears to be running; upgrade or stop it before starting');
-        }
-        if (alive === 'unknown') throw new Error('Cannot safely inspect the legacy Bungee process');
-        await deleteLegacyPidFile(this.pidFile, legacy.identity);
       }
       return;
     }
@@ -461,7 +478,8 @@ export class DaemonManager {
     await this.inspectExisting();
     const runtime = createDaemonRuntime({
       dataDirectory: this.dataDirectory, logsDirectory: this.logsDirectory, workers: options.workers,
-      port: options.port, inheritedEnvironment: this.inheritedEnvironment,
+      port: options.port, inheritedEnvironment: this.envFile === undefined ? this.inheritedEnvironment
+        : mergeDaemonEnvironment(loadInstallEnvFile(this.envFile), this.inheritedEnvironment),
     });
     const key = await this.readSecretsKey(runtime.env.BUNGEE_CONFIG_DB_PATH!);
     const descriptor = await this.launchDescriptor(options);
@@ -486,7 +504,7 @@ export class DaemonManager {
 
     const env = {
       ...withPluginSecretsKey(runtime.env, key),
-      ...((options.directLaunch ?? options.launchDescriptor ?? this.injectedLaunch) === undefined ? { BUNGEE_INSTALL_ROOT: BinaryManager.root } : {}),
+      ...((options.directLaunch ?? options.launchDescriptor ?? this.injectedLaunch) === undefined ? { BUNGEE_INSTALL_ROOT: this.configDir } : {}),
       BUNGEE_ROLE: 'master',
       BUNGEE_DAEMON_METADATA_PATH: this.metadataFile,
       BUNGEE_DAEMON_BOOT_NONCE: bootNonce,
@@ -523,39 +541,11 @@ export class DaemonManager {
       await this.terminateAfterDetachFailure(child, observation);
       throw new Error(`Failed to detach daemon: ${errorText(error)}`);
     }
-    try {
-      const armed = await this.pollStartup(child, observation, descriptor, bootNonce);
-      try {
-        await this.writePidMirror(this.pidFile, armed.pid);
-      } catch {
-        console.warn('⚠️ Bungee PID mirror unavailable; daemon metadata remains authoritative');
-      }
-    } catch (error) {
-      throw new Error(errorText(error));
-    }
+    await this.pollStartup(child, observation, descriptor, bootNonce);
     console.log('✅ Bungee daemon started successfully');
     console.log(`📋 PID: ${child.pid}`);
     console.log(`💾 Data: ${this.dataDirectory}`);
     console.log(`📝 Logs: ${this.logFile}`);
-  }
-
-  private async warnLegacyMirror(expectedPid?: number): Promise<void> {
-    try {
-      const legacy = await readLegacyPidFile(this.pidFile);
-      if (legacy.kind === 'absent') return;
-      if (legacy.kind !== 'valid' || (expectedPid !== undefined && legacy.pid !== expectedPid)) {
-        console.warn('⚠️ Legacy Bungee PID mirror is unsafe and was not removed');
-        return;
-      }
-      if (expectedPid === undefined) {
-        const alive = await this.pidAliveStatus(legacy.pid);
-        if (alive !== 'dead') {
-          console.warn('⚠️ Legacy Bungee PID mirror is not proven dead and was not removed');
-          return;
-        }
-      }
-      await deleteLegacyPidFile(this.pidFile, legacy.identity);
-    } catch { console.warn('⚠️ Legacy Bungee PID mirror could not be removed'); }
   }
 
   private async removeDeadMetadata(metadata: DaemonMetadataV1): Promise<MetadataRemovalResult> {
@@ -563,7 +553,6 @@ export class DaemonManager {
       bootNonce: metadata.boot_nonce, state: metadata.state, shutdownSecret: metadata.shutdown_secret,
     }, this.fileOptions());
     if (!deleted) return 'not_removed';
-    await this.warnLegacyMirror(metadata.pid === null ? undefined : metadata.pid);
     return 'removed';
   }
 
@@ -578,16 +567,13 @@ export class DaemonManager {
     if (pidProbe === 'unknown') {
       return { status: 'unknown', diagnostic: { pid_probe: pidProbe, marker_probe: 'not_run', marker_reason: 'not_run', metadata: 'removed', attempt: boundedAttempt } };
     }
-    const marker = await this.findProcessDetailed(metadata.boot_nonce, {
-      executable: metadata.executable, entrypoint: metadata.entrypoint,
-    });
+    const marker = await this.findProcessDetailed(metadata.boot_nonce);
     if (marker.status === 'unknown') {
       return { status: 'unknown', diagnostic: { pid_probe: pidProbe, marker_probe: marker.status, marker_reason: marker.reason, metadata: 'removed', attempt: boundedAttempt } };
     }
     if (marker.status === 'found') {
       return { status: 'present', diagnostic: { pid_probe: pidProbe, marker_probe: marker.status, marker_reason: marker.reason, metadata: 'removed', attempt: boundedAttempt } };
     }
-    await this.warnLegacyMirror(metadata.pid === null ? undefined : metadata.pid);
     return { status: 'gone', diagnostic: { pid_probe: pidProbe, marker_probe: marker.status, marker_reason: marker.reason, metadata: 'removed', attempt: boundedAttempt } };
   }
 
@@ -619,17 +605,6 @@ export class DaemonManager {
       if (owner.status === 'gone') return;
       throw this.ownerGoneFailure(owner);
     }
-  }
-
-  private async stopWithoutMetadata(): Promise<void> {
-    const legacy = await readLegacyPidFile(this.pidFile);
-    if (legacy.kind === 'valid') {
-      if (await this.pidIsAlive(legacy.pid)) throw new Error('A legacy Bungee daemon appears to be running; upgrade or stop it manually');
-      await this.warnLegacyMirror(legacy.pid);
-    } else if (legacy.kind !== 'absent') {
-      console.warn('⚠️ Legacy Bungee PID mirror is unsafe and was not removed');
-    }
-    console.log('✅ Bungee daemon is already stopped');
   }
 
   private async requestShutdown(metadata: Extract<DaemonMetadataV1, { state: 'armed' | 'stopping' }>, timeoutMs = this.rpcTimeoutMs): Promise<boolean> {
@@ -703,12 +678,10 @@ export class DaemonManager {
             if (owner.status === 'gone') { console.log('✅ Bungee daemon stopped successfully'); return; }
             await wait(); continue;
           }
-          await this.stopWithoutMetadata(); return;
+          console.log('✅ Bungee daemon is already stopped');
+          return;
         }
         if (error instanceof DaemonFileError && error.code === 'race') { await wait(); continue; }
-        const aclDiagnostic = formatDaemonFileAclError(error);
-        if (aclDiagnostic !== null) throw new Error(`Cannot safely inspect daemon metadata: ${aclDiagnostic}`);
-        if (error instanceof DaemonFileError && error.code === 'acl') throw new Error('Cannot safely inspect daemon metadata');
         throw new Error(`Cannot safely inspect daemon metadata: ${errorText(error)}`);
       }
       bootNonce ??= metadata.boot_nonce;
@@ -758,9 +731,6 @@ export class DaemonManager {
         }
         throw new Error('Daemon metadata was removed before the old process exit was proven');
       }
-      const aclDiagnostic = formatDaemonFileAclError(error);
-      if (aclDiagnostic !== null) throw new Error(`Cannot safely inspect daemon metadata: ${aclDiagnostic}`);
-      if (error instanceof DaemonFileError && error.code === 'acl') throw new Error('Cannot safely inspect daemon metadata');
       throw new Error(`Cannot safely inspect daemon metadata: ${errorText(error)}`);
     }
     if (bootNonce !== undefined && metadata.boot_nonce !== bootNonce) throw new Error('Daemon metadata boot was replaced before force stop');
@@ -803,17 +773,19 @@ export class DaemonManager {
     }
     const control = async (owner: DaemonMetadataV1, method: string, suffix = '', body?: unknown): Promise<SystemUpdateStatus> => {
       if (owner.state !== 'armed') throw new Error('Daemon is not ready');
-      const response = await this.httpRequest(`http://127.0.0.1:${owner.management_port}${DAEMON_UPDATES_PATH}${suffix}`, {
-        method, headers: {
-          [DAEMON_AUTHORIZATION_HEADER]: `Bearer ${owner.shutdown_secret}`,
-          [DAEMON_BOOT_HEADER]: owner.boot_nonce, [DAEMON_INSTANCE_HEADER]: owner.instance_id,
-          [DAEMON_PID_HEADER]: String(owner.pid), 'content-type': 'application/json',
-        }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000),
+      return this.withControlTimeout(20_000, async (signal) => {
+        const response = await this.httpRequest(`http://127.0.0.1:${owner.management_port}${DAEMON_UPDATES_PATH}${suffix}`, {
+          method, headers: {
+            [DAEMON_AUTHORIZATION_HEADER]: `Bearer ${owner.shutdown_secret}`,
+            [DAEMON_BOOT_HEADER]: owner.boot_nonce, [DAEMON_INSTANCE_HEADER]: owner.instance_id,
+            [DAEMON_PID_HEADER]: String(owner.pid), 'content-type': 'application/json',
+          }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal, redirect: 'error',
+        });
+        const result = JSON.parse(await readShutdownResponse(response, 16_384));
+        if (!response.ok) throw new Error(result.error ?? `Update control HTTP ${response.status}`);
+        if (typeof result.running_version !== 'string' || !('operation' in result)) throw new Error('Invalid update status');
+        return result;
       });
-      const result = JSON.parse(await readShutdownResponse(response, 16_384));
-      if (!response.ok) throw new Error(result.error ?? `Update control HTTP ${response.status}`);
-      if (typeof result.running_version !== 'string' || !('operation' in result)) throw new Error('Invalid update status');
-      return result;
     };
     const status = await control(metadata, 'POST', '/check', {});
     if (status.check_error || !status.latest) throw new Error(status.check_error ?? 'release_check_failed');
@@ -852,38 +824,106 @@ export class DaemonManager {
     throw new Error('Upgrade result is unknown; inspect the instance before another upgrade');
   }
 
+  private async withControlTimeout<T>(milliseconds: number, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Daemon control request timed out')), milliseconds);
+    });
+    try { return await Promise.race([operation(controller.signal), timeout]); }
+    finally { clearTimeout(timer); controller.abort(); }
+  }
+
+  private async getRuntimeStatus(metadata: DaemonMetadataArmed): Promise<DaemonRuntimeStatus | null> {
+    try {
+      return await this.withControlTimeout(2_000, async (signal) => {
+        const response = await this.httpRequest(`http://127.0.0.1:${metadata.management_port}${DAEMON_STATUS_PATH}`, {
+          method: 'GET', redirect: 'error', signal, headers: {
+            [DAEMON_AUTHORIZATION_HEADER]: `Bearer ${metadata.shutdown_secret}`,
+            [DAEMON_BOOT_HEADER]: metadata.boot_nonce,
+            [DAEMON_INSTANCE_HEADER]: metadata.instance_id,
+            [DAEMON_PID_HEADER]: String(metadata.pid),
+          },
+        });
+        if (response.status !== 200) { await response.body?.cancel(); return null; }
+        return parseRuntimeStatus(JSON.parse(await readShutdownResponse(response)));
+      });
+    } catch { return null; }
+  }
+
   async getStatus(): Promise<DaemonStatus> {
+    let selected: string | null = null;
+    try { selected = selectedVersion(this.configDir); } catch { /* unavailable, not process evidence */ }
+    const paths = { configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
+    const unavailable = { ...paths, selectedVersion: selected, runningVersion: null, managementUrl: null, proxyUrl: null, health: null };
     try {
       const metadata = await readDaemonMetadataFile(this.metadataFile, this.fileOptions());
-      if (metadata.state === 'launching') {
-        return { running: false, state: 'starting', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
-      }
+      if (metadata.state === 'launching') return { ...unavailable, running: false, state: 'starting' };
       const probe = await this.probeProcess(metadata.pid, {
         executable: metadata.executable, entrypoint: metadata.entrypoint,
       }, metadata.boot_nonce);
-      if (probe === 'unknown') return { running: false, state: 'unknown', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
-      return probe === 'exact'
-        ? { running: true, pid: metadata.pid, state: metadata.state === 'armed' ? 'running' : 'starting', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile }
-        : { running: false, state: metadata.state === 'stopping' ? 'stopping' : 'unknown', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
+      if (probe === 'unknown') return { ...unavailable, running: false, state: 'unknown' };
+      if (probe !== 'exact') return { ...unavailable, running: false, state: metadata.state === 'stopping' ? 'stopping' : 'unknown' };
+      if (metadata.state !== 'armed') return { ...unavailable, running: true, pid: metadata.pid, state: metadata.state };
+      const details = await this.getRuntimeStatus(metadata);
+      return {
+        ...unavailable, running: true, pid: metadata.pid, state: 'running',
+        ...(details === null ? {} : {
+          runningVersion: details.running_version,
+          managementUrl: listenerUrl(details.management_host, details.management_port),
+          proxyUrl: listenerUrl(details.proxy_host, details.proxy_port),
+          health: details.health,
+        }),
+      };
     } catch (error) {
-      if (!isMissing(error)) return { running: false, state: 'unknown', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
-      const legacy = await readLegacyPidFile(this.pidFile);
-      if (legacy.kind === 'unsafe' || legacy.kind === 'unknown'
-        || (legacy.kind === 'valid' && await this.pidAliveStatus(legacy.pid) !== 'dead')) {
-        return { running: false, state: 'unknown', configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
-      }
-      return { running: false, configDir: this.configDir, logFile: this.logFile, errorLogFile: this.errorLogFile };
+      return { ...unavailable, running: false, ...(isMissing(error) ? {} : { state: 'unknown' }) };
     }
   }
 
-  async getLogs(lines: number = 50, follow: boolean = false): Promise<void> {
-    if (!fs.existsSync(this.logFile)) { console.log('No logs found. Make sure Bungee is running or has been started.'); return; }
+  async getLogs(lines = 50, follow = false, options: { error?: boolean } = {}): Promise<void> {
+    if (!Number.isSafeInteger(lines) || lines < 1) throw new Error('Log line count must be a positive safe integer');
+    const target = options.error ? this.errorLogFile : this.logFile;
     if (follow) {
-      const tail = spawn('tail', ['-f', '-n', String(lines), this.logFile], { stdio: 'inherit' });
-      process.on('SIGINT', () => { tail.kill(); process.exit(0); });
+      if (!fs.existsSync(target)) { console.log('No logs found. Make sure Bungee is running or has been started.'); return; }
+      await followLogs(target, lines);
       return;
     }
-    const content = await readFile(this.logFile, 'utf8');
-    console.log(content.split('\n').slice(-lines).join('\n'));
+    const file = await open(target, 'r').catch((error: unknown) => {
+      if (isMissing(error)) return null;
+      throw error;
+    });
+    if (file === null) { console.log('No logs found. Make sure Bungee is running or has been started.'); return; }
+    try {
+      const { size } = await file.stat();
+      const chunks: Buffer[] = [];
+      let offset = size;
+      let remaining = lines;
+      const floor = Math.max(0, size - 2 * 1024 * 1024);
+      while (offset > floor) {
+        const length = Math.min(64 * 1024, offset - floor);
+        const chunk = Buffer.allocUnsafe(length);
+        offset -= length;
+        for (let read = 0; read < length;) {
+          const { bytesRead } = await file.read(chunk, read, length - read, offset + read);
+          if (bytesRead === 0) throw new Error('Log file changed while reading');
+          read += bytesRead;
+        }
+        for (let i = length - 1; i >= 0; i--) {
+          if (chunk[i] === 0x0a && offset + i !== size - 1 && --remaining === 0) {
+            chunks.push(chunk.subarray(i + 1));
+            process.stdout.write(Buffer.concat(chunks.reverse()));
+            return;
+          }
+        }
+        chunks.push(chunk);
+      }
+      const bytes = Buffer.concat(chunks.reverse());
+      let start = 0;
+      if (floor > 0) {
+        console.error('Log output truncated at 2 MiB');
+        while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+      }
+      process.stdout.write(bytes.subarray(start));
+    } finally { await file.close(); }
   }
 }

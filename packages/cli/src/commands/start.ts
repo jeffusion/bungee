@@ -3,14 +3,13 @@ import { DaemonManager } from '../daemon/manager';
 interface StartOptions {
   readonly port?: string;
   readonly workers?: string;
-  readonly detach?: boolean;
 }
 
 export async function startCommand(options: StartOptions = {}): Promise<void> {
-  const daemonManager = new DaemonManager();
   try {
+    const daemonManager = new DaemonManager();
     console.log('Starting Bungee daemon...');
-    console.log(`Workers: ${options.workers ?? '2'}`);
+    if (options.workers !== undefined) console.log(`Workers override: ${options.workers}`);
     if (options.port !== undefined) console.log(`Port override: ${options.port}`);
     await daemonManager.start(options);
   } catch (error) {

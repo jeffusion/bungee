@@ -14,6 +14,16 @@ import { DEFAULT_MANAGEMENT_PORT } from './commands/management';
 import pkg from '../package.json';
 import { oauthCallbackCommand } from '../../core/src/oauth-callback';
 
+function reportCommandError<T>(run: (options: T) => Promise<void>): (options: T) => Promise<void> {
+  return async (options) => {
+    try { await run(options); }
+    catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  };
+}
+
 export function createProgram() {
   const program = new Command()
     .name('bungee')
@@ -32,7 +42,7 @@ export function createProgram() {
     .command('init')
     .description('Initialize the Bungee SQLite data directory and persistent plugin secrets key')
     .option('--plugin-secrets-key <base64>', 'Initialize with a canonical Base64 key for 32 bytes (otherwise use BUNGEE_PLUGIN_SECRETS_KEY or generate one)')
-    .action(initCommand);
+    .action(reportCommandError(initCommand));
 
   program
     .command('recover')
@@ -61,20 +71,19 @@ Usage counts are replacement totals for the specified attempt, applied to its or
     .command('start')
     .description('Start proxy server as daemon')
     .option('-p, --port <port>', 'Override default port')
-    .option('-w, --workers <count>', 'Number of worker processes', '2')
-    .option('-d, --detach', 'Run as daemon (default)', true)
+    .option('-w, --workers <count>', 'Number of worker processes (default: 2)')
     .action(startCommand);
 
   program
     .command('stop')
     .description('Stop proxy server daemon')
-    .action(stopCommand);
+    .action(reportCommandError(stopCommand));
 
   program
     .command('restart')
     .description('Restart proxy server daemon')
     .option('-p, --port <port>', 'Override default port')
-    .option('-w, --workers <count>', 'Number of worker processes', '2')
+    .option('-w, --workers <count>', 'Number of worker processes (default: 2)')
     .action(restartCommand);
 
   program
@@ -86,6 +95,7 @@ Usage counts are replacement totals for the specified attempt, applied to its or
     .command('logs')
     .description('Show daemon logs')
     .option('-f, --follow', 'Follow log output')
+    .option('-e, --error', 'Read the daemon error log')
     .option('-n, --lines <number>', 'Number of lines to show', '50')
     .action(logsCommand);
 
@@ -96,23 +106,25 @@ Usage counts are replacement totals for the specified attempt, applied to its or
     .option('-H, --host <host>', 'Management server host', 'localhost')
     .action(uiCommand);
 
-  program
+  const config = program.command('config').description('Import or export proxy configuration');
+
+  config
     .command('export')
     .description('Export the current configuration from the Management server as a JSON file')
     .requiredOption('-o, --file <path>', 'Output file path')
     .option('-p, --port <port>', 'Management server port', DEFAULT_MANAGEMENT_PORT)
     .option('-H, --host <host>', 'Management server host', 'localhost')
     .option('-t, --token <token>', 'Management auth token')
-    .action(exportCommand);
+    .action(reportCommandError(exportCommand));
 
-  program
+  config
     .command('import')
     .description('Save a configuration file on the Management server')
     .requiredOption('-f, --file <path>', 'Configuration file path')
     .option('-p, --port <port>', 'Management server port', DEFAULT_MANAGEMENT_PORT)
     .option('-H, --host <host>', 'Management server host', 'localhost')
     .option('-t, --token <token>', 'Management auth token')
-    .action(importCommand);
+    .action(reportCommandError(importCommand));
 
   program
     .command('upgrade')
@@ -125,4 +137,4 @@ Usage counts are replacement totals for the specified attempt, applied to its or
 
 export const program = createProgram();
 
-if (import.meta.main) program.parse();
+if (import.meta.main) await program.parseAsync();

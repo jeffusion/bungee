@@ -26,7 +26,6 @@ const existingExemptions: HygieneExemptions = {
   unitExcessiveTimeout: {},
   integrationExcessiveTimeout: {
     'packages/cli/tests/integration/binary/upgrade.test.ts': 1,
-    'packages/cli/tests/integration/daemon/process-identity.test.ts': 1,
     'packages/core/tests/integration/config-active-publication-recovery.test.ts': 1,
     'packages/core/tests/integration/config-recovery-store.test.ts': 1,
     'packages/core/tests/integration/config-repository.test.ts': 2,

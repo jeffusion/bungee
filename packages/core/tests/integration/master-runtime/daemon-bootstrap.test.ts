@@ -10,7 +10,6 @@ import {
 import { startMasterProcess } from '../../../src/master';
 import type { MasterProcessDependencies } from '../../../src/master-runtime/composition';
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
-import { createMemoryWindowsAcl } from '../../../../../tests/helpers/daemon-fixture';
 
 const BOOT = 'abcdef12-3456-7890-abcd-ef1234567890';
 const SECRET = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
@@ -21,10 +20,10 @@ afterEach(async () => {
 });
 
 async function fixture() {
-  const dir = makeCanonicalTempDir('bungee-daemon-bootstrap', { daemonSafe: true });
+  const dir = makeCanonicalTempDir('bungee-daemon-bootstrap');
   dirs.push(dir);
   const path = join(dir, 'daemon.json');
-  const file = { runtimeDirectory: dir, platform: process.platform, windowsAcl: createMemoryWindowsAcl() };
+  const file = { runtimeDirectory: dir };
   const metadata: DaemonMetadataV1 = {
     schema: 'bungee-daemon-metadata-v1', state: 'launching', launcher_pid: process.pid,
     boot_nonce: BOOT, shutdown_secret: SECRET, executable: process.execPath, entrypoint: null,

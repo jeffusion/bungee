@@ -9,8 +9,7 @@ export type BinaryName =
   | 'bungee-linux-musl'
   | 'bungee-linux-arm64-musl'
   | 'bungee-macos'
-  | 'bungee-macos-arm64'
-  | 'bungee-windows.exe';
+  | 'bungee-macos-arm64';
 
 const ASSET_NAMES: Readonly<Record<BinaryName, string>> = {
   'bungee-linux': 'bungee-linux.tar.gz',
@@ -19,7 +18,6 @@ const ASSET_NAMES: Readonly<Record<BinaryName, string>> = {
   'bungee-linux-arm64-musl': 'bungee-linux-arm64-musl.tar.gz',
   'bungee-macos': 'bungee-macos.tar.gz',
   'bungee-macos-arm64': 'bungee-macos-arm64.tar.gz',
-  'bungee-windows.exe': 'bungee-windows.exe.tar.gz',
 };
 
 function readGlibcVersionRuntime(): string | undefined {
@@ -55,7 +53,6 @@ export function getBinaryName(
     if (architecture === 'arm64') return libc === 'musl' ? 'bungee-linux-arm64-musl' : 'bungee-linux-arm64';
     return libc === 'musl' ? 'bungee-linux-musl' : 'bungee-linux';
   }
-  if (platformName === 'win32' && architecture === 'x64') return 'bungee-windows.exe';
   throw new Error(`Unsupported platform: ${platformName}-${architecture}`);
 }
 
