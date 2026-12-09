@@ -1,3 +1,10 @@
+# [6.29.0](https://github.com/jeffusion/bungee/compare/v6.28.0...v6.29.0) (2026-12-09)
+
+
+### Features
+
+* **cli:** 完善 Node.js CLI 契约、私有守护状态与跨平台发布配置 ([e73c2d9](https://github.com/jeffusion/bungee/commit/e73c2d9de6769338a833ec65fe767d0850f81634))
+
 # [6.28.0](https://github.com/jeffusion/bungee/compare/v6.27.0...v6.28.0) (2026-12-09)
 
 
