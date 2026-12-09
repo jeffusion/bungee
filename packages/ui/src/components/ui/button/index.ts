@@ -1,3 +1,4 @@
+import type { Snippet } from "svelte";
 import type { VariantProps } from "tailwind-variants";
 import { tv } from "$utils";
 import type { Button as ButtonPrimitive } from "bits-ui";
@@ -35,6 +36,9 @@ type Size = VariantProps<typeof buttonVariants>["size"];
 type Props = ButtonPrimitive.Props & {
 	variant?: Variant;
 	size?: Size;
+	icon?: Snippet;
+	pending?: boolean;
+	pendingLabel?: string;
 };
 
 type Events = ButtonPrimitive.Events;

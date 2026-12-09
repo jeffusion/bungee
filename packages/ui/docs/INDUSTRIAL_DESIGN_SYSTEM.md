@@ -633,10 +633,17 @@ Pass `href` for navigation. Buttons with `form="…"` or inside a `<form>`
 need `type="submit"` explicitly; everything else defaults to `button`.
 Primitives that render their own trigger (`Dialog.Close`, `Sheet.Close`,
 `Sheet.Trigger`, `DropdownMenu.Trigger`) take `buttonVariants({ variant, size })`
-so they share the same shell. A busy `<Button>` uses `<LoadingIndicator size="xs">`
-with `tone="dark"` on the orange `default` variant and `tone="light"` on the
-dark variants. Never override a control height with `h-[Npx]` or `h-7…h-10`;
-use the `size` prop, or `h-control-touch sm:h-control-sm` for touch targets.
+so they share the same shell. Never override a control height with `h-[Npx]`
+or `h-7…h-10`; use `size`, or `h-control-touch sm:h-control-sm` for touch targets.
+
+Set `pending` on an action button while its own operation is in progress.
+Put the normal icon in the `icon` snippet and the normal label in the default
+content. The button replaces the icon with decorative three-dot motion, sets
+`aria-busy` and disables activation. `pendingLabel` replaces the default label
+when provided; supply translated text without trailing ellipses. The indicator
+uses dark contrast on `default` and light contrast on other variants. Keep
+`disabled` for unavailable actions; it does not show motion. Links (`href`)
+do not enter the pending state.
 
 ### 4.5 Decorative
 

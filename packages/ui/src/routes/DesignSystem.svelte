@@ -879,14 +879,8 @@ const bSelectOptions = [
             <span class="nx-label-sm text-zinc-500">// INLINE STATUS</span>
           </div>
           <div class="flex flex-col justify-center gap-3 border border-carbon-600 bg-carbon-950/60 p-4">
-            <Button.Root variant="default" size="sm" class="gap-1.5" disabled>
-              <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
-              APPLYING
-            </Button.Root>
-            <Button.Root variant="outline" size="sm" class="gap-1.5" disabled>
-              <LoadingIndicator label="" size="xs" tone="light" centered={false} />
-              RELOADING
-            </Button.Root>
+            <Button.Root variant="default" size="sm" pending pendingLabel="APPLYING">APPLY</Button.Root>
+            <Button.Root variant="outline" size="sm" pending pendingLabel="RELOADING">RELOAD</Button.Root>
             <span class="nx-label-sm">// BUTTON BUSY</span>
           </div>
         </div>
