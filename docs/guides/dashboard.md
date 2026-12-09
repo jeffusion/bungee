@@ -109,17 +109,17 @@ Plugin pages appear only when their plugin is active. Empty groups are omitted;
 other plugin pages append after System in catalog order. This preset applies
 when no layout is saved and when resetting a draft. Saved layouts keep their
 order, names, icons and visibility; newly available pages append without
-regrouping existing entries. For example, **Request Redaction** adds a
-standalone native page at `/#/extensions/request-body-redaction/settings`
-when its plugin is active. Default group titles follow the selected language
-until renamed.
+regrouping existing entries. For example, **Request Logs** adds a
+standalone native page at `/#/extensions/request-logs/logs` when its plugin
+is active. Default group titles follow the selected language until renamed.
 
-[Antigravity Router](../../plugins/agy-router/README.md) has no default top-bar
-entry. Open its native settings page at `/#/plugins/agy-router/settings` from
-Plugin Management. For Antigravity Router or
-[Request Redaction](../../plugins/request-body-redaction/README.md), add and save
-a binding in the route's plugin section, then use **Open settings** to open the
-plugin page with `?route=<ID>` preselecting that route.
+[Antigravity Router](../../plugins/agy-router/README.md) and
+[Request Redaction](../../plugins/request-body-redaction/README.md) have no
+default top-bar entry. Open their native settings pages at
+`/#/plugins/agy-router/settings` and `/#/plugins/request-body-redaction/settings`
+from Plugin Management. Add and save a binding in the route's or service's
+plugin section, then use **Open settings** to open the plugin page with
+`?route=<ID>` or `?service=<ID>` preselecting that route or service.
 [Codex Router](../../plugins/codex-router/README.md) has no separate settings
 page; configure its binding in the Responses entry route's plugin section.
 

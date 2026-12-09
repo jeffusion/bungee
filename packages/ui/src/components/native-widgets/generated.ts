@@ -15,7 +15,7 @@ import TpsOverview from '@plugins/llm-tps/ui/TpsOverview.svelte';
 import TpsEndpoints from '@plugins/llm-tps/ui/TpsEndpoints.svelte';
 import TpsModels from '@plugins/llm-tps/ui/TpsModels.svelte';
 import ModelsDevSettings from '@plugins/models-dev/ui/ModelsDevSettings.svelte';
-import RequestBodyRedactionPage from '@plugins/request-body-redaction/ui/RequestBodyRedactionPage.svelte';
+import RequestBodyRedactionSettings from '@plugins/request-body-redaction/ui/RequestBodyRedactionSettings.svelte';
 import RequestLogsPage from '@plugins/request-logs/ui/RequestLogsPage.svelte';
 import RequestLogsSettings from '@plugins/request-logs/ui/RequestLogsSettings.svelte';
 import TokenBudgetKeyPolicy from '@plugins/token-budget/ui/KeyPolicy.svelte';
@@ -39,7 +39,7 @@ export const generatedWidgetRegistry: Record<string, ComponentType<SvelteCompone
   TpsEndpoints,
   TpsModels,
   ModelsDevSettings,
-  RequestBodyRedactionPage,
+  RequestBodyRedactionSettings,
   RequestLogsPage,
   RequestLogsSettings,
   TokenBudgetKeyPolicy,
@@ -64,7 +64,7 @@ export const componentSourceMap: Record<string, string> = {
   TpsEndpoints: 'llm-tps',
   TpsModels: 'llm-tps',
   ModelsDevSettings: 'models-dev',
-  RequestBodyRedactionPage: 'request-body-redaction',
+  RequestBodyRedactionSettings: 'request-body-redaction',
   RequestLogsPage: 'request-logs',
   RequestLogsSettings: 'request-logs',
   TokenBudgetKeyPolicy: 'token-budget',

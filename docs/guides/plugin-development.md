@@ -68,7 +68,7 @@ bun run build
 
 需要跨插件能力时，声明 dependencies 与 services，再通过服务句柄消费；参考 [model-mapping](../../plugins/model-mapping/server/index.ts)。需要持久业务状态时添加 control entry，通过异步 durableState 做 CAS；需要幂等外部操作时采用命令日志及结果查询，不用普通 KV 模拟原子账本。
 
-API、管理登录和 UI 贡献均需 manifest 声明。管理登录与一次性初始化由选中的 provider 组件实现，见[登录与初始化组件契约](../reference/plugin-api.md#管理认证登录界面)。原生导航页通过 `contributes.navigation` 引用 `ui.components` 中声明的组件；设 `layout: "standalone"` 可让该导航页在管理外壳内独立显示，不套用插件详情页布局。参考[请求脱敏 manifest](../../plugins/request-body-redaction/manifest.json)；要贡献仪表板原生卡片，参考 [LLM TPS manifest](../../plugins/llm-tps/manifest.json) 的 `nativeWidgets`。API 权限由宿主门禁执行；声明不能将第三方 JavaScript 代码变成沙箱。
+API、管理登录和 UI 贡献均需 manifest 声明。管理登录与一次性初始化由选中的 provider 组件实现，见[登录与初始化组件契约](../reference/plugin-api.md#管理认证登录界面)。原生导航页通过 `contributes.navigation` 引用 `ui.components` 中声明的组件；设 `layout: "standalone"` 可让该导航页在管理外壳内独立显示，不套用插件详情页布局。参考[请求日志 manifest](../../plugins/request-logs/manifest.json)；绑定到路由、服务或上游的插件通过 `contributes.settings` 与 `nativeSettingsComponent` 提供原生配置页，参考 [Antigravity Router manifest](../../plugins/agy-router/manifest.json)；要贡献仪表板原生卡片，参考 [LLM TPS manifest](../../plugins/llm-tps/manifest.json) 的 `nativeWidgets`。API 权限由宿主门禁执行；声明不能将第三方 JavaScript 代码变成沙箱。
 
 需要让管理界面用插件账号准备托管上游时，在 `contributes.upstreamSources` 声明来源。`listAccounts` 和 `createDraft` 分别引用已声明的 GET 和 POST control API handler，而不是另写 API 路径。`credentialPolicy` 限定精确 HTTPS Origin、请求路径、方法和允许的凭据头。账号选择生成绑定草稿；保存并发布 Route 或 Service 后才会生效。参考 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json) 及其[使用指南](../../plugins/chatgpt-oauth/README.md)。
 

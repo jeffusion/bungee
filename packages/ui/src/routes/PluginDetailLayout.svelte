@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { location, querystring, replace } from 'svelte-spa-router';
+  import { querystring, replace } from 'svelte-spa-router';
   import { _ } from '$i18n';
+  import { guardedLocation as location } from '$stores/navigation-guard';
   import { PluginsAPI, type Plugin } from '$api/plugins';
   import ModelMappingCatalogManager from '$components/domain/model-mapping/ModelMappingCatalogManager.svelte';
   import PluginHost from '$components/shell/PluginHost.svelte';
@@ -21,15 +22,25 @@
   const navigation = $derived(plugin && resolveNativeNavigation(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap));
   let settings = $derived(plugin ? (navigation
     ?? (params.path !== undefined ? { kind: 'sandbox' as const } : resolveNativeSettings(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap))) : null);
+  const StandaloneComponent = $derived(!loading && plugin && params.path !== undefined && navigation?.kind === 'native' && navigation.layout === 'standalone' ? navigation.component : null);
+  const NativeSettingsComponent = $derived(settings?.kind === 'native' ? settings.component : null);
+  const activePluginName = $derived(plugin?.name ?? '');
+  const activePluginApiBase = $derived(plugin ? `/api/plugins/${encodeURIComponent(plugin.name)}/control` : '');
+  const activePluginKey = $derived(plugin ? `${plugin.name}:${activeTabPath}` : '');
   let loadGeneration = 0;
 
+  // The unsaved-changes guard keeps this page mounted while another target is being
+  // confirmed; only locations below this plugin's own prefix move the active tab.
+  function internalPathOf(fullPath: string, name: string): string | null {
+    const prefix = params.path !== undefined ? `/extensions/${name}` : `/plugins/${name}`;
+    return fullPath === prefix || fullPath.startsWith(`${prefix}/`) ? fullPath.slice(prefix.length) : null;
+  }
+
   $effect(() => {
-    const fullPath = $location;
-    const prefix = params.path !== undefined ? `/extensions/${params.name}` : `/plugins/${params.name}`;
-    let internalPath = fullPath.replace(prefix, '');
-    if (internalPath.startsWith('/')) internalPath = internalPath.substring(1);
-    activeTabPath = '/' + internalPath;
-    if (plugin && (!internalPath || internalPath === '') && !loading) {
+    const internalPath = internalPathOf($location, params.name);
+    if (internalPath === null) return;
+    activeTabPath = '/' + internalPath.slice(1);
+    if (plugin && (internalPath === '' || internalPath === '/') && !loading) {
       redirectToDefaultTab();
     }
   });
@@ -44,8 +55,8 @@
       if (!plugin) {
         toast.show($_('pluginActivation.notFound', {values:{name}}), 'error');
       } else {
-        const prefix = params.path !== undefined ? `/extensions/${name}` : `/plugins/${name}`;
-        const internalPath = $location.replace(prefix, '');
+        const internalPath = internalPathOf($location, name);
+        if (internalPath === null) return;
         const settingsPath = plugin.metadata?.contributes?.settings || plugin.metadata?.ui?.settings;
         const page = plugin.metadata?.contributes?.navigation?.find(page => page.path === internalPath && page.component !== undefined);
         // Navigation-only plugins have one canonical page, including old settings bookmarks.
@@ -77,10 +88,9 @@
   });
 </script>
 
-{#if !loading && plugin && params.path !== undefined && navigation?.kind === 'native' && navigation.layout === 'standalone'}
-  {@const PageComponent = navigation.component}
-  {#key `${plugin.name}:${activeTabPath}`}
-    <PageComponent pluginName={plugin.name} apiBase={`/api/plugins/${encodeURIComponent(plugin.name)}/control`} />
+{#if StandaloneComponent}
+  {#key activePluginKey}
+    <StandaloneComponent pluginName={activePluginName} apiBase={activePluginApiBase} />
   {/key}
 {:else}
 <div class="nx-page py-5">
@@ -122,9 +132,8 @@
     </div>
 
     <!-- Content panel -->
-    {#if settings?.kind === 'native'}
-      {@const SettingsComponent = settings.component}
-      {#key `${plugin.name}:${activeTabPath}`}<SettingsComponent pluginName={plugin.name} apiBase={`/api/plugins/${encodeURIComponent(plugin.name)}/control`} />{/key}
+    {#if NativeSettingsComponent}
+      {#key activePluginKey}<NativeSettingsComponent pluginName={activePluginName} apiBase={activePluginApiBase} />{/key}
     {:else}
       <PanelCard
         title={plugin.name.toUpperCase()}

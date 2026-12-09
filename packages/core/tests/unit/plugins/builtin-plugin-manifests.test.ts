@@ -13,7 +13,7 @@ const BUILTIN_PLUGIN_NAMES = [
 
 const SCOPED_BINDINGS: Record<string, ReturnType<typeof pluginBindingCapabilities>> = {
   'agy-router': { bindingScopes: ['route'], bindingConfigMode: 'settings-page' },
-  'request-body-redaction': { bindingScopes: ['route'], bindingConfigMode: 'settings-page' },
+  'request-body-redaction': { bindingScopes: ['route', 'service'], bindingConfigMode: 'settings-page' },
   'codex-router': { bindingScopes: ['route'], bindingConfigMode: 'inline' },
   'llm-tps': { bindingScopes: ['route'], bindingConfigMode: 'inline' },
   'chatgpt-oauth': { bindingScopes: ['upstream'], bindingConfigMode: 'inline' },

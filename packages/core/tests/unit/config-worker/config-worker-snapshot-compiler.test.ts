@@ -82,7 +82,7 @@ describe('config worker catalog snapshot compiler', () => {
 
   test('identifies a disabled service binding rejected by the catalog but accepts it on a route', async () => {
     const binding = {
-      id: '40000000-0000-4000-8000-000000000001', position: 0, name: 'request-body-redaction', enabled: false,
+      id: '40000000-0000-4000-8000-000000000001', position: 0, name: 'agy-router', enabled: false,
     };
     const service = { id: '10000000-0000-4000-8000-000000000001', name: 'billing',
       endpoints: [{ id: '30000000-0000-4000-8000-000000000001', target: 'https://example.test' }], plugins: [binding] };
@@ -91,7 +91,7 @@ describe('config worker catalog snapshot compiler', () => {
     if (!saved.ok) throw new Error(JSON.stringify(saved.errors));
     const invalid = command(saved.value);
     await expectRejected(compile(invalid, invalid),
-      'service "billing" at services[0].plugins[0]: plugin "request-body-redaction" (disabled) cannot be bound to service scope (allowed: route)');
+      'service "billing" at services[0].plugins[0]: plugin "agy-router" (disabled) cannot be bound to service scope (allowed: route)');
 
     const allowed = parseNormalizeCompileAggregate({
       logical_configuration: { routes: [{ id: '20000000-0000-4000-8000-000000000001', path: '/billing',
@@ -100,6 +100,31 @@ describe('config worker catalog snapshot compiler', () => {
     if (!allowed.ok) throw new Error(JSON.stringify(allowed.errors));
     const current = command(allowed.value);
     expect((await compile(current, current)).config.routes).toHaveLength(1);
+  });
+
+  test('accepts a disabled redaction binding on a service and rejects it upstream', async () => {
+    const binding = {
+      id: '40000000-0000-4000-8000-000000000001', position: 0, name: 'request-body-redaction', enabled: false,
+    };
+    const compile = createCatalogSnapshotCompiler(async () => catalog);
+    const service = parseNormalizeCompileAggregate({
+      logical_configuration: { services: [{ id: '10000000-0000-4000-8000-000000000001', name: 'billing',
+        endpoints: [{ id: '30000000-0000-4000-8000-000000000001', target: 'https://example.test' }], plugins: [binding] }] },
+      plugin_activations: [],
+    }, catalog.toCompileOptions());
+    if (!service.ok) throw new Error(JSON.stringify(service.errors));
+    const accepted = command(service.value);
+    expect((await compile(accepted, accepted)).config.services).toHaveLength(1);
+
+    const upstream = parseNormalizeCompileAggregate({
+      logical_configuration: { services: [{ id: '10000000-0000-4000-8000-000000000001', name: 'billing',
+        endpoints: [{ id: '30000000-0000-4000-8000-000000000001', target: 'https://example.test', plugins: [binding] }] }] },
+      plugin_activations: [],
+    });
+    if (!upstream.ok) throw new Error(JSON.stringify(upstream.errors));
+    const rejected = command(upstream.value);
+    await expectRejected(compile(rejected, rejected),
+      'service "billing" endpoint "https://example.test/" at services[0].endpoints[0].plugins[0]: plugin "request-body-redaction" (disabled) cannot be bound to upstream scope (allowed: route, service)');
   });
 
   test('rejects content hash mismatch after normalization', async () => {

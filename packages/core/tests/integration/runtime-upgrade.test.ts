@@ -50,7 +50,7 @@ describe('offline runtime upgrade preparation',()=>{
   );
   test('scope incompatibility stops preparation before converting plugin state',async()=>{
     await initializeConfigurationDatabase({configDbPath:path});
-    const binding={id:'40000000-0000-4000-8000-000000000001',position:0,name:'request-body-redaction',enabled:false};
+    const binding={id:'40000000-0000-4000-8000-000000000001',position:0,name:'agy-router',enabled:false};
     const compiled=parseNormalizeCompileAggregate({logical_configuration:{services:[{
       id:'10000000-0000-4000-8000-000000000001',name:'billing',plugins:[binding],
       endpoints:[{id:'30000000-0000-4000-8000-000000000001',target:'https://example.test'}],
@@ -77,7 +77,7 @@ describe('offline runtime upgrade preparation',()=>{
     }finally{seed.close();}
 
     await expect(prepareRuntimeUpgrade(path)).rejects.toMatchObject({code:'invalid_configuration',message:expect.stringContaining(
-      'service "billing" at services[0].plugins[0]: plugin "request-body-redaction" (disabled) cannot be bound to service scope (allowed: route)',
+      'service "billing" at services[0].plugins[0]: plugin "agy-router" (disabled) cannot be bound to service scope (allowed: route)',
     )});
     const checked=ConfigRepository.open(path);
     try{expect(checked.getSnapshot()).toEqual(snapshot);}finally{checked.close();}
