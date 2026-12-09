@@ -239,7 +239,7 @@
                 {/if}
               </div>
               {#if mode === 'custom'}
-                <p id={`${id}-replacement-help`} class="replace-help text-sm {replaceError ? 'text-red-300' : 'text-zinc-400'}">{replaceError || t('rules.customHelp')}</p>
+                <p id={`${id}-replacement-help`} class="replace-help text-sm {replaceError ? 'text-red-300' : 'text-zinc-400'}">{replaceError || t(rule?.type === 'regex' ? 'rules.customRegexHelp' : 'rules.customLiteralHelp')}</p>
               {/if}
             </div>
           {/if}
