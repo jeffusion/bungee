@@ -1,3 +1,10 @@
+# [6.28.0](https://github.com/jeffusion/bungee/compare/v6.27.0...v6.28.0) (2026-12-09)
+
+
+### Features
+
+* **request-body-redaction:** 正则脱敏替换内容支持捕获组与完整匹配占位符 ([d717b22](https://github.com/jeffusion/bungee/commit/d717b224935220d2a9e56c458b51d8a75b1ad0db))
+
 # [6.27.0](https://github.com/jeffusion/bungee/compare/v6.26.1...v6.27.0) (2026-12-09)
 
 
