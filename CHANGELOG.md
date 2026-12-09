@@ -1,3 +1,12 @@
+# [6.26.0](https://github.com/jeffusion/bungee/compare/v6.25.0...v6.26.0) (2026-12-09)
+
+
+### Features
+
+* **core:** 仪表板统计接口新增按路由聚合上游尝试快照 ([fb7242b](https://github.com/jeffusion/bungee/commit/fb7242b24b60211fa2e5fec3801241b4adaa03ee))
+* **ui:** 新增路由状态摘要与流量拓扑并接入仪表板和路由管理页 ([6919c67](https://github.com/jeffusion/bungee/commit/6919c67875aea2ee53b79b9901b232c340171673))
+* **ui:** 统一路由与服务插件绑定管理并迁移紧凑按钮 ([a2b29c9](https://github.com/jeffusion/bungee/commit/a2b29c99215efcf011f4f8d5213e35b6b4fac880))
+
 # [6.25.0](https://github.com/jeffusion/bungee/compare/v6.24.0...v6.25.0) (2026-12-08)
 
 
