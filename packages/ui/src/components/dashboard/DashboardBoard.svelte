@@ -22,7 +22,7 @@
   import X from 'lucide-svelte/icons/x';
   import Plug from 'lucide-svelte/icons/plug';
   import DashboardCard from './DashboardCard.svelte';
-  import { BUILTIN_CARDS, GROUPS, GRID_COLUMNS, GRID_ROW_HEIGHT, GRID_MAX_CARD_HEIGHT, LAYOUT_KEY, COARSE_LAYOUT_KEY, PREVIOUS_LAYOUT_KEY, LEGACY_LAYOUT_KEY, LAYOUT_TEMPLATES, defaultLayout, templateLayout, parseLayout, cloneLayout, layoutSignature, minWidth, minHeight,
+  import { BUILTIN_CARDS, GROUPS, GRID_COLUMNS, GRID_ROW_HEIGHT, GRID_MAX_CARD_HEIGHT, LAYOUT_KEY, COARSE_LAYOUT_KEY, PREVIOUS_LAYOUT_KEY, LEGACY_LAYOUT_KEY, LAYOUT_TEMPLATES, LLM_TEMPLATE_PLUGIN_COUNT, defaultLayout, templateLayout, parseLayout, cloneLayout, layoutSignature, minWidth, minHeight,
     type KpiMetric, type CardDefinition, type DashboardLayout, type LayoutCard, type MobileHeight, type LayoutTemplate } from './layout';
   import type { TimeRange } from '$types';
 
@@ -350,7 +350,7 @@
         {#each LAYOUT_TEMPLATES as template}
           <Button variant="ghost" class="!h-auto !whitespace-normal !border !border-carbon-600 !bg-carbon-800 !p-4 !text-left !normal-case !tracking-normal hover:!border-nexus-500/55" onclick={() => applyTemplate(template)} data-testid={`dashboard-template-${template}`}>
             <span class="block min-w-0 flex-1"><strong class="block text-sm text-zinc-100">{$_(`dashboardLayout.template.${template}.title`)}</strong><span class="mt-2 block text-xs font-normal leading-relaxed text-zinc-400">{$_(`dashboardLayout.template.${template}.description`)}</span>
-              {#if template === 'llm' && templateLayout('llm', plugins).cards.filter(card => card.id.startsWith('plugin:')).length < 2}<span class="mt-2 block text-xs font-normal text-amber-400">{$_('dashboardLayout.tokenPluginHint')}</span>{/if}
+              {#if template === 'llm' && templateLayout('llm', plugins).cards.filter(card => card.id.startsWith('plugin:')).length < LLM_TEMPLATE_PLUGIN_COUNT}<span class="mt-2 block text-xs font-normal text-amber-400">{$_('dashboardLayout.tokenPluginHint')}</span>{/if}
             </span>
           </Button>
         {/each}

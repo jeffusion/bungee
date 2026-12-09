@@ -1817,15 +1817,15 @@
     "templates": "Layout templates",
     "templateHint": "A template replaces the current draft. Customize it, then save to apply; undo and cancel remain available.",
     "templateLoaded": "Template loaded. Save to apply.",
-    "tokenPluginHint": "Some Token cards are unavailable. Enable Token Statistics, then add them from the library.",
+    "tokenPluginHint": "Some cards are unavailable. Enable Token Statistics, LLM Generation Speed, and ChatGPT OAuth to use the full template.",
     "template": {
       "api": {
         "title": "API gateway",
-        "description": "Gateway metrics, traffic and latency trends, service / route health, and upstream failures."
+        "description": "Five core metrics on top, full-width traffic topology second, followed by request and latency trends, service / route health, and upstream failures."
       },
       "llm": {
         "title": "LLM gateway",
-        "description": "RPM, success, latency and Token overview on top; service / route health on the left; Token and request trends plus upstream analysis on the right."
+        "description": "RPM, success rate, generation speed (or response time), and Token overview on top; ChatGPT quota and Token trend above a full-width topology; endpoint and model speed, service health, and request and upstream charts below."
       }
     },
     "save": "Save layout",

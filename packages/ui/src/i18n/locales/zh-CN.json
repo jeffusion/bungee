@@ -1846,15 +1846,15 @@
     "templates": "布局模板",
     "templateHint": "选择模板会替换当前草稿，可继续调整；保存后生效，也可撤销或取消。",
     "templateLoaded": "已载入模板，保存后生效",
-    "tokenPluginHint": "部分 Token 卡片不可用。启用 Token 统计插件后，可从组件库添加。",
+    "tokenPluginHint": "部分卡片不可用。启用 Token 统计、LLM 生成速度和 ChatGPT OAuth 后，可使用完整模板。",
     "template": {
       "api": {
         "title": "API 网关",
-        "description": "请求量、成功率、响应时间、吞吐与集群概览，配合流量趋势、服务 / 路由健康和上游失败分析。"
+        "description": "顶部显示请求量、成功率、响应时间、吞吐与集群概览，紧接通栏流量拓扑，下方配合流量趋势、服务 / 路由健康和上游失败分析。"
       },
       "llm": {
         "title": "大模型网关",
-        "description": "顶部显示吞吐、成功率、响应时间与 Token 概览，左侧显示服务 / 路由健康，右侧显示 Token 趋势、请求趋势及上游分析。"
+        "description": "顶部显示每分钟请求数、成功率、生成速度（或响应时间）和 Token 概览；ChatGPT 额度与 Token 趋势位于通栏流量拓扑上方；下方显示端点与模型生成速度、服务健康及请求与上游图表。"
       }
     },
     "save": "保存布局",
