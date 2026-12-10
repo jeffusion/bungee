@@ -23,7 +23,7 @@ English | [简体中文](README_zh.md)
 | Access and privacy | [Management authentication](plugins/user-auth/README.md), [API Key access](plugins/key-access/manifest.json), [Per-Key rate limits](plugins/key-rate-limit/manifest.json), [Request body redaction](plugins/request-body-redaction/README.md) |
 | Observability | [Request logs and upstream attempt timelines](plugins/request-logs/README.md) |
 
-See the [plugin index](docs/README.md#bundled-plugins) for the full catalog.
+See the [plugin index](docs/README.md#随项目交付的插件) for the full catalog.
 
 ## Core AI and LLM gateway plugins
 
@@ -39,52 +39,100 @@ These plugins ship with Bungee but are not required for ordinary reverse proxyin
 
 ## Quick start
 
+Choose one: use the CLI on Linux or macOS, deploy a container with Docker Compose, or run from source for development.
+
 ### CLI
 
-The npm CLI manages local Linux and macOS runtimes. For container deployments, use the separate Docker Compose workflow below.
+Use Node.js 18 or newer. The npm package installs the `bungee` command, not the proxy server. On first use, `bungee init` downloads the latest stable runtime and bundled plugins for your platform from GitHub Releases, then initializes local storage. If a working runtime is already installed, `init` reuses it offline without upgrading. The first runtime installation and `bungee upgrade` require `tar`; `bungee logs --follow` requires `tail`.
+
+For a new instance, run these in order. If a step fails, resolve it before continuing:
 
 ```bash
-npx @jeffusion/bungee@latest upgrade
-npx @jeffusion/bungee@latest init
-npx @jeffusion/bungee@latest start
-npx @jeffusion/bungee@latest status
+# 1. Install the bungee command (this does not download the proxy server).
+npm install -g @jeffusion/bungee@latest
+
+# 2. Install the runtime if needed, initialize both databases, and save the key
+#    (under ~/.bungee/data/ by default).
+bungee init
+
+# 3. Start the installed runtime in the background, without downloading it again.
+bungee start
+
+# 4. Check the running version and confirm both management and data are ready.
+bungee status
+
+# 5. Once ready, open the dashboard.
+bungee ui
 ```
 
-`upgrade` selects a runtime release; routine startup does not download one. `init` creates the configuration and plugin-state databases and persists a private plugin encryption key. See the [CLI reference](docs/reference/cli.md) for initialization, import/export, and daemon commands.
+To avoid a global install, skip step 1 and replace `bungee` at the start of each remaining command with `npx @jeffusion/bungee@latest`, for example `npx @jeffusion/bungee@latest init`.
+
+**Common commands** (not additional installation steps):
+
+| What you want to do | Command |
+| --- | --- |
+| Check the version, listener addresses, and readiness | `bungee status`. If it reports `Health: unavailable`, check the logs rather than assuming it is ready. |
+| Follow regular logs or view errors | `bungee logs -f` (requires `tail`); `bungee logs -e`. |
+| Open the dashboard | `bungee ui` opens `http://localhost:8089/` by default, or prints the URL if no opener is available. For a custom listener, check `Management URL` in `bungee status`, then open it manually or pass `--host` and `--port`. |
+| Restart or stop the service | `bungee restart` or `bungee stop`. To start an instance that is already stopped, use `bungee start`. |
+| Update the runtime | `bungee upgrade` to install the latest stable release; add `--force` to reinstall when already on that release. A running instance can restart and briefly interrupt service; plan a maintenance window. |
+| Export or import a configuration snapshot | `bungee config export --file bungee-config.json`; `bungee config import --file bungee-config.json`. Snapshots do not contain plugin state or encryption keys. |
+
+See the [CLI reference](docs/reference/cli.md) for options, supported platforms, and recovery commands.
 
 ### Docker Compose
 
-Set a stable, privately stored `BUNGEE_PLUGIN_SECRETS_KEY` before initializing:
+Use Docker and Compose from the repository root. Create `.env` from `.env.example` only if it does not already exist:
 
 ```bash
-docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
-docker compose up -d
+if [ ! -e .env ] && [ ! -L .env ]; then
+  (umask 077; cp .env.example .env)
+fi
 ```
 
-See the [Docker guide](README.docker.md) for volume paths, health checks, and binary update behavior.
+For a new instance, generate a key once with `openssl rand -base64 32`, paste it into `BUNGEE_PLUGIN_SECRETS_KEY` in `.env`, and keep it private. If reusing data volumes, keep their original key.
+
+```bash
+# 1. For a new deployment, initialize the configuration database on the data volume.
+docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
+
+# 2. Start in the background and check the status until it shows healthy.
+docker compose up -d
+docker compose ps
+```
+
+For routine operations, use `docker compose logs -f bungee` to follow logs, `docker compose restart bungee` to restart, or `docker compose down` to stop and remove the container while keeping named volumes (do not add `-v`). See the [Docker Compose guide](docs/guides/deployment.md#docker-compose) for settings, health checks, and image replacement.
 
 ### From source
 
-Use the Bun version pinned in [package.json](package.json). Run the full build before the first source launch. The example uses a fresh local data directory and loopback listeners. Keep the generated key private; if reusing the data, reuse its original key. If the ports are already in use, select distinct ports for the development instance.
+Use the Bun version specified in [package.json](package.json) and have `openssl` available. This example creates a separate data directory and binds to loopback only. Keep the generated key private and reuse it if you reuse the data. Choose different ports for the development instance if any are already in use.
 
 ```bash
+# 1. Install dependencies and build the required artifacts.
 bun install --frozen-lockfile
 bun run build
 
+# 2. Prepare separate storage, an encryption key, and loopback listeners.
 export BUNGEE_DEV_DIR="$(mktemp -d)"
 export BUNGEE_PLUGIN_SECRETS_KEY="$(openssl rand -base64 32)"
 export BUNGEE_CONFIG_DB_PATH="$BUNGEE_DEV_DIR/data/bungee.db"
 export BUNGEE_ACCESS_DB_PATH="$BUNGEE_DEV_DIR/logs/access.db"
 export HOST=127.0.0.1 BUNGEE_MANAGEMENT_HOST=127.0.0.1
+
+# 3. Initialize the configuration database for this development instance.
 bun packages/core/src/main.ts --initialize-config "$BUNGEE_CONFIG_DB_PATH"
+
+# 4. Start the development server in the foreground.
 bun run dev
 ```
 
-### Listeners, access, and storage
+### After startup
 
-- Open the dashboard at `http://127.0.0.1:8089/`. The public proxy uses port `8088` by default and never serves management routes. The default standalone proxy binds all interfaces; the management listener defaults to loopback. The supplied Compose settings also publish management on host loopback.
-- Management starts anonymous and new routes are public unless explicitly protected. Before exposing management, enable [`user-auth`](docs/guides/authentication.md) and create or verify an administrator. For data-plane access, enable `key-access` and set route protection separately from the permissions granted to each Key. Revoking the last Key does not make a protected route public.
-- `bungee.db` holds revisioned configuration, `plugin-state.db` holds plugin state and encrypted credentials, and `access.db` holds telemetry. The CLI stores the first two under `~/.bungee/data/` and telemetry under `~/.bungee/logs/`. Back up the encryption key alongside the databases. Import/export uses validated configuration snapshots, not runtime YAML or JSON files. See [storage](docs/architecture/storage.md) and [deployment](docs/guides/deployment.md).
+1. **Open the dashboard.** The default management address is `http://127.0.0.1:8089/`. A new instance does not require sign-in. Port `8088` serves proxy traffic only and does not expose the dashboard. The default proxy binding accepts external connections, so try it on a trusted network first.
+2. **Create and test your first route.** In **Gateway → Routes**, add a path such as `/demo` and choose an HTTP upstream Bungee can already reach. Save, wait for publication, then request `http://127.0.0.1:8088/demo` and compare the result with the expected upstream response. See [routes and services](docs/guides/dashboard.md#配置路由与服务).
+3. **Set up access control before exposing the instance.** On the **Plugins** page, enable [`user-auth`](docs/guides/authentication.md) and create or verify an administrator. To protect proxy routes with API Keys, enable `key-access` separately and configure route protection and Key grants; revoking the last Key does not make a protected route public.
+
+**Backups:** `bungee.db` holds configuration, `plugin-state.db` holds plugin state and encrypted credentials, and `access.db` holds telemetry. Preserve the matching encryption key with the databases. Configuration snapshots do not replace a [full backup](docs/guides/deployment.md#备份与恢复). See [storage](docs/architecture/storage.md) for database roles and paths.
 
 ## Dashboard showcase
 

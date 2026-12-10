@@ -9,11 +9,11 @@ import { loadInstallEnvFile, mergeDaemonEnvironment } from '../config/env-file';
 import { assertSupportedLocalPlatform } from '../config/platform';
 import { resolveDaemonDatabasePaths } from '../daemon/runtime';
 
-export async function initCommand(options: {pluginSecretsKey?: string; directLaunch?: LaunchDescriptor; launchDescriptor?: LaunchDescriptor} = {}): Promise<void> {
+export async function initCommand(options: { pluginSecretsKey?: string; directLaunch?: LaunchDescriptor; launchDescriptor?: LaunchDescriptor; http?: typeof fetch } = {}): Promise<void> {
   assertSupportedLocalPlatform();
-  const launch = await resolveCoreLaunchDescriptor(options);
   const environment = mergeDaemonEnvironment(loadInstallEnvFile(ConfigPaths.ENV_FILE), process.env);
   const { configDbPath, accessDbPath } = resolveDaemonDatabasePaths(ConfigPaths.DATA_DIR, ConfigPaths.LOGS_DIR, environment);
+  const launch = await resolveCoreLaunchDescriptor({ ...options, installIfMissing: true });
   const key = await initializePluginSecretsKey(configDbPath, options.pluginSecretsKey ?? process.env.BUNGEE_PLUGIN_SECRETS_KEY);
   await mkdir(dirname(accessDbPath), { recursive: true, mode: 0o700 });
   await new Promise<void>((accept, reject) => {

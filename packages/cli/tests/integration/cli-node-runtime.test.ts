@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
-import { lstat, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installationRoot } from '../../../core/src/updates/installation';
@@ -58,17 +59,31 @@ test('the packed Node entry exports a real file and imports it with revision and
   } finally { server.stop(true); }
 });
 
-test('status creates a private root under a group-writable umask; init does not create a key without a binary', async () => {
+test('status creates a private root under a group-writable umask; start requires an installed runtime', async () => {
   const cwd = scratch();
-  const init = await run(cwd, ['init']);
-  expect(init.code).toBe(1);
-  expect(init.stderr).toContain('Run bungee upgrade first');
-  await expect(lstat(join(cwd, 'install'))).rejects.toMatchObject({ code: 'ENOENT' });
   const status = await run(cwd, ['status'], 'umask');
   expect(status.code, status.stderr).toBe(0);
   const root = join(cwd, 'install');
+  const keyFile = join(root, 'data', 'plugin-secrets.key');
   expect((await lstat(root)).mode & 0o777).toBe(0o700);
   expect(installationRoot(root)).toBe(root);
+  await expect(lstat(keyFile)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  await writeFile(keyFile, randomBytes(32).toString('base64'), { mode: 0o600 });
+  const start = await run(cwd, ['start']);
+  expect(start.code).toBe(1);
+  expect(start.stderr).toContain('Bungee runtime is not installed. Run bungee init first.');
+  await expect(lstat(join(root, 'version.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('the packed Node init rejects a missing selected binary without creating a key', async () => {
+  const cwd = scratch();
+  const root = join(cwd, 'install');
+  await mkdir(root, { mode: 0o700 });
+  await writeFile(join(root, 'version.txt'), '6.29.0\n', { mode: 0o600 });
+  const init = await run(cwd, ['init']);
+  expect(init.code).toBe(1);
+  expect(init.stderr).toContain('Run bungee upgrade --force to reinstall.');
   await expect(lstat(join(root, 'data', 'plugin-secrets.key'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
