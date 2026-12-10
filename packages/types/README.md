@@ -43,14 +43,25 @@ const config: AppConfig = {
 - `LoggingConfig` - Logging configuration
 - `RedactionCatalog`, `RedactionRule`, `RedactionHit` - Shared rule definitions, ordered log references and content-free match evidence
 
-## Type Exports
+### Management and Runtime Contracts
+
+- `ConfigurationAggregate` - Validated aggregate configuration shape for storage and management APIs.
+- `PublicationPolicy` - Timing policy for preparing, committing and draining a configuration revision.
+- `MenuSnapshot` - Revisioned instance navigation configuration.
+- `SystemUpdateStatus` - Status reported by the binary update controller.
+- `DaemonRuntimeStatus` - Running daemon version, listeners and readiness report.
+
+## Package Exports
 
 ### Root Entry
 ```typescript
 import type { AppConfig } from '@jeffusion/bungee-types';
 ```
 
-### Type-Only Export
+### `./types` Subpath
+
+This entry exports types as well as runtime values, such as `DEFAULT_BODY_LOG_MAX_BYTES`, `DEFAULT_WEBSOCKET_MAX_CONNECTIONS`, and the daemon metadata codec (`decodeDaemonMetadataV1`, `encodeDaemonMetadataV1`). Use `import type` when you only need a type.
+
 ```typescript
 import type { RouteConfig } from '@jeffusion/bungee-types/types';
 ```
@@ -65,11 +76,11 @@ import { readDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
 
 ### Redaction runtime
 
-Import `validateRedactionCatalog`, `resolveRedactionRules`, `compileRedactionRules` and `previewRedactionJson` from `@jeffusion/bungee-types/redaction`. This entry uses RE2JS. Resolve references in binding order, not catalog order. See the [rule configuration](../../plugins/request-body-redaction/README.md).
+Import `validateRedactionCatalog`, `resolveRedactionRules`, `compileRedactionRules` and `previewRedactionJson` from `@jeffusion/bungee-types/redaction`. This entry uses RE2JS. Resolve references in binding order, not catalog order. See the [rule configuration](https://github.com/jeffusion/bungee/blob/main/plugins/request-body-redaction/README.md).
 
 ## Documentation
 
-For storage aggregates and runtime validation, see [configuration reference](../../docs/reference/configuration.md). Management identity and proxy Keys are plugin capabilities; an exported TypeScript shape does not bypass configuration validation.
+For storage aggregates and runtime validation, see [configuration reference](https://github.com/jeffusion/bungee/blob/main/docs/reference/configuration.md). Management identity and proxy Keys are plugin capabilities; an exported TypeScript shape does not bypass configuration validation.
 
 Plugin runtime interfaces use `@jeffusion/bungee-core/plugin`, not this package.
 
