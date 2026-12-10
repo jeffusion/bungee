@@ -19,6 +19,8 @@ type Owner = {
   hooks: Pick<PluginHooks['onWebSocketObservation'], 'hasCallbacks' | 'promise'>;
   onIncomplete?: (reason: WebSocketObservationIncompleteReason, detail?: WebSocketObservationFailureDetail, message?: Extract<Detail, { phase: 'message' }>['message']) => void;
   recoverClientTimeout?: (message: Extract<Detail, { phase: 'message' }>['message'], detail: WebSocketObservationFailureDetail) => boolean;
+  /** Per-owner hook budget; owners that serialize large frames inline raise it. */
+  readonly deadlineMs?: number;
 };
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_PROCESS_BYTES = 64 * 1024 * 1024;
@@ -92,17 +94,18 @@ class Branch {
       let hookEnterMs: number | undefined;
       let timerFiredMs: number | undefined;
       const event = Object.freeze({...this.context,...detail,isActive:()=>active}) as WebSocketObservationEvent;
+      const deadlineMs = this.owner.deadlineMs ?? DEADLINE_MS;
       const hook = Promise.resolve().then(() => { hookEnterMs = performance.now() - startedAt; return this.owner.hooks.promise(event); }).then(()=>'ok' as const,()=> 'observer-error' as const);
       const outcome = await Promise.race([
         hook,
-        new Promise<'observer-timeout'>(resolve => {timer = setTimeout(()=>{timerFiredMs=performance.now()-startedAt;active=false;resolve('observer-timeout');},DEADLINE_MS);}),
+        new Promise<'observer-timeout'>(resolve => {timer = setTimeout(()=>{timerFiredMs=performance.now()-startedAt;active=false;resolve('observer-timeout');},deadlineMs);}),
       ]);
       active = false; clearTimeout(timer);
       const failure: WebSocketObservationFailureDetail = {
         source: 'hook', phase: detail.phase, direction: detail.phase === 'message' ? detail.direction : undefined,
         queueDepth: this.queue.length, elapsedMs: performance.now() - startedAt,
         ...(outcome === 'observer-timeout' && detail.phase === 'message' && detail.direction === 'client'
-          ? { hookEnterMs, timerFiredMs, timerDelayMs: Math.max(0, timerFiredMs! - DEADLINE_MS) } : {}),
+          ? { hookEnterMs, timerFiredMs, timerDelayMs: Math.max(0, timerFiredMs! - deadlineMs) } : {}),
       };
       let recovered = false;
       if (!this.disabled && !this.expiredPending && scopedRecoveries < MAX_MESSAGES

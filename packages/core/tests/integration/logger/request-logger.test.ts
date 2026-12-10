@@ -441,7 +441,7 @@ describe('RequestLogSession facts and observation barriers', () => {
     }
   });
 
-  test.each(['ingress-false', 'rpc-timeout', 'rpc-error'] as const)('hosted closed output records one admission rejection without an HTTP status (%s)', async reason => {
+  test.each(['ingress-false', 'rpc-timeout', 'rpc-error'] as const)('hosted admission refusal reports a lost observation instead of a fabricated terminal (%s)', async reason => {
     let calls = 0;
     setWorkerAdmissionSession({ admission: async () => undefined, requestLogActive: async () => {
       calls++;
@@ -450,24 +450,56 @@ describe('RequestLogSession facts and observation barriers', () => {
       return false;
     } });
     const diagnostic = spyOn(console, 'error').mockImplementation(() => {});
+    const lines = () => diagnostic.mock.calls.map(([line]) => String(line)).filter(line => line.startsWith('{'))
+      .map(line => JSON.parse(line) as { event: string; reason?: string; operationId?: string; delivery?: unknown });
     try {
-      const { session, semantic, event } = fixture('websocket', true, { observe() {} }, canStartRequestLogOperation);
-      const metadata = session.createExecutionMetadataReceiver('operation');
-      metadata({ settled: true, responseOrigin: 'upstream' });
-      await session.observe(event(20), () => true, async records => {
+      const client = () => ({ kind: 'websocket' as const, direction: 'client' as const,
+        relatedOperationId: 'operation', message: createWebSocketMessageView('{}'), timestamp: 10 });
+      const observer = { observe() {}, abandonWebSocketOperation() {} };
+      const attempt = (session: RequestLogSession) => session.observe(client(), () => true, async records => {
         expect(await records.start({ protocol: 'responses', operation: 'response.create', requireTerminal: true })).toBeUndefined();
       });
-      expect(diagnostic).not.toHaveBeenCalled();
-      await session.observe(event(30, { settled: true }), () => true, () => {});
-      session.close();
-      expect(calls).toBe(1);
-      expect(semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'complete', requiredOutputSequence: 1 });
-      expect(diagnostic).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(diagnostic.mock.calls[0]![0] as string)).toEqual({
-        event: 'request_log_websocket_closed_evidence_snapshot', connectionId: 'access', operationId: 'operation',
-        claim: 'absent', candidate: 'absent', startRejection: reason, finishWithoutResultSeen: false,
-        hostSettled: true, metadataSettled: true, executionSource: 'upstream',
-      });
+      // An early metadata snapshot must not create the record the refusal suppresses.
+      {
+        const { session, semantic, init } = fixture('websocket', true, observer, canStartRequestLogOperation);
+        const metadata = session.createExecutionMetadataReceiver('operation');
+        metadata({ settled: false, responseOrigin: 'upstream' });
+        const started = calls;
+        await attempt(session);
+        expect(calls - started).toBe(1);
+        expect(session.webSocketOperationActive('operation')()).toBe(false);
+        if (reason === 'ingress-false') {
+          // The log is disabled: the operation was never observed, so nothing may be published later.
+          metadata({ settled: true, responseOrigin: 'upstream' });
+          expect(init).toEqual([]);
+          expect(semantic).toEqual([]);
+          expect(lines()).toEqual([]);
+        } else {
+          // The RPC refusal is a lost observation, whether or not the late snapshot arrives.
+          expect(semantic).toEqual([]);
+          metadata({ settled: true, responseOrigin: 'upstream' });
+          expect(semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'lost' });
+          expect((semantic.at(-1) as { candidate?: unknown }).candidate).toBeUndefined();
+          const lost = lines().find(line => line.event === 'request_log_websocket_observation_lost');
+          expect(lost).toMatchObject({ reason, operationId: 'operation' });
+          expect(lost!.delivery).toMatchObject({ stage: 'admission-end' });
+          expect(lines().some(line => line.event === 'request_log_websocket_closed_evidence_snapshot')).toBe(false);
+        }
+        session.close();
+      }
+      // An already published record must still be closed as lost rather than left running.
+      {
+        const { session, semantic } = fixture('websocket', true, observer, canStartRequestLogOperation);
+        session.createExecutionMetadataReceiver('operation')({ settled: true, responseOrigin: 'upstream' });
+        const started = calls;
+        await attempt(session);
+        expect(calls - started).toBe(1);
+        expect(session.webSocketOperationActive('operation')()).toBe(false);
+        expect(semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'lost' });
+        expect((semantic.at(-1) as { candidate?: unknown }).candidate).toBeUndefined();
+        expect(lines().some(line => line.event === 'request_log_websocket_closed_evidence_snapshot')).toBe(false);
+        session.close();
+      }
     } finally {
       diagnostic.mockRestore();
       setWorkerAdmissionSession(null);

@@ -26,6 +26,9 @@ import type { AccessLogEntry } from '../logger/access-log-writer';
 import { createWebSocketMessageView } from '../websocket/message';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 
+/** Hosted request-log observers serialize large client frames inline; allow them to outlive the admission RPC. */
+export const REQUEST_LOG_WS_OBSERVER_DEADLINE_MS = 2_500;
+
 function headerRecord(headers:Headers):Record<string,string> {const result:Record<string,string>={};headers.forEach((value,name)=>{result[name]=value;});return result;}
 /** WebSocket is a registered gateway provider, with handshake and read-only message hooks. */
 export class WebSocketGatewayPlugin implements Plugin {
@@ -143,6 +146,7 @@ export class WebSocketGatewayPlugin implements Plugin {
         { connectionId, routeId: route.path, upstreamId: '', upstreamUrl: '', servingRevision },
         [{
           pluginName: 'request-log-application',
+          deadlineMs: REQUEST_LOG_WS_OBSERVER_DEADLINE_MS,
           recoverClientTimeout: (message, detail) => requestLogApplication?.recoverWebSocketOperation(message, detail) === true,
           onIncomplete: (reason, detail, message) => requestLogApplication?.close('lost', { observationCause: reason, observationDetail: detail, observationMessage: message }),
           hooks: {

@@ -100,8 +100,11 @@ export function createDataAdmissionRpcServer(options: { host: DataAdmissionHost;
 export function createSignedWorkerRpcClient(options: {
   transportSecret: string; worker: RateLimitWorkerIdentity; expectedServer: RateLimitIngressIdentity; url: string;
   retry?: boolean;
+  /** Per-attempt wire timeout; the signed deadline always outlives it. */
+  attemptTimeoutMs?: number;
   fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }) {
+  const attemptTimeoutMs = options.attemptTimeoutMs ?? WORKER_RPC_ATTEMPT_TIMEOUT_MS;
   const credential = createRateLimitCredential(options.transportSecret, options.worker);
   const key=deriveRateLimitDomainKey(options.transportSecret);
   return async (operation: string,payload: unknown,signal?: AbortSignal, requestLogTrace?: RequestLogAdmissionTrace): Promise<unknown> => {
@@ -109,7 +112,7 @@ export function createSignedWorkerRpcClient(options: {
     try {
       emitRequestLogAdmissionTrace(trace, 'rpc-sign-begin');
       const requestId=randomUUID(); const debitId=randomUUID();
-      const proof=signRateLimitDebitRequest({request_id:requestId,debit_id:debitId,deadline_at:Date.now()+2000,
+      const proof=signRateLimitDebitRequest({request_id:requestId,debit_id:debitId,deadline_at:Date.now()+Math.max(2000,attemptTimeoutMs+500),
         body:{bucket_id:digest(payload),policy_id:operation,revision:1,rps:1,burst:1}},credential);
       const wire=JSON.stringify({proof,payload}); if(Buffer.byteLength(wire)>MAX_BYTES) throw new Error('RPC payload too large');
       emitRequestLogAdmissionTrace(trace, 'rpc-sign-end');
@@ -118,7 +121,7 @@ export function createSignedWorkerRpcClient(options: {
         try {
           emitRequestLogAdmissionTrace(trace, 'rpc-fetch-begin');
           const response=await (options.fetch ?? fetch)(options.url,{method:'POST',headers:{'content-type':'application/json'},body:wire,
-            signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(WORKER_RPC_ATTEMPT_TIMEOUT_MS)]) : AbortSignal.timeout(WORKER_RPC_ATTEMPT_TIMEOUT_MS)});
+            signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(attemptTimeoutMs)]) : AbortSignal.timeout(attemptTimeoutMs)});
           emitRequestLogAdmissionTrace(trace, 'rpc-fetch-end');
           emitRequestLogAdmissionTrace(trace, 'rpc-body-begin');
           const text=await response.text(); if(Buffer.byteLength(text)>MAX_BYTES) throw new Error('RPC response too large');

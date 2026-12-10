@@ -11,6 +11,7 @@ import {createWebSocketBridge,isWebSocketUpgradeRequest} from '../../src/websock
 import {setWorkerAdmissionSession} from '../../src/data-admission/worker';
 import {ResponsesWebSocketSession} from '../../src/gateway/responses-websocket-session';
 import {RequestLogSession} from '../../src/gateway/request-log';
+import {REQUEST_LOG_WS_OBSERVER_DEADLINE_MS} from '../../src/gateway/websocket-plugin';
 import {ANONYMOUS_PRINCIPAL} from '../../src/plugin-extensions';
 import {
   generateWorkerTransportSecret, INTERNAL_DATA_IDENTITY_HEADER, INTERNAL_DATA_IDENTITY_MAC_HEADER,
@@ -124,7 +125,7 @@ test('hosted WS log observation deadline loses only its generation while the nex
   const timer=spyOn(globalThis,'setTimeout').mockImplementation(((callback:()=>void,delay?:number,...args:unknown[])=>{
     // Only the first request-log branch timer is held; forwarding and other owners keep their real timers.
     const stack=new Error().stack ?? '';
-    if(!deadline && delay===250 && stack.includes('observeProtocolMessage') && stack.includes('/websocket/observation.ts')){
+    if(!deadline && delay===REQUEST_LOG_WS_OBSERVER_DEADLINE_MS && stack.includes('observeProtocolMessage') && stack.includes('/websocket/observation.ts')){
       deadline=callback;
       heldTimer=originalTimer(()=>{},2_147_483_647);
       return heldTimer;

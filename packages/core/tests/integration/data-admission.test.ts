@@ -233,6 +233,32 @@ test.each([false, true])('throwing request-log trace preserves signed result, er
     expect(calls).toBe(retry ? 2 : 1); expect(authorized).toBe(retry ? 3 : 2);
   } finally { await server.stop(true); }
 });
+test('the signed request-log deadline outlives the per-attempt timeout it is given', async () => {
+  const secret = generateWorkerTransportSecret(), identity = {role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID()};
+  const deadlines: number[] = [];
+  let signedAt = 0;
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: createSignedWorkerRpcServer({
+    transportSecret: secret, identity, authorizeWorker() { return 'active'; },
+    handle(operation) { expect(operation).toBe('request-log-active'); return true; },
+  })});
+  const bounded = (attemptTimeoutMs?: number) => createSignedWorkerRpcClient({transportSecret: secret, worker, expectedServer: identity,
+    url: `http://127.0.0.1:${server.port}${DATA_ADMISSION_RPC_PATH}`, ...(attemptTimeoutMs === undefined ? {} : {attemptTimeoutMs}),
+    fetch: async (input, init) => {
+      const proof = JSON.parse(String(init?.body)).proof as {deadline_at: number};
+      deadlines.push(proof.deadline_at - signedAt);
+      return fetch(input, init);
+    }});
+  try {
+    signedAt = Date.now();
+    expect(await bounded()('request-log-active', null)).toBe(true);
+    // The default per-attempt timeout stays 1 s, so its original 2 s deadline is unchanged.
+    expect(deadlines[0]).toBeGreaterThanOrEqual(2_000);
+    signedAt = Date.now();
+    expect(await bounded(2_000)('request-log-active', null)).toBe(true);
+    // A widened attempt timeout must be strictly shorter than the signed deadline it travels under.
+    expect(deadlines[1]).toBeGreaterThanOrEqual(2_500);
+  } finally { await server.stop(true); }
+});
 test('worker-set changes gate new requests and existing grants retain retired plugin snapshots', async () => {
   let sequence = 1, currentWorker = worker;
   const replacement = {...worker, process_instance_id: randomUUID(), boot_nonce: randomUUID()};
