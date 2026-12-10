@@ -9,7 +9,7 @@
   import { _, isLoading } from '$i18n';
   import { resolveRouteEndpoints, RoutesAPI } from '$api/routes';
   import type { Route, Service } from '$api/routes';
-  import { ServicesAPI } from '$api/services';
+  import { ConfigurationStaleError } from '$api/config';
   import { getDashboardStats } from '$api/stats';
   import type { RouteUpstreamAttemptsSnapshot } from '$types';
   import { findRuntimeUpstream, runtimeAvailabilityKey } from '$api/runtime';
@@ -102,6 +102,7 @@
   let routeToDelete: Route | null = $state(null);
   let deletingPaths = $state(new Set<string>());
   let duplicatingPaths = $state(new Set<string>());
+  let loadedRevision = $state<number | null>(null);
   let importing = $state(false);
   let openMenuFor = $state<string | null>(null);
   let showTargetsDrawer = $state(false);
@@ -124,9 +125,10 @@
     const shouldShowLoading = !silent && isInitialLoad;
     try {
       if (shouldShowLoading) loading = true;
-      const [loadedRoutes, loadedServices] = await Promise.all([RoutesAPI.list(), ServicesAPI.list()]);
-      routes = loadedRoutes;
-      services = loadedServices;
+      const snapshot = await RoutesAPI.listSnapshot();
+      routes = snapshot.routes;
+      services = snapshot.services;
+      loadedRevision = snapshot.revision;
       error = null;
       isInitialLoad = false;
     } catch (e: any) {
@@ -231,15 +233,20 @@
 
   async function handleDuplicate(route: Route) {
     openMenuFor = null;
-    if (duplicatingPaths.has(route.path)) return;
+    if (duplicatingPaths.has(route.path) || loadedRevision === null) return;
     duplicatingPaths.add(route.path);
     duplicatingPaths = new Set(duplicatingPaths);
     try {
-      await RoutesAPI.duplicate(route.path);
+      await RoutesAPI.duplicate(route.path, loadedRevision);
       toast.show($_('routes.duplicated', { values: { path: route.path } }), 'success');
       await loadRoutes();
     } catch (e: any) {
-      toast.show($_('routes.duplicateFailed', { values: { error: e.message } }), 'error');
+      if (e instanceof ConfigurationStaleError) {
+        toast.show($_('routes.duplicateStale'), 'error');
+        await loadRoutes(true);
+      } else {
+        toast.show($_('routes.duplicateFailed', { values: { error: e.message } }), 'error');
+      }
     } finally {
       duplicatingPaths.delete(route.path);
       duplicatingPaths = new Set(duplicatingPaths);

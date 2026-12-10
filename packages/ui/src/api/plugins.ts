@@ -1,5 +1,4 @@
 import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
-import { get } from 'svelte/store';
 import { api, requestPluginControl, type ApiRequestOptions } from './client';
 import {
   ConfigurationSubmissionUnknownError, getConfigurationOperation, isDefinitiveConfigurationRejection,
@@ -207,12 +206,8 @@ export async function setPluginEnabled(
   enabled: boolean,
   options: { managementSetup?:unknown; onAccepted?:(operation:PluginToggleAccepted)=>void|Promise<void> } = {},
 ): Promise<'unchanged' | 'committed'> {
-  // A write with an unconfirmed result may have committed. Never dispatch a second
-  // identity before the first is reconciled.
-  const write = get(configurationWrite);
-  if (write.corrupt || (write.pending !== null && !write.pending.accepted)) {
-    throw new Error('configuration_write_unconfirmed');
-  }
+  // A write with an unconfirmed result may have committed. Reconcile the original identity
+  // by its own operation; the server rejects a stale write with its revision check.
   const mutationId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : uuidv4();
   configurationWrite.markDispatched(mutationId);
   let accepted: PluginToggleAccepted;

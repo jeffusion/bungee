@@ -82,6 +82,16 @@ export function resolveRouteEndpoints(
 }
 
 export class RoutesAPI {
+  static async listSnapshot(): Promise<{ revision: number; routes: Route[]; services: Service[] }> {
+    const snapshot = await getConfigSnapshot();
+    const logical = snapshot.config.logical_configuration;
+    return {
+      revision: snapshot.revision,
+      routes: logical.routes.map((route) => toEditorRoute(route, logical.services)),
+      services: logical.services.map((service) => toEditorService(service)),
+    };
+  }
+
   static async list(): Promise<Route[]> {
     const { logical_configuration: logical } = (await getConfigSnapshot()).config;
     return logical.routes.map((route) => toEditorRoute(route, logical.services));
@@ -159,8 +169,8 @@ export class RoutesAPI {
     return await validateConfig(snapshot, { ...logical, routes: [converted] });
   }
 
-  static async duplicate(path: string): Promise<void> {
-    await saveRouteCopy(path);
+  static async duplicate(path: string, expectedRevision: number): Promise<void> {
+    await saveRouteCopy(path, expectedRevision);
   }
 
   static async services(): Promise<Service[]> {

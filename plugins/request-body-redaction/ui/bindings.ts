@@ -3,12 +3,9 @@ import { cloneDeep, isEqual } from 'lodash-es';
 import { v4 as uuidv4 } from 'uuid';
 import { ConfigurationStaleError, getConfigSnapshot } from '$api/config';
 import { saveLogicalConfiguration } from '$api/configuration-save';
-import { configurationWrite } from '$stores/configuration-write';
-import { get } from 'svelte/store';
 import { compileRedactionRules } from '../rules';
 
 const pluginName = 'request-body-redaction';
-export { configurationWrite as redactionConfigurationWrite };
 
 export type RedactionScope = 'route' | 'service';
 
@@ -135,8 +132,6 @@ export async function saveRedactionTargetBinding(
 
   const replacement = nextBinding(entity, current, nextRules);
   const plugins = replaceBinding(entity, current, replacement);
-  const { pending, corrupt } = get(configurationWrite);
-  if (corrupt || pending && !pending.accepted) throw new Error('configuration_write_unconfirmed');
   const nextEntity = { ...entity, plugins };
   try {
     await saveLogicalConfiguration(snapshot, baseline.scope === 'route'

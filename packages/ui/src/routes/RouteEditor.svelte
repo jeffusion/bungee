@@ -28,14 +28,13 @@
   import DirectResponseSection from '$components/domain/route/sections/DirectResponseSection.svelte';
   import { toast } from '$stores/toast';
   import { editorDirty } from '$stores/navigation-guard';
-  import { configurationWrite } from '$stores/configuration-write';
   import { _ } from '$i18n';
   import { isLoading } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
   import { v4 as uuidv4 } from 'uuid';
   import { isEditorShortcutBlocked, isModifierPressed } from '$utils/platform';
   import { DEFAULT_REQUEST_MS } from '$utils/route-timeouts';
-  import { BSwitch, LoadingIndicator, PanelCard, StatusBadge, StatusDot, SystemAlertBar } from '$components/industrial';
+  import { BSwitch, LoadingIndicator, PanelCard, StatusBadge, StatusDot } from '$components/industrial';
 
   let { params = {} }: { params?: { path?: string } } = $props();
   const handoffText = (key: string) => $isLoading ? '' : getPluginText(key, 'chatgpt-oauth', $_);
@@ -70,8 +69,6 @@
   }
   let savedSignature = $state('');
   let baselineReady = $state(false);
-  const unresolvedWrite = $derived(!saving && !!$configurationWrite.pending && !$configurationWrite.pending.accepted);
-  const saveBlocked = $derived(unresolvedWrite || $configurationWrite.corrupt);
 
   let showTemplates = $state(false);
   let breadcrumbHeight = $state(0);
@@ -116,9 +113,9 @@
   }));
   let pendingRestore = $state.raw<{ draft: Route; initialRoute: string } | null>(null);
   const dirty = $derived(baselineReady && JSON.stringify(route) !== savedSignature);
-  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage && !saveBlocked);
+  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage);
   const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
-    : saveBlocked || conflictMessage ? $_('plugin.settingsWriteBlocked')
+    : conflictMessage ? $_('plugin.settingsWriteBlocked')
       : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
   $effect(() => {
     if (!loading && !baselineReady) { savedSignature = JSON.stringify(route); baselineReady = true; }
@@ -232,8 +229,8 @@
   });
 
   async function handleSave() {
-    if (!isValid || saving || loading || reloading || conflictMessage || saveBlocked || !currentEditor()) {
-      if (!saveBlocked) toast.show($_('routeEditor.saveFailed', { values: { error: $_('common.error') } }), 'error');
+    if (!isValid || saving || loading || reloading || conflictMessage || !currentEditor()) {
+      toast.show($_('routeEditor.saveFailed', { values: { error: $_('common.error') } }), 'error');
       return;
     }
     // What the user saw when they submitted; later edits stay unsaved and dirty.
@@ -764,12 +761,6 @@
   <!-- ===== Bottom action bar ==================================== -->
   <div class="fixed bottom-0 left-0 right-0 bg-carbon-950 border-t border-carbon-600 shadow-industrial-lg z-40" bind:offsetHeight={actionsHeight}>
     <div class="nx-page py-3">
-      {#if saveBlocked}
-        <SystemAlertBar tone="warn" class="mb-3">
-          <p class="text-sm text-zinc-300" role="status">{$_(unresolvedWrite ? 'editor.unknownPending' : 'settings.storageError')}
-            <a href="/#/config" class="text-nexus-300 underline">{$_('editor.reconcile')}</a></p>
-        </SystemAlertBar>
-      {/if}
       <div class="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div class="flex items-center gap-4 min-w-0">
           {#if allErrors.length > 0}
@@ -801,7 +792,7 @@
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="route-editor-back">
             {$_('common.back')}
           </Button>
-          <Button disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="route-save-button">
+          <Button disabled={!isValid || saving || loading || reloading || !!conflictMessage} onclick={handleSave} data-testid="route-save-button">
             {#if saving}
               <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}

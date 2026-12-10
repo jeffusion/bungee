@@ -29,7 +29,7 @@
     type PublicationInputs, type PublicationErrors, type PublicationField } from '$components/domain/config/publication-policy';
   import { publicationMessage, runtimeHealthFault } from '$components/domain/config/publication-state';
   import { configurationDiff, parseImportPreview, aggregateCounts, servingStatus, IMPORT_LIMITS } from '$components/domain/config/workspace';
-  import { submissionLocked, isTerminal, queryFailure, preCommitRejection,
+  import { isTerminal, queryFailure, preCommitRejection,
     type SubmissionPhase } from '$components/domain/config/publication-state';
   import { configurationWrite } from '$stores/configuration-write';
 
@@ -133,13 +133,12 @@
     : phase === 'terminal' && tracked?.operation.mutation_id === operationId ? tracked.operation.state
     : !fresh || !publication ? 'unknown' : publication.operation ? publication.operation.state ?? 'unknown' : 'none');
   const authNeedsLogin = $derived(phase === 'terminal' && !!proofForRead && proofForRead.replace(/^Bearer /, '') !== $authToken);
-  const canPublish = $derived(reviewOpen && !submitting && !submissionLocked(phase) && !baselinePending && !validating && !draftInvalid
+  const canPublish = $derived(reviewOpen && !submitting && !baselinePending && !validating && !draftInvalid
     && !!snapshot && !!candidate && diff.length > 0 && validSignature === signature
     && !conflict && !runtimeConflict && !authNeedsLogin
     && (!nextAuthRequired || nextAuthToken.trim() !== ''));
   const submitReason = $derived(draftInvalid ? invalidDraftMessage
     : submitting ? t('submitting')
-    : submissionLocked(phase) ? t('unknownSubmitBlocked')
     : baselinePending ? t('savedBaselineUnread')
     : diff.length ? changeCount : t('clean'));
   const importCounts = $derived(imported ? aggregateCounts(imported.aggregate) : null);
@@ -464,15 +463,9 @@
   $effect(() => { settingsDirty.set(dirty); });
   onMount(() => {
     void (async () => {
-      try {
-        const write = get(configurationWrite);
-        if (write.corrupt) { phase = 'unknown'; notice = 'storageError'; }
-        else {
-          pendingId = write.pending?.mutationId ?? null; accepted = write.pending?.accepted ?? false;
-          phase = pendingId ? accepted ? 'active' : 'unknown' : 'idle';
-        }
-      }
-      catch { phase = 'unknown'; notice = 'storageError'; }
+      const write = get(configurationWrite);
+      pendingId = write.pending?.mutationId ?? null; accepted = write.pending?.accepted ?? false;
+      phase = pendingId ? accepted ? 'active' : 'unknown' : 'idle';
       if (pendingId) await inspectOperation(pendingId);
       if (disposed) return;
       if (!snapshot) await loadConfig();
@@ -685,12 +678,12 @@
         </div>
       </PanelCard>
     </section>
-    {#if dirty || submitting || submissionLocked(phase)}
+    {#if dirty || submitting}
     <footer class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 border-2 border-carbon-500 bg-carbon-900 p-3" data-testid="settings-change-bar">
        <p class="text-sm text-zinc-300" id="publication-review-disabled-reason">{submitReason}</p>
       <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
         <Button variant="outline" disabled={!dirty || submitting} onclick={discard}>{t('discard')}</Button>
-        <Button disabled={!diff.length || submitting || draftInvalid || submissionLocked(phase) || baselinePending || conflict || runtimeConflict}
+        <Button disabled={!diff.length || submitting || draftInvalid || baselinePending || conflict || runtimeConflict}
           aria-describedby="publication-review-disabled-reason" onclick={review} data-testid="config-save-button">{t('reviewPublish')}</Button>
       </div>
     </footer>

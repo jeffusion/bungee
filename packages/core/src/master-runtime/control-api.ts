@@ -411,12 +411,14 @@ async function putConfig(
 async function duplicateRoute(request: Request, options: ConfigControlApiOptions): Promise<Response> {
   const body = await readControlJson(request);
   if (!body.ok) return json({ error: body.error }, body.status);
-  const envelope = exactObject(body.value, new Set(['path', 'mutation_id']));
+  const envelope = exactObject(body.value, new Set(['path', 'mutation_id', 'expected_revision']));
   if (envelope === null || typeof envelope.path !== 'string' || !envelope.path.startsWith('/')
-    || typeof envelope.mutation_id !== 'string' || !validateMutationId(envelope.mutation_id)) {
+    || typeof envelope.mutation_id !== 'string' || !validateMutationId(envelope.mutation_id)
+    || typeof envelope.expected_revision !== 'number' || !Number.isSafeInteger(envelope.expected_revision)
+    || envelope.expected_revision <= 0) {
     return json({ error: 'invalid_request' }, 400);
   }
-  const { path, mutation_id: mutationId } = envelope;
+  const { path, mutation_id: mutationId, expected_revision: expectedRevision } = envelope;
   return serializeConfiguration(options, async () => {
     const active = safeSnapshot(options);
     if (active instanceof Response) return active;
@@ -424,6 +426,10 @@ async function duplicateRoute(request: Request, options: ConfigControlApiOptions
     // A repeated command must never create another copy with fresh identities.
     if (await repositoryCall(() => options.repository.getOperationState(mutationId))) {
       return json({ error: 'idempotency_key_reused', mutation_id: mutationId }, 409);
+    }
+    // The copy is not idempotent on its own, so the caller must prove which revision it read.
+    if (active.revision !== expectedRevision) {
+      return json({ error: 'stale_revision', active: snapshotBody(active) }, 409);
     }
     const logical = active.aggregate.logical_configuration;
     const source = logical.routes.find(route => route.path === path);
@@ -456,7 +462,7 @@ async function duplicateRoute(request: Request, options: ConfigControlApiOptions
     if (!next.ok) return json({ error: 'invalid_configuration', errors: next.errors }, 422);
     freezeJson(next.value);
     return commitConfigurationMutation(request, options, {
-      active, next: next.value, kind: 'config', mutationId, expectedRevision: active.revision, duplicatedRouteId: source.id,
+      active, next: next.value, kind: 'config', mutationId, expectedRevision, duplicatedRouteId: source.id,
     });
   });
 }

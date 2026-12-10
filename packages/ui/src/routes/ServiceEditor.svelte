@@ -24,12 +24,11 @@
   import { getServiceConsumers, getServiceHealthAggregate, getRouteFeatureBadges } from '$utils/route-service-view-model';
   import { toast } from '$stores/toast';
   import { editorDirty } from '$stores/navigation-guard';
-  import { configurationWrite } from '$stores/configuration-write';
   import { _ } from '$i18n';
   import { isLoading } from 'svelte-i18n';
   import { v4 as uuidv4 } from 'uuid';
 import { isEditorShortcutBlocked, isModifierPressed } from '$utils/platform';
-import { LoadingIndicator, PanelCard, StatusBadge, StatusDot, SystemAlertBar } from '$components/industrial';
+import { LoadingIndicator, PanelCard, StatusBadge, StatusDot } from '$components/industrial';
 import { Input } from '$components/ui/input';
 import { Textarea } from '$components/ui/textarea';
 import { Button } from '$components/ui/button';
@@ -95,11 +94,9 @@ let service = $state<Service>({
   let savedSignature = $state('');
   let baselineReady = $state(false);
   const dirty = $derived(baselineReady && JSON.stringify(service) !== savedSignature);
-  const unresolvedWrite = $derived(!saving && !!$configurationWrite.pending && !$configurationWrite.pending.accepted);
-  const saveBlocked = $derived(unresolvedWrite || $configurationWrite.corrupt);
-  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage && !saveBlocked);
+  const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage);
   const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
-    : saveBlocked || conflictMessage ? $_('plugin.settingsWriteBlocked')
+    : conflictMessage ? $_('plugin.settingsWriteBlocked')
       : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
 
   $effect(() => {
@@ -234,7 +231,7 @@ let service = $state<Service>({
   }
 
   async function handleSave() {
-    if (!isValid || saving || loading || reloading || conflictMessage || saveBlocked) return;
+    if (!isValid || saving || loading || reloading || conflictMessage) return;
     if (service.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
       selectSection('plugins');
       toast.show($_('plugin.completeBeforeSave'), 'error');
@@ -654,12 +651,6 @@ let service = $state<Service>({
   <!-- ===== Bottom action bar ===================================== -->
   <div class="fixed bottom-0 left-0 right-0 bg-carbon-950 border-t border-carbon-600 shadow-industrial-lg z-40" bind:offsetHeight={actionsHeight}>
     <div class="nx-page py-3">
-      {#if saveBlocked}
-        <SystemAlertBar tone="warn" class="mb-3">
-          <p class="text-sm text-zinc-300" role="status">{$_(unresolvedWrite ? 'editor.unknownPending' : 'settings.storageError')}
-            <a href="/#/config" class="text-nexus-300 underline">{$_('editor.reconcile')}</a></p>
-        </SystemAlertBar>
-      {/if}
       <div class="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div class="flex items-center gap-4 min-w-0">
           {#if conflictMessage}
@@ -696,7 +687,7 @@ let service = $state<Service>({
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="service-editor-back">
             {$_('common.back')}
           </Button>
-          <Button variant="default" disabled={!isValid || saving || loading || reloading || !!conflictMessage || saveBlocked} onclick={handleSave} data-testid="service-save-button">
+          <Button variant="default" disabled={!isValid || saving || loading || reloading || !!conflictMessage} onclick={handleSave} data-testid="service-save-button">
             {#if saving}
               <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}
