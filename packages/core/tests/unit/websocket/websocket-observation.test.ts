@@ -91,6 +91,49 @@ test('hook timeout captures timer firing before continuation and the exact clien
   } finally { timer.mockRestore(); clock.mockRestore(); }
 });
 
+test('an owner deadline replaces the default budget for both scheduling and the delay it reports', async () => {
+  const hooks = createPluginHooks();
+  hooks.onWebSocketObservation.tapPromise('observe', async event => { if (event.phase === 'message') await new Promise(() => {}); });
+  const delays: number[] = [];
+  let failure: WebSocketObservationFailureDetail | undefined;
+  const observers = new WebSocketObservers(context, [{ pluginName: 'observe', hooks: hooks.onWebSocketObservation, deadlineMs: 2_500,
+    onIncomplete: (_reason, detail) => { failure = detail; } }]);
+  let fire!: () => void;
+  const originalTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    delays.push(delay);
+    if (delay === 2_500) fire = () => handler(...args);
+    return originalTimer(() => {}, 0);
+  });
+  const clock = spyOn(performance, 'now').mockReturnValue(0);
+  try {
+    observers.emit({ phase: 'message', direction: 'client', message: createWebSocketMessageView('{}') });
+    expect(delays).toEqual([2_500]);
+    clock.mockReturnValue(3_000);
+    fire();
+    clock.mockReturnValue(3_010);
+    await observers.close(close);
+    expect(failure).toMatchObject({ timerFiredMs: 3_000, timerDelayMs: 500 });
+  } finally { timer.mockRestore(); clock.mockRestore(); }
+});
+
+test('an owner without a deadline keeps the default 250 ms budget', async () => {
+  const hooks = createPluginHooks();
+  hooks.onWebSocketObservation.tap('observe', () => {});
+  const delays: number[] = [];
+  const observers = new WebSocketObservers(context, [{ pluginName: 'observe', hooks: hooks.onWebSocketObservation }]);
+  const originalTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    delays.push(delay);
+    return originalTimer(() => {}, 0);
+  });
+  try {
+    observers.emit({ phase: 'message', direction: 'upstream', message: createWebSocketMessageView('{}') });
+    expect(delays).toEqual([250]);
+    await observers.close(close);
+  } finally { timer.mockRestore(); }
+});
+
 test('bounded observer overflow emits incomplete once and preserves cleanup',async()=>{
   const hooks=createPluginHooks();const phases:string[]=[];
   const reasons:string[]=[];

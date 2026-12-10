@@ -17,6 +17,9 @@ import {
   type RateLimitObserver,
 } from '../rate-limit';
 
+/** The ingress answers on its own event loop; a slow answer must not cost the caller its observation. */
+export const REQUEST_LOG_ACTIVE_RPC_TIMEOUT_MS = 2_000;
+
 export type WorkerRateLimitHttpProvider = {
   readonly client: RateLimitHttpClient;
   reportFailure?(failure: {
@@ -78,11 +81,11 @@ export function createWorkerRateLimitHttpProvider(options: {
   const admission = createSignedWorkerRpcClient({ ...options, expectedServer: options.expectedIngress,
     url: `http://127.0.0.1:${options.supervisionPort}${DATA_ADMISSION_RPC_PATH}` });
   const requestLog = createSignedWorkerRpcClient({ ...options, expectedServer: options.expectedIngress, retry: false,
-    url: `http://127.0.0.1:${options.supervisionPort}${REQUEST_LOG_RPC_PATH}` });
+    url: `http://127.0.0.1:${options.supervisionPort}${REQUEST_LOG_RPC_PATH}`, attemptTimeoutMs: REQUEST_LOG_ACTIVE_RPC_TIMEOUT_MS });
   setWorkerAdmissionSession({
     admission,
     requestLogActive: async trace => {
-      const signal = AbortSignal.timeout(150);
+      const signal = AbortSignal.timeout(REQUEST_LOG_ACTIVE_RPC_TIMEOUT_MS);
       emitRequestLogAdmissionTrace(trace, 'signal-created', signal);
       const aborted = () => emitRequestLogAdmissionTrace(trace, 'signal-aborted');
       if (trace) signal.addEventListener('abort', aborted, { once: true });

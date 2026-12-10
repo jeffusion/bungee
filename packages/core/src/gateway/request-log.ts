@@ -51,7 +51,8 @@ export interface RequestLogExecutionMetadata {
 }
 
 export interface RequestLogCloseOptions {
-  readonly observationCause?: WebSocketObservationIncompleteReason | 'prepare-error' | 'delivery-error' | 'finish-timeout' | 'invalid-record' | 'selection-error' | 'observation-lost';
+  readonly observationCause?: WebSocketObservationIncompleteReason | 'prepare-error' | 'delivery-error' | 'finish-timeout' | 'invalid-record' | 'selection-error' | 'observation-lost'
+    | 'rpc-timeout' | 'rpc-error';
   readonly observationDetail?: WebSocketObservationFailureDetail;
   readonly observationMessage?: RequestLogWebSocketEvent['message'];
   readonly closeCode?: number;
@@ -86,6 +87,8 @@ interface OperationObservation {
   missingEvidenceDiagnosed?: true;
   preparedBodies?: Set<RequestLogWebSocketBody>;
   recovered?: true;
+  /** Admission was refused before claim: never observed, so no record is written. */
+  suppressed?: true;
 }
 
 export class RequestLogSession {
@@ -264,7 +267,7 @@ export class RequestLogSession {
       ?? { finished: false, initialized: false, revision: 0, hostSettled: false };
     if (!this.stopped && !this.open.has(requestId) && this.open.size < MAX_ACTIVE_OPERATIONS) this.open.set(requestId, operation);
     return metadata => {
-      if (operation.metadata?.settled) return;
+      if (operation.suppressed || operation.metadata?.settled) return;
       operation.metadata = metadata;
       if (metadata.syntheticTerminal && operation.candidate?.state === 'succeeded' && operation.candidate.basis === 'protocol') {
         operation.candidate = undefined;
@@ -375,7 +378,8 @@ export class RequestLogSession {
   observeWebSocket(message: RequestLogWebSocketEvent['message'], isActive: () => boolean): void | Promise<void> {
     const delivery = this.deliveries.get(message);
     this.deliveries.delete(message);
-    if (this.deliveryOperations.get(message)?.operation.closed) return;
+    const operation = this.deliveryOperations.get(message)?.operation;
+    if (operation?.closed || operation?.suppressed) return;
     if (delivery) return this.observe(delivery.event, isActive, delivery.deliver, delivery.failureCause);
   }
 
@@ -413,7 +417,7 @@ export class RequestLogSession {
       if (stage === 'signal-created') timing.signal = signal;
     } : undefined;
     const active = () => !this.stopped && delivering && isActive()
-      && !(this.observer.abandonWebSocketOperation && hostedOperation?.closed);
+      && !(this.observer.abandonWebSocketOperation && (hostedOperation?.closed || hostedOperation?.suppressed));
     let started = false;
     const touched = new Set<string>();
     const hostedOperation = this.context.webSocketMode === 'responses' && event.kind === 'websocket'
@@ -439,7 +443,7 @@ export class RequestLogSession {
           let accepted: boolean;
           try { accepted = await this.acceptsOperations(rejectStart, mark); }
           finally { mark?.('admission-end'); }
-          if (!accepted) { rejectStart('admission-false'); return; }
+          if (!accepted) { rejectStart('admission-false'); this.refuseOperation(event, hostedOperation); return; }
           if (!active()) { inactiveStart(); return; }
         }
         this.httpStarted = event.kind === 'http';
@@ -551,10 +555,32 @@ export class RequestLogSession {
 
   markBoundary(observedAt = Date.now()): void { this.boundaryAt = observedAt; }
 
+  /**
+   * Admission refused this operation before any claim, so nothing was observed.
+   * A disabled or closing log owns no record; a transport refusal reports the lost observation.
+   */
+  private refuseOperation(event: RequestLogEvent, operation: OperationObservation | undefined): void {
+    if (event.kind !== 'websocket' || operation === undefined || event.relatedOperationId === undefined) return;
+    const id = event.relatedOperationId;
+    clearTimeout(operation.deadline);
+    operation.deadline = undefined;
+    for (const body of operation.preparedBodies ?? []) body.discard();
+    operation.preparedBodies?.clear();
+    const rejection = operation.startRejection ?? 'admission-false';
+    if (rejection === 'ingress-false' || rejection === 'admission-false' || rejection === 'bridge-closing') {
+      if (operation.initialized) this.closeOperation(id, 'lost', Date.now());
+      else operation.suppressed = true;
+      this.open.delete(id);
+      return;
+    }
+    this.closeOperation(id, 'lost', Date.now());
+    if (rejection === 'rpc-timeout' || rejection === 'rpc-error') this.diagnoseLost(rejection, undefined, event.message, id);
+  }
+
   webSocketOperationActive(operationId: string): () => boolean {
     if (!this.observer.abandonWebSocketOperation) return () => true;
     const operation = this.open.get(operationId);
-    return () => !!operation && !operation.closed && !this.stopped && !this.closing;
+    return () => !!operation && !operation.closed && !operation.suppressed && !this.stopped && !this.closing;
   }
 
   close(observation: 'complete' | 'lost' = 'complete', options: RequestLogCloseOptions = {}): void {
@@ -585,8 +611,9 @@ export class RequestLogSession {
     if (!operationId) this.lostDiagnosed = true;
     // Production workers inherit stderr and have no application logger transport.
     try {
-      const timing = cause === 'observer-timeout' && detail?.source === 'hook' && detail.phase === 'message'
-        && detail.direction === 'client' && message ? this.deliveryTimings.get(message) : undefined;
+      const timing = (cause === 'rpc-timeout' || cause === 'rpc-error'
+        || cause === 'observer-timeout' && detail?.source === 'hook' && detail.phase === 'message' && detail.direction === 'client')
+        && message ? this.deliveryTimings.get(message) : undefined;
       const delivery = timing && { stage: timing.stage, elapsedMs: performance.now() - timing.origin,
         stagesMs: { ...timing.times },
         localClaimMs: timing.times['claim-done'] === undefined ? undefined
