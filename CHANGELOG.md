@@ -1,3 +1,15 @@
+# [6.31.0](https://github.com/jeffusion/bungee/compare/v6.30.0...v6.31.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ui,core:** 移除前端 sessionStorage 保存锁定并为路由复制补充 expected_revision 乐观锁 ([e55936e](https://github.com/jeffusion/bungee/commit/e55936e5ac4dbb7b1c149a451010f99ad0eaf47f))
+
+
+### Features
+
+* **core:** 重构配置发布与原地热切换并引入插件 configUpdate 契约 ([7f8a582](https://github.com/jeffusion/bungee/commit/7f8a582fdfc047b8f3613d3fad5809e01af1e99d))
+
 # [6.30.0](https://github.com/jeffusion/bungee/compare/v6.29.0...v6.30.0) (2026-12-09)
 
 

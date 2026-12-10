@@ -1,6 +1,6 @@
 {
   "name": "@jeffusion/bungee-core",
-  "version": "6.30.0",
+  "version": "6.31.0",
   "description": "Bungee multi-process reverse proxy runtime, management plane, and plugin host.",
   "main": "./dist/main.js",
   "types": "./dist/main.d.ts",
