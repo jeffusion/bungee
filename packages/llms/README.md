@@ -12,4 +12,4 @@ const request = session.convertRequest({input: 'Hello'});
 session.dispose();
 ```
 
-The matrix has four passthrough pairs and twelve direct conversions. Explicit reasoning controls require a verified wire policy. Tools, history and output constraints fail with a safe reason and param when their semantics cannot be preserved. See [LLM Protocol Adapter](../../docs/reference/llm-protocol-adapter.md).
+The matrix has four passthrough pairs and twelve direct conversions. Explicit reasoning controls require a verified wire policy. Tools, history and output constraints fail with a safe reason and param when their semantics cannot be preserved. See [LLM Protocol Adapter](https://github.com/jeffusion/bungee/blob/main/docs/reference/llm-protocol-adapter.md).
