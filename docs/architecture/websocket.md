@@ -20,7 +20,7 @@
 ```
 
 上游 target 继续填写 HTTP(S) URL；WS 转发会转换为对应的 ws/wss 连接。
-引用通过 Service ID 选择目标，配置格式见[配置参考](../reference/configuration.md#aggregate-schema)。握手按与 HTTP 相同的层级选择 Endpoint；子 Service 先处理自身故障转移，再由父层决定是否切换分支。
+引用通过 Service ID 选择目标，配置格式见[配置参考](../reference/configuration.md#聚合配置结构)。握手按与 HTTP 相同的层级选择 Endpoint；子 Service 先处理自身故障转移，再由父层决定是否切换分支。
 
 数据路径为客户端 → ingress → 固定 revision 的 worker → 上游。只接受 RFC 6455 GET Upgrade；两个出站握手各自生成 Key/Accept，不复用客户端密钥。上游完成握手后才 Upgrade 下游；拒绝握手返回受限大小的 HTTP 响应。保留文本/二进制消息类型、内容、顺序、完整消息边界和合法子协议选择，不保留底层分片布局。不协商消息压缩、不自动跟随重定向、不在已建立的连接上重试或迁移。
 
