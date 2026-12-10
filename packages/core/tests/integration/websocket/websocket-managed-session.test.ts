@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import WebSocket from '@bungee/ws-client';
 import type { IncomingMessage } from 'node:http';
+import type { AppConfig } from '@jeffusion/bungee-types';
+import { getScopedPluginRegistry, setScopedPluginRegistry } from '../../../src/scoped-plugin-registry';
+import { createConfigWorkerLifecycle, type ProductionResources } from '../../../src/config-worker/lifecycle';
+import { createRuntimeStateStore } from '../../../src/worker/state/runtime-state';
+import { startCurrentMessage } from '../../helpers/config-publication-worker-runtime';
+import {
+  privateWorkerHeaders, TEST_WORKER_BOOT_NONCE, TEST_WORKER_TRANSPORT_SECRET, workerServingTarget,
+} from '../../fixtures/config-worker-private-transport';
 import type { WebSocketSessionMetrics } from '../../../src/gateway/websocket-contracts';
 import {
   createWebSocketBridge, webSocketMessageLimits, isWebSocketUpgradeRequest,
@@ -290,4 +298,76 @@ test('configured large messages accommodate overlapping managed input and output
   expect(current.closes).toEqual([]);
   await until(() => current.bridge.stats.bufferedBytes === 0);
   expect(current.bridge.stats.processBufferedBytes).toBe(0);
+});
+
+test('an upgraded websocket session keeps its serving version alive until the session closes', async () => {
+  const previous = getScopedPluginRegistry();
+  setScopedPluginRegistry(null);
+  const echo = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) { return server.upgrade(request) ? undefined : new Response('upgrade required', { status: 426 }); },
+    websocket: { message(socket, message) { socket.send(message); } },
+  });
+  // The real cleanup still runs; the gate only observes when V1 is released.
+  const reclaimed = Promise.withResolvers<void>();
+  let watched: ReturnType<typeof createRuntimeStateStore> | undefined;
+  const cleanups: ReturnType<typeof createRuntimeStateStore>[] = [];
+  const resources: ProductionResources = {
+    configureBodyStorage() {},
+    createRuntimeState(targetConfig: AppConfig) { return createRuntimeStateStore(targetConfig); },
+    cleanupRuntimeState(state: ReturnType<typeof createRuntimeStateStore>) {
+      cleanups.push(state);
+      state.cleanup();
+      if (watched === state) reclaimed.resolve();
+    },
+    initializePluginContext() {},
+    async cleanupPluginContexts() {},
+    async initializePluginRuntime() {
+      return { generation: 1, status: { generation: 1, appliedAt: '2026-08-20T00:00:00.000Z', plugins: [],
+        summary: { total: 0, serving: 0, disabled: 0, degraded: 0, quarantined: 0 } } };
+    },
+    async cleanupPluginRuntime() {},
+    async handleRequest() { return new Response('not routed', { status: 404 }); },
+    serve() { return { port: 41_234, stop: () => Promise.resolve() }; },
+    serveWebSocket(fetch, websocket) {
+      return Bun.serve({ hostname: '127.0.0.1', port: 0, reusePort: false, idleTimeout: 0, fetch, websocket });
+    },
+    async closeAccessLog() {},
+  };
+  const lifecycle = createConfigWorkerLifecycle({
+    transportSecret: TEST_WORKER_TRANSPORT_SECRET, bootNonce: TEST_WORKER_BOOT_NONCE,
+    loadResources: async () => resources,
+  });
+  const command = startCurrentMessage();
+  const v1: AppConfig = { config_version: 4, routes: [{ path: '/ws',
+    endpoints: [{ target: `http://127.0.0.1:${echo.port}` }], websocket: { enabled: true } }] };
+  const started = await lifecycle.start(v1, command);
+  const handle = started.handle;
+  let socket: WebSocket | undefined;
+  try {
+    const headers = Object.fromEntries(privateWorkerHeaders('https://public.example/ws', undefined, {
+      method: 'GET', servingTarget: workerServingTarget(command),
+    }).entries());
+    socket = await client(`ws://127.0.0.1:${started.private_port}/ws`, { headers });
+    watched = handle.runtimeState;
+    handle.prepareVersion({ revision: command.revision + 1, content_hash: command.content_hash,
+      plugin_catalog_hash: command.plugin_catalog_hash, config: v1 });
+    handle.promoteVersion({ revision: command.revision + 1, content_hash: command.content_hash,
+      plugin_catalog_hash: command.plugin_catalog_hash });
+    const targetV1 = { revision: command.revision, content_hash: command.content_hash,
+      plugin_catalog_hash: command.plugin_catalog_hash };
+    expect(handle.sealVersion(targetV1)).toBe('draining');
+    expect(handle.versionSlotSnapshots().find(slot => slot.revision === command.revision))
+      .toMatchObject({ state: 'draining', active_websockets: 1 });
+    expect(cleanups).not.toContain(handle.runtimeState);
+    socket.close();
+    await reclaimed.promise;
+    expect(handle.sealVersion(targetV1)).toBe('reclaimed');
+    expect(cleanups).toContain(handle.runtimeState);
+  } finally {
+    socket?.terminate();
+    await lifecycle.stop(handle);
+    echo.stop(true);
+    setScopedPluginRegistry(previous);
+  }
 });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { logger } from '../logger';
 import { ANONYMOUS_PRINCIPAL, type DataPrincipal } from '../plugin-extensions';
 import type { ServingConfigWorker } from '../config-publication/coordinator-types';
-import { parseWorkerTransportSecret } from '../config-worker/private-transport';
+import { parseWorkerTransportSecret, type TrustedServingTarget } from '../config-worker/private-transport';
 import { privateRequestHeaders, publicResponseHeaders, requestsUpgrade } from './headers';
 import type { AdmissionWorker } from '../ingress/admission-set';
 import type { RequestLogFactWriter } from '../gateway/request-log-contracts';
@@ -19,6 +19,7 @@ export interface AdmittedWorkerSelector {
   subscribeWebSocketMessagePolicy?(listener: (maxMessageBytes: number) => void): () => void;
   acquire(): {
     readonly worker: AdmissionWorker | ServingConfigWorker | null;
+    readonly servingTarget?: TrustedServingTarget;
     readonly retirementSignal?: AbortSignal;
     release(): void;
   };
@@ -108,7 +109,7 @@ async function forwardToSelectedWorker(
     const privateUrl = `http://127.0.0.1:${worker.private_port}${originalUrl.pathname}${originalUrl.search}`;
     const init = {
       method: request.method,
-      headers: privateRequestHeaders(request, options.transportSecret, trustedPeer, identity),
+      headers: privateRequestHeaders(request, options.transportSecret, trustedPeer, identity, lease.servingTarget),
       body: method === 'GET' || method === 'HEAD' ? null : request.body,
       signal,
       redirect: 'manual',

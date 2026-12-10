@@ -36,10 +36,10 @@ import {
 } from './parse-utils';
 import type { StrictPluginManifest } from './types';
 import { parseExactSemver, validateEngineRange } from './manifest-semver';
-import { parseBindingCapabilities, PLUGIN_PERMISSIONS, relativeEntry } from './manifest-values';
+import { configUpdatePolicy, parseBindingCapabilities, PLUGIN_PERMISSIONS, relativeEntry } from './manifest-values';
 
 const TOP_FIELDS = new Set([
-  'name', 'version', 'builtin', 'schemaVersion', 'artifactKind', 'main', 'capabilities', 'runtimeScope', 'bindingScopes', 'bindingConfigMode', 'uiExtensionMode', 'engines', 'control',
+  'name', 'version', 'builtin', 'schemaVersion', 'artifactKind', 'main', 'capabilities', 'runtimeScope', 'bindingScopes', 'bindingConfigMode', 'configUpdate', 'uiExtensionMode', 'engines', 'control',
   'description', 'icon', 'author', 'license', 'homepage', 'repository', 'keywords', 'ui', 'permissions', 'dependencies',
   'contributes', 'metadata', 'configSchema', 'configConstraints', 'translations', 'ingress', 'management', 'services',
 ]);
@@ -114,6 +114,12 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
   const control = parseControl(root.control, 'control');
   const ingress = root.ingress === undefined ? undefined : (() => { const value = record(root.ingress, 'ingress'); exact(value, new Set(['entry']), 'ingress'); return {entry:relativeEntry(string(value.entry,'ingress.entry'),'ingress.entry','main')}; })();
   const management = root.management === undefined ? undefined : (() => { const value = record(root.management, 'management'); exact(value, new Set(['loginComponent', 'setupComponent']), 'management'); return { ...optionalProperty('loginComponent', optionalString(value.loginComponent,'management.loginComponent')), ...optionalProperty('setupComponent', optionalString(value.setupComponent,'management.setupComponent')) }; })();
+  const services = serviceDeclarations(root.services);
+  const configUpdate = configUpdatePolicy(root.configUpdate, {
+    capabilities: parsedCapabilities, hasControl: control !== undefined, hasIngress: ingress !== undefined,
+    hasManagement: management !== undefined, hasServices: services !== undefined,
+    hasUpstreamSources: (contributes?.upstreamSources?.length ?? 0) > 0,
+  });
   const hasRequestLogging = parsedCapabilities.includes('requestLogging');
   if (hasRequestLogging && !ingress) throw new PluginManifestCatalogError('ingress', 'requestLogging requires an ingress entry');
   if (hasRequestLogging && (runtimeScope !== 'global' || !parsedCapabilities.includes('hooks'))) {
@@ -235,6 +241,7 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
     artifactKind: literal(root.artifactKind, VALID_PLUGIN_ARTIFACT_KINDS, 'artifactKind'),
     main: main(root.main), capabilities: parsedCapabilities, uiExtensionMode, engines: engines(root.engines),
     ...optionalProperty('runtimeScope', runtimeScope),
+    ...optionalProperty('configUpdate', configUpdate),
     ...parseBindingCapabilities(root.bindingScopes, root.bindingConfigMode, runtimeScope, contributes),
     ...optionalProperty('control', control), ...optionalProperty('ingress', ingress), ...optionalProperty('management', management),
     ...optionalProperty('builtin', root.builtin === undefined ? undefined : boolean(root.builtin, 'builtin')),
@@ -248,7 +255,7 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
     ...optionalProperty('ui', components === undefined ? undefined : { components }),
     ...optionalProperty('permissions', permissions),
     ...optionalProperty('dependencies', parseStringRecord(root.dependencies, 'dependencies')),
-    ...optionalProperty('services', serviceDeclarations(root.services)),
+    ...optionalProperty('services', services),
     ...optionalProperty('contributes', contributes),
     ...optionalProperty('metadata', parseMetadata(root.metadata, 'metadata')),
     configSchema,

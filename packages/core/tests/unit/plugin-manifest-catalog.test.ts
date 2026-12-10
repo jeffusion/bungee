@@ -137,6 +137,22 @@ describe('PluginManifestCatalog filesystem snapshot', () => {
     expect(translated.hash).not.toBe(first.hash);
   });
 
+  test('reports the declared configuration update policy and hashes it', async () => {
+    const staticRoot = tempRoot();
+    const dynamicRoot = tempRoot();
+    writePlugin(staticRoot, 'static-plugin');
+    writePlugin(dynamicRoot, 'static-plugin', manifest('static-plugin', { configUpdate: 'dynamic' }));
+    const before = await buildPluginManifestCatalog({ scanDirectories: [staticRoot] });
+    const after = await buildPluginManifestCatalog({ scanDirectories: [dynamicRoot] });
+    expect(before.configUpdatePolicies().get('static-plugin')).toBe('static');
+    expect(after.configUpdatePolicies().get('static-plugin')).toBe('dynamic');
+    expect(after.hash).not.toBe(before.hash);
+    const builtins = await buildPluginManifestCatalog({ scanDirectories: [BUILTINS] });
+    const policies = builtins.configUpdatePolicies();
+    expect([...policies.keys()].sort()).toEqual(builtins.names());
+    expect([...policies.values()]).toEqual(builtins.names().map(() => 'static'));
+  });
+
   test('hashes the complete Bun dependency graph, not only the entry file', async () => {
     const firstRoot = tempRoot();
     const secondRoot = tempRoot();

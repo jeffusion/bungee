@@ -123,6 +123,21 @@ test('scope filtering uses binding declarations without changing the global or u
   }
 });
 
+test('reports the configuration update policy for listed plugins and schemas', async () => {
+  const dynamic = { ...record, name: 'dynamic-plugin',
+    manifest: { ...record.manifest, name: 'dynamic-plugin', configUpdate: 'dynamic' } } as PluginManifestRecord;
+  const catalog = createMasterPluginCatalogApi({ catalog: { records: () => [record, dynamic] } });
+  const state = snapshot(['sandbox-plugin', 'dynamic-plugin']);
+  const listed = await (await catalog.handle(new Request('http://test/api/plugins'), state)).json();
+  expect(listed).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'sandbox-plugin', configUpdate: 'static' }),
+    expect.objectContaining({ name: 'dynamic-plugin', configUpdate: 'dynamic' }),
+  ]));
+  const schemas = await (await catalog.handle(new Request('http://test/api/plugins/schemas'), state)).json();
+  expect(schemas['sandbox-plugin'].configUpdate).toBe('static');
+  expect(schemas['dynamic-plugin'].configUpdate).toBe('dynamic');
+});
+
 test('catalog metadata is manifest-only and sandbox access uses the request snapshot gate', async () => {
   const catalog = api();
   const plugins = await catalog.handle(new Request('http://test/api/plugins'), snapshot([]));

@@ -22,13 +22,14 @@ const BODY_LOG_LIMIT_BYTES = 256 * 1024;
 
 test('Codex large response and durable failure diagnostics survive with bounded independent body logging', async () => {
 
-  const [{ handleRequest }, runtime, { accessLogWriter }, { fileLogWriter }, { flushBodyCaptures }] = await Promise.all([
+  const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }, { fileLogWriter }, { flushBodyCaptures }] = await Promise.all([
     import('../../src/worker/request/handler'),
     import('../../src/worker/state/runtime-state'),
     import('../../src/logger/access-log-writer'),
     import('../../src/logger/file-log-writer'),
     import('../../src/logger/body-capture'),
   ]);
+  const runtimeState = createRuntimeStateStore();
   const originalFetch = global.fetch;
   const bodyStorage = new BodyStorageManager({ enabled: true, maxSize: BODY_LOG_LIMIT_BYTES }, dataPlaneBodyLogDir);
   const routeId = '/codex/responses';
@@ -77,7 +78,7 @@ test('Codex large response and durable failure diagnostics survive with bounded 
   const worker = Bun.serve({ hostname: '127.0.0.1', port: 0, maxRequestBodySize: Number.MAX_SAFE_INTEGER, fetch(req) {
     const restored = restoreWorkerTransportRequest(req, TEST_WORKER_TRANSPORT_SECRET);
     return restored.ok
-      ? handleRequest(restored.request, config, { logging: { accessLogWriter, fileLogWriter, bodyStorage } })
+      ? handleRequest(restored.request, config, { runtimeState, logging: { accessLogWriter, fileLogWriter, bodyStorage } })
       : new Response(null, { status: restored.status });
   } });
   const listener = createIngressPublicListener({
@@ -94,7 +95,7 @@ test('Codex large response and durable failure diagnostics survive with bounded 
       } as any);
       registerRequestLogs(registry.getGatewayHooks(), { sse: true });
       setScopedPluginRegistry(registry);
-      runtime.initializeRuntimeState(config);
+      runtimeState.initialize(config);
       eventSize = limited ? SSE_FRAME_LIMIT_BYTES + 1 : RESPONSE_PAYLOAD_BYTES;
       const releaseOversizedFrame = limited ? Promise.withResolvers<void>() : undefined;
       oversizedFrameGate = releaseOversizedFrame?.promise;
@@ -127,11 +128,11 @@ test('Codex large response and durable failure diagnostics survive with bounded 
             step: 'body_logging_incomplete', detail: expect.objectContaining({ direction: 'original-request', reason: 'size_limit' }),
           }));
         }
-        expect(runtime.getActiveRequestCount('response-replay', 'primary')).toBe(0);
+        expect(runtimeState.getActiveRequestCount('response-replay', 'primary')).toBe(0);
       } finally {
         releaseOversizedFrame?.resolve();
         oversizedFrameGate = undefined;
-        runtime.runtimeState.clear();
+        runtimeState.cleanup();
         setScopedPluginRegistry(null);
         await registry.destroy();
       }

@@ -1,4 +1,5 @@
-import type { AppConfig } from '@jeffusion/bungee-types';
+import type { AppConfig, ConfigurationAggregate, Sha256Digest } from '@jeffusion/bungee-types';
+import type { ServingVersionSlotReclaimOutcome, ServingVersionSlotSnapshot } from '../config-worker/serving-version-slots';
 import type { PluginRuntimeOrchestratorStatusReport } from '../plugin-runtime-orchestrator';
 import type {
   ConfigApplyFailedMessage,
@@ -75,14 +76,43 @@ export type ConfigWorkerRuntimeResult =
   | { readonly ok: true; readonly message: ConfigWorkerRuntimeMessage }
   | { readonly ok: false; readonly error: ConfigWorkerRuntimeError };
 
+/**
+ * Addresses one serving version of a worker process. `admission_sequence` is only
+ * present when the caller addresses a concrete ingress admission.
+ */
+export type WorkerVersionTargetCommand = ConfigProcessIdentity & {
+  readonly revision: number;
+  readonly content_hash: Sha256Digest;
+  readonly plugin_catalog_hash: Sha256Digest;
+  readonly admission_sequence?: number;
+};
+
+export type WorkerPrepareVersionCommand = WorkerVersionTargetCommand & {
+  readonly activated_plugin_names: readonly string[];
+  readonly aggregate: ConfigurationAggregate;
+};
+
+export type WorkerVersionSlots = readonly ServingVersionSlotSnapshot[];
+
 export interface ConfigWorkerRuntimeController {
   apply(input: unknown): Promise<ConfigWorkerRuntimeResult>;
   drainStatus(): ConfigWorkerRuntimeResult | null;
   failClosed(stopSupervision?: () => Promise<void>): Promise<void>;
+  /** Optional so pure in-memory fakes need no change; the production controller implements all of them. */
+  prepareVersion?(command: WorkerPrepareVersionCommand): Promise<WorkerVersionSlots>;
+  promoteVersion?(command: WorkerVersionTargetCommand): Promise<WorkerVersionSlots>;
+  sealVersion?(command: WorkerVersionTargetCommand): Promise<{ readonly outcome: ServingVersionSlotReclaimOutcome; readonly slots: WorkerVersionSlots }>;
+  abortPreparedVersion?(command: WorkerVersionTargetCommand): Promise<WorkerVersionSlots>;
+  /** `undefined` while the process has no serving handle that owns version slots. */
+  versionSlots?(): WorkerVersionSlots | undefined;
 }
 
 export type ServingState<ServingHandle> = {
-  readonly command: StartWorkerCommand;
+  /**
+   * The version this process currently serves. An in-place promotion advances it in place, so
+   * drain and failure evidence describe the version that was actually serving.
+   */
+  command: StartWorkerCommand;
   readonly handle: ServingHandle;
   readonly ready: ConfigReadyMessage;
   drainResult?: ConfigWorkerRuntimeResult;

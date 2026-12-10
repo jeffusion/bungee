@@ -69,6 +69,7 @@ describe('durable management protection', () => {
     db.run('DROP TABLE routes');
     db.run(CONFIG_SCHEMA_STATEMENTS.find(statement=>statement.startsWith('CREATE TABLE routes'))!);
     db.run('DROP TABLE management_protection');
+    db.run('DROP TABLE configuration_in_place_publications');
     db.run('DROP TABLE configuration_worker_launch_capacity_reclaims');
     db.run('DROP TABLE configuration_worker_launch_facts');
     db.run('DROP TABLE configuration_worker_launch_intents');

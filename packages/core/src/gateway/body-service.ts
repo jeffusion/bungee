@@ -145,7 +145,8 @@ export class BodySource {
     if(consumer?.mandatory!==false)this.mandatoryConsumers.add(key);
     const release=(cancel=false):Promise<void>=>{
       if(!released){released=true;this.activeConsumers.delete(key);this.mandatoryConsumers.delete(key);consumer?.signal?.removeEventListener('abort',abort);
-        if(cancel && consumer?.mandatory!==false && !this.mandatoryConsumers.size)cancellation=this.cancelReading();}
+        if(cancel && consumer?.mandatory!==false && !this.mandatoryConsumers.size)cancellation=this.cancelReading();
+        if(this.disposed && !this.captures.size && !this.activeConsumers.size)this.clear();}
       return cancellation??Promise.resolve();
     };
     const abort=()=>{void release(true).catch(()=>undefined);};
@@ -160,16 +161,19 @@ export class BodySource {
       const abort=()=>{cancelled=true;signal?.removeEventListener('abort',abort);void owned.release(true).catch(()=>undefined).then(()=>reject(new BodyProcessingError(408,'body_consumer_cancelled')));};
       signal?.addEventListener('abort',abort,{once:true});
       let work:Promise<T>;try{work=read();}catch(error){work=Promise.reject(error);}
-      work.then(value=>{if(!cancelled)resolve(value);},error=>{if(!cancelled)reject(error);}).finally(()=>{signal?.removeEventListener('abort',abort);void owned.release();});
+      work.then(
+        value=>{signal?.removeEventListener('abort',abort);void owned.release();if(!cancelled)resolve(value);},
+        error=>{signal?.removeEventListener('abort',abort);void owned.release();if(!cancelled)reject(error);},
+      );
     });
   }
   private hold(bytes: number): void { this.lease.add(bytes); }
   private clear(): void {this.eventDecodedLease.dispose();this.eventDecoded=[];this.eventDecodedSize=0;this.lease.dispose();this.optionalCache=false;this.collectedSize=0;this.chunks=[];this.bytes=undefined;this.jsonPromise=undefined;this.jsonValue=undefined;this.mutableJSON=undefined;this.decodedPromise=undefined;this.eventsPromise=undefined; }
-  dispose(): void { this.disposed=true;if(!this.captures.size)this.clear(); }
+  dispose(): void { this.disposed=true;if(!this.captures.size && !this.activeConsumers.size)this.clear(); }
   /** Optional retention follows actual pulls. Releasing a consumer never cancels the wire. */
   retain(max: number, stop: (error: BodyProcessingError) => void,logging=false): () => void {
     const key=Symbol();this.captures.set(key,{max,stop,logging});
-    return ()=>{this.captures.delete(key);this.releaseLoggingWire();if(!this.captures.size && (!this.mandatory || this.disposed))this.clear();};
+    return ()=>{this.captures.delete(key);this.releaseLoggingWire();if(!this.captures.size && !this.activeConsumers.size && (!this.mandatory || this.disposed))this.clear();};
   }
   private releaseLoggingWire():void {if(![...this.captures.values()].some(c=>c.logging)){bodyMetrics.loggerBytes-=this.loggerWire;this.loggerWire=0;}}
   private append(chunk: Uint8Array): void {
@@ -371,23 +375,46 @@ export class BodySource {
             if(source.wireError)source.eventSession.cancel(source.wireError);
           }
           const events=source.eventSession.events(consumer,drainEventsOnCancel);
-          return {async *[Symbol.asyncIterator](){
-            let finished=false;let failed=false;
-            try{yield* events;finished=true;}
-            catch(error){failed=!(error instanceof BodyProcessingError && error.code==='body_consumer_cancelled');throw error;}
-            finally{
-              const cleanup=owned.release(!finished || !!consumer?.signal?.aborted).catch(()=>undefined);
-              if(failed)void cleanup;else await cleanup;
-            }
+          return {[Symbol.asyncIterator](){
+            let started=false;
+            const inner=(async function*(){
+              started=true;
+              let finished=false;let failed=false;
+              try{yield* events;finished=true;}
+              catch(error){failed=!(error instanceof BodyProcessingError && error.code==='body_consumer_cancelled');throw error;}
+              finally{
+                const cleanup=owned.release(!finished || !!consumer?.signal?.aborted).catch(()=>undefined);
+                if(failed)void cleanup;else await cleanup;
+              }
+            })();
+            const releaseBeforeStart=async()=>{
+              await events[Symbol.asyncIterator]().return?.();
+              await owned.release(true).catch(()=>undefined);
+            };
+            return {
+              next:()=>inner.next(),
+              async return(value){if(!started)await releaseBeforeStart();return inner.return(value as never);},
+              async throw(error){if(!started)await releaseBeforeStart();return inner.throw(error);},
+            };
           }};
         }
-        return {async *[Symbol.asyncIterator](){
-          try{
-          if(!source.eventsPromise)source.eventsPromise=(async()=>{const bytes=await source.cachedDecoded(consumer?.mandatory===false);const result:BodyEvent[]=[];bodyMetrics.sseParses++;
-            const parser=new BodySSEFramer(source.maxBytes,(event,size)=>{source.hold(128+size*4);result.push(event);},false);parser.feed(bytes);parser.finish(true);return result;
+        return {[Symbol.asyncIterator](){
+          let started=false;
+          const inner=(async function*(){
+            started=true;
+            try{
+              if(!source.eventsPromise)source.eventsPromise=(async()=>{const bytes=await source.cachedDecoded(consumer?.mandatory===false);const result:BodyEvent[]=[];bodyMetrics.sseParses++;
+                const parser=new BodySSEFramer(source.maxBytes,(event,size)=>{source.hold(128+size*4);result.push(event);},false);parser.feed(bytes);parser.finish(true);return result;
+              })();
+              for(const event of await consumerResult(source.eventsPromise,consumer)){if(consumer?.signal?.aborted)throw new BodyProcessingError(408,'body_consumer_cancelled');yield event;}
+            }finally{await owned.release(!!consumer?.signal?.aborted).catch(()=>undefined);}
           })();
-          for(const event of await consumerResult(source.eventsPromise,consumer)){if(consumer?.signal?.aborted)throw new BodyProcessingError(408,'body_consumer_cancelled');yield event;}
-          }finally{await owned.release(!!consumer?.signal?.aborted).catch(()=>undefined);}
+          const releaseBeforeStart=()=>owned.release(!!consumer?.signal?.aborted).catch(()=>undefined);
+          return {
+            next:()=>inner.next(),
+            async return(value){if(!started)await releaseBeforeStart();return inner.return(value as never);},
+            async throw(error){if(!started)await releaseBeforeStart();return inner.throw(error);},
+          };
         }};
       },
     });handles.set(handle,this);return handle;

@@ -5,6 +5,7 @@
 
 import type { EffectiveRouteConfig, RuntimeUpstream, RuntimeCandidate } from '../types';
 import type { ExpressionContext } from '../../expression-engine';
+import type { RuntimeStateStore } from '../state/runtime-state';
 import { selectUpstream } from './selector';
 import { canAttemptUpstream } from './filter';
 
@@ -23,7 +24,7 @@ export class PriorityGroup<T extends RuntimeCandidate = RuntimeUpstream> {
   private recoveryIntervalMs: number;
   private context?: ExpressionContext;
 
-  constructor(priority: number, route: EffectiveRouteConfig, recoveryIntervalMs: number, context?: ExpressionContext) {
+  constructor(priority: number, route: EffectiveRouteConfig, recoveryIntervalMs: number, context?: ExpressionContext, private readonly runtimeState?: RuntimeStateStore) {
     this.priority = priority;
     this.upstreams = [];
     this.route = route;
@@ -88,7 +89,7 @@ export class PriorityGroup<T extends RuntimeCandidate = RuntimeUpstream> {
     }
 
     // 2. Weighted random selection (selector filters UNHEALTHY)
-    const selected = selectUpstream(available, this.route, this.context);
+    const selected = selectUpstream(available, this.route, this.context, this.runtimeState);
 
     // 3. If selector returns null (all UNHEALTHY filtered), check recovery candidates
     if (!selected) {

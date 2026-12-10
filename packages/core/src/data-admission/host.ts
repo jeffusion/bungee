@@ -1,4 +1,5 @@
 import { KeyedAdmissionState } from './keyed-state';
+import { canonicalJsonEquals } from '../config-storage/content-hash';
 import { ANONYMOUS_PRINCIPAL, type DataPrincipal, type AdmissionRequirement, type AdmissionTarget, type IngressPlugin, type AdmissionDenial } from '../plugin-extensions';
 import type { DurableJson } from '../plugin-durable-state';
 import type { RateLimitWorkerIdentity } from '../rate-limit';
@@ -178,6 +179,72 @@ export class DataAdmissionHost {
     staged?.sweep(now, limit);
   }
   sweepKeyedState(): void { for (const runtime of this.plugins) this.sweepRuntime(runtime, this.now()); }
+  /**
+   * In-place cutover keeps every plugin instance, keyed state and in-flight grant. Only the
+   * admission sequence moves, so the candidate policy must be the active one in every detail.
+   */
+  private assertInPlaceEquivalence(expected: {
+    readonly fromAdmissionSequence: number;
+    readonly catalogHash: string;
+    readonly policy: CandidateDataAdmission;
+  }): void {
+    if (this.disposed) throw new Error('admission host disposed');
+    if (this.preparing !== null) throw new Error('candidate admission policy is already prepared');
+    if (this.blocked) throw new Error('admission host is blocked');
+    if (!Number.isSafeInteger(expected.fromAdmissionSequence) || expected.fromAdmissionSequence < 1
+      || this.publicationAdmissionSequence !== expected.fromAdmissionSequence) {
+      throw new Error('in-place admission sequence does not match active data admission');
+    }
+    const policy = expected.policy;
+    if (policy === null || typeof policy !== 'object' || !Array.isArray(policy.plugins)
+      || !Array.isArray(policy.routeRequirements)
+      || policy.routeRequirements.some(r => !r || typeof r !== 'object' || !r.plugin || !Array.isArray(r.routeIds)
+        || r.routeIds.some((id: unknown) => typeof id !== 'string' || !id || id.length > 256))) {
+      throw new Error('invalid admission policy for in-place cutover');
+    }
+    if (!canonicalJsonEquals(this.routeRequirements, policy.routeRequirements)) {
+      throw new Error('in-place route requirements differ from active data admission');
+    }
+    const activeByName = new Map(this.plugins.map((runtime) => [runtime.publication.name, runtime.publication]));
+    const seen = new Set<string>();
+    if (policy.plugins.length !== this.plugins.length) throw new Error('in-place plugin set differs from active data admission');
+    for (const plugin of policy.plugins) {
+      if (!plugin || typeof plugin !== 'object' || !plugin.name || seen.has(plugin.name) || plugin.catalogHash !== expected.catalogHash
+        || !plugin.entry || typeof plugin.entry !== 'string' || plugin.entry.includes('\0')) {
+        throw new Error('invalid admission plugin catalog evidence');
+      }
+      seen.add(plugin.name);
+      const active = activeByName.get(plugin.name);
+      if (active === undefined || active.catalogHash !== plugin.catalogHash || active.entry !== plugin.entry
+        || !canonicalJsonEquals(active.policy, plugin.policy)) {
+        throw new Error('in-place plugin policy differs from active data admission');
+      }
+    }
+  }
+  /** Pure validation: no plugin load, no mirror, no state change. */
+  verifyInPlaceEquivalence(expected: {
+    readonly fromAdmissionSequence: number;
+    readonly catalogHash: string;
+    readonly policy: CandidateDataAdmission;
+  }): void {
+    this.assertInPlaceEquivalence(expected);
+  }
+  /** Returns the synchronous activation that advances only the admission sequence. */
+  prepareInPlaceCutover(expected: {
+    readonly fromAdmissionSequence: number;
+    readonly toAdmissionSequence: number;
+    readonly catalogHash: string;
+    readonly policy: CandidateDataAdmission;
+  }): () => void {
+    if (!Number.isSafeInteger(expected.toAdmissionSequence) || expected.toAdmissionSequence <= expected.fromAdmissionSequence) {
+      throw new Error('in-place target admission sequence must advance');
+    }
+    this.assertInPlaceEquivalence(expected);
+    return () => {
+      this.assertInPlaceEquivalence(expected);
+      this.publicationAdmissionSequence = expected.toAdmissionSequence;
+    };
+  }
   dispose(): void { this.disposed = true; this.blocked = true; if (this.cleanupTimer) clearInterval(this.cleanupTimer); this.cleanupTimer = null; this.plugins = []; this.preparing = null; this.grants.clear(); this.previews.clear(); }
   freeze(): void { this.blocked = true; }
   freezePluginKey(plugin: string, keyId: string): void {

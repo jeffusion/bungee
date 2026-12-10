@@ -13,10 +13,11 @@ import type { StreamCompletionState } from './response-plugin';
 
 import type { RequestLogger } from '../logger/request-logger';
 import type { WorkerRequestAdmission, WorkerAdmissionPlugin } from '../data-admission/worker';
+import type { RuntimeStateStore } from '../worker/state/runtime-state';
 import type { FailoverCoordinator } from '../worker/upstream/failover-coordinator';
 
 export type GatewayBodyArguments = ConstructorParameters<typeof BodySource>;
-export type GatewaySelector = (upstreams:RuntimeUpstream[],route?:EffectiveRouteConfig,context?:ExpressionContext)=>RuntimeUpstream|undefined;
+export type GatewaySelector = (upstreams:RuntimeUpstream[],route?:EffectiveRouteConfig,context?:ExpressionContext,runtimeState?:RuntimeStateStore)=>RuntimeUpstream|undefined;
 export type GatewayRequestArguments = [request:Request,config:AppConfig,runtimeContextOrSelector?:HandleRequestRuntimeContext|GatewaySelector,selector?:GatewaySelector];
 export type GatewayForwardArguments = [snapshot:RequestSnapshot,route:EffectiveRouteConfig,upstream:RuntimeUpstream,requestLog:any,config:AppConfig,routeId:string,logger?:RequestLogger,phases?:PhaseAwareHooks|null,phaseContext?:MutableRequestContext,signal?:AbortSignal,options?:ProxyAttemptOptions];
 export type GatewayResponseRuleArguments = [response:Response,rules:ResponseModificationRules,context:ExpressionContext,requestLog:any,logger?:RequestLogger,config?:AppConfig,hooks?:PluginHooks,streamContext?:RequestContext,state?:StreamCompletionState,inbound?:InboundChain,streamCallbacks?:boolean,strict?:boolean,signal?:AbortSignal,owners?:Array<{dispose():void}>,source?:BodySource,modified?:boolean];
@@ -96,12 +97,14 @@ export interface GatewayAdmissionPrepareInput {
 }
 export interface GatewaySelectInput {
   readonly upstreams: RuntimeUpstream[]; readonly route: EffectiveRouteConfig; readonly context: ExpressionContext;
-  readonly selector?: (upstreams: RuntimeUpstream[], route?: EffectiveRouteConfig, context?: ExpressionContext) => RuntimeUpstream | undefined;
+  readonly selector?: GatewaySelector;
+  readonly runtimeState?: RuntimeStateStore;
   readonly references?: RuntimeServiceReference[];
   readonly coordinator?: FailoverCoordinator<RuntimeCandidate>;
 }
 export interface GatewaySelectDecision { readonly reference?: RuntimeServiceReference; readonly upstream?: RuntimeUpstream; readonly shouldTransitionToHalfOpen?: boolean }
 export interface GatewayFailoverInput {
+  readonly runtimeState?: RuntimeStateStore;
   readonly references?: RuntimeServiceReference[];
   readonly upstreams: RuntimeUpstream[]; readonly route: EffectiveRouteConfig; readonly recoveryIntervalMs: number; readonly context: ExpressionContext;
 }

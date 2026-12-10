@@ -48,6 +48,12 @@ export type WorkerDiscoveryOptions = {
   readonly fetch?: typeof globalThis.fetch;
   readonly mode: 'exact-admission' | 'orphan-inventory';
   readonly expectedAdmission?: AdmissionSet;
+  /**
+   * Set only by in-place publication recovery. A worker that has prepared or already
+   * promoted the expected version still serves the previous admission on its active slot,
+   * so the status facts describe the previous version while the candidate is present as a slot.
+   */
+  readonly allowPreparedInPlaceCandidate?: boolean;
   readonly clientFor: (identity: ConfigProcessIdentity, authority: WorkerControllerClientOptions['authority'], options: WorkerControllerClientOptions) => WorkerControllerClient;
 };
 
@@ -205,14 +211,24 @@ export async function discoverSupervisedWorkers(options: WorkerDiscoveryOptions)
       }
       const expected = options.expectedAdmission === undefined ? undefined : expectedWorker(options, hint);
       const ready = status.evidence.message;
-      if (status.phase !== 'serving' || status.evidence.kind !== 'ready' || ready?.status !== 'config-ready'
-        || ready.master_generation !== status.master_generation || ready.worker_instance_id !== status.worker_instance_id
-        || ready.worker_slot !== status.worker_slot || ready.boot_nonce !== status.boot_nonce || ready.pid !== status.pid
-        || ready.revision !== status.revision || ready.content_hash !== status.content_hash
-        || ready.plugin_catalog_hash !== status.plugin_catalog_hash || ready.private_port !== status.private_port
-        || (expected !== undefined && (status.private_port !== expected.private_port || status.revision !== options.expectedAdmission?.revision
-          || status.content_hash !== options.expectedAdmission?.content_hash
-          || status.plugin_catalog_hash !== options.expectedAdmission?.plugin_catalog_hash))) {
+      const servingExpected = status.phase === 'serving' && status.evidence.kind === 'ready' && ready?.status === 'config-ready'
+        && ready.master_generation === status.master_generation && ready.worker_instance_id === status.worker_instance_id
+        && ready.worker_slot === status.worker_slot && ready.boot_nonce === status.boot_nonce && ready.pid === status.pid
+        && ready.revision === status.revision && ready.content_hash === status.content_hash
+        && ready.plugin_catalog_hash === status.plugin_catalog_hash && ready.private_port === status.private_port;
+      const matchesAdmission = expected === undefined || (status.private_port === expected.private_port && status.revision === options.expectedAdmission?.revision
+        && status.content_hash === options.expectedAdmission?.content_hash
+        && status.plugin_catalog_hash === options.expectedAdmission?.plugin_catalog_hash);
+      // In-place recovery may adopt a worker whose candidate slot holds the expected version
+      // even though the status facts still describe the previously serving version.
+      const preparedCandidateMatches = options.allowPreparedInPlaceCandidate === true && expected !== undefined
+        && status.private_port === expected.private_port
+        && (status.version_slots ?? []).some(slot => slot.revision === options.expectedAdmission?.revision
+          && slot.content_hash === options.expectedAdmission?.content_hash
+          && slot.plugin_catalog_hash === options.expectedAdmission?.plugin_catalog_hash
+          && (slot.state === 'prepared' || slot.state === 'active')
+          && (slot.admission_sequence === null || slot.admission_sequence === options.expectedAdmission?.admission_sequence));
+      if (!servingExpected || (!matchesAdmission && !preparedCandidateMatches)) {
         issues.push(issue(file, 'stale', 'worker is not serving with complete config-ready evidence'));
         continue;
       }

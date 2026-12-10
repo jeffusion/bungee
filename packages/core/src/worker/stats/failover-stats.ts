@@ -3,7 +3,7 @@
  * Provides detailed statistics about upstream health and failover behavior
  */
 
-import { runtimeState } from '../state/runtime-state';
+import type { RuntimeStateStore } from '../state/runtime-state';
 import { getSlowStartProgress, isInSlowStart } from '../utils/slow-start';
 import type { EffectiveRouteConfig } from '../types';
 
@@ -63,7 +63,7 @@ export interface GlobalStats {
  * @param config - Application configuration
  * @returns Global statistics
  */
-export function getGlobalStats(config: { routes: EffectiveRouteConfig[] }): GlobalStats {
+export function getGlobalStats(config: { routes: EffectiveRouteConfig[] }, runtimeState: RuntimeStateStore): GlobalStats {
   const routes: RouteStats[] = [];
   let total_upstreams = 0;
   let total_healthy = 0;
@@ -126,7 +126,7 @@ export function getGlobalStats(config: { routes: EffectiveRouteConfig[] }): Glob
  * @param route - Route configuration
  * @returns Route statistics or null if not found
  */
-export function getRouteStats(routePath: string, route: EffectiveRouteConfig): RouteStats | null {
+export function getRouteStats(routePath: string, route: EffectiveRouteConfig, runtimeState: RuntimeStateStore): RouteStats | null {
   const routeState = runtimeState.get(routePath);
   if (!routeState) return null;
 
@@ -168,7 +168,8 @@ export function getRouteStats(routePath: string, route: EffectiveRouteConfig): R
 export function getUpstreamStats(
   routePath: string,
   upstreamTarget: string,
-  route: EffectiveRouteConfig
+  route: EffectiveRouteConfig,
+  runtimeState: RuntimeStateStore,
 ): UpstreamStats | null {
   const routeState = runtimeState.get(routePath);
   if (!routeState) return null;

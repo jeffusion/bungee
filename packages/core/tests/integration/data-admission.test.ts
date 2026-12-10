@@ -3,7 +3,7 @@ import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { localAdmissionSelector } from '../fixtures/public-listener';
+import { localAdmissionSelector, servingWorker } from '../fixtures/public-listener';
 import { fileURLToPath } from 'node:url';
 
 import {expect, test} from 'bun:test';
@@ -126,7 +126,7 @@ async function pipeline(run: (ctx: {host: InstanceType<typeof DataAdmissionHost>
   await registry.initializeFromConfig({plugins: [{name: 'key-access', path: fileURLToPath(new URL('../../../../plugins/key-access/server/index.ts', import.meta.url))}]}); setScopedPluginRegistry(registry);
   const config = {services: [{id: 'service', name: 'shared', endpoints: [{id: 'up', target: `http://127.0.0.1:${upstream.port}`}]}], routes: ['route', 'public', 'other'].map(id => ({id, path: '/'+id, service_references:[{id:'ref-'+('shared'),service_id:'service',position:0,weight:100,priority:1,is_disabled:false}], auth: {enabled: false}, ...(retry ? {retry: {enabled: true, max_retries: 1, retry_on: [503]}} : {})}))} as AppConfig;
   const server = Bun.serve({hostname: '127.0.0.1', port: 0, async fetch(request) {const restored = restoreWorkerTransportRequest(request, secret); return restored.ok ? handleRequest(restored.request, config) : new Response(null, {status: restored.status});}});
-  const forward = createPublicRequestForwarder({admission: localAdmissionSelector(() => ({private_port: server.port!})), transportSecret: secret, authenticate: h.authenticate.bind(h)});
+  const forward = createPublicRequestForwarder({admission: localAdmissionSelector(() => servingWorker(0, server.port!)), transportSecret: secret, authenticate: h.authenticate.bind(h)});
   const send = (path = 'route', authorization = `Bearer ${token}`, body?: ReadableStream<Uint8Array>) => forward(new Request('http://public/'+path+'/chat/completions', {method: 'POST', headers: {'content-type': 'application/json', ...(authorization ? {authorization} : {})}, body: body ?? JSON.stringify({model: 'm'})}));
   setWorkerAdmissionSession({admission: createSignedWorkerRpcClient({transportSecret: secret, worker, expectedServer: identity, url: `http://127.0.0.1:${rpcServer.port}${DATA_ADMISSION_RPC_PATH}`})});
   try {await run({host: h, send, calls: () => calls, headers: () => auth});} finally {setWorkerAdmissionSession(null); await upstream.stop(true); await rpcServer.stop(true); await server.stop(true); setScopedPluginRegistry(null); await registry.destroy();}

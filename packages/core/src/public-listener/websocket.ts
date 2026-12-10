@@ -37,7 +37,7 @@ export async function forwardPublicWebSocket(request: Request, server: Bun.Serve
     }
     const response = await bridge.upgrade(request,server,{
       url:`ws://127.0.0.1:${lease.worker.private_port}${original.pathname}${original.search}`,
-      headers:privateRequestHeaders(request,options.transportSecret,peer,identity),signal:request.signal,
+      headers:privateRequestHeaders(request,options.transportSecret,peer,identity,lease.servingTarget),signal:request.signal,
       retirementSignal:lease.retirementSignal,
       onDownstreamTransport: transport => fact(() => writer?.patchTransport({ requestId, ownerId: options.ownerId!, revision: ++revision, transport })),
     });

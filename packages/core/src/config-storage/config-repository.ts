@@ -106,12 +106,42 @@ import {
   type WorkerLaunchIdentity,
 } from './worker-launch-store';
 import type { ProcessLifetimeGuardFacts } from '../supervision/process-lifetime-guard';
+import type { AdmissionSet } from '../ingress/admission-set';
+import * as inPlacePublicationStore from './in-place-publication-store';
+import {
+  readInPlacePublication,
+  readActiveInPlacePublication as readActiveInPlace,
+  createInPlacePublication,
+  markInPlacePublicationCutoverConfirmed as advanceInPlaceCutoverConfirmed,
+  markInPlacePublicationSealed as advanceInPlaceSealed,
+  markInPlacePublicationReleased as advanceInPlaceReleased,
+  markInPlacePublicationAborted as advanceInPlaceAborted,
+} from './in-place-publication-store';
 
-export type PreparedConfigurationPublication = {
+/** Blue-green publication: new processes are launched and the old ones are retired. */
+export type PreparedReplacementConfigurationPublication = {
+  readonly mode?: 'replacement';
   readonly pluginCatalogHash: Sha256Digest;
   readonly workers: readonly retirementStore.PublicationServingMember[];
   readonly retired: readonly retirementStore.PublicationRetirementMember[];
 };
+
+/** In-place publication: the serving processes stay and are promoted to the candidate version. */
+export type PreparedInPlaceConfigurationPublication = {
+  readonly mode: 'in_place';
+  readonly pluginCatalogHash: Sha256Digest;
+  readonly previousRevision: number;
+  readonly previousContentHash: Sha256Digest;
+  readonly ingressInstanceId: string;
+  readonly ingressBootNonce: string;
+  readonly previousAdmission: AdmissionSet;
+  readonly candidateAdmission: AdmissionSet;
+  readonly workerProofs: readonly inPlacePublicationStore.InPlacePublicationWorkerProof[];
+};
+
+export type PreparedConfigurationPublication =
+  | PreparedReplacementConfigurationPublication
+  | PreparedInPlaceConfigurationPublication;
 function configureConnection(db: Database, inMemory = false): void {
   const encoding = sqliteGet<{ readonly encoding: string }, []>(db, 'PRAGMA encoding')?.encoding;
   if (encoding !== 'UTF-8') {
@@ -425,6 +455,62 @@ export class ConfigRepository {
   private bindPreparedPublication(
     command: PreparedCommitCommand, revision: number, publication: PreparedConfigurationPublication,
   ): ConfigurationOperation {
+    if (publication.mode === 'in_place') return this.bindPreparedInPlacePublication(command, revision, publication);
+    return this.bindPreparedReplacementPublication(command, revision, publication);
+  }
+
+  /** The ledger is durable in the commit transaction, before any worker may be promoted. */
+  private bindPreparedInPlacePublication(
+    command: PreparedCommitCommand, revision: number, publication: PreparedInPlaceConfigurationPublication,
+  ): ConfigurationOperation {
+    const { mutationId, createdAt, contentHash, aggregate, targetSlots } = command;
+    const { pluginCatalogHash, previousAdmission, candidateAdmission, workerProofs } = publication;
+    const sortedProofs = [...workerProofs].sort((left, right) => left.identity.worker_slot - right.identity.worker_slot);
+    if (publication.previousRevision !== command.expectedRevision
+      || candidateAdmission.revision !== revision || candidateAdmission.content_hash !== contentHash
+      || candidateAdmission.plugin_catalog_hash !== pluginCatalogHash
+      || previousAdmission.plugin_catalog_hash !== pluginCatalogHash
+      || previousAdmission.revision !== publication.previousRevision
+      || previousAdmission.content_hash !== publication.previousContentHash
+      || sortedProofs.length === 0 || sortedProofs.length !== targetSlots.length
+      || sortedProofs.some((proof, index) => proof.identity.worker_slot !== targetSlots[index]
+        || proof.prepared_revision !== revision || proof.prepared_content_hash !== contentHash
+        || proof.prepared_plugin_catalog_hash !== pluginCatalogHash)) {
+      throw new ConfigRepositoryError('invalid_operation', 'in-place publication evidence does not match configuration commit');
+    }
+    const owner = claimOperationTarget(this.db, { revision, content_hash: contentHash, aggregate }, pluginCatalogHash, createdAt);
+    if (owner?.operation.mutation_id !== mutationId) {
+      throw new ConfigRepositoryError('invalid_operation', 'prepared configuration could not claim publication');
+    }
+    beginOperationPublication(this.db, mutationId, createdAt);
+    for (const proof of sortedProofs) {
+      const slot = proof.identity.worker_slot;
+      beginOperationWorkerAttempt(this.db, mutationId, slot, 0, 'initial', createdAt);
+      // Beginning an attempt reserves a launch, but an in-place publication forks nothing:
+      // the serving process is promoted. The fence settles that reservation durably so the
+      // publication never owes a launch exit it cannot produce.
+      fenceWorkerLaunchNotStarted(this.db, mutationId, slot, 1, createdAt);
+      recordOperationWorkerResult(this.db, mutationId, slot, { kind: 'converged', attempt_no: 1, applied_revision: revision }, createdAt);
+    }
+    const decision = enterOperationPrepare(this.db, mutationId, revision, createdAt);
+    if (decision.kind !== 'granted') throw new ConfigRepositoryError('invalid_operation', 'prepared configuration lost publication authority');
+    createInPlacePublication(this.db, {
+      mutation_id: mutationId,
+      previous_revision: publication.previousRevision,
+      previous_content_hash: publication.previousContentHash,
+      plugin_catalog_hash: pluginCatalogHash,
+      ingress_instance_id: publication.ingressInstanceId,
+      ingress_boot_nonce: publication.ingressBootNonce,
+      previous_admission: previousAdmission,
+      candidate_admission: candidateAdmission,
+      worker_proofs: sortedProofs,
+    }, createdAt);
+    return decision.operation;
+  }
+
+  private bindPreparedReplacementPublication(
+    command: PreparedCommitCommand, revision: number, publication: PreparedReplacementConfigurationPublication,
+  ): ConfigurationOperation {
     const { mutationId, createdAt, contentHash, aggregate, targetSlots } = command;
     const { pluginCatalogHash, workers, retired } = publication;
     if (workers.length === 0 || workers.length !== targetSlots.length || workers.some((worker, index) =>
@@ -704,6 +790,34 @@ export class ConfigRepository {
       const operation = markOperationDraining(this.db, mutationId, updatedAt);
       return operation;
     }));
+  }
+
+  getInPlacePublication(mutationId: string): inPlacePublicationStore.InPlacePublicationRecord | null {
+    return runRepositoryAction(() => withConsistentRead(this.db, () => readInPlacePublication(this.db, mutationId)));
+  }
+
+  getActiveInPlacePublication(): inPlacePublicationStore.InPlacePublicationRecord | null {
+    return runRepositoryAction(() => withConsistentRead(this.db, () => readActiveInPlace(this.db)));
+  }
+
+  markInPlacePublicationCutoverConfirmed(mutationId: string, now: number): inPlacePublicationStore.InPlacePublicationRecord {
+    return runRepositoryAction(() => this.mutationTransaction(() =>
+      advanceInPlaceCutoverConfirmed(this.db, mutationId, now)));
+  }
+
+  markInPlacePublicationSealed(mutationId: string, now: number): inPlacePublicationStore.InPlacePublicationRecord {
+    return runRepositoryAction(() => this.mutationTransaction(() =>
+      advanceInPlaceSealed(this.db, mutationId, now)));
+  }
+
+  markInPlacePublicationReleased(mutationId: string, now: number): inPlacePublicationStore.InPlacePublicationRecord {
+    return runRepositoryAction(() => this.mutationTransaction(() =>
+      advanceInPlaceReleased(this.db, mutationId, now)));
+  }
+
+  markInPlacePublicationAborted(mutationId: string, now: number): inPlacePublicationStore.InPlacePublicationRecord {
+    return runRepositoryAction(() => this.mutationTransaction(() =>
+      advanceInPlaceAborted(this.db, mutationId, now)));
   }
 
   getPublicationServingSet(...args: TailParameters<typeof retirementStore.readPublicationServingSet>): ReturnType<typeof retirementStore.readPublicationServingSet> {

@@ -16,7 +16,8 @@ import type { AttemptObservationEvent, PluginLogger } from '../../../../packages
 import type { PluginStorage } from '../../../../packages/core/src/plugin.types.ts';
 const { SQLitePluginStorage } = await import('../../../../packages/core/src/plugin-storage');
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../../../packages/core/src/scoped-plugin-registry');
-const { initializeRuntimeState } = await import('../../../../packages/core/src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../../../packages/core/src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 const { handleRequest } = await import('../../../../packages/core/src/worker/request/handler');
 import TokenStatsPlugin from '../../server/index';
 const { createControl } = await import('../../server/control');
@@ -57,6 +58,7 @@ function createStorage({ file = false } = {}): { db: Database; storage: StatsTes
 }
 
 afterEach(async () => {
+  runtimeState.cleanup();
   globalThis.fetch = originalFetch;
   setScopedPluginRegistry(null);
   for (const registry of registries.splice(0)) await registry.destroy();
@@ -142,7 +144,7 @@ async function createGatewayFixture(options: {
   finally { globalThis.fetch = previousFetch; }
   expect(initialized.failed).toBe(0);
   setScopedPluginRegistry(registry);
-  initializeRuntimeState(config);
+  runtimeState.initialize(config);
   return {
     db: storageFixture.db,
     storage: storageFixture.storage,
@@ -158,7 +160,7 @@ function requestToGateway(config: AppConfig, body: unknown = { model: 'gpt-4o-mi
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(typeof body === 'object' && body !== null && 'stream' in body && body.stream === true ? { accept: 'text/event-stream' } : {}) },
     body: JSON.stringify(body),
-  }), config);
+  }), config, { runtimeState });
 }
 
 async function waitForAttempts(db: Database, count: number, requestId?: string): Promise<Array<{ attempt_id: string; request_id: string; upstream_id: string; provider: string; outcome: string; model: string; input_tokens: number | null; output_tokens: number | null; input_source: string; output_source: string; observation_incomplete: number }>> {
@@ -191,7 +193,7 @@ describe('Token Stats SQLite metering integration', () => {
       'content-type':'application/json','x-api-key-id':'spoofed','x-bungee-key-id':'spoofed',
       [INTERNAL_DATA_IDENTITY_HEADER]:JSON.stringify({principal:{domain:'data',keyId:'spoofed',credentialVersion:1},requestId:crypto.randomUUID()}),
     },body:JSON.stringify({model:'gpt-4o-mini',input:'hello'})});
-    const direct = await handleRequest(request,fixture.config); expect(direct.status).toBe(200); await direct.text();
+    const direct = await handleRequest(request,fixture.config, { runtimeState }); expect(direct.status).toBe(200); await direct.text();
     await waitForAttempts(fixture.db,1);
     await waitForRequestEnd(fixture.observations,1);
     expect(fixture.db.query('SELECT key_id FROM token_stats_attempts').all()).toEqual([{key_id:null}]);
@@ -210,7 +212,7 @@ describe('Token Stats SQLite metering integration', () => {
         },body:JSON.stringify({model:'gpt-4o-mini',input:'hello'})}),TEST_WORKER_TRANSPORT_SECRET);
         expect(restored.ok).toBe(true); if (!restored.ok) throw Error('restore failed');
         const offset = fixture.observations.length;
-        const response = await handleRequest(restored.request,fixture.config); expect(response.status).toBe(200); await response.text();
+        const response = await handleRequest(restored.request,fixture.config, { runtimeState }); expect(response.status).toBe(200); await response.text();
         await waitForRequestEnd(fixture.observations,keyId === 'trusted-key' ? 2 : 3);
         expect(fixture.observations.slice(offset).length).toBeGreaterThan(0);
         expect(fixture.observations.slice(offset).every(event => event.keyId === keyId)).toBe(true);
@@ -248,7 +250,7 @@ describe('Token Stats SQLite metering integration', () => {
     const response = await handleRequest(new Request('http://localhost/token-stats', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'custom-model', input: 'hello', stream: true }),
-    }), fixture.config);
+    }), fixture.config, { runtimeState });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(wire);
     const [attempt] = await waitForAttempts(fixture.db, 1);

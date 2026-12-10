@@ -1,7 +1,11 @@
 import type { HeldProcessLifetimeGuardFacts } from './process-lifetime-guard';
 import type { Server } from 'bun';
 import { snapshotJsonGraph } from '../config-storage/json-preflight';
+import { validateDigest } from '../config-storage/repository-validation';
+import { isLowercaseUuid } from '../config-storage/validation';
 import { parseConfigMasterMessage } from '../config-publication/master-messages';
+import { ConfigWorkerRuntimeError, type WorkerPrepareVersionCommand, type WorkerVersionTargetCommand } from '../config-publication/worker-runtime-contract';
+import { ServingVersionSlotError, type ServingVersionSlotSnapshot } from '../config-worker/serving-version-slots';
 import type {
   ConfigProcessIdentity,
 } from '../config-publication/types';
@@ -77,6 +81,8 @@ export type WorkerStatusPayload = {
   readonly request_correlation: string;
   readonly replay: { readonly sequence: number; readonly request_id: string };
   readonly evidence: WorkerStatusEvidence;
+  /** Present only while the serving lifecycle owns version slots; covered by snapshot_hash. */
+  readonly version_slots?: readonly ServingVersionSlotSnapshot[];
 };
 
 export type WorkerSupervisionHttpServerOptions = {
@@ -191,6 +197,53 @@ function sameIdentity(left: ConfigProcessIdentity, right: ConfigProcessIdentity)
   return left.master_generation === right.master_generation
     && left.worker_instance_id === right.worker_instance_id
     && left.worker_slot === right.worker_slot;
+}
+
+const VERSION_TARGET_KEYS = ['master_generation', 'worker_instance_id', 'worker_slot', 'revision',
+  'content_hash', 'plugin_catalog_hash'] as const;
+const VERSION_PREPARE_KEYS = [...VERSION_TARGET_KEYS, 'activated_plugin_names', 'aggregate'] as const;
+
+/** Strict version-slot command body: exact keys, exact types, and the authenticated worker identity. */
+function parseVersionTarget(value: unknown, prepare: boolean, workerIdentity: ConfigProcessIdentity): WorkerVersionTargetCommand {
+  const body = plain(snapshotJsonGraph(value));
+  const hasSequence = body.admission_sequence !== undefined;
+  exact(body, [...(prepare ? VERSION_PREPARE_KEYS : VERSION_TARGET_KEYS), ...(hasSequence ? ['admission_sequence'] : [])]);
+  if (!isLowercaseUuid(body.master_generation as string) || !isLowercaseUuid(body.worker_instance_id as string)
+    || typeof body.worker_slot !== 'number' || !Number.isSafeInteger(body.worker_slot) || body.worker_slot < 0
+    || typeof body.revision !== 'number' || !Number.isSafeInteger(body.revision) || body.revision < 1
+    || typeof body.content_hash !== 'string' || !validateDigest(body.content_hash)
+    || typeof body.plugin_catalog_hash !== 'string' || !validateDigest(body.plugin_catalog_hash)
+    || (hasSequence && (typeof body.admission_sequence !== 'number' || !Number.isSafeInteger(body.admission_sequence)
+      || body.admission_sequence < 1))) {
+    throw new SupervisionProtocolError('malformed_message', 'version command body is invalid');
+  }
+  const masterGeneration = body.master_generation as string;
+  const workerInstanceId = body.worker_instance_id as string;
+  if (!sameIdentity({ master_generation: masterGeneration, worker_instance_id: workerInstanceId, worker_slot: body.worker_slot }, workerIdentity)) {
+    throw new SupervisionProtocolError('identity_mismatch', 'version command worker identity does not match');
+  }
+  const target: WorkerVersionTargetCommand = {
+    master_generation: masterGeneration, worker_instance_id: workerInstanceId, worker_slot: body.worker_slot,
+    revision: body.revision, content_hash: body.content_hash as WorkerVersionTargetCommand['content_hash'],
+    plugin_catalog_hash: body.plugin_catalog_hash as WorkerVersionTargetCommand['plugin_catalog_hash'],
+    ...(hasSequence ? { admission_sequence: body.admission_sequence as number } : {}),
+  };
+  if (!prepare) return target;
+  if (!Array.isArray(body.activated_plugin_names) || body.activated_plugin_names.some(name => typeof name !== 'string')
+    || typeof body.aggregate !== 'object' || body.aggregate === null || Array.isArray(body.aggregate)) {
+    throw new SupervisionProtocolError('malformed_message', 'version prepare body is invalid');
+  }
+  const prepareCommand: WorkerPrepareVersionCommand = { ...target,
+    activated_plugin_names: [...(body.activated_plugin_names as string[])], aggregate: body.aggregate as WorkerPrepareVersionCommand['aggregate'] };
+  return prepareCommand;
+}
+
+function rejectVersionControl(error: unknown): never {
+  if (error instanceof ServingVersionSlotError || error instanceof ConfigWorkerRuntimeError
+    || error instanceof SupervisionProtocolError || error instanceof WorkerHttpError) {
+    throw new WorkerHttpError('worker_control_rejected', 409);
+  }
+  throw error;
 }
 
 export class WorkerSupervisionHttpServer {
@@ -416,7 +469,12 @@ export class WorkerSupervisionHttpServer {
   private signedStatus(authority: ControllerAuthority, requestId: string): { readonly message: SupervisionMessage; readonly body: WorkerStatusPayload } {
     const sequence = this.statusSequence++;
     const facts = this.facts();
-    const bodyWithoutHash = { ...facts, authority, request_correlation: requestId, replay: { sequence, request_id: requestId }, evidence: this.currentEvidence() };
+    // Version slots are bound into the signed status only. They never enter facts(),
+    // because facts() is also the on-disk descriptor body with its own exact key set.
+    const versionSlots = this.runtime.versionSlots?.();
+    const bodyWithoutHash = { ...facts, authority, request_correlation: requestId,
+      replay: { sequence, request_id: requestId }, evidence: this.currentEvidence(),
+      ...(versionSlots === undefined ? {} : { version_slots: versionSlots }) };
     const body = { ...bodyWithoutHash, snapshot_hash: hashSupervisionBody(bodyWithoutHash) } as WorkerStatusPayload;
     const message = signSupervisionMessage({ protocol: 'bungee-supervision-v1', kind: 'status', direction: 'process-to-controller',
       ...this.identity, ...authority, sequence, request_id: requestId, status: this.frozen ? 'frozen' : this.phase,
@@ -565,7 +623,7 @@ export class WorkerSupervisionHttpServer {
       if (message.path === '/shutdown') {
         // The signed ACK is created before the callback can close the control listener.
         setTimeout(() => { void Promise.resolve(this.onShutdown?.()).catch(() => undefined); }, 0);
-      } else if (message.path === '/start') {
+      } else if (message.path === '/start' || message.path === '/version/promote') {
         await this.refreshDescriptorBestEffort();
       }
       return response;
@@ -609,6 +667,29 @@ export class WorkerSupervisionHttpServer {
       return result.ok
         ? { runtime: result, evidence: { kind: 'apply-failed', message: result.message } }
         : { runtime: result, evidence: this.evidence };
+    }
+    if (path === '/version/prepare' || path === '/version/promote' || path === '/version/seal' || path === '/version/abort') {
+      const prepare = path === '/version/prepare';
+      const command = parseVersionTarget(value, prepare, this.workerIdentity);
+      if (this.phase !== 'serving') throw new SupervisionProtocolError('worker_not_ready', 'version commands require a serving worker');
+      try {
+        if (prepare) await this.runtime.prepareVersion!(command as WorkerPrepareVersionCommand);
+        else if (path === '/version/promote') {
+          await this.runtime.promoteVersion!(command);
+          // The signed status, runtime snapshot and on-disk descriptor follow the
+          // promoted version immediately; the descriptor keeps its own exact key set.
+          this.revision = command.revision;
+          this.contentHash = command.content_hash;
+          // Discovery cross-checks the config-ready evidence against the promoted
+          // status facts, so an in-place promotion must advance both together.
+          const promoted = this.evidence.kind === 'ready' && this.evidence.message?.status === 'config-ready' ? this.evidence.message : null;
+          if (promoted !== null) {
+            this.evidence = { kind: 'ready', message: { ...promoted, revision: command.revision, content_hash: command.content_hash } };
+          }
+        } else if (path === '/version/seal') await this.runtime.sealVersion!(command);
+        else await this.runtime.abortPreparedVersion!(command);
+      } catch (error) { rejectVersionControl(error); }
+      return { evidence: this.evidence };
     }
     if (path === '/shutdown') {
       const body = plain(value); exact(body, []);

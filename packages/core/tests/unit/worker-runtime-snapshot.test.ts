@@ -6,14 +6,8 @@ import {
   parseWorkerRuntimeSnapshot,
   WorkerRuntimeSnapshotError,
 } from '../../src/supervision';
-import {
-  cleanupRuntimeState,
-  decrementActiveRequests,
-  getActiveRequestCount,
-  incrementActiveRequests,
-  runtimeState,
-  tryAcquireHalfOpenSlot,
-} from '../../src/worker/state/runtime-state';
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import type { RuntimeUpstream } from '../../src/worker/types';
 
 const IDENTITY = {
@@ -39,7 +33,7 @@ function upstream(upstream_id: string, extra: Partial<RuntimeUpstream> = {}): Ru
 }
 
 function complete() {
-  const result = createWorkerRuntimeSnapshotFromState(IDENTITY);
+  const result = createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState);
   if (result.result.kind !== 'complete') throw new Error(`unexpected ${result.result.reason} overflow`);
   return result;
 }
@@ -61,14 +55,14 @@ function body(overrides: Record<string, unknown> = {}): Record<string, unknown> 
 }
 
 describe('worker runtime snapshot', () => {
-  beforeEach(() => cleanupRuntimeState());
-  afterEach(() => cleanupRuntimeState());
+  beforeEach(() => runtimeState.cleanup());
+  afterEach(() => runtimeState.cleanup());
 
   test('uses live active counters and recursively freezes the complete result', () => {
     runtimeState.set('z-state', { upstreams: [upstream('b')] });
     runtimeState.set('a-state', { upstreams: [upstream('a', { status: 'HALF_OPEN', last_used_time: 12 })] });
-    incrementActiveRequests('z-state', 'b');
-    incrementActiveRequests('z-state', 'b');
+    runtimeState.incrementActiveRequests('z-state', 'b');
+    runtimeState.incrementActiveRequests('z-state', 'b');
     try {
       const result = complete();
       if (result.result.kind !== 'complete') throw new Error('expected complete');
@@ -85,9 +79,26 @@ describe('worker runtime snapshot', () => {
       expect(() => ((records[0] as unknown as { last_used_time: number }).last_used_time = 999)).toThrow();
       expect((runtimeState.get('a-state')?.upstreams[0] as RuntimeUpstream).last_used_time).toBe(12);
     } finally {
-      decrementActiveRequests('z-state', 'b');
-      decrementActiveRequests('z-state', 'b');
+      runtimeState.decrementActiveRequests('z-state', 'b');
+      runtimeState.decrementActiveRequests('z-state', 'b');
     }
+  });
+
+  test('copies only the store selected for the snapshot revision', () => {
+    const candidate = createRuntimeStateStore();
+    runtimeState.set('shared', { upstreams: [upstream('a', { status: 'HALF_OPEN' })] });
+    candidate.set('shared', { upstreams: [upstream('a')] });
+    runtimeState.incrementActiveRequests('shared', 'a');
+    try {
+      const serving = complete();
+      const next = createWorkerRuntimeSnapshotFromState({ ...IDENTITY, revision: IDENTITY.revision + 1 }, candidate);
+      expect(serving).toMatchObject({ revision: IDENTITY.revision, result: { kind: 'complete', records: [
+        { state_key: 'shared', upstream_id: 'a', circuit_state: 'HALF_OPEN', active_request_count: 1 },
+      ] } });
+      expect(next).toMatchObject({ revision: IDENTITY.revision + 1, result: { kind: 'complete', records: [
+        { state_key: 'shared', upstream_id: 'a', circuit_state: 'HEALTHY', active_request_count: 0 },
+      ] } });
+    } finally { candidate.cleanup(); }
   });
 
   test('produces identical serialized bytes for different insertion orders', () => {
@@ -110,8 +121,8 @@ describe('worker runtime snapshot', () => {
 
   test('rejects duplicate IDs in real runtime state with a typed error', () => {
     runtimeState.set('state', { upstreams: [upstream('a'), upstream('a')] });
-    expect(() => createWorkerRuntimeSnapshotFromState(IDENTITY)).toThrow(WorkerRuntimeSnapshotError);
-    try { createWorkerRuntimeSnapshotFromState(IDENTITY); }
+    expect(() => createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState)).toThrow(WorkerRuntimeSnapshotError);
+    try { createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState); }
     catch (error) { expect((error as WorkerRuntimeSnapshotError).code).toBe('runtime_state_invalid'); }
   });
 
@@ -119,7 +130,7 @@ describe('worker runtime snapshot', () => {
     const upstreams = Array.from({ length: 1026 }, (_, index) => upstream(String(index)));
     Object.defineProperty(upstreams, '1025', { configurable: true, get() { throw new Error('must not read'); } });
     runtimeState.set('state', { upstreams });
-    const result = createWorkerRuntimeSnapshotFromState(IDENTITY);
+    const result = createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState);
     expect(result.result).toEqual({ kind: 'overflow', reason: 'record_count', upstream_count: 1026 });
   });
 
@@ -127,7 +138,7 @@ describe('worker runtime snapshot', () => {
     runtimeState.set('state', {
       upstreams: Array.from({ length: 1025 }, (_, index) => upstream(String(index))),
     });
-    const result = createWorkerRuntimeSnapshotFromState(IDENTITY);
+    const result = createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState);
     expect(result.result).toEqual({ kind: 'overflow', reason: 'record_count', upstream_count: 1025 });
     const wireBody = JSON.parse(JSON.stringify(result));
     expect(Buffer.byteLength(JSON.stringify(wireBody), 'utf8')).toBeLessThanOrEqual(MAX_WORKER_RUNTIME_SNAPSHOT_BODY_BYTES);
@@ -156,7 +167,7 @@ describe('worker runtime snapshot', () => {
     runtimeState.set('x'.repeat(300), {
       upstreams: Array.from({ length: 1024 }, (_, index) => upstream(String(index))),
     });
-    const result = createWorkerRuntimeSnapshotFromState(IDENTITY);
+    const result = createWorkerRuntimeSnapshotFromState(IDENTITY, runtimeState);
     expect(result.result).toMatchObject({ kind: 'overflow', reason: 'payload_bytes', upstream_count: 1024 });
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(MAX_WORKER_RUNTIME_SNAPSHOT_BODY_BYTES);
     const parsed = parseWorkerRuntimeSnapshot(JSON.parse(JSON.stringify(result)));
@@ -199,16 +210,16 @@ describe('worker runtime snapshot', () => {
 
   test('cleanup clears counters and half-open slots', () => {
     runtimeState.set('state', { upstreams: [upstream('a')] });
-    incrementActiveRequests('state', 'a');
-    expect(tryAcquireHalfOpenSlot('state', 'a')).toBe(true);
-    cleanupRuntimeState();
-    expect(getActiveRequestCount('state', 'a')).toBe(0);
-    expect(tryAcquireHalfOpenSlot('state', 'a')).toBe(true);
+    runtimeState.incrementActiveRequests('state', 'a');
+    expect(runtimeState.tryAcquireHalfOpenSlot('state', 'a')).toBe(true);
+    runtimeState.cleanup();
+    expect(runtimeState.getActiveRequestCount('state', 'a')).toBe(0);
+    expect(runtimeState.tryAcquireHalfOpenSlot('state', 'a')).toBe(true);
   });
 
   test('cleanup removes producer state before the next snapshot', () => {
     runtimeState.set('sticky-service', { upstreams: [upstream('sticky')] });
-    cleanupRuntimeState();
+    runtimeState.cleanup();
 
     const result = complete();
     if (result.result.kind !== 'complete') throw new Error('expected complete');

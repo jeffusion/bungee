@@ -46,6 +46,7 @@ function fixture(
   isMutationReady: ConfigControlApiOptions['isMutationReady'] = () => true,
   pluginControlPreflight?: ConfigControlApiOptions['pluginControlPreflight'],
   useProvider = true,
+  overrides: Pick<ConfigControlApiOptions, 'publicationBlockingReason' | 'prepareConfiguration'> = {},
 ) {
   let publicationMode = publication;
   const repository = ConfigRepository.open(':memory:');
@@ -104,6 +105,7 @@ function fixture(
   const apiOptions = { managementAuth: credential.managementAuth, repository: configurationRepositoryFixture(repository), admission, workerCount,
     clock: { now: monotonicNow }, resolveAuthToken,
     parseAggregate: parseNormalizeCompileAggregate, publicationTasks, isMutationReady, pluginControlPreflight,
+    ...overrides,
     statsApi: {
       matches: (path: string) => ['/api/stats'].includes(path),
       async handle() { return Response.json({ error: 'not_found' }, { status: 404 }); },
@@ -276,6 +278,30 @@ describe('configuration control with an explicit management provider', () => {
     expect(legacyCalls).toBe(1);
     expect(legacy.repository.getSnapshot().revision).toBe(1);
     expect(legacy.repository.getOperationState('legacy-readiness')).toBeNull();
+  });
+
+  test('explains cancelled requests and failed prepared verification without writing configuration', async () => {
+    let preparations = 0;
+    const { api, repository } = fixture(1, 'converged', undefined, undefined, undefined, false, {
+      prepareConfiguration: async (snapshot, _mutationId, signal, commit) => {
+        preparations += 1;
+        return commit({ pluginCatalogHash: snapshot.content_hash, workers: [], retired: [] }, signal, async () => false);
+      },
+    });
+    const save = (mutationId: string, signal?: AbortSignal) => api.handle(authorized('/api/config', {
+      method: 'PUT', signal, body: JSON.stringify({ expected_revision: 1, aggregate: aggregate(), mutation_id: mutationId }),
+    }));
+    const aborted = await save('aborted-save', AbortSignal.abort());
+    expect(aborted?.status).toBe(503);
+    expect(await aborted?.json()).toEqual({ error: 'control_recovering', reason: 'request_aborted' });
+    expect(preparations).toBe(0);
+    const failed = await save('failed-verification');
+    expect(failed?.status).toBe(503);
+    expect(await failed?.json()).toEqual({ error: 'control_recovering', reason: 'prepared_verification_failed' });
+    expect(preparations).toBe(1);
+    expect(repository.getSnapshot().revision).toBe(1);
+    expect(repository.getOperationState('aborted-save')).toBeNull();
+    expect(repository.getOperationState('failed-verification')).toBeNull();
   });
 
   test('authenticates before body parsing and gates valid mutations before preflight work', async () => {
@@ -812,8 +838,18 @@ describe('configuration control with an explicit management provider', () => {
         serving_complete: false,
         serving_revision: null,
         target_revision: snapshot.revision,
+        blocking_reason: null,
       },
     });
+  });
+
+  test('reports the current publication gate in runtime status', async () => {
+    const { api } = fixture(1, 'deferred', undefined, undefined, undefined, true, {
+      publicationBlockingReason: () => 'ingress_registry_stale',
+    });
+    const response = await api.handle(authorized('/api/config/runtime'));
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toMatchObject({ publication: { blocking_reason: 'ingress_registry_stale' } });
   });
 
   test('separates latest desired, publication owner, and serving evidence', async () => {
@@ -841,6 +877,7 @@ describe('configuration control with an explicit management provider', () => {
         serving_complete: false,
         serving_revision: null,
         target_revision: 3,
+        blocking_reason: 'active_publication_in_progress',
       },
     });
   });

@@ -21,8 +21,11 @@ export class RetryPlugin implements Plugin {
           await original.observationCompletion;await input.finish(original,true);
           await input.cleanup(original,input.signal);
           const cleanup=original.cleanup;
+          const cleanupSettlement=original.cleanupSettlement;
           const fallback=():ProxyRequestResult=>({...original,repairFallback:true,
-            cleanup:async()=>{try{await cleanup?.();}finally{fallbackSource.dispose();}}});
+            cleanup:async()=>{try{await cleanup?.();}finally{fallbackSource.dispose();}},
+            cleanupSettlement:()=>cleanupSettlement?.()?.finally(()=>fallbackSource.dispose()),
+          });
           if(input.signal.aborted){
             if((input.clientSignal ?? input.signal).aborted)throw input.signal.reason??new DOMException('Aborted','AbortError');
             keepFallback=true;return fallback();

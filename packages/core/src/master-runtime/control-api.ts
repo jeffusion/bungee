@@ -73,6 +73,7 @@ export type ConfigControlApiOptions = {
     deactivate(name: string): Promise<void>;
   };
   readonly isMutationReady: () => boolean | ConfigControlMutationReadiness;
+  readonly publicationBlockingReason?: () => string | null;
   readonly runtimeUpstreams?: () => Promise<Response>;
   readonly pluginCatalogApi?: {
     matches(path: string): boolean;
@@ -815,7 +816,7 @@ async function commitConfigurationMutation(
   options: ConfigControlApiOptions,
   mutation: ConfigurationMutation,
 ): Promise<Response> {
-  if (request.signal.aborted) return json({ error: 'control_recovering' }, 503);
+  if (request.signal.aborted) return json({ error: 'control_recovering', reason: 'request_aborted' }, 503);
   const protectionGuard = await options.validateManagementTransition?.(request, mutation.active.aggregate, mutation.next);
   if (protectionGuard) return protectionGuard;
   const command = Object.freeze({mutation_id:mutation.mutationId, expected_revision:mutation.expectedRevision,
@@ -874,13 +875,19 @@ async function commitConfigurationMutation(
     if (finalDataGuard) return finalDataGuard;
     if (!await auth.recheck(request) || !await auth.authorized(request, capability)) return json({error:'unauthorized'},401);
     await auth.validateWrite(request);
-    if (signal?.aborted || request.signal.aborted) return json({ error: 'control_recovering' }, 503);
+    if (signal?.aborted || request.signal.aborted) {
+      return json({ error: 'control_recovering', reason: request.signal.aborted ? 'request_aborted' : 'publication_cancelled' }, 503);
+    }
     const guard = await options.guardManagementTransition?.(request, fresh.aggregate, mutation.next, mutation.managementSetup);
     if (guard) return guard;
     const finalTransition = await options.validateManagementTransition?.(request, fresh.aggregate, mutation.next);
     if (finalTransition) return finalTransition;
-    if (verifyPrepared !== undefined && !await verifyPrepared()) return json({ error: 'control_recovering' }, 503);
-    if (signal?.aborted || request.signal.aborted) return json({ error: 'control_recovering' }, 503);
+    if (verifyPrepared !== undefined && !await verifyPrepared()) {
+      return json({ error: 'control_recovering', reason: 'prepared_verification_failed' }, 503);
+    }
+    if (signal?.aborted || request.signal.aborted) {
+      return json({ error: 'control_recovering', reason: request.signal.aborted ? 'request_aborted' : 'publication_cancelled' }, 503);
+    }
     return commitProtectedMutation(request, command, activated, options, publication, preparedRequestHash);
   };
   let result: CommitConfigurationResult | Response;
@@ -1277,6 +1284,7 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
               serving_complete: evidence.serving_complete,
               serving_revision: evidence.serving_revision,
               target_revision: snapshot!.revision,
+              blocking_reason: serializedOptions.publicationBlockingReason?.() ?? (owner !== null ? 'active_publication_in_progress' : null),
             },
           });
         }

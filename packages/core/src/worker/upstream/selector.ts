@@ -7,13 +7,13 @@
 
 import { forEach, sortBy } from 'lodash-es';
 import crypto from 'crypto';
-import type { EffectiveRouteConfig, RuntimeCandidate, UpstreamSelector } from '../types';
+import type { EffectiveRouteConfig, RuntimeCandidate } from '../types';
 import type { LoadBalancingConfig } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../../expression-engine';
 import { processDynamicValue } from '../../expression-engine';
 import { getEffectiveWeight } from '../utils/slow-start';
 import { filterByCondition } from './condition-filter';
-import { runtimeState, roundRobinCursors, getActiveRequestCount, tryAcquireHalfOpenSlot } from '../state/runtime-state';
+import type { RuntimeStateStore } from '../state/runtime-state';
 
 function getTrimmedString(value: unknown): string | undefined {
   if (typeof value === 'string') {
@@ -64,10 +64,10 @@ function healthFilter<T extends RuntimeCandidate>(upstreams: T[]): T[] {
   return upstreams.filter(u => u.status !== 'UNHEALTHY');
 }
 
-function halfOpenGate<T extends RuntimeCandidate>(stateKey: string, upstreams: T[]): T[] {
+function halfOpenGate<T extends RuntimeCandidate>(stateKey: string, upstreams: T[], runtimeState?: RuntimeStateStore): T[] {
   return upstreams.filter(u => {
     if (u.status !== 'HALF_OPEN') return true;
-    return tryAcquireHalfOpenSlot(stateKey, u.upstream_id);
+    return runtimeState?.tryAcquireHalfOpenSlot(stateKey, u.upstream_id) ?? true;
   });
 }
 
@@ -84,22 +84,20 @@ function selectWeightedRandom<T extends RuntimeCandidate>(upstreams: T[], route?
 
 
 
-function selectRoundRobin<T extends RuntimeCandidate>(stateKey: string, upstreams: T[], _route?: EffectiveRouteConfig): T | undefined {
+function selectRoundRobin<T extends RuntimeCandidate>(stateKey: string, upstreams: T[], runtimeState?: RuntimeStateStore): T | undefined {
   const healthy = healthFilter(upstreams);
   if (healthy.length === 0) return undefined;
-  const cursor = roundRobinCursors.get(stateKey) ?? 0;
-  const idx = cursor % healthy.length;
-  roundRobinCursors.set(stateKey, cursor + 1);
+  const idx = runtimeState?.nextRoundRobinIndex(stateKey, healthy.length) ?? 0;
   return healthy[idx];
 }
 
-function selectLeastRequests<T extends RuntimeCandidate>(stateKey: string, upstreams: T[], route?: EffectiveRouteConfig): T | undefined {
+function selectLeastRequests<T extends RuntimeCandidate>(stateKey: string, upstreams: T[], route?: EffectiveRouteConfig, runtimeState?: RuntimeStateStore): T | undefined {
   const healthy = healthFilter(upstreams);
   if (healthy.length === 0) return undefined;
   let best: T | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
   for (const u of healthy) {
-    const active = getActiveRequestCount(stateKey, u.upstream_id);
+    const active = runtimeState?.getActiveRequestCount(stateKey, u.upstream_id) ?? 0;
     const w = effectiveWeight(u, route);
     if (w <= 0) continue;
     const score = active / w;
@@ -135,7 +133,8 @@ function selectConsistentHash<T extends RuntimeCandidate>(
 export function selectUpstream<T extends RuntimeCandidate>(
   upstreams: T[],
   route?: EffectiveRouteConfig,
-  context?: ExpressionContext
+  context?: ExpressionContext,
+  runtimeState?: RuntimeStateStore,
 ): T | undefined {
   if (upstreams.length === 0) return undefined;
 
@@ -158,7 +157,7 @@ export function selectUpstream<T extends RuntimeCandidate>(
 
   const sortedPriorities = sortBy(Array.from(priorityGroups.keys()));
   const lb: LoadBalancingConfig | undefined =
-    route?.load_balancing ?? (route ? runtimeState.get(route.state_key ?? route.path)?.load_balancing : undefined);
+    route?.load_balancing ?? (route ? runtimeState?.get(route.state_key ?? route.path)?.load_balancing : undefined);
   const policy = lb?.policy ?? 'weighted_random';
   const stateKey = route?.state_key ?? route?.path ?? 'default';
 
@@ -166,17 +165,17 @@ export function selectUpstream<T extends RuntimeCandidate>(
     const priorityUpstreams = priorityGroups.get(priority)!;
     const healthy = healthFilter(priorityUpstreams);
     if (healthy.length === 0) continue;
-    const candidates = halfOpenGate(stateKey, healthy);
+    const candidates = halfOpenGate(stateKey, healthy, runtimeState);
     if (candidates.length === 0) continue;
 
     let selected: T | undefined;
 
     switch (policy) {
       case 'round_robin':
-        selected = selectRoundRobin(stateKey, candidates, route);
+        selected = selectRoundRobin(stateKey, candidates, runtimeState);
         break;
       case 'least_requests':
-        selected = selectLeastRequests(stateKey, candidates, route);
+        selected = selectLeastRequests(stateKey, candidates, route, runtimeState);
         break;
       case 'consistent_hash': {
         const hashKey = context ? resolveHashKey(route!, context) : undefined;
@@ -198,7 +197,3 @@ export function selectUpstream<T extends RuntimeCandidate>(
 
   return undefined;
 }
-
-export const selectUpstreamLegacy: UpstreamSelector = (upstreams) => {
-  return selectUpstream(upstreams);
-};

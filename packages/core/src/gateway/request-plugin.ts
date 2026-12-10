@@ -20,7 +20,7 @@ import type { AppConfig, RouteConfig, Service } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../expression-engine';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../worker/types';
 import { selectUpstream } from '../worker/upstream/selector';
-import { incrementActiveRequests, decrementActiveRequests, releaseHalfOpenSlot } from '../worker/state/runtime-state';
+import type { RuntimeStateStore } from '../worker/state/runtime-state';
 import { getScopedPluginRegistry, type AttemptObservationOwner, type PrecompiledHooks } from '../scoped-plugin-registry';
 import { createRequestSnapshot, deriveRequestSnapshot, readSnapshotJson, RequestBodyTooLargeError } from '../worker/request/snapshot';
 import {
@@ -52,7 +52,8 @@ import { collectPluginBodyRequirements } from '../scoped-plugin-registry';
 function isStreamingResponse(response: Response): boolean { return response.body !== null; }
 
 import type { RawResponseCompletion } from '../plugin-control/contracts';
-import { observeTransportResponse } from './body-observation-stream';
+import { observeTransportResponse, claimBodySettlementOwnership, type BodySettlementOutcome } from './body-observation-stream';
+export type { BodySettlementOutcome } from './body-observation-stream';
 import { createRequestLog, selectRequestLogApplicationFactory, hasRequestLogCollector, observeRequestLogHttp, type RequestLogApplicationFactory, type RequestLogSession, type RequestLogExecutionMetadata } from './request-log';
 import { parseBodyParserLimit } from '../config-storage/global-scalars';
 
@@ -68,6 +69,7 @@ function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch
 }
 
 export interface HandleRequestRuntimeContext {
+  runtimeState?: RuntimeStateStore;
   accessId?: string;
   servingRevision?: number;
   parentRequestId?:string;
@@ -75,6 +77,8 @@ export interface HandleRequestRuntimeContext {
   /** Core-only locked handoff: no dispatch hook or recursive preparation. */
   auxiliary?:{target:import('./contracts').GatewayDispatchTarget;parentRequestId?:string;onIdentity:(identity:import('./contracts').GatewayAuxiliaryIdentity)=>Promise<boolean>};
   onCompletion?:(completion:Promise<RawResponseCompletion>)=>void;
+  onBodySettled?: (outcome: BodySettlementOutcome) => void;
+  trackAuxiliary?: (settlement: Promise<BodySettlementOutcome>) => void;
   /** Host-only session context, never accepted from client fields. */
   transport?: 'websocket';
   webSocketRequestId?: string;
@@ -104,9 +108,16 @@ type UpstreamSelector = (
   upstreams: RuntimeUpstream[],
   route?: EffectiveRouteConfig,
   context?: ExpressionContext,
+  runtimeState?: RuntimeStateStore,
 ) => RuntimeUpstream | undefined;
 
+type SettlementFailure = { readonly error: unknown };
+type TrackSettlement = (work: Promise<unknown> | undefined) => void;
+
 type RequestTransportContext = {
+  readonly backgroundSettlements: Set<Promise<unknown>>;
+  streamFinalization?: Promise<void>;
+  finalizationFailure?: SettlementFailure;
   requestLogApplication?: RequestLogSession;
   httpExecutionMetadata?: ReturnType<RequestLogSession['createExecutionMetadataReceiver']>;
   responseOrigin?: 'upstream' | 'gateway';
@@ -122,15 +133,12 @@ type RequestTransportContext = {
   failureCode?: () => string | undefined;
 };
 
-type CleanupCapableResult = ProxyRequestResult & {
-  cleanup?: () => Promise<void>;
-};
-
-async function cleanupAttempt(result: ProxyRequestResult, signal: AbortSignal, cancelResponse = true): Promise<void> {
-  const cleanup = (result as CleanupCapableResult).cleanup;
-  const cleanupPromise = cleanup
-    ? cleanup()
+async function cleanupAttempt(result: ProxyRequestResult, signal: AbortSignal, cancelResponse = true,
+  trackBackground?: TrackSettlement): Promise<void> {
+  const cleanupPromise = result.cleanup
+    ? result.cleanup()
     : cancelResponse ? result.response.body?.cancel(signal.reason) : undefined;
+  trackBackground?.(result.cleanupSettlement?.() ?? cleanupPromise);
   if (!cleanupPromise) return;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -384,8 +392,35 @@ export async function executeHttpRequest(
   runtimeContextOrSelector: HandleRequestRuntimeContext | UpstreamSelector = {},
   selectorOverride?: UpstreamSelector,
 ): Promise<Response> {
-  const transport: RequestTransportContext = {};
+  const transport: RequestTransportContext = { backgroundSettlements: new Set() };
   const runtimeContext = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector;
+  let settlementScheduled = false;
+  const scheduleFinalSettlement = (outer: BodySettlementOutcome) => {
+    if (!runtimeContext?.onBodySettled || settlementScheduled) return;
+    settlementScheduled = true;
+    const notify = (failure?: SettlementFailure) => {
+      const outcome: BodySettlementOutcome = failure ? { clean: false, error: failure.error } : { clean: true };
+      try { runtimeContext.onBodySettled?.(outcome); } catch { /* Independent from forwarding. */ }
+    };
+    const initialFailure = outer.clean ? transport.finalizationFailure : { error: outer.error };
+    if (!transport.streamFinalization && !transport.backgroundSettlements.size) {
+      notify(initialFailure);
+      return;
+    }
+    void (async () => {
+      let failure = initialFailure;
+      try { await transport.streamFinalization; } catch (error) { failure ??= { error }; }
+      let index = 0;
+      while (index < transport.backgroundSettlements.size) {
+        const batch = [...transport.backgroundSettlements].slice(index);
+        index += batch.length;
+        for (const entry of await Promise.allSettled(batch)) {
+          if (entry.status === 'rejected') failure ??= { error: entry.reason };
+        }
+      }
+      notify(failure ?? transport.finalizationFailure);
+    })();
+  };
   const publishExecutionMetadata = () => {
     if (runtimeContext?.auxiliary) return;
     try {
@@ -401,9 +436,12 @@ export async function executeHttpRequest(
     } catch { /* diagnostic metadata cannot own forwarding */ }
   };
   let response: Response;
+  // From here on this request pipeline owns the settlement callback: every exit
+  // path below, including a thrown error, must report exactly once.
+  claimBodySettlementOwnership(runtimeContext?.onBodySettled);
   try { response = await executeHttpRequestInternal(req, config, runtimeContextOrSelector, selectorOverride, transport); }
   catch (error) {
-    transport.executionSettled = true;
+    if (!transport.finalizationFailure) transport.executionSettled = true;
     publishExecutionMetadata();
     transport.rootLogger?.finishUnreturnedBodyLogging();
     transport.requestLogApplication?.close('lost', {
@@ -413,34 +451,51 @@ export async function executeHttpRequest(
     for (const requestLogger of transport.loggers ?? []) {
       try { requestLogger.releaseUnreturnedTransportFileLog(); } catch { /* diagnostic sink failure */ }
     }
+    scheduleFinalSettlement({ clean: true });
     throw error;
   }
   transport.publishExecutionMetadata = publishExecutionMetadata;
-  publishExecutionMetadata();
-  // A repair can fall back to an earlier response. Release other attempts only
-  // once the selected client response is known, so their immutable logs stay final.
-  for (const requestLogger of transport.loggers ?? []) {
-    if (requestLogger !== transport.logger) requestLogger.releaseUnreturnedTransportFileLog();
+  try {
+    publishExecutionMetadata();
+    // A repair can fall back to an earlier response. Release other attempts only
+    // once the selected client response is known, so their immutable logs stay final.
+    for (const requestLogger of transport.loggers ?? []) {
+      if (requestLogger !== transport.logger) requestLogger.releaseUnreturnedTransportFileLog();
+    }
+    // A HEAD response never carries a body over the wire. Cancel explicitly here
+    // so the upstream stream settles inside this request's settlement barrier
+    // instead of being pulled and cancelled later by the HTTP server.
+    if (req.method.toUpperCase() === 'HEAD' && response.body !== null) {
+      try { await response.body.cancel(); }
+      catch (error) { transport.finalizationFailure ??= { error }; }
+      response = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    const requestLogger = transport.logger;
+    if (!requestLogger) return runtimeContext?.onBodySettled
+      ? observeTransportResponse(response, req.signal, () => {}, () => transport.failureCode?.(), scheduleFinalSettlement)
+      : response;
+    const recordTransport = (write: () => void) => {
+      try { write(); } catch { /* A diagnostic sink failure must not prevent forwarding. */ }
+    };
+    const status = response.status;
+    recordTransport(() => requestLogger.beginTransport(status, { routePath: transport.routePath, upstream: transport.upstream }));
+    if (transport.requestLogApplication) {
+      const accessId = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector.accessId;
+      response = observeRequestLogHttp(response, transport.requestLogApplication, accessId ?? transport.logger!.getRequestId(),
+        req.signal, parseBodyParserLimit(config.body_parser_limit), {
+          responseOrigin: transport.responseOrigin ?? 'gateway',
+          executionCause: transport.executionCause,
+          finalUpstreamResponse: transport.finalUpstreamResponse,
+        });
+    }
+    return observeTransportResponse(response, req.signal,
+      (outcome, code) => recordTransport(() => requestLogger.updateTransportOutcome(outcome, code)),
+      () => transport.failureCode?.(), scheduleFinalSettlement);
+  } catch (error) {
+    // The ownership claim above makes an unreported settlement a real leak.
+    scheduleFinalSettlement({ clean: false, error });
+    throw error;
   }
-  const requestLogger = transport.logger;
-  if (!requestLogger) return response;
-  const recordTransport = (write: () => void) => {
-    try { write(); } catch { /* A diagnostic sink failure must not prevent forwarding. */ }
-  };
-  const status = response.status;
-  recordTransport(() => requestLogger.beginTransport(status, { routePath: transport.routePath, upstream: transport.upstream }));
-  if (transport.requestLogApplication) {
-    const accessId = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector.accessId;
-    response = observeRequestLogHttp(response, transport.requestLogApplication, accessId ?? transport.logger!.getRequestId(),
-      req.signal, parseBodyParserLimit(config.body_parser_limit), {
-        responseOrigin: transport.responseOrigin ?? 'gateway',
-        executionCause: transport.executionCause,
-        finalUpstreamResponse: transport.finalUpstreamResponse,
-      });
-  }
-  return observeTransportResponse(response, req.signal,
-    (outcome, code) => recordTransport(() => requestLogger.updateTransportOutcome(outcome, code)),
-    () => transport.failureCode?.());
 }
 
 async function executeHttpRequestInternal(
@@ -451,6 +506,15 @@ async function executeHttpRequestInternal(
   transport: RequestTransportContext,
 ): Promise<Response> {
   const runtimeContext = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector;
+  const trackBackgroundSettlement: TrackSettlement = work => {
+    if (!work || !runtimeContext?.onBodySettled || transport.backgroundSettlements.has(work)) return;
+    void work.catch(() => undefined); // Preserve the rejection for the settlement barrier.
+    transport.backgroundSettlements.add(work);
+  };
+  const trackAuxiliaryOutcome = (work: Promise<BodySettlementOutcome>) => {
+    trackBackgroundSettlement(work.then(outcome => { if (!outcome.clean) throw outcome.error; }));
+  };
+  const runtimeState = runtimeContext?.runtimeState;
   const upstreamSelector = typeof runtimeContextOrSelector === 'function'
     ? runtimeContextOrSelector
     : selectorOverride ?? selectUpstream;
@@ -542,7 +606,8 @@ async function executeHttpRequestInternal(
   let lastAttemptedUpstreamId: string | undefined;
   let finalUpstreamIdForFinally: string | undefined;
   let deferFinallyToStream = false;
-  let finalized = false;
+  let finalizationPromise: Promise<void> | undefined;
+  let unstreamedResultToCleanup: ProxyRequestResult | undefined;
   let attemptLoggerCreated = false;
   let finalAttemptLogger: RequestLogger | undefined;
   let localFailureResponse: Response | undefined;
@@ -701,11 +766,7 @@ async function executeHttpRequestInternal(
   let requestBodySource: BodySource | undefined;
   const branchDisposers=new Set<()=>void>();
   const auxiliaryDisposers=new Set<()=>void>();
-  const finalizeRequest = async () => {
-    if (finalized) {
-      return;
-    }
-    finalized = true;
+  const runFinalizeRequest = async () => {
     let finalizationPhase: ReturnType<RequestLogger['startPhase']> | undefined;
     try {
 
@@ -813,22 +874,65 @@ async function executeHttpRequestInternal(
   }
     } finally {
       finalizationPhase ??= reqLogger.startPhase('request_finalization');
-      try {
-        for (const requestLogger of requestLoggers) requestLogger.stopBodyLogging();
-        for (const release of fileLogReleases.splice(0)) release();
-        for(const dispose of auxiliaryDisposers)dispose();
-        auxiliaryDisposers.clear();
-        for(const dispose of branchDisposers)dispose();
-        branchDisposers.clear();
-        requestBodySource?.dispose();
-        await dataAdmission?.release();
-        for (const release of leaseReleases.splice(0)) release();
-      } finally {
-        reqLogger.endPhase(finalizationPhase);
-        transport.executionSettled = true;
-        transport.publishExecutionMetadata?.();
+      let releaseFailure: SettlementFailure | undefined;
+      const releaseSafely = (release: () => void) => {
+        try { release(); } catch (error) { releaseFailure ??= { error }; }
+      };
+      if (unstreamedResultToCleanup) {
+        await cleanupAttempt(unstreamedResultToCleanup, req.signal, false, trackBackgroundSettlement).catch(() => undefined);
       }
+      for (const requestLogger of requestLoggers) releaseSafely(() => requestLogger.stopBodyLogging());
+      for (const release of fileLogReleases.splice(0)) releaseSafely(release);
+      for (const dispose of auxiliaryDisposers) releaseSafely(dispose);
+      auxiliaryDisposers.clear();
+      for (const dispose of branchDisposers) releaseSafely(dispose);
+      branchDisposers.clear();
+      releaseSafely(() => requestBodySource?.dispose());
+      try { await dataAdmission?.release({ strict: Boolean(runtimeContext?.onBodySettled) }); } catch (error) { releaseFailure ??= { error }; }
+      for (const release of leaseReleases.splice(0)) releaseSafely(release);
+      if (releaseFailure) transport.finalizationFailure ??= releaseFailure;
+      reqLogger.endPhase(finalizationPhase);
+      transport.executionSettled = !releaseFailure;
+      transport.publishExecutionMetadata?.();
     }
+  };
+  const finalizeRequest = (): Promise<void> => (finalizationPromise ??= runFinalizeRequest().catch(error => {
+      transport.finalizationFailure ??= { error };
+      transport.executionSettled = false;
+      throw error;
+    }));
+
+  const createStreamTeardown = (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+    const finalization = Promise.withResolvers<void>();
+    transport.streamFinalization = finalization.promise;
+    void finalization.promise.catch(() => undefined);
+    let terminalWork: Promise<void> | undefined;
+    const run = (work: () => Promise<void>) => {
+      if (!terminalWork) {
+        // Claim the terminal path before starting asynchronous work. A concurrent
+        // pull or cancel joins the chosen path and cannot register a second cleanup.
+        terminalWork = finalization.promise;
+        void work().then(finalization.resolve, finalization.reject);
+      }
+      return terminalWork;
+    };
+    const release = () => reader.releaseLock();
+    const cancelReader = async (reason?: unknown) => {
+      const cancellation = Promise.resolve().then(() => reader.cancel(reason)).then(
+        release,
+        error => {
+          release(); // A lock failure is never normal cancellation.
+          if (!req.signal.aborted || error !== req.signal.reason) throw error;
+        },
+      );
+      trackBackgroundSettlement(cancellation);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([cancellation, new Promise<void>(resolve => { timer = setTimeout(resolve, 250); })]);
+      } catch { /* The foreground remains bounded; settlement retains the failure. */ }
+      finally { if (timer !== undefined) clearTimeout(timer); }
+    };
+    return { run, release, cancelReader, started: () => terminalWork !== undefined };
   };
 
   const finalizeStreamingResponse = (
@@ -852,12 +956,14 @@ async function executeHttpRequestInternal(
     if (observed !== response.body) response = cloneResponseWithBody(response, observed as ReadableStream<Uint8Array>);
     response = observeApplicationResponse(response, result.outboundRequestJson);
     if (!isStreamingResponse(response) || !response.body) {
+      unstreamedResultToCleanup = result;
       runtimeContext?.onCompletion?.(result.completion.then(async outcome=>{await finalizeRequest();return outcome;}));
       return response;
     }
 
     deferFinallyToStream = true;
     const reader = response.body.getReader();
+    const teardown = createStreamTeardown(reader);
     const resolveOutcome = (outcome: ProtocolOutcome) => outcome;
     let protocolCompletionOutcome: ProtocolOutcome | undefined;
     void (result.protocolCompletion ?? result.streamCompletionState?.completion ?? result.completion).then(
@@ -906,70 +1012,79 @@ async function executeHttpRequestInternal(
       })();
       return settledOutcome;
     };
-    const cancelReader = async (reason?: unknown): Promise<void> => {
+    const cleanup = () => cleanupAttempt(result, req.signal, false, trackBackgroundSettlement);
+    const readFailed = async (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
       try {
-        await Promise.race([
-          reader.cancel(reason),
-          new Promise<void>((resolve) => setTimeout(resolve, 250)),
-        ]);
-      } catch {
-        // Cancellation is bounded so response teardown cannot hang.
+        const aborted = req.signal.aborted;
+        const rawCompletion = result.streamCompletionState?.completion ?? result.completion;
+        const completedOutcome = aborted ? cancellationOutcome() : await awaitProtocolCompletion(rawCompletion, req.signal);
+        const outcome: ProtocolOutcome = !aborted && completedOutcome.status === 'completed'
+          ? { status: 'failed', code: 'stream_read_failed' } : completedOutcome;
+        try { controller.error(error); } catch { /* Client already left. */ }
+        await teardown.cancelReader(error);
+        await cleanup().catch(() => undefined);
+        await settleOutcome(resolveOutcome(outcome));
+      } finally {
+        await finalizeRequest();
       }
     };
-
     const wrappedBody = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        try {
-          const { done, value } = await readWithAbort(reader, req.signal);
-          if (done) {
+        let part: Awaited<ReturnType<typeof readWithAbort>>;
+        try { part = await readWithAbort(reader, req.signal); }
+        catch (error) {
+          if (!teardown.started()) await teardown.run(() => readFailed(controller, error));
+          return;
+        }
+        if (teardown.started()) return;
+        if (!part.done) {
+          controller.enqueue(part.value);
+          return;
+        }
+        await teardown.run(async () => {
+          let failure: SettlementFailure | undefined;
+          try { teardown.release(); } catch (error) { failure = { error }; }
+          let outcome: ProtocolOutcome;
+          let closed = false;
+          try {
             const rawCompletion = result.streamCompletionState?.completion ?? result.completion;
-            let completion = await awaitProtocolCompletion(rawCompletion, req.signal);
+            outcome = await awaitProtocolCompletion(rawCompletion, req.signal);
             const nativeTurn = runtimeContext?.nativeResponses;
-            const nativeEOF = result.responseOrigin === 'upstream' && completion.status === 'completed' && !req.signal.aborted
+            const nativeEOF = result.responseOrigin === 'upstream' && outcome.status === 'completed' && !req.signal.aborted
               && nativeTurn?.connection.markHostCompleted(nativeTurn.turnId) === true;
-            // Wire EOF depends only on transport/protocol proof. Side observers
-            // finish before accounting and lease cleanup, after the client closes.
-            if (result.observationCompletion || nativeEOF) controller.close();
+            // Wire EOF may precede accounting, but settlement awaits both.
+            if (result.observationCompletion || nativeEOF) { try { controller.close(); } catch { /* Client already left. */ } closed = true; }
             await result.observationCompletion;
-            try {
-              await cleanupAttempt(result, req.signal, false);
-            } catch {
-              attemptLogger.addStep('attempt_cleanup_error', { message: 'upstream attempt cleanup failed' });
-            }
-            logger.info({ request: requestLog, httpStatus: response.status, protocolOutcome: completion.status, protocolCode: 'code' in completion ? completion.code : undefined }, 'Upstream response protocol settled');
-            await settleOutcome(resolveOutcome(completion));
-            if (!result.observationCompletion && !nativeEOF) controller.close();
-            await finalizeRequest();
-            return;
+          } catch (error) {
+            failure ??= { error };
+            try { controller.error(error); } catch { /* Client already left. */ }
+            outcome = req.signal.aborted ? cancellationOutcome() : { status: 'failed', code: 'stream_read_failed' };
+            closed = true;
           }
-
-          controller.enqueue(value);
-
-        } catch (error) {
-          const aborted = req.signal.aborted;
-          const rawCompletion = result.streamCompletionState?.completion ?? result.completion;
-          const completedOutcome = aborted
-            ? cancellationOutcome()
-            : await awaitProtocolCompletion(rawCompletion, req.signal);
-          const streamOutcome: ProtocolOutcome = !aborted && completedOutcome.status === 'completed'
-            ? { status: 'failed', code: 'stream_read_failed' }
-            : completedOutcome;
-          controller.error(error);
-          await cancelReader(error);
-          await cleanupAttempt(result, req.signal, false).catch(() => undefined);
-          await settleOutcome(resolveOutcome(streamOutcome));
-          await finalizeRequest();
-        }
+          try {
+            await cleanup().catch(() => {
+              attemptLogger.addStep('attempt_cleanup_error', { message: 'upstream attempt cleanup failed' });
+            });
+            logger.info({ request: requestLog, httpStatus: response.status, protocolOutcome: outcome.status, protocolCode: 'code' in outcome ? outcome.code : undefined }, 'Upstream response protocol settled');
+            await settleOutcome(resolveOutcome(outcome));
+          } finally {
+            await finalizeRequest();
+          }
+          if (!closed) try { controller.close(); } catch { /* Client already left. */ }
+          if (failure) throw failure.error;
+        });
       },
-      async cancel(reason) {
-        const outcome = cancellationOutcome();
-        try {
-          await cancelReader(reason);
-        } finally {
-          await cleanupAttempt(result, req.signal, false).catch(() => undefined);
-          await settleOutcome(outcome);
-          await finalizeRequest();
-        }
+      cancel(reason) {
+        return teardown.run(async () => {
+          const outcome = cancellationOutcome();
+          try {
+            await teardown.cancelReader(reason);
+            await cleanup().catch(() => undefined);
+            await settleOutcome(outcome);
+          } finally {
+            await finalizeRequest();
+          }
+        });
       },
     }, { highWaterMark: 0 });
 
@@ -996,41 +1111,39 @@ async function executeHttpRequestInternal(
 
     deferFinallyToStream = true;
     const reader = response.body.getReader();
-    let settled: Promise<void> | undefined;
-    const settle = (outcome: ProtocolOutcome): Promise<void> => {
-      if (settled) return settled;
-      settled = (async () => {
-        rootProtocolOutcome ??= outcome.status;
-        success = outcome.status === 'completed' && response.status < 400;
-        await finalizeRequest();
-      })();
-      return settled;
+    const teardown = createStreamTeardown(reader);
+    const settle = (outcome: ProtocolOutcome) => {
+      rootProtocolOutcome ??= outcome.status;
+      success = outcome.status === 'completed' && response.status < 400;
+      return finalizeRequest();
     };
 
     const wrappedBody = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        try {
-          const { done, value } = await readWithAbort(reader, req.signal);
-          if (done) {
-            await settle({ status: 'completed' });
-            controller.close();
-            return;
-          }
-          controller.enqueue(value);
-        } catch (error) {
-          await settle(req.signal.aborted ? { status: 'cancelled' } : { status: 'failed', code: 'stream_read_failed' });
-          controller.error(error);
+        let part: Awaited<ReturnType<typeof readWithAbort>>;
+        try { part = await readWithAbort(reader, req.signal); }
+        catch (error) {
+          if (!teardown.started()) await teardown.run(async () => {
+            await teardown.cancelReader(error);
+            try { await settle(req.signal.aborted ? { status: 'cancelled' } : { status: 'failed', code: 'stream_read_failed' }); }
+            finally { try { controller.error(error); } catch { /* Client already left. */ } }
+          });
+          return;
         }
+        if (teardown.started()) return;
+        if (!part.done) { controller.enqueue(part.value); return; }
+        await teardown.run(async () => {
+          try { teardown.release(); }
+          finally { await settle({ status: 'completed' }); try { controller.close(); } catch { /* Client already left. */ } }
+        });
       },
-      async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } catch {
-          // Reader teardown must not overwrite an already settled EOF outcome.
-        }
-        await settle({ status: 'cancelled' });
+      cancel(reason) {
+        return teardown.run(async () => {
+          try { await teardown.cancelReader(reason); }
+          finally { await settle({ status: 'cancelled' }); }
+        });
       },
-    });
+    }, { highWaterMark: 0 });
 
     return cloneResponseWithBody(response, wrappedBody);
   };
@@ -1190,10 +1303,15 @@ async function executeHttpRequestInternal(
         const preparation=()=>dispatch.prepareRequest!({context:dispatch.context,principal:trustedIdentity?.principal,servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection,signal:processingSignal,
           ...(crossModelHistory ? {crossModelHistory: structuredClone(crossModelHistory)} : {}),
           executeAuxiliary:async input=>{
-            const result=await executeAuxiliaryRequest(req,config,entryRoute,{...runtimeContext,crossModelHistory:undefined,parentRequestId:requestId},input,processingSignal,requestRegistry?.getDeclaredDispatchTargets(entryRoute.path)??[]);
+            // A finalized request no longer owns an auxiliary settlement slot:
+            // registering one after finalization would settle into a closed owner.
+            if(finalizationPromise)throw new DataAdmissionError(409,'request_already_finalized');
+            const result=await executeAuxiliaryRequest(req,config,entryRoute,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,parentRequestId:requestId},
+              input,processingSignal,requestRegistry?.getDeclaredDispatchTargets(entryRoute.path)??[],
+              (input.signal ? runtimeContext?.trackAuxiliary : undefined) ?? (runtimeContext?.onBodySettled ? trackAuxiliaryOutcome : undefined));
             // An explicit signal transfers cancellation to an aggregate caller; its own
             // request still owns admission, route deadlines and independent owner leases.
-            if(result.kind==='response' && !input.signal){if(finalized)result.dispose();else auxiliaryDisposers.add(result.dispose);}
+            if(result.kind==='response' && !input.signal){if(finalizationPromise)result.dispose();else auxiliaryDisposers.add(result.dispose);}
             return result;
           }});
         const prepared=await (requestRegistry?requestRegistry.runWithRequestLeases(ownerLeases,preparation):preparation());
@@ -1474,6 +1592,7 @@ async function executeHttpRequestInternal(
             currentLogger, phaseAwareHooks, branchContext, processingSignal,
             {
               managesRequestLifecycle:true,
+              trackBackgroundSettlement,
               onErrorNotified:()=>{endpointErrorNotified=true;},
               takePhysicalBudget:()=>physicalBudget.take(),
               servingRevision: runtimeContext?.servingRevision,
@@ -1558,7 +1677,7 @@ async function executeHttpRequestInternal(
           trackBodyLogTask((async()=>{const outcome=await result.completion;await completeAttempt(currentLogger,result.response.status,{routePath,upstream:selectedUpstream.target,
             protocolOutcome:outcome.status,protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,
             success:outcome.status==='completed'&&result.response.ok});})().catch(error=>logger.warn({error,requestId},'Attempt diagnostic logging failed')));},
-        cleanup:cleanupAttempt,end:(result,cancelled)=>finishAttemptObservation(result,cancelled ? 'cancelled':'failed'),
+        cleanup:(result, signal)=>cleanupAttempt(result, signal, true, trackBackgroundSettlement),end:(result,cancelled)=>finishAttemptObservation(result,cancelled ? 'cancelled':'failed'),
       }), 'onGatewayRetry');
     };
 
@@ -1573,7 +1692,7 @@ async function executeHttpRequestInternal(
     const discardBranch=async(branch:Branch,error?:unknown)=>{
       try {
         if(branch.result.drainRetryObservation)await branch.result.drainRetryObservation();
-        await cleanupAttempt(branch.result,processingSignal);
+        await cleanupAttempt(branch.result,processingSignal,true,trackBackgroundSettlement);
         await finishAttemptObservation(branch.result,'failed');
         const outcome=await branch.result.completion;
         if(branch.endpoint.status!=='HALF_OPEN')branch.logger.setRequestType('retry');
@@ -1602,12 +1721,12 @@ async function executeHttpRequestInternal(
       || (requestSnapshot.method==='POST' && (isUpstreamNetworkError(error)||isUpstreamTimeoutError(error)));
     const executeLayer=async(layer:EffectiveRouteConfig,context:MutableRequestContext,serviceIds:string[],ancestorCanSwitch=false):Promise<Branch>=>{
       processingSignal.throwIfAborted();
-      const upstreams=layerEndpoints(layer);
+      const upstreams=layerEndpoints(layer,runtimeState);
       const failoverPhase=attemptLoggerCreated ? reqLogger.startPhase('failover_coordination') : undefined;
       let coordinator: NonNullable<Awaited<ReturnType<typeof hooks.onGatewayFailover.promise>>>;
       try {
         coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,
-          references:layerReferences(config,layer),route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,
+          runtimeState,references:layerReferences(config,layer,runtimeState),route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,
           context:expressionFor(context)}),'onGatewayFailover');
       } finally { if(failoverPhase)reqLogger.endPhase(failoverPhase); }
       const useCustomSelector=upstreamSelector!==selectUpstream && !layer.service_references?.length && !layer.failover?.enabled;
@@ -1618,7 +1737,7 @@ async function executeHttpRequestInternal(
         let choice: NonNullable<Awaited<ReturnType<typeof hooks.onGatewaySelect.promise>>>;
         try {
           choice=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,
-            context:expressionFor(context),coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
+            runtimeState,context:expressionFor(context),coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
         } finally { if(selectionPhase)reqLogger.endPhase(selectionPhase); }
         if(!choice.upstream && !choice.reference)break;
         let branch:Branch|undefined;
@@ -1642,8 +1761,8 @@ async function executeHttpRequestInternal(
               {requestId,method:req.method,url:childContext.url,routeId:currentRouteId,serviceId:service.id,stage:'route'});
             const derived=deriveRequestSnapshot(requestSnapshot,childContext,{requestId,attemptId:requestId,direction:'request',stage:'outbound-request',version:serviceIds.length+1,contentType:requestSnapshot.content_type,contentEncoding:''});
             childContext.bodyHandle=derived.snapshot.bodySource?.handle();
-            incrementActiveRequests(layer.state_key ?? layer.path,reference.id);
-            frame={service,phase,context:childContext,closed:false,release:()=>{derived.dispose();decrementActiveRequests(layer.state_key ?? layer.path,reference.id);}};
+            runtimeState?.incrementActiveRequests(layer.state_key ?? layer.path,reference.id);
+            frame={service,phase,context:childContext,closed:false,release:()=>{derived.dispose();runtimeState?.decrementActiveRequests(layer.state_key ?? layer.path,reference.id);}};
             enteredServiceFrames.push(frame);
             const local=await executePreFailoverPhase(phase,childContext,{phaseName:'service',requestLog,requestId,routeId:currentRouteId,serviceName:service.name,authorizeResponse:authorizePhaseResponse});
             if(local)throw new LocalServiceResponse(local);
@@ -1655,9 +1774,9 @@ async function executeHttpRequestInternal(
             if(choice.shouldTransitionToHalfOpen)endpoint.status='HALF_OPEN';
             endpoint.last_used_time=Date.now();
             const stateKey=layer.state_key ?? layer.path;
-            incrementActiveRequests(stateKey,endpoint.upstream_id);
+            runtimeState?.incrementActiveRequests(stateKey,endpoint.upstream_id);
             let released=false;
-            const release=()=>{if(released)return;released=true;decrementActiveRequests(stateKey,endpoint.upstream_id);releaseHalfOpenSlot(stateKey,endpoint.upstream_id);};
+            const release=()=>{if(released)return;released=true;runtimeState?.decrementActiveRequests(stateKey,endpoint.upstream_id);runtimeState?.releaseHalfOpenSlot(stateKey,endpoint.upstream_id);};
             attemptNumber++;upstream=endpoint.target;transport.upstream=endpoint.target;lastAttemptedUpstreamId=endpoint.upstream_id;
             const recoveryAttempt=endpoint.status==='HALF_OPEN';
             const isFailoverAttempt=!!effectiveRoute.failover?.enabled || serviceIds.some(id=>serviceById(config,id).failover?.enabled) || attemptNumber>1;

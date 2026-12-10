@@ -1,5 +1,9 @@
-import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
-export type { PluginConfigConstraint, PluginAllowedTuplesConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type {
+  PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginConfigUpdatePolicy, PluginRuntimeScope,
+} from '@jeffusion/bungee-types';
+export type {
+  PluginConfigConstraint, PluginAllowedTuplesConstraint, PluginConfigUpdatePolicy, PluginRuntimeScope,
+} from '@jeffusion/bungee-types';
 /**
  * Plugin 系统类型定义
  */
@@ -123,6 +127,10 @@ export interface PluginManifest {
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];
   bindingConfigMode?: PluginBindingConfigMode;
+  /**
+   * 配置发布策略：static（缺省）在任何发布中替换进程；dynamic 允许在自身激活、绑定、选项与作用域均未变化时，随其他纯配置变更原地热切换。
+   */
+  configUpdate?: PluginConfigUpdatePolicy;
   services?: import('./plugin-services').PluginServiceDeclarations;
   /** Optional control-plane runtime capability. */
   ingress?: { entry: string };

@@ -510,7 +510,8 @@ test('locally generated upstream timeouts capture bodies before immutable file l
   const { logging, storage, config } = await setup();
   const root = makeCanonicalTempDir('bungee-body-log-timeout'); roots.push(root);
   const { FileLogWriter } = await import('../../../src/logger/file-log-writer');
-  const { initializeRuntimeState, runtimeState } = await import('../../../src/worker/state/runtime-state');
+  const { createRuntimeStateStore } = await import('../../../src/worker/state/runtime-state');
+  const runtimeState = createRuntimeStateStore();
   const files = new FileLogWriter(root);
   const { AccessLogWriter } = await import('../../../src/logger/access-log-writer');
   const { spyOn } = await import('bun:test');
@@ -556,7 +557,7 @@ test('locally generated upstream timeouts capture bodies before immutable file l
       if (failover) {
         cfg.services = [{ id:'timeout-service', name: 'timeout-service', failover: { enabled: true }, endpoints: cfg.routes[0]!.endpoints! }];
         cfg.routes[0]!.service_references = [{id:'timeout-reference',service_id:'timeout-service',position:0,weight:100,priority:1,is_disabled:false}]; delete cfg.routes[0]!.endpoints;
-        initializeRuntimeState(cfg);
+        runtimeState.initialize(cfg);
       }
       if (mode === 'blocked-backup') {
         const backup = runtimeState.get('timeout-service')!.upstreams.find(upstream => upstream.upstream_id === 'backup')!;
@@ -606,7 +607,7 @@ test('locally generated upstream timeouts capture bodies before immutable file l
       try {
       gateway = await createLogGateway(writer,(request,ownerId)=>{
         requestEntered=true;
-        return handleRequest(request,cfg,{logging:{...dependencies,ownerId}});
+        return handleRequest(request,cfg,{runtimeState,logging:{...dependencies,ownerId}});
       });
       const hitsBefore = upstreamHits;
       let clientSettled = false;
@@ -659,7 +660,7 @@ test('locally generated upstream timeouts capture bodies before immutable file l
       }
     }
   } finally {
-    release?.();upstreamResponse.resolve();runtimeState.clear();
+    release?.();upstreamResponse.resolve();runtimeState.cleanup();
     try { await server.stop(true); }
     finally {
       try { await stopAdmission?.(); }

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { accessLogWriter } from '../../../src/logger/access-log-writer';
+import { Database } from 'bun:sqlite';
+import { LogQueryService } from '../../../src/api/logs';
+import { StatsHandler } from '../../../src/api/handlers/stats';
+import { migrateAccessDatabase } from '../../../src/migrations/migration-manager';
+import { AccessLogWriter, accessLogWriter } from '../../../src/logger/access-log-writer';
 import { fileLogWriter, FileLogWriter } from '../../../src/logger/file-log-writer';
 import { RequestLogger, requestLogNow } from '../../../src/logger/request-logger';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -24,6 +28,78 @@ afterEach(() => {
 });
 
 describe('RequestLogSession facts and observation barriers', () => {
+  test('keeps HTTP and WebSocket attempts in the wall-clock stats window while timing them monotonically', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bungee-req-log-clock-'));
+    const db = new Database(join(dir, 'access.db'));
+    let writer: AccessLogWriter | undefined;
+    const startedAt = Math.ceil(performance.timeOrigin);
+    let wallNow = startedAt;
+    let perfNow = startedAt - performance.timeOrigin + 500;
+    const wall = spyOn(Date, 'now').mockImplementation(() => wallNow);
+    const monotonic = spyOn(performance, 'now').mockImplementation(() => perfNow);
+    try {
+      migrateAccessDatabase(db);
+      writer = new AccessLogWriter(db);
+      const query = new LogQueryService(db);
+      const http = 'http://127.0.0.1:9000';
+      const ws = 'wss://upstream/responses';
+      const logger = new RequestLogger(new Request('http://localhost/drift'), undefined, { accessLogWriter: writer });
+      logger.recordUpstreamResponse(200);
+      logger.beginTransport(200, { routePath: '/drift', upstream: http });
+      wallNow -= 100;
+      perfNow += 15;
+      logger.updateTransportOutcome('completed');
+      await logger.complete(200, { routePath: '/drift', upstream: http });
+
+      wallNow = startedAt;
+      const context = { method: 'GET', path: '/responses', transportType: 'websocket' } as const;
+      const session = new RequestLogSession(responses.websocket!(context)!, context, 'connection', '/responses',
+        { captureBody: false, accessLogWriter: writer }, undefined, undefined,
+        { requestId: 'connection', ownerId: 'worker:boot', observationOwnerId: 'worker:boot' });
+      const create = createWebSocketMessageView(JSON.stringify({ type: 'response.create', model: 'fixture', input: 'hello' }));
+      session.prepareWebSocket({ kind: 'websocket', direction: 'client', message: create });
+      session.dispatchWebSocket(create, 'dispatching', ws);
+      const opening = session.prepareWebSocket({ kind: 'websocket', direction: 'upstream', message: createWebSocketMessageView(
+        JSON.stringify({ type: 'response.created', response: { object: 'response', id: 'response', status: 'in_progress' } })) });
+      if (!opening) throw new Error('expected WebSocket operation to open');
+      await session.observeWebSocket(opening, () => true);
+      perfNow += 10;
+      session.close();
+      await writer.flush();
+
+      expect(await query.getUnifiedUpstreamStats(0, Date.now(), 'all')).toEqual([]);
+      wallNow += 20;
+      const expectedUpstreams = [
+        expect.objectContaining({ upstream: http, totalRequests: 1 }),
+        expect.objectContaining({ upstream: ws, totalRequests: 1 }),
+      ];
+      expect(await query.getUnifiedUpstreamStats(0, Date.now(), 'all')).toEqual(expectedUpstreams);
+      const dashboard = await new StatsHandler(query).getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'));
+      expect(await dashboard.json()).toMatchObject({ upstreams: expectedUpstreams });
+      const attempts = db.query("SELECT path,timestamp,duration,processing_steps FROM access_logs WHERE record_kind='attempt' ORDER BY path").all() as
+        { path: string; timestamp: number; duration: number; processing_steps: string }[];
+      expect(attempts).toMatchObject([
+        { path: '/drift', timestamp: startedAt, duration: 15 },
+        { path: '/responses', timestamp: startedAt, duration: 10 },
+      ]);
+      expect(JSON.parse(attempts[0]!.processing_steps)).toContainEqual({
+        step: 'forward_preparation', timestamp: startedAt + 15, duration: 15,
+      });
+      expect(JSON.parse(attempts[1]!.processing_steps)).toContainEqual({
+        step: 'websocket_dispatch', timestamp: startedAt, detail: { outcome: 'dispatching' },
+      });
+    } finally {
+      monotonic.mockRestore();
+      wall.mockRestore();
+      try {
+        if (writer) await writer.close();
+        else db.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   test('delayed WS identification binds a payload-free dispatch token even with capture disabled', async () => {
     const attempts: any[] = [];
     const mains: any[] = [];
@@ -592,7 +668,7 @@ describe('RequestLogger.complete', () => {
     expect(afterEof.getExecutionCause()).toBeUndefined();
   });
 
-  test('phase boundaries use one monotonic epoch and stale completion cannot close cleanup', async () => {
+  test('phase boundaries keep wall-clock anchors and stale completion cannot close cleanup', async () => {
     let now = 10;
     const clock = spyOn(performance, 'now').mockImplementation(() => now);
     const wall = spyOn(Date, 'now').mockReturnValue(9000);
@@ -621,11 +697,12 @@ describe('RequestLogger.complete', () => {
       logger.endPhase(cleanup);
       logger.endPhase(cleanup);
       expect(logger.getSteps()).toEqual([
-        {step:'forward_preparation', timestamp:performance.timeOrigin + 15, duration:5},
-        {step:'upstream_response_wait', timestamp:performance.timeOrigin + 25, duration:10},
-        {step:'response_processing', timestamp:performance.timeOrigin + 30, duration:5},
-        {step:'attempt_cleanup', timestamp:performance.timeOrigin + 37, duration:5},
+        {step:'forward_preparation', timestamp:9005, duration:5},
+        {step:'upstream_response_wait', timestamp:9015, duration:10},
+        {step:'response_processing', timestamp:9020, duration:5},
+        {step:'attempt_cleanup', timestamp:9027, duration:5},
       ]);
+      expect(entries.at(-1).timestamp).toBe(9000);
       expect(entries.at(-1).duration).toBe(20);
       expect(entries.at(-1).processingSteps).toEqual(logger.getSteps());
       expect(files).toHaveLength(1);
@@ -640,8 +717,8 @@ describe('RequestLogger.complete', () => {
         return {get value() { now = 110; return 'detail'; }};
       });
       expect(logger.getSteps().slice(-2)).toEqual([
-        {step:'sync_measure',timestamp:performance.timeOrigin + 45,duration:5,detail:{value:'detail'}},
-        {step:'async_measure',timestamp:performance.timeOrigin + 85,duration:5,detail:{value:'detail'}},
+        {step:'sync_measure',timestamp:9035,duration:5,detail:{value:'detail'}},
+        {step:'async_measure',timestamp:9075,duration:5,detail:{value:'detail'}},
       ]);
       let failSave = true;
       now = 120;
@@ -660,7 +737,8 @@ describe('RequestLogger.complete', () => {
       expect(retry.getSteps().map(step => step.step)).toEqual(['forward_preparation']);
       now = 140;
       retry.endPhase(retryCleanup);
-      expect(retry.getSteps().at(-1)).toEqual({step:'attempt_cleanup',timestamp:performance.timeOrigin + 140,duration:10});
+      expect(retry.getSteps().at(-1)).toEqual({step:'attempt_cleanup',timestamp:21,duration:10});
+      expect(entries.at(-1).timestamp).toBe(1);
       expect(entries.at(-1).duration).toBe(5);
       expect(files).toHaveLength(2);
     } finally { clock.mockRestore(); wall.mockRestore(); }
@@ -669,6 +747,7 @@ describe('RequestLogger.complete', () => {
   test('explicit phase boundaries preserve action timing, detail snapshots and token identity', () => {
     let now = 10;
     const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const wall = spyOn(Date, 'now').mockReturnValue(5000);
     const at = (offset: number) => performance.timeOrigin + offset;
     try {
       const logger = new RequestLogger(new Request('http://localhost/phases'), undefined, null);
@@ -683,17 +762,18 @@ describe('RequestLogger.complete', () => {
       logger.endPhase(plugin, at(28));
       logger.endPhase(continuation, at(30));
       expect(logger.getSteps()).toEqual([
-        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
-        { step: 'response_processing', timestamp: at(20), duration: 5 },
-        { step: 'plugin_response', timestamp: at(25), duration: 5, detail: { count: 1, plugins: ['example'] } },
-        { step: 'response_processing', timestamp: at(30), duration: 5 },
+        { step: 'forward_preparation', timestamp: 5005, duration: 5 },
+        { step: 'response_processing', timestamp: 5010, duration: 5 },
+        { step: 'plugin_response', timestamp: 5015, duration: 5, detail: { count: 1, plugins: ['example'] } },
+        { step: 'response_processing', timestamp: 5020, duration: 5 },
       ]);
-    } finally { clock.mockRestore(); }
+    } finally { clock.mockRestore(); wall.mockRestore(); }
   });
 
   test('ending a failed hook phase leaves no enclosing phase to close', () => {
     let now = 10;
     const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const wall = spyOn(Date, 'now').mockReturnValue(5000);
     const at = (offset: number) => performance.timeOrigin + offset;
     try {
       const outbound = new RequestLogger(new Request('http://localhost/phases'), undefined, null);
@@ -703,8 +783,8 @@ describe('RequestLogger.complete', () => {
       now = 25;
       outbound.endPhase();
       expect(outbound.getSteps()).toEqual([
-        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
-        { step: 'plugin_before_request', timestamp: at(20), duration: 5 },
+        { step: 'forward_preparation', timestamp: 5005, duration: 5 },
+        { step: 'plugin_before_request', timestamp: 5010, duration: 5 },
       ]);
 
       inbound.startPhase('response_processing', at(15));
@@ -713,12 +793,12 @@ describe('RequestLogger.complete', () => {
       inbound.endPhase();
       inbound.addStepWithDuration('plugin_error', at(25), at(30));
       expect(inbound.getSteps()).toMatchObject([
-        { step: 'forward_preparation', timestamp: at(15), duration: 5 },
-        { step: 'response_processing', timestamp: at(20), duration: 5 },
-        { step: 'plugin_response', timestamp: at(25), duration: 5 },
-        { step: 'plugin_error', timestamp: at(30), duration: 5 },
+        { step: 'forward_preparation', timestamp: 5005, duration: 5 },
+        { step: 'response_processing', timestamp: 5010, duration: 5 },
+        { step: 'plugin_response', timestamp: 5015, duration: 5 },
+        { step: 'plugin_error', timestamp: 5020, duration: 5 },
       ]);
-    } finally { clock.mockRestore(); }
+    } finally { clock.mockRestore(); wall.mockRestore(); }
   });
 
   test('root publishes preparation before transport and attempts cannot replace main steps', async () => {
@@ -741,6 +821,7 @@ describe('RequestLogger.complete', () => {
       patchMetadata(patch: typeof patches[number]) { patches.push(structuredClone(patch)); }}};
     let now = 10;
     const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const wall = spyOn(Date, 'now').mockReturnValue(5000);
     try {
     const root = new RequestLogger(restored.request, {accessId:requestId}, dependencies);
     const preparation = root.startRequestPreparation();
@@ -774,13 +855,13 @@ describe('RequestLogger.complete', () => {
     root.endPhase(finalization);
     expect(patches.at(-1)?.metadata.processingSteps).toEqual(root.getSteps());
     expect(root.getSteps().slice(-2)).toEqual([
-      {step:'failover_coordination',timestamp:performance.timeOrigin + 40,duration:10},
-      {step:'request_finalization',timestamp:performance.timeOrigin + 50,duration:5},
+      {step:'failover_coordination',timestamp:5030,duration:10},
+      {step:'request_finalization',timestamp:5040,duration:5},
     ]);
     const rootEntries = entries.filter(entry => entry.requestId === root.getRequestId());
     expect(rootEntries).toEqual([]);
     expect(files.filter(entry => entry.requestId === root.getRequestId())).toEqual([]);
-    } finally { clock.mockRestore(); }
+    } finally { clock.mockRestore(); wall.mockRestore(); }
   });
 
   test.each([false, true])('native storage failure preserves valid canonical content (source failure=%s)', async sourceFailure => {

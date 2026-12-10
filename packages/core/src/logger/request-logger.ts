@@ -110,6 +110,7 @@ export interface RequestLogCompletionOptions {
 export class RequestLogger {
   private requestId: string;
   private startTime: number;
+  private readonly wallStartTime: number;
   private method: string;
   private transportType: TransportType;
   private readonly linkage: { readonly recordKind: 'attempt'; readonly accessId: string; readonly operationId?: string };
@@ -293,10 +294,15 @@ export class RequestLogger {
     this.phase = undefined;
     this.appendSteps([{
       step: phase.step,
-      timestamp: endedAt,
+      timestamp: this.toWallTimestamp(endedAt),
       duration: Math.max(0, endedAt - phase.startedAt),
       ...(detail === undefined ? {} : { detail: JSON.parse(JSON.stringify(detail)) }),
     }]);
+  }
+
+  private toWallTimestamp(monotonicEpochMs: number): number {
+    // Anchor the timeline once; later wall-clock corrections must not change durations.
+    return this.wallStartTime + (monotonicEpochMs - this.startTime);
   }
 
   private appendSteps(steps: ProcessingStep[]): void {
@@ -316,6 +322,7 @@ export class RequestLogger {
     }
     this.requestId = crypto.randomUUID();
     this.startTime = requestLogNow();
+    this.wallStartTime = Date.now();
     this.phase = { step: 'forward_preparation', startedAt: this.startTime };
     const url = new URL(req.url);
     this.method = req.method;
@@ -349,7 +356,7 @@ export class RequestLogger {
     const entry = {
       step,
       detail: detail === undefined ? undefined : JSON.parse(JSON.stringify(detail)),
-      timestamp: requestLogNow(),
+      timestamp: this.toWallTimestamp(requestLogNow()),
     };
     this.appendSteps([entry]);
   }
@@ -570,7 +577,7 @@ export class RequestLogger {
     this.appendSteps([{
       step,
       detail: detail === undefined ? undefined : JSON.parse(JSON.stringify(detail)),
-      timestamp: endedAt,
+      timestamp: this.toWallTimestamp(endedAt),
       duration: Math.round(Math.max(0, endedAt - startedAt) * 100) / 100, // 四舍五入到2位小数，确保非负
     }]);
   }
@@ -731,7 +738,7 @@ export class RequestLogger {
   ): Promise<void> {
     this.finishWebSocketCapture();
     const recordedStatus = this.upstreamHttpStatus;
-    const duration = endedAt - this.startTime;
+    const duration = Math.max(0, endedAt - this.startTime);
 
     // 保存 body（如果启用）
     let reqBodyId: string | null = null;
@@ -804,7 +811,7 @@ export class RequestLogger {
       scope: 'request' as const,
       revision: this.attemptRevision + 1,
       requestId: this.requestId,
-      timestamp: this.startTime,
+      timestamp: this.wallStartTime,
       method: this.method,
       transportType: this.transportType,
       path: this.path,
@@ -849,7 +856,7 @@ export class RequestLogger {
       scope: 'request',
       revision: this.attemptRevision + 1,
       requestId: this.requestId,
-      timestamp: this.startTime,
+      timestamp: this.wallStartTime,
       method: this.method,
       transportType: this.transportType,
       path: this.path,
@@ -993,9 +1000,9 @@ export class RequestLogger {
       ...this.linkage,
       scope: 'request',
       revision: this.attemptRevision + 1,
-      requestId: this.requestId, timestamp: this.startTime, method: this.method, path: this.path,
+      requestId: this.requestId, timestamp: this.wallStartTime, method: this.method, path: this.path,
       transportType: this.transportType,
-      status: this.upstreamHttpStatus, duration: requestLogNow() - this.startTime,
+      status: this.upstreamHttpStatus, duration: Math.max(0, requestLogNow() - this.startTime),
       processingSteps: this.steps.length ? this.steps : undefined,
       requestType: this.requestType, isFailoverAttempt: this.isFailoverAttempt,
       parentRequestId: this.parentRequestId ?? undefined, attemptNumber: this.attemptNumber ?? undefined,

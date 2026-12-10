@@ -112,28 +112,30 @@ export class RequestLogSession {
   private readonly startedAt = Date.now();
   private messageTokens = new WeakMap<RequestLogWebSocketEvent['message'], object>();
   private dispatches = new WeakMap<object, {
-    entry: AccessLogEntry; operationId?: string; ended: boolean;
+    entry: AccessLogEntry; operationId?: string; ended: boolean; monotonicStartedAt: number;
   }>();
-  private readonly executions = new Map<string, { entry: AccessLogEntry; ended: boolean }>();
+  private readonly executions = new Map<string, { entry: AccessLogEntry; ended: boolean; monotonicStartedAt: number }>();
   private operationMessages = new WeakMap<object, string>();
 
   dispatchWebSocket(message: RequestLogWebSocketEvent['message'], outcome: 'dispatching' | 'queued' | 'dropped' | 'failed', upstream: string): void {
     if (this.stopped || outcome === 'dropped') return;
     const token = this.messageTokens.get(message);
     if (!token) return;
-    const now = requestLogNow();
+    const monotonicNow = requestLogNow();
     let dispatch = this.dispatches.get(token);
     if (!dispatch) {
       if (outcome !== 'dispatching') return;
-      dispatch = { ended: false, entry: { requestId: randomUUID(), scope: 'request', revision: 0, recordKind: 'attempt', accessId: this.accessId,
-        timestamp: now, method: 'WS', path: this.context.path, status: null, duration: 0, transportType: 'websocket',
+      const wallNow = Date.now();
+      dispatch = { ended: false, monotonicStartedAt: monotonicNow, entry: { requestId: randomUUID(), scope: 'request', revision: 0, recordKind: 'attempt', accessId: this.accessId,
+        timestamp: wallNow, method: 'WS', path: this.context.path, status: null, duration: 0, transportType: 'websocket',
         routePath: this.routePath, upstream, attemptUpstream: upstream, attemptNumber: 1, requestType: 'final',
         transportOutcome: 'unknown', processingSteps: [] } };
       this.dispatches.set(token, dispatch);
       const id = this.operationMessages.get(token);
       if (id) this.bindExecution(id, dispatch);
     }
-    dispatch.entry.processingSteps!.push({ step: 'websocket_dispatch', timestamp: now, detail: { outcome } });
+    dispatch.entry.processingSteps!.push({ step: 'websocket_dispatch',
+      timestamp: dispatch.entry.timestamp + (monotonicNow - dispatch.monotonicStartedAt), detail: { outcome } });
     if (outcome === 'failed') { dispatch.entry.transportOutcome = 'failed'; dispatch.entry.transportCode = 'websocket_send_failed'; }
     if (dispatch.operationId) this.writeExecution(dispatch.entry);
   }
@@ -151,7 +153,7 @@ export class RequestLogSession {
     } catch { /* diagnostic sink cannot own the operation */ }
   }
 
-  private bindExecution(id: string, dispatch: { entry: AccessLogEntry; operationId?: string; ended: boolean }): void {
+  private bindExecution(id: string, dispatch: { entry: AccessLogEntry; operationId?: string; ended: boolean; monotonicStartedAt: number }): void {
     if (!this.open.has(id) || dispatch.operationId) return;
     dispatch.operationId = id;
     dispatch.entry.operationId = id;
@@ -499,7 +501,7 @@ export class RequestLogSession {
           && !event.hostedErrorOutcome && operation.candidate?.basis === 'protocol') {
           execution.entry.protocolOutcome = result.state === 'succeeded' ? 'completed' : result.state;
           execution.entry.protocolCode = result.code;
-          execution.entry.duration = requestLogNow() - execution.entry.timestamp;
+          execution.entry.duration = Math.max(0, requestLogNow() - execution.monotonicStartedAt);
           execution.ended = true;
           this.writeExecution(execution.entry);
         }
@@ -628,7 +630,7 @@ export class RequestLogSession {
     const execution = this.executions.get(id);
     if (execution) {
       this.executions.delete(id);
-      if (!execution.ended) { execution.entry.duration = requestLogNow() - execution.entry.timestamp; execution.ended = true; }
+      if (!execution.ended) { execution.entry.duration = Math.max(0, requestLogNow() - execution.monotonicStartedAt); execution.ended = true; }
       this.writeExecution(execution.entry);
     }
     operation.closed = { observation, observationEndedAt: endedAt };

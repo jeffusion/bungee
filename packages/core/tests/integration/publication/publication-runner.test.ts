@@ -299,6 +299,47 @@ describe('publication phase diagnostics', () => {
     expect(spawns).toBe(0); expect(generations).toBe(0); expect(releases).toBe(0);
   });
 
+  test.each([false, true, undefined])('startup defers live drain and releases only with host proof (%s)', async (proven) => {
+    const old = servingWorker(0, 'adopted');
+    const serving = servingWorker(1, 'adopted');
+    const harness = publicationHarness([old], { recoveringMaster: true });
+    harness.active.operation.state = 'draining';
+    const events: string[] = [];
+    for (const method of ['drainStatus', 'send', 'terminate']) {
+      old.process[method] = async () => { events.push(method); throw new Error('startup must not drain a worker'); };
+    }
+    const memberId = old.process.identity.worker_instance_id;
+    harness.options.repository.getPublicationRetirement = () => ({
+      members: [{ identity: old.process.identity, start_deadline_ns: null }],
+      evidence: [{ member_id: memberId, start_deadline_ns: null }],
+    });
+    harness.options.repository.stopPublicationRetirement = (_id: string, reason: string) => { events.push(reason); };
+    harness.options.repository.markPublicationRetirementReleased = () => { events.push('released'); };
+    harness.options.recoveredActive = { workers: [serving], admission: {
+      ...(await harness.options.admission.prepare()),
+      releaseRetiredAfterExitProof: async () => { events.push('release'); },
+    } };
+    harness.options.deferLiveDrain = true;
+    if (proven !== undefined) harness.options.confirmPreviousWorkersExited = async (workers: readonly unknown[]) => {
+      expect(workers).toEqual([serving]);
+      events.push('proof');
+      return proven;
+    };
+
+    const outcome = await runPublication(harness.options, harness.active, [old]);
+
+    expect(outcome.serving).toEqual([serving]);
+    if (proven) {
+      expect(events).toEqual(['proof', 'release', 'released']);
+      expect(outcome).toMatchObject({ kind: 'degraded', error_code: 'old_worker_drain_failed' });
+      expect(harness.active.finalOutcome).toMatchObject({ outcome: 'degraded', old_workers_exited: true });
+    } else {
+      expect(events).toEqual(proven === undefined ? ['exit_unknown'] : ['proof', 'exit_unknown']);
+      expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering' });
+      expect(harness.active.finalOutcome).toBeUndefined();
+    }
+  });
+
   test('denies draining recovery creation before fencing a generation or attempt', async () => {
     const harness = publicationHarness([], { recoveringMaster: true });
     harness.active.operation.state = 'draining';

@@ -63,6 +63,31 @@ describe('parsePluginManifestText', () => {
     }
   });
 
+  test('configUpdate defaults to static and only stateless worker hooks may declare dynamic', () => {
+    expect(parsePluginManifestText(JSON.stringify(manifest())).configUpdate).toBeUndefined();
+    expect(parsePluginManifestText(JSON.stringify(manifest({ configUpdate: 'static' }))).configUpdate).toBe('static');
+    expect(parsePluginManifestText(JSON.stringify(manifest({ configUpdate: 'dynamic' }))).configUpdate).toBe('dynamic');
+    for (const value of ['hot', 'in-place', 1, null, true]) rejects(manifest({ configUpdate: value }), 'configUpdate');
+
+    const dynamic = (overrides: Record<string, unknown>) => manifest({ configUpdate: 'dynamic', ...overrides });
+    rejects(dynamic({ capabilities: ['api', 'dynamicRuntimeLoad'] }), 'dynamic configUpdate requires');
+    rejects(dynamic({
+      capabilities: ['hooks', 'dynamicRuntimeLoad', 'requestLogging'],
+      ingress: { entry: 'ingress/index.ts' }, runtimeScope: 'global',
+    }), 'request logging');
+    rejects(dynamic({ ingress: { entry: 'ingress/index.ts' } }), 'ingress');
+    rejects(dynamic({
+      capabilities: ['hooks', 'dynamicRuntimeLoad', 'controlPlane'],
+      control: { entry: 'server/control.ts', rpc: [] },
+    }), 'control plane');
+    rejects(dynamic({
+      capabilities: ['hooks', 'dynamicRuntimeLoad', 'controlPlane'],
+      control: { entry: 'server/control.ts', rpc: [] }, management: { loginComponent: 'Login' },
+    }), 'management');
+    rejects(dynamic({ services: { provides: [{ id: 'counter', version: 1, process: 'worker' }] } }), 'service');
+    rejects({ ...credentialManifest({ allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }] }), configUpdate: 'dynamic' }, 'upstream source');
+  });
+
   test('derives the host version from the core package', () => {
     expect(CORE_HOST_VERSION).toBe(corePackage.version);
   });

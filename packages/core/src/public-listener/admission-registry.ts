@@ -1,5 +1,6 @@
 import { validateDigest } from '../config-storage/repository-validation';
 import { isLowercaseUuid } from '../config-storage/validation';
+import type { TrustedServingTarget } from '../config-worker/private-transport';
 import {
   MasterConfigPublicationError,
   type PreparedWorkerAdmission,
@@ -20,6 +21,24 @@ const SERVING_FIELDS = new Set([
   'process', 'revision', 'content_hash', 'plugin_catalog_hash', 'private_port', 'publication',
 ]);
 const EMPTY_ADMISSION: readonly ServingConfigWorker[] = Object.freeze([]);
+
+/** Freezes the serving target for a worker whose boot nonce has been verified; absent evidence yields none. */
+export function servingTargetForWorker(
+  worker: ServingConfigWorker,
+  ingressBootNonce?: string,
+): TrustedServingTarget | undefined {
+  if (worker.boot_nonce === undefined) return undefined;
+  return Object.freeze({
+    master_generation: worker.process.identity.master_generation,
+    worker_instance_id: worker.process.identity.worker_instance_id,
+    boot_nonce: worker.boot_nonce,
+    worker_slot: worker.process.slot,
+    revision: worker.revision,
+    content_hash: worker.content_hash,
+    plugin_catalog_hash: worker.plugin_catalog_hash,
+    ...(ingressBootNonce === undefined ? {} : { ingress_boot_nonce: ingressBootNonce }),
+  });
+}
 
 function invalid(): never {
   throw new MasterConfigPublicationError('invalid_options', 'serving worker admission evidence is invalid');
@@ -134,9 +153,10 @@ export class WorkerAdmissionRegistry implements WorkerAdmissionController {
     return this.admitted;
   }
 
-  acquire(): { readonly worker: ServingConfigWorker | null; release(): void } {
+  acquire(): { readonly worker: ServingConfigWorker | null; readonly servingTarget?: TrustedServingTarget; release(): void } {
     // Public traffic and the handoff barrier belong to the ingress registry.
-    return { worker: this.select(), release() {} };
+    const worker = this.select();
+    return { worker, servingTarget: worker === null ? undefined : servingTargetForWorker(worker), release() {} };
   }
 
   clear(): void {

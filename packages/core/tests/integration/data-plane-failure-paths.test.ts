@@ -1,3 +1,5 @@
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
@@ -10,9 +12,6 @@ import type { PluginRegistry } from '../../src/plugin-registry';
 
 const originalFetch = global.fetch;
 let handleRequest: typeof import('../../src/worker/request/handler').handleRequest;
-let initializeRuntimeState: typeof import('../../src/worker/state/runtime-state').initializeRuntimeState;
-let runtimeState: typeof import('../../src/worker/state/runtime-state').runtimeState;
-let getActiveRequestCount: typeof import('../../src/worker/state/runtime-state').getActiveRequestCount;
 let proxyRequest: typeof import('../../src/worker/request/proxy').proxyRequest;
 let isManagedUpstreamAccessError: typeof import('../../src/worker/request/proxy').isManagedUpstreamAccessError;
 
@@ -33,7 +32,6 @@ const manifest = {
 beforeAll(async () => {
 
   ({ handleRequest } = await import('../../src/worker/request/handler'));
-  ({ initializeRuntimeState, runtimeState, getActiveRequestCount } = await import('../../src/worker/state/runtime-state'));
   ({ proxyRequest, isManagedUpstreamAccessError } = await import('../../src/worker/request/proxy'));
 });
 
@@ -47,7 +45,7 @@ afterEach(() => {
   global.fetch = originalFetch;
   setPluginRegistry(null);
   setBoundControlClientProvider(null);
-  runtimeState.clear();
+  runtimeState.cleanup();
 });
 
 describe('data-plane final regressions', () => {
@@ -120,11 +118,11 @@ describe('data-plane final regressions', () => {
       }],
       routes: [{ path: '/v1/chat', service_references:[{id:'ref-'+('managed-policy-service'),service_id:'managed-policy-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const response = await handleRequest(new Request('http://proxy.test/v1/chat', {
       method: 'POST', body: JSON.stringify({ input: 'hello' }),
       headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
     expect(response.status).toBe(503);
     expect(controlCalls).toBe(0);
     expect(fetchCalls).toBe(0);
@@ -169,7 +167,7 @@ describe('data-plane final regressions', () => {
       }],
       routes: [{ path: '/v1/chat', service_references:[{id:'ref-'+('managed-service'),service_id:'managed-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     const response = await handleRequest(
       new Request('http://proxy.test/v1/chat', {
@@ -177,7 +175,7 @@ describe('data-plane final regressions', () => {
         body: JSON.stringify({ input: 'hello' }),
         headers: { 'content-type': 'application/json' },
       }),
-      config,
+      config, { runtimeState },
     );
 
     expect(response.status).toBe(503);
@@ -195,7 +193,7 @@ describe('data-plane final regressions', () => {
         if (status === 200) controller.close();
       },
       async cancel() {
-        cancelStartedActive = getActiveRequestCount('sse-service', 'first');
+        cancelStartedActive = runtimeState.getActiveRequestCount('sse-service', 'first');
         await cancel?.();
       },
     }), { status, headers: { 'content-type': 'text/event-stream' } });
@@ -205,7 +203,7 @@ describe('data-plane final regressions', () => {
         first = false;
         return sse(503, async () => await firstCancel);
       }
-      secondFetchActive = getActiveRequestCount('sse-service', 'first');
+      secondFetchActive = runtimeState.getActiveRequestCount('sse-service', 'first');
       return sse(200);
     }) as unknown as typeof fetch;
 
@@ -220,23 +218,26 @@ describe('data-plane final regressions', () => {
       }],
       routes: [{ path: '/stream', service_references:[{id:'ref-'+('sse-service'),service_id:'sse-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const responsePromise = handleRequest(new Request('http://proxy.test/stream', {
       method: 'POST',
       body: JSON.stringify({ stream: true }),
       headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
     await new Promise(resolve => setTimeout(resolve, 20));
     releaseFirstCancel();
     const response = await responsePromise;
     await response.text();
     expect(cancelStartedActive).toBe(1);
     expect(secondFetchActive).toBe(0);
-    expect(getActiveRequestCount('sse-service', 'first')).toBe(0);
-    expect(getActiveRequestCount('sse-service', 'second')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('sse-service', 'first')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('sse-service', 'second')).toBe(0);
   });
 
-  test('never-cancelled 503 SSE stops retry after the bounded teardown deadline', async () => {
+  test('503 SSE stops retry at the deadline but keeps waiting for actual upstream cleanup', async () => {
+    const cancelGate = Promise.withResolvers<void>();
+    const bodySettled = Promise.withResolvers<unknown>();
+    const settlements: unknown[] = [];
     let fetchCount = 0;
     let cancelCalled = false;
     global.fetch = (async () => {
@@ -247,7 +248,7 @@ describe('data-plane final regressions', () => {
         },
         cancel() {
           cancelCalled = true;
-          return new Promise<void>(() => {});
+          return cancelGate.promise;
         },
       }), { status: 503, headers: { 'content-type': 'text/event-stream' } });
     }) as unknown as typeof fetch;
@@ -262,7 +263,7 @@ describe('data-plane final regressions', () => {
       }],
       routes: [{ path: '/stuck', service_references:[{id:'ref-'+('stuck-service'),service_id:'stuck-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     // Control the cleanup deadline itself: wall-clock elapsed time also includes
     // CI scheduling and logging delays, which do not measure its configured cap.
@@ -290,21 +291,30 @@ describe('data-plane final regressions', () => {
         method: 'POST',
         body: JSON.stringify({ stream: true }),
         headers: { 'content-type': 'application/json' },
-      }), config).then((response) => { settled = true; return response; });
+      }), config, { runtimeState, onBodySettled: outcome => {
+        settlements.push(outcome);
+        bodySettled.resolve(outcome);
+      } }).then((response) => { settled = true; return response; });
       const expire = await deadline;
 
       expect(cancelCalled).toBe(true);
       expect(settled).toBe(false);
       expect(fetchCount).toBe(1);
-      expect(getActiveRequestCount('stuck-service', 'stuck')).toBe(1);
+      expect(runtimeState.getActiveRequestCount('stuck-service', 'stuck')).toBe(1);
       expire();
       const response = await pending;
 
       expect(response.status).toBe(503);
       expect(fetchCount).toBe(1);
-      expect(getActiveRequestCount('stuck-service', 'stuck')).toBe(0);
-      expect(getActiveRequestCount('stuck-service', 'never')).toBe(0);
+      expect(runtimeState.getActiveRequestCount('stuck-service', 'stuck')).toBe(0);
+      expect(runtimeState.getActiveRequestCount('stuck-service', 'never')).toBe(0);
+      await response.text();
+      expect(settlements).toEqual([]);
+      cancelGate.resolve();
+      expect(await bodySettled.promise).toEqual({ clean: true });
+      expect(settlements).toEqual([{ clean: true }]);
     } finally {
+      cancelGate.resolve();
       timer.mockRestore();
       if (cleanupTimer) clearTimeout(cleanupTimer);
     }
@@ -350,17 +360,17 @@ describe('data-plane final regressions', () => {
       }],
       routes: [{ path: '/cancel', service_references:[{id:'ref-'+('cancel-service'),service_id:'cancel-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     const response = await handleRequest(new Request('http://proxy.test/cancel', {
       method: 'POST',
       body: JSON.stringify({ stream: true }),
       headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
     await response.body?.cancel('client closed');
 
     const upstream = runtimeState.get('cancel-service')?.upstreams[0];
-    expect(getActiveRequestCount('cancel-service', 'cancel')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('cancel-service', 'cancel')).toBe(0);
     expect(upstream?.consecutive_failures).toBe(0);
   });
 
@@ -376,12 +386,12 @@ describe('data-plane final regressions', () => {
       services: [{ id:'unread', name: 'unread', endpoints: [{ id: 'first', target: 'https://unread.example.test' }] }],
       routes: [{ path, service_references:[{id:'ref-'+('unread'),service_id:'unread',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const { createGatewayHooks, runWithGatewayHooks } = await import('../../src/gateway/runtime');
     const gatewayHooks = createGatewayHooks();
     registerRequestLogs(gatewayHooks);
     const response = await runWithGatewayHooks(gatewayHooks, () =>
-      handleRequest(new Request(`http://proxy.test${path}`), config, { logging: { accessLogWriter } }));
+      handleRequest(new Request(`http://proxy.test${path}`), config, { runtimeState, logging: { accessLogWriter } }));
     await response.body?.cancel('closed without reading');
     await accessLogWriter.flush();
     const db = accessLogWriter.getDatabase();
@@ -392,6 +402,131 @@ describe('data-plane final regressions', () => {
       db.query('DELETE FROM access_logs WHERE path = ?').run(path);
     }
   });
+
+  const settlementConfig = { routes: [{ id: 'settlement', path: '/settlement', endpoints: [{
+    id: 'settlement-up', target: 'https://settlement.example.test',
+  }] }] } satisfies import('@jeffusion/bungee-types').AppConfig;
+
+  for (const ending of ['eof', 'cancel']) {
+    test(`logging disabled: ${ending} does not settle before request finalization`, async () => {
+      const hookStarted = Promise.withResolvers<void>();
+      const hookGate = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<unknown>();
+      const calls: unknown[] = [];
+      const { createPluginHooks } = await import('../../src/hooks');
+      const hooks = createPluginHooks();
+      let finished = false;
+      hooks.onFinally.tapPromise('settlement', async () => {
+        hookStarted.resolve();
+        await hookGate.promise;
+        finished = true;
+      });
+      const phase = { hooks, handlers: [], metadata: { pluginCount: 0 }, hasStreamCallbacks: false,
+        hasResponseCallbacks: false, hasRawResponseCallbacks: false, hasInterceptCallbacks: false };
+      const { getScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
+      const previous = getScopedPluginRegistry();
+      setScopedPluginRegistry({
+        dispatchRequest: async () => undefined,
+        runWithRequestLeases: (_: unknown, run: () => unknown) => run(),
+        getPrecompiledHooks: () => ({
+          routePhase: phase, upstreamPhase: { ...phase, hooks: createPluginHooks() }, routePrecompiled: phase,
+          servicePhase: null, globalPrecompiled: null,
+          inbound: { onResponse: async (res: Response) => res, onStreamChunk: async (chunk: unknown) => [chunk],
+            onFlushStream: async (chunks: unknown[]) => chunks, onError: async () => {} },
+        }),
+      } as unknown as import('../../src/scoped-plugin-registry').ScopedPluginRegistry);
+      global.fetch = (async () => ending === 'eof' ? new Response('finite') : new Response(new ReadableStream<Uint8Array>({}))) as typeof fetch;
+      runtimeState.initialize(settlementConfig);
+      try {
+        const response = await handleRequest(new Request('http://proxy.test/settlement'), settlementConfig, {
+          runtimeState, onBodySettled(outcome) {
+            calls.push([outcome, finished, runtimeState.getActiveRequestCount('settlement', 'settlement-up')]);
+            settled.resolve(outcome);
+          },
+        });
+        expect(response.status).toBe(200);
+        const consume = ending === 'eof' ? response.text() : response.body!.cancel();
+        await hookStarted.promise;
+        expect(calls).toEqual([]);
+        hookGate.resolve();
+        await consume;
+        expect(await settled.promise).toEqual({ clean: true });
+        expect(calls).toEqual([[{ clean: true }, true, 0]]);
+      } finally { hookGate.resolve(); setScopedPluginRegistry(previous); }
+    });
+  }
+
+  for (const fail of [false, true]) {
+    test(`front response cancellation preserves actual ${fail ? 'failed' : 'delayed'} upstream cancellation evidence`, async () => {
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<unknown>();
+      const calls: unknown[] = [];
+      const error = new Error('upstream cancellation rejected');
+      const upstream = new ReadableStream<Uint8Array>({ cancel() { started.resolve(); return gate.promise; } });
+      global.fetch = (async () => new Response(upstream)) as typeof fetch;
+      runtimeState.initialize(settlementConfig);
+      try {
+        const response = await handleRequest(new Request('http://proxy.test/settlement'), settlementConfig, {
+          runtimeState, onBodySettled: value => { calls.push(value); settled.resolve(value); },
+        });
+        expect(response.status).toBe(200);
+        const cancel = response.body!.cancel();
+        await started.promise;
+        if (fail) gate.reject(error);
+        await cancel;
+        if (!fail) {
+          expect(calls).toEqual([]);
+          expect(upstream.locked).toBe(true);
+          gate.resolve();
+        }
+        const expected = fail ? { clean: false, error } : { clean: true };
+        expect(await settled.promise).toEqual(expected);
+        expect(calls).toEqual([expected]);
+        expect(upstream.locked).toBe(false);
+      } finally { gate.resolve(); }
+    });
+  }
+
+  for (const mode of ['disconnect', 'head', 'empty']) {
+    test(`Bun transport settles ${mode} after the gateway releases its active request`, async () => {
+      const controller = new AbortController();
+      const settled = Promise.withResolvers<void>();
+      const calls: unknown[] = [];
+      const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+        if (request.method === 'HEAD') return mode === 'empty' ? new Response(null, { status: 204 }) : new Response('finite');
+        return new Response(new ReadableStream<Uint8Array>({
+          start(output) { output.enqueue(new TextEncoder().encode('data: live\n\n')); },
+        }), { headers: { 'content-type': 'text/event-stream' } });
+      } });
+      const config = structuredClone(settlementConfig);
+      config.routes[0]!.endpoints[0]!.target = upstream.url.origin;
+      runtimeState.initialize(config);
+      const worker = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => handleRequest(request, config, {
+        runtimeState, onBodySettled(outcome) {
+          calls.push([outcome, runtimeState.getActiveRequestCount('settlement', 'settlement-up')]);
+          settled.resolve();
+        },
+      }) });
+      try {
+        const response = await fetch(new URL('/settlement', worker.url), {
+          method: mode === 'disconnect' ? 'GET' : 'HEAD', signal: controller.signal,
+        });
+        expect(response.status).toBe(mode === 'empty' ? 204 : 200);
+        if (mode === 'disconnect') {
+          const reader = response.body!.getReader();
+          try { expect((await reader.read()).done).toBe(false); controller.abort(); }
+          finally { reader.releaseLock(); }
+        } else expect(await response.text()).toBe('');
+        await settled.promise;
+        expect(calls).toEqual([[{ clean: true }, 0]]);
+      } finally {
+        controller.abort();
+        worker.stop(true);
+        upstream.stop(true);
+      }
+    });
+  }
 });
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());

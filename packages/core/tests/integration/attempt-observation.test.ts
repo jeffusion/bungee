@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppConfig } from '@jeffusion/bungee-types';
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
-const { initializeRuntimeState } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 const { handleRequest } = await import('../../src/worker/request/handler');
 import type { AttemptObservationEvent } from '../../src/hooks/plugin-hooks';
 const { createAttemptResponseObserver } = await import('../../src/worker/response/attempt-observation');
@@ -171,12 +172,13 @@ async function setup(options: { twoUpstreams?: boolean; retry?: boolean; interce
   const result = await registry.initializeFromConfig(config);
   expect(result.failed).toBe(0);
   setScopedPluginRegistry(registry);
-  initializeRuntimeState(config);
+  runtimeState.initialize(config);
   (globalThis as typeof globalThis & Record<string, any>)[stateKey] = { events: [], business: 0, order: [], rawMeta: null, lateWrites: 0, lateInvalidations: 0 };
   return { config, registry };
 }
 
 afterEach(async () => {
+  runtimeState.cleanup();
   globalThis.fetch = originalFetch;
   setScopedPluginRegistry(null);
   for (const registry of registries.splice(0)) await registry.destroy();
@@ -194,7 +196,7 @@ describe('attempt observation lifecycle', () => {
     }) as typeof fetch);
     const response = await handleRequest(new Request('http://local/attempt', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'model', messages: [] }),
-    }), config);
+    }), config, { runtimeState });
     expect(await response.json()).toEqual({ ok: true });
     await waitForObservation('request-end');
     const events = state().events.filter(({ event }) => event.phase === 'request');
@@ -212,7 +214,7 @@ describe('attempt observation lifecycle', () => {
     try {
       const response = await handleRequest(new Request('http://local/attempt', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"input":"hello"}',
-      }), config);
+      }), config, { runtimeState });
       expect(response.status).toBe(200);
       expect(fetchCalls).toBe(1);
       const { delay } = await control.deadline;
@@ -242,7 +244,7 @@ describe('attempt observation lifecycle', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-private': 'not-observable' },
       body: JSON.stringify({ message: 'snapshot' }),
-    }), config);
+    }), config, { runtimeState });
     await response.text();
     await waitForObservation('request-end');
     expect(state().events.filter(({ event }) => event.phase === 'selected')).toHaveLength(1);
@@ -266,7 +268,7 @@ describe('attempt observation lifecycle', () => {
     try {
       const response = await handleRequest(new Request('http://local/attempt', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"message":"no observer"}',
-      }), config);
+      }), config, { runtimeState });
       expect(await response.text()).toBe('ok');
       expect(clonedValues).not.toContain('{"message":"no observer"}');
     } finally {
@@ -282,7 +284,7 @@ describe('attempt observation lifecycle', () => {
       if (calls === 1) throw new Error('network unavailable');
       return new Response('{}', { headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     await response.text();
     await waitForObservation('request-end');
     const selected = state().events.filter(({ event }) => event.phase === 'selected').map(({ event }) => event);
@@ -299,7 +301,7 @@ describe('attempt observation lifecycle', () => {
     globalThis.fetch = consumingUpstreamFetch((async () => ++calls === 1
       ? new Response('retry', { status: 503 })
       : new Response('{}', { headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch);
-    const retryResponse = await handleRequest(new Request('http://local/attempt'), retrySetup.config);
+    const retryResponse = await handleRequest(new Request('http://local/attempt'), retrySetup.config, { runtimeState });
     await retryResponse.text();
     await waitForObservation('request-end');
     const retryIds = state().events.filter(({ event }) => event.phase === 'selected').map(({ event }) => event.attemptId);
@@ -321,7 +323,7 @@ describe('attempt observation lifecycle', () => {
         async cancel(){cancelled=true;started();await gate;released=true;},
       }),{status:mode==='retry'?503:500,headers:{'content-type':'application/json'}});
     }) as unknown as typeof fetch);
-    const pending=handleRequest(new Request('http://local/attempt'),config);
+    const pending=handleRequest(new Request('http://local/attempt'),config, { runtimeState });
     try {await cancellation;await Bun.sleep(10);expect(cancelled).toBe(true);expect(calls).toBe(1);
       release();const response=await pending;expect(response.status).toBe(200);expect(await response.json()).toEqual({ok:true});await waitForObservation('request-end');expect(calls).toBe(2);
     } finally {release();}
@@ -330,7 +332,7 @@ describe('attempt observation lifecycle', () => {
   test('closes the selected attempt when retry cleanup fails', async () => {
     const { config } = await setup({ retry: true, rawCleanupThrows: true });
     globalThis.fetch = consumingUpstreamFetch((async () => new Response('retry', { status: 503 })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(response.status).toBeGreaterThanOrEqual(400);
     expect(state().events.filter(({ event }) => event.phase === 'selected')).toHaveLength(1);
     expect(state().events.filter(({ event }) => event.phase === 'end')).toMatchObject([
@@ -343,7 +345,7 @@ describe('attempt observation lifecycle', () => {
     const { config } = await setup({ intercept: true });
     let fetchCalls = 0;
     globalThis.fetch = consumingUpstreamFetch((async () => { fetchCalls++; return new Response('unexpected'); }) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(await response.text()).toBe('local');
     await waitForObservation('request-end');
     expect(fetchCalls).toBe(0);
@@ -358,7 +360,7 @@ describe('attempt observation lifecycle', () => {
   test('isolates a throwing response observer, marks observation incomplete, and preserves the response', async () => {
     const { config } = await setup({ throwObserver: true });
     globalThis.fetch = consumingUpstreamFetch((async () => new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(await response.json()).toEqual({ ok: true });
     await waitForObservation('request-end');
     expect(state().events.filter(({ event }) => event.phase === 'incomplete')).toMatchObject([
@@ -375,7 +377,7 @@ describe('attempt observation lifecycle', () => {
     const control = controlObserverDeadline();
     try {
       let completed = false;
-      const pending = handleRequest(new Request('http://local/attempt'), config)
+      const pending = handleRequest(new Request('http://local/attempt'), config, { runtimeState })
         .then(response => response.text()).then(text => { completed = true; return text; });
       const { delay, expire } = await control.deadline;
       expect(delay).toBe(250);
@@ -407,7 +409,7 @@ describe('attempt observation lifecycle', () => {
     const control = controlObserverDeadline();
     try {
       let completed = false;
-      const pending = handleRequest(new Request('http://local/attempt'), config)
+      const pending = handleRequest(new Request('http://local/attempt'), config, { runtimeState })
         .then(response => response.json()).then(body => { completed = true; return body; });
       const { delay, expire } = await control.deadline;
       expect(delay).toBe(250);
@@ -439,7 +441,7 @@ describe('attempt observation lifecycle', () => {
       start(controller) { controller.enqueue(new TextEncoder().encode('data: partial\\n\\n')); },
       cancel() { sourceCancelled = true; },
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     const reader = response.body!.getReader();
     await reader.read();
     expect(state().events.filter(({ event }) => event.phase === 'end')).toHaveLength(0);
@@ -463,7 +465,7 @@ describe('attempt observation lifecycle', () => {
       Object.defineProperty(response, 'url', { value: 'http://attempt-a.test/final-url' });
       return response;
     }) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(await response.json()).toEqual({ from: 'raw-hook' });
     const responseEvents = state().events.filter(({ event }) => event.phase === 'response');
     expect(responseEvents).toHaveLength(1);
@@ -487,7 +489,7 @@ describe('attempt observation lifecycle', () => {
     globalThis.fetch = consumingUpstreamFetch((async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(source.slice(0, 37)); controller.enqueue(source.slice(37)); controller.close(); },
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     const converted = await response.text();
     expect(converted).toContain('chat.completion.chunk');
     expect(converted).toContain('"usage"');
@@ -503,7 +505,7 @@ describe('attempt observation lifecycle', () => {
     const wire='data: {"type":"response.completed","response":{"id":"resp_gzip","model":"codex","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}\n\n';
     const bytes=coding==='gzip'?gzipSync(Buffer.from(wire)):zstdCompressSync(Buffer.from(wire));
     globalThis.fetch=consumingUpstreamFetch((async()=>new Response(new Uint8Array(bytes),{headers:{'content-type':'text/event-stream','content-encoding':coding}})) as unknown as typeof fetch);
-    const response=await handleRequest(new Request('http://local/attempt'),config);const text=await response.text();await waitForObservation('request-end');
+    const response=await handleRequest(new Request('http://local/attempt'),config, { runtimeState });const text=await response.text();await waitForObservation('request-end');
     expect(text).toContain('chat.completion.chunk');expect(text).toContain('[DONE]');expect(text).toContain('"total_tokens":5');expect(response.headers.get('content-encoding')).toBeNull();
   });
 
@@ -512,8 +514,8 @@ describe('attempt observation lifecycle', () => {
     const wire='data: {"type":"response.completed","response":{"id":"resp_network","model":"codex","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}\n\n';
     const bytes=coding==='gzip'?gzipSync(Buffer.from(wire)):zstdCompressSync(Buffer.from(wire));
     const upstream=Bun.serve({hostname:'127.0.0.1',port:0,fetch(){return new Response(new Uint8Array(bytes),{headers:{'content-type':'text/event-stream','content-encoding':coding,'content-length':String(bytes.byteLength)}});}});
-    config.services![0]!.endpoints[0]!.target=upstream.url.origin;initializeRuntimeState(config);globalThis.fetch=originalFetch;
-    try {const response=await handleRequest(new Request('http://local/attempt'),config);const text=await response.text();await waitForObservation('request-end');
+    config.services![0]!.endpoints[0]!.target=upstream.url.origin;runtimeState.initialize(config);globalThis.fetch=originalFetch;
+    try {const response=await handleRequest(new Request('http://local/attempt'),config, { runtimeState });const text=await response.text();await waitForObservation('request-end');
       expect(response.status).toBe(200);expect(response.headers.get('content-encoding')).toBeNull();expect(text).toContain('chat.completion.chunk');expect(text).toContain('"total_tokens":5');expect(text).toContain('[DONE]');
       expect(state().events.filter(({event})=>event.phase==='response')).toHaveLength(1);
     }finally{await upstream.stop(true);}
@@ -522,7 +524,7 @@ describe('attempt observation lifecycle', () => {
   test('raw mandatory decoding rejects an unsupported coding without a retained reader',async()=>{
     const {config}=await setup({oauthAdapter:true});(state() as any).adapter=new ChatgptOauthAdapter();
     globalThis.fetch=consumingUpstreamFetch((async()=>new Response(new Uint8Array([1,2]),{headers:{'content-type':'text/event-stream','content-encoding':'unsupported'}})) as unknown as typeof fetch);
-    const response=await handleRequest(new Request('http://local/attempt'),config);expect(response.status).toBe(502);expect(await response.json()).toMatchObject({code:'invalid_response_body'});
+    const response=await handleRequest(new Request('http://local/attempt'),config, { runtimeState });expect(response.status).toBe(502);expect(await response.json()).toMatchObject({code:'invalid_response_body'});
   });
 
   test('keeps ChatgptOauthAdapter asynchronous error-body discard non-fatal to observation', async () => {
@@ -537,7 +539,7 @@ describe('attempt observation lifecycle', () => {
         else controller.close();
       },
     }), { status: 401, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(response.status).toBe(401);
     expect(await response.json()).toMatchObject({ error: expect.any(Object) });
     expect(pulls).toBeGreaterThan(1);
@@ -552,7 +554,7 @@ describe('attempt observation lifecycle', () => {
       start(controller) { controller.enqueue(new TextEncoder().encode('{"raw":true}')); },
       cancel() { sourceCancelled = true; },
     }), { headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(await response.json()).toEqual({ replacement: true });
     await waitForObservation('request-end');
     expect(state().events.filter(({ event }) => event.phase === 'response')).toHaveLength(0);
@@ -571,7 +573,7 @@ describe('attempt observation lifecycle', () => {
     let status = 204;
     globalThis.fetch = consumingUpstreamFetch((async () => new Response(null, { status, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch);
     for (status of [204, 304]) {
-      const response = await handleRequest(new Request('http://local/attempt'), config);
+      const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
       expect(response.status).toBe(status);
       expect(await response.arrayBuffer()).toHaveLength(0);
     }
@@ -822,7 +824,7 @@ describe('attempt observation lifecycle', () => {
         controller.close();
       },
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     const output = new Uint8Array(await response.arrayBuffer());
     expect(output).toEqual(originalBytes);
     await waitForObservation('request-end');
@@ -839,7 +841,7 @@ describe('attempt observation lifecycle', () => {
     globalThis.fetch = consumingUpstreamFetch((async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(originalBytes); controller.close(); },
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch);
-    const response = await handleRequest(new Request('http://local/attempt'), config);
+    const response = await handleRequest(new Request('http://local/attempt'), config, { runtimeState });
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(originalBytes);
     await waitForObservation('request-end');
     const phases = state().events.map(({ event }) => event.phase);
@@ -857,7 +859,7 @@ test('HTTP end and request-end retain actual upstream EOF while optional deliver
   const {config}=await setup({lateObserver:true});
   const body='data: {"choices":[{"delta":{"content":"answer"}}]}\n\n';
   globalThis.fetch=consumingUpstreamFetch((async()=>new Response(body,{headers:{'content-type':'text/event-stream'}})) as unknown as typeof fetch);
-  const response=await handleRequest(new Request('http://local/attempt'),config);
+  const response=await handleRequest(new Request('http://local/attempt'),config, { runtimeState });
   expect(await response.text()).toBe(body);await waitForObservation('response');
   await Bun.sleep(30);const releasedAt=performance.now();state().releaseResponseObserver!();
   await waitForObservation('request-end');

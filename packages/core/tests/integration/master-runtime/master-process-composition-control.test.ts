@@ -20,8 +20,9 @@ import { serializeErrorChain } from '../../../src/master-runtime/error-chain';
 import { createAsyncMasterStats } from '../../../src/master-runtime/observability-client';
 import { initializeAccessDatabaseForMaster } from '../../../src/access-database';
 import { MigrationManager } from '../../../src/migrations';
-import { ConfigRepository, ConfigRepositoryError, type ConfigurationRecovery, type RepositorySnapshot } from '../../../src/config-storage';
-import type { ConfigPublicationWorkerProcess, ServingConfigWorker, WorkerAdmissionController } from '../../../src/config-publication';
+import { ConfigRepository, ConfigRepositoryError, type ActiveConfigurationPublication, type ConfigurationOperation, type ConfigurationRecovery, type RepositorySnapshot } from '../../../src/config-storage';
+import { WorkerAdmissionRegistry, type ConfigPublicationWorkerProcess, type ServingConfigWorker, type WorkerAdmissionController } from '../../../src/config-publication';
+import type { AdmissionSet } from '../../../src/ingress/admission-set';
 import type { ConfigMasterMessage, ConfigProcessIdentity } from '../../../src/config-publication/types';
 import { deriveWorkerSupervisionCredential, deriveWorkerSupervisionSeed, WorkerSupervisionHttpServer } from '../../../src/supervision';
 import { WorkerControllerClient } from '../../../src/master-runtime/supervised-worker-client';
@@ -841,6 +842,286 @@ function useCompositionRecoveryScheduler() {
     },
   };
 }
+
+async function withOnlinePublication(
+  fault: 'lost_commit_response' | 'fatal_publication',
+  run: (fixture: {
+    put: (mutationId: string, expectedRevision: number, logLevel: 'debug' | 'info') => Promise<Response>;
+    readRuntime: () => Promise<Response>;
+    timers: ReturnType<typeof useCompositionRecoveryScheduler>;
+    committedIds: readonly string[];
+    attemptedRecoveries: readonly string[];
+    settleCommit: () => void;
+    allowRecovery: () => void;
+    recover: () => ReturnType<MasterProcessCoordinator['recoverAndPublish']>;
+    fatal: Promise<MasterRuntimeError>;
+    initialRevision: number;
+  }) => Promise<void>,
+): Promise<void> {
+  const timers = useCompositionRecoveryScheduler();
+  const configuration = ConfigRepository.open(':memory:');
+  const initial = configuration.getSnapshot();
+  const committedIds: string[] = [];
+  const attemptedRecoveries: string[] = [];
+  const completed = new Map<string, ConfigurationOperation>();
+  const fatal = Promise.withResolvers<MasterRuntimeError>();
+  let readbackAvailable = fault !== 'lost_commit_response';
+  let recoveryAllowed = fault === 'fatal_publication';
+  let current = initial;
+  let owner: ActiveConfigurationPublication | null = null;
+  let active: AdmissionSet | null = null;
+  let prepared: AdmissionSet | null = null;
+  let preparedWorkers: readonly ServingConfigWorker[] = [];
+  let sequence = 0;
+  let policyVersion = 0;
+  const processes = [0, 1, 2].map(index => {
+    const { process } = createProcess(index === 0 ? 0 : 1);
+    return {
+      ...process, slot: 0, pid: process.pid + index,
+      identity: { ...process.identity, worker_slot: 0,
+        worker_instance_id: `20000000-0000-4000-8000-00000000000${index + 1}` },
+      boot_nonce: `40000000-0000-4000-8000-00000000000${index + 1}`,
+      kernelBootId: '90000000-0000-4000-8000-000000000001',
+    };
+  });
+  const workerFor = (index: number, snapshot: RepositorySnapshot) => ({
+    ...evidence(processes[index]!, snapshot, HASH), private_port: 41_234 + index,
+  });
+  const admissionSet = (worker: ServingConfigWorker): AdmissionSet => ({
+    master_generation: MASTER_GENERATION, admission_sequence: ++sequence,
+    websocket_max_connections: 512, websocket_max_message_bytes: 16 * 1024 * 1024,
+    revision: worker.revision, content_hash: worker.content_hash, plugin_catalog_hash: worker.plugin_catalog_hash,
+    workers: [{ ...worker.process.identity, boot_nonce: worker.boot_nonce!, private_port: worker.private_port }],
+  });
+  const registry = () => ({ active, prepared, retired: [] });
+  const getOperationState = (id: string) => {
+    if (id === committedIds[0] && !readbackAvailable) throw new Error('commit readback unavailable');
+    const state = configuration.getOperationState(id);
+    return state === null ? null : { ...state, operation: completed.get(id) ?? state.operation };
+  };
+  const repository = {
+    ...PUBLICATION_REPOSITORY_STUBS,
+    getSnapshot: () => current,
+    getManagementProtection: () => ANONYMOUS_MANAGEMENT_PROTECTION,
+    refreshControlProjection: async () => {
+      if (!readbackAvailable) throw new Error('control projection unavailable');
+      current = configuration.getSnapshot();
+      return { snapshot: current, managementProtection: ANONYMOUS_MANAGEMENT_PROTECTION };
+    },
+    getActivePublication: async () => owner,
+    claimPublicationTarget: async () => owner,
+    appendServingSnapshot: async () => undefined,
+    getServingSnapshot: async () => null,
+    getOperationState,
+    getCurrentOperationState: async () => null,
+    getCurrentRecovery: async () => null,
+    commit: async (command: Parameters<ConfigRepository['commit']>[0]) => {
+      const result = configuration.commit(command);
+      if (result.kind !== 'committed') throw new Error(`unexpected commit result: ${result.kind}`);
+      committedIds.push(command.mutation_id);
+      // The repository boundary models durable prepare without a real launch ledger.
+      owner = { snapshot: result.snapshot, plugin_catalog_hash: HASH,
+        targets: configuration.getOperationState(command.mutation_id)!.workers,
+        operation: { ...result.operation, state: 'publishing', prepare_started: true, plugin_catalog_hash: HASH,
+          result_status: null, error_code: null, error_detail: null } };
+      if (!readbackAvailable) throw new ConfigRepositoryError('result_unknown', 'commit response lost');
+      return result;
+    },
+    claimControllerWithCapability: async (_claim: unknown, id: string) => ({
+      instance_id: MASTER_GENERATION, current_controller_id: id, controller_epoch: 1, updated_at: 1,
+    }),
+    close: async () => undefined,
+  };
+  let management!: Parameters<MasterProcessDependencies['createManagementListener']>[0]['controlApi'];
+  let coordinator!: MasterProcessCoordinator;
+  const dependencies = {
+    context: { cwd: '/work', moduleDirectory: '/work', executable: process.execPath, entry: '/work/worker.ts', pid: process.pid, accessLogDbPath: '/work/access.db' },
+    clock: { now: () => 1 },
+    readOptions: () => ({ configDbPath: '/work/config.db', configDbLockPath: '/work/config.lock', workerCount: 1, host: '127.0.0.1', port: 8088, managementHost: '127.0.0.1', managementPort: 8089, masterControlPort: 3011, ingressControlPort: 3010, ingressInstanceLockPath: '/work/ingress.lock', startupApplyTimeoutMs: 100, drainTimeoutMs: 100, shutdownTimeoutMs: 100 }),
+    acquireInstanceLock: async () => ({ release: async () => undefined }),
+    migrateAccessDatabase: async () => undefined,
+    createPluginPathResolver: () => ({}),
+    buildPluginCatalog: async () => ({ hash: HASH, toCompileOptions: () => ({ pluginSchemas: new Map(), availablePlugins: new Set(), pluginCatalogHash: HASH }) }),
+    resolveAuthToken: () => undefined,
+    openRepository: async () => repository,
+    openPluginState: async () => compositionPluginState(),
+    createAdmission: () => new WorkerAdmissionRegistry(),
+    resolveWorkerLaunch: () => ({ source: 'source', executable: process.execPath, args: [] }),
+    createWorkerFactory: () => ({
+      owns: (process: ConfigPublicationWorkerProcess) => processes.some(worker => worker === process),
+      subscribeExit: () => () => undefined, subscribeUnavailable: () => () => undefined,
+      subscribeEligibilityChange: () => () => undefined, setRateLimitSession: () => undefined,
+      markCommitted: () => undefined, pids: () => [],
+    }),
+    createMasterGeneration: () => MASTER_GENERATION,
+    createCoordinator: (options: Parameters<MasterProcessDependencies['createCoordinator']>[0]): MasterProcessCoordinator => {
+      const finish = (target: ActiveConfigurationPublication) => {
+        if (!prepared) throw new Error('candidate admission unavailable');
+        const serving = preparedWorkers;
+        options.admission.adoptCommitted(serving, prepared);
+        active = prepared;
+        prepared = null;
+        preparedWorkers = [];
+        const operation = { ...target.operation, state: 'converged' as const, result_status: 200 as const };
+        completed.set(operation.mutation_id, operation);
+        owner = null;
+        return { kind: 'converged' as const, http_status: 200 as const, operation, serving };
+      };
+      return {
+        startCurrent: async snapshot => {
+          const worker = workerFor(0, snapshot);
+          active = admissionSet(worker);
+          options.admission.adoptCommitted([worker], active);
+          return { kind: 'startup_ready', serving: [worker] };
+        },
+        publishPrepared: async (snapshot, _id, serving, commit) => {
+          const worker = workerFor(committedIds.length + 1, snapshot);
+          prepared = admissionSet(worker);
+          preparedWorkers = [worker];
+          const target = await commit(preparedWorkers);
+          if (fault === 'fatal_publication') return { kind: 'outcome_unknown', fatal: true,
+            code: 'repository_failure', error: new Error('publication repository failed'), serving, pending: [] };
+          if (target !== null) return finish(target);
+          return { kind: 'startup_failed', failures: [], serving };
+        },
+        recoverAndPublish: async () => {
+          if (!owner) return null;
+          attemptedRecoveries.push(owner.operation.mutation_id);
+          if (!recoveryAllowed) return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
+            error: new Error('publication not settled yet'), serving: options.admission.snapshot(), pending: [] };
+          return finish(owner);
+        },
+        publish: async () => { throw new Error('unexpected unprepared publication'); },
+      };
+    },
+    createManagementListener: (options: Parameters<MasterProcessDependencies['createManagementListener']>[0]) => {
+      if (options.profile === 'management') management = options.controlApi;
+      return { port: options.port, start() {}, ready() {}, stop: async () => undefined };
+    },
+    createControllerClaim: () => ({ consume<Result>(claim: () => Result): Result { return claim(); } }),
+    deriveTransportSecret: () => Buffer.alloc(32, 9).toString('base64url'),
+    createIngressController: () => ({
+      controlPort: 3010, publicPort: 8088,
+      authenticatedRateLimitSession: () => ({ supervisionPort: 3010, expectedIngress: {
+        process_instance_id: '70000000-0000-4000-8000-000000000001', boot_nonce: '70000000-0000-4000-8000-000000000002',
+      } }),
+      connect: async () => undefined, disconnect: async () => undefined, stopRecovery() {},
+      trustedActiveAdmission: () => active, trustedActiveAdmissionIfFresh: () => active,
+      hasTrustedActiveAdmission: () => active !== null, trustedAdmissionRegistryIfFresh: registry,
+      status: async () => ({ registry: registry() }),
+      subscribeEligibilityChange: () => () => undefined,
+      queryRuntimeState: async () => ({ version: policyVersion }),
+      publishRuntimeState: async (state: { version: number }) => { policyVersion = state.version; },
+    }),
+    createRuntime: (options: Parameters<MasterProcessDependencies['createRuntime']>[0]) => {
+      coordinator = options.coordinator;
+      return {
+        start: async () => { await coordinator.startCurrent(current); },
+        shutdown: async () => {
+          await options.publicationTasks.stop();
+          await options.ancillary?.beforeCleanup?.();
+          await options.alwaysClose?.();
+          await options.instanceLock.release();
+        },
+        reportAsynchronousFailure: (error: MasterRuntimeError) => { fatal.resolve(error); },
+      };
+    },
+    configurationRecoveryScheduler: timers.scheduler,
+    installSignalHandlers: (runtime: { shutdown(): Promise<void> }) => ({ shutdown: runtime.shutdown, remove() {} }),
+  } as unknown as MasterProcessDependencies;
+  const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+  process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 1).toString('base64');
+  let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+  const request = async (path: string, init?: RequestInit) => {
+    const response = await management.handle(new Request(`http://localhost${path}`, init));
+    if (response === null) throw new Error(`unhandled management request: ${path}`);
+    return response;
+  };
+  try {
+    handle = await startMasterComposition(dependencies);
+    await run({
+      put: (mutationId, expectedRevision, logLevel) => request('/api/config', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mutation_id: mutationId, expected_revision: expectedRevision, aggregate: {
+          logical_configuration: { log_level: logLevel, auth: { enabled: false, tokens: [] }, services: [], routes: [], plugins: [] },
+          plugin_activations: [],
+        } }),
+      }),
+      readRuntime: () => request('/api/config/runtime'), timers, committedIds, attemptedRecoveries,
+      settleCommit: () => { readbackAvailable = true; },
+      allowRecovery: () => { recoveryAllowed = true; },
+      recover: () => coordinator.recoverAndPublish(),
+      fatal: fatal.promise, initialRevision: initial.revision,
+    });
+  } finally {
+    try { await handle?.shutdown(); }
+    finally {
+      configuration.close();
+      if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+    }
+  }
+}
+
+test('keeps online writes closed through unknown commit settlement and held-owner recovery', async () => {
+  await withOnlinePublication('lost_commit_response', async fixture => {
+    const { put, readRuntime, initialRevision, committedIds, attemptedRecoveries, timers } = fixture;
+    const mutation = 'lost-commit-response';
+    expect(await (await readRuntime()).json()).toMatchObject({ publication: { serving_complete: true, blocking_reason: null } });
+    const first = await put(mutation, initialRevision, 'debug');
+    expect(first.status).toBe(503);
+    expect(await first.json()).toEqual({ error: 'result_unknown', mutation_id: mutation });
+    const unresolved = await put('blocked-while-unresolved', initialRevision, 'info');
+    expect(unresolved.status).toBe(503);
+    expect(await unresolved.json()).toEqual({ error: 'result_unknown', mutation_id: mutation });
+    expect(committedIds).toEqual([mutation]);
+
+    fixture.settleCommit();
+    const runtime = await readRuntime();
+    expect(runtime.status).toBe(200);
+    expect(await runtime.json()).toMatchObject({ publication: {
+      owner: { operation_id: mutation }, blocking_reason: 'publication_blocked',
+    } });
+    const blocked = await put('blocked-by-held-owner', initialRevision + 1, 'info');
+    expect(blocked.status).toBe(503);
+    expect(await blocked.json()).toEqual({ error: 'control_recovering', reason: 'publication_blocked' });
+    expect(committedIds).toEqual([mutation]);
+    expect(attemptedRecoveries).toEqual([mutation]);
+    expect(timers.active().map(timer => timer.delay)).toEqual([250]);
+
+    fixture.allowRecovery();
+    await timers.advance(250);
+    // The idempotent replay queues behind recovery without claiming a new publication.
+    const replay = await put(mutation, initialRevision, 'debug');
+    expect(replay.status).toBe(202);
+    expect(attemptedRecoveries).toEqual([mutation, mutation]);
+    expect(await (await readRuntime()).json()).toMatchObject({ publication: {
+      owner: null, blocking_reason: null, serving_complete: true, serving_revision: initialRevision + 1,
+    } });
+    const accepted = await put('accepted-after-recovery', initialRevision + 1, 'info');
+    expect(accepted.status).toBe(202);
+    expect(await accepted.json()).toMatchObject({ operation_id: 'accepted-after-recovery', revision: initialRevision + 2 });
+    expect(committedIds).toEqual([mutation, 'accepted-after-recovery']);
+  });
+});
+
+test('keeps the publication gate closed after a fatal outcome and late recovery success', async () => {
+  await withOnlinePublication('fatal_publication', async ({ put, readRuntime, fatal, recover, initialRevision, committedIds }) => {
+    const mutation = 'fatal-after-commit';
+    expect((await put(mutation, initialRevision, 'debug')).status).toBe(202);
+    expect(await fatal).toMatchObject({ code: 'publication_failed' });
+    expect(await recover()).toMatchObject({ kind: 'converged', operation: { mutation_id: mutation } });
+    const runtime = await readRuntime();
+    expect(runtime.status).toBe(200);
+    expect(await runtime.json()).toMatchObject({ publication: {
+      owner: null, serving_complete: true, blocking_reason: 'publication_blocked',
+    } });
+    const blocked = await put('blocked-after-fatal-publication', initialRevision + 1, 'info');
+    expect(blocked.status).toBe(503);
+    expect(await blocked.json()).toEqual({ error: 'control_recovering', reason: 'publication_blocked' });
+    expect(committedIds).toEqual([mutation]);
+  });
+});
 
 test('does not create an in-memory retry loop without a durable recovery row', async () => {
   const timers = useCompositionRecoveryScheduler();

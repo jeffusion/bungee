@@ -21,6 +21,7 @@ import { sqliteAll, sqliteGet } from './sqlite-query';
 import { validateOperationIdentity } from './operation-relations';
 import { readUnsettledWorkerLaunches, readWorkerLaunchAllocationFacts } from './worker-launch-store';
 import { CURRENT_RUNTIME_EPOCH } from './runtime-cutover';
+import { readActiveInPlacePublication } from './in-place-publication-store';
 
 type OwnerOperation = Extract<ConfigurationOperation, { readonly state: 'committed' | 'publishing' | 'draining' }>;
 export type PublicationOwner = {
@@ -133,6 +134,12 @@ export function claimPublicationTarget(
   if (retirement !== null) {
     throw new ConfigRepositoryError('invalid_operation',
       'configuration application is blocked by unresolved worker retirement');
+  }
+  // An in-place cutover owns the serving processes until its ledger is released; no other
+  // target may reach the data plane in the meantime, not even a newer revision.
+  if (readActiveInPlacePublication(db) !== null) {
+    throw new ConfigRepositoryError('invalid_operation',
+      'configuration application is blocked by an active in-place publication');
   }
   if (readUnsettledWorkerLaunches(db).some(entry => entry.kind !== 'launch'
     || entry.launch.allocation !== null || !preparedInstances?.has(entry.launch.identity.worker_instance_id))) {

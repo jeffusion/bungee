@@ -4,7 +4,6 @@
  */
 
 import { logger } from '../../logger';
-import { forEach } from 'lodash-es';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../types';
 import { addJitter } from '../utils/jitter';
 import {
@@ -22,114 +21,64 @@ interface HealthCheckScheduler {
   config: HealthCheckConfig;
   upstreams: RuntimeUpstream[];
   intervalId?: ReturnType<typeof setInterval>;
+  initialTimer?: ReturnType<typeof setTimeout>;
+  readonly pendingTimers: Set<ReturnType<typeof setTimeout>>;
   running: boolean;
 }
 
-/**
- * Global registry of active health check schedulers
- */
-const schedulers = new Map<string, HealthCheckScheduler>();
+/** Owns the active probe schedule for one runtime state instance. */
+export class HealthCheckSchedulerManager {
+  private readonly schedulers = new Map<string, HealthCheckScheduler>();
 
-/**
- * Start health check scheduler for a route
- *
- * @param routePath - Route path
- * @param route - Route configuration
- * @param upstreams - Runtime upstreams for this route
- */
-export function startHealthCheckScheduler(
-  routePath: string,
-  route: EffectiveRouteConfig,
-  upstreams: RuntimeUpstream[]
-): void {
-  // Get health check configuration
-  const config = getHealthCheckConfig(route);
-  if (!config) {
-    logger.debug({ routePath }, 'Health check not enabled for route');
-    return;
-  }
-
-  // Stop existing scheduler if any
-  stopHealthCheckScheduler(routePath);
-
-  logger.info(
-    {
-      routePath,
-      interval_ms: config.interval_ms,
-      upstream_count: upstreams.length,
-    },
-    'Starting health check scheduler'
-  );
-
-  const scheduler: HealthCheckScheduler = {
-    routePath,
-    config,
-    upstreams,
-    running: true,
-  };
-
-  // Perform initial health check immediately (with small jitter to avoid thundering herd)
-  const initialDelay = addJitter(100, 0.5); // 50-150ms
-  setTimeout(() => {
-    if (scheduler.running) {
-      performHealthChecksForRoute(scheduler);
+  start(routePath: string, route: EffectiveRouteConfig, upstreams: RuntimeUpstream[]): void {
+    const config = getHealthCheckConfig(route);
+    if (!config) {
+      logger.debug({ routePath }, 'Health check not enabled for route');
+      return;
     }
-  }, initialDelay);
-
-  // Schedule periodic health checks with jitter
-  // Use setInterval but add jitter to each execution
-  scheduler.intervalId = setInterval(() => {
-    if (scheduler.running) {
-      // Add jitter to prevent synchronized health checks across routes
-      const jitteredDelay = addJitter(0, 0.1); // 0-10% jitter on execution time
-      setTimeout(() => {
-        if (scheduler.running) {
-          performHealthChecksForRoute(scheduler);
-        }
-      }, jitteredDelay);
-    }
-  }, config.interval_ms);
-
-  schedulers.set(routePath, scheduler);
-}
-
-/**
- * Stop health check scheduler for a route
- *
- * @param routePath - Route path
- */
-export function stopHealthCheckScheduler(routePath: string): void {
-  const scheduler = schedulers.get(routePath);
-  if (!scheduler) {
-    return;
+    this.stop(routePath);
+    logger.info({ routePath, interval_ms: config.interval_ms, upstream_count: upstreams.length }, 'Starting health check scheduler');
+    const scheduler: HealthCheckScheduler = { routePath, config, upstreams, running: true, pendingTimers: new Set() };
+    scheduler.initialTimer = setTimeout(() => {
+      scheduler.initialTimer = undefined;
+      if (scheduler.running) void performHealthChecksForRoute(scheduler);
+    }, addJitter(100, 0.5));
+    scheduler.intervalId = setInterval(() => {
+      if (!scheduler.running) return;
+      const timer = setTimeout(() => {
+        scheduler.pendingTimers.delete(timer);
+        if (scheduler.running) void performHealthChecksForRoute(scheduler);
+      }, addJitter(0, 0.1));
+      scheduler.pendingTimers.add(timer);
+    }, config.interval_ms);
+    this.schedulers.set(routePath, scheduler);
   }
 
-  logger.info({ routePath }, 'Stopping health check scheduler');
-
-  scheduler.running = false;
-  if (scheduler.intervalId) {
-    clearInterval(scheduler.intervalId);
+  stop(routePath: string): void {
+    const scheduler = this.schedulers.get(routePath);
+    if (!scheduler) return;
+    logger.info({ routePath }, 'Stopping health check scheduler');
+    scheduler.running = false;
+    if (scheduler.initialTimer !== undefined) clearTimeout(scheduler.initialTimer);
+    scheduler.initialTimer = undefined;
+    if (scheduler.intervalId !== undefined) clearInterval(scheduler.intervalId);
+    scheduler.intervalId = undefined;
+    for (const timer of scheduler.pendingTimers) clearTimeout(timer);
+    scheduler.pendingTimers.clear();
+    this.schedulers.delete(routePath);
   }
 
-  schedulers.delete(routePath);
+  stopAll(): void {
+    for (const routePath of this.schedulers.keys()) this.stop(routePath);
+  }
+
+  getActiveCount(): number {
+    return this.schedulers.size;
+  }
 }
 
-/**
- * Stop all health check schedulers
- */
-export function stopAllHealthCheckSchedulers(): void {
-  logger.info({ count: schedulers.size }, 'Stopping all health check schedulers');
-
-  forEach(Array.from(schedulers.keys()), (routePath) => {
-    stopHealthCheckScheduler(routePath);
-  });
-}
-
-/**
- * Get active scheduler count
- */
-export function getActiveSchedulerCount(): number {
-  return schedulers.size;
+export function createHealthCheckSchedulerManager(): HealthCheckSchedulerManager {
+  return new HealthCheckSchedulerManager();
 }
 
 /**
@@ -154,6 +103,7 @@ async function performHealthChecksForRoute(scheduler: HealthCheckScheduler): Pro
   const checks = scheduler.upstreams.map(async (upstream) => {
     try {
       const result = await performHealthCheck(upstream, scheduler.config);
+      if (!scheduler.running) return;
       processHealthCheckResult(upstream, result, scheduler.config);
     } catch (error) {
       logger.error(

@@ -2,7 +2,9 @@ export {
   AdmissionSetError,
   admissionSetIdentity,
   admissionSetRetiredId,
+  inPlaceAdmissionCompatible,
   parseAdmissionSet,
+  samePhysicalWorkerBatch,
   type AdmissionSet,
   type AdmissionWorker,
 } from './admission-set';
@@ -10,6 +12,8 @@ export {
   AdmissionRegistryError,
   IngressAdmissionRegistry,
   type AdmissionRegistryStatus,
+  type AdmissionTransitionMode,
+  type LogicalRetiredAdmission,
 } from './admission-registry';
 export {
   IngressHttpError,

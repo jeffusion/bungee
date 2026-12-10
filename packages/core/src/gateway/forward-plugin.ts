@@ -66,6 +66,7 @@ export interface ProxyRequestResult {
   observationEndedAtMonotonicMs?: () => number | undefined;
   drainRetryObservation?: () => Promise<void>;
   cleanup?: () => Promise<void>;
+  cleanupSettlement?: () => Promise<void> | undefined;
   streamCompletionState?: StreamCompletionState;
   upstreamId: string;
   credentialLeaseVersion?: number;
@@ -85,6 +86,7 @@ export interface ProxyAttemptOptions {
   readonly servingRevision?: number;
   readonly attemptId: string;
   readonly requestDeadlineMonotonicMs?: number;
+  readonly trackBackgroundSettlement?: (work: Promise<unknown>) => void;
   readonly beforeReuse?:(identity:import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
   readonly beforeSend?: (target: { url: string; model: string | null; body: unknown }) => Promise<void>;
   readonly onRequestDispatch?: () => void;
@@ -239,17 +241,21 @@ function createCompletion(): {
 function abortable<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
-  onLateValue?: (value: T) => void,
+  lateBody?: (value: T) => ReadableStream<Uint8Array> | null | undefined,
+  trackBackgroundSettlement?: ProxyAttemptOptions['trackBackgroundSettlement'],
 ): Promise<T> {
   if (!signal) return promise;
-  const discardLateValue = (value: T): void => {
-    try { onLateValue?.(value); } catch { /* cancellation is best effort */ }
-    try {
-      if (value instanceof Response && value.body) void value.body.cancel('request aborted').catch(() => undefined);
-    } catch { /* cancellation is best effort */ }
+  const registerLateValue = (): void => {
+    // Reserve the work at abort, before request finalization can seal the set.
+    const discard = promise.then(async value => {
+      const body = lateBody ? lateBody(value) : value instanceof Response ? value.body : undefined;
+      await body?.cancel('request aborted');
+    }, () => undefined);
+    void discard.catch(() => undefined);
+    if (lateBody) trackBackgroundSettlement?.(discard);
   };
   if (signal.aborted) {
-    void promise.then(discardLateValue, () => undefined);
+    registerLateValue();
     return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
   return new Promise<T>((resolve, reject) => {
@@ -260,19 +266,13 @@ function abortable<T>(
       signal.removeEventListener('abort', onAbort);
       callback(value);
     };
-    const onAbort = () => finish(reject, signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    const onAbort = () => {
+      registerLateValue();
+      finish(reject, signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     if (signal.aborted) onAbort();
-    void promise.then((value) => {
-      if (settled || signal.aborted) {
-        discardLateValue(value);
-        return;
-      }
-      finish(resolve, value);
-    }, (error) => {
-      if (settled || signal.aborted) return;
-      finish(reject, error);
-    });
+    void promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
   });
 }
 
@@ -880,23 +880,58 @@ export async function executeForward(
   let observationEndedAtMonotonicMs:(() => number | undefined) | undefined;
   const wireTeardowns: Promise<void>[] = [];
   const ownedWireStreams: ReadableStream<Uint8Array>[] = [];
+  const isAbortedSignalReason = (error: unknown): boolean =>
+    (attemptSignal.aborted && error === attemptSignal.reason)
+    || (requestSignal?.aborted === true && error === requestSignal.reason)
+    || (attemptController.signal.aborted && error === attemptController.signal.reason)
+    || (deadlineController.signal.aborted && error === deadlineController.signal.reason);
   const trackResponseWire = (source: ReadableStream<Uint8Array>,onRead?:()=>void): ReadableStream<Uint8Array> => {
     const wireReader = source.getReader();
     let finishWire!: () => void; let failWire!: (error:unknown) => void;
     const wireTeardown = new Promise<void>((resolve,reject) => {finishWire=resolve;failWire=reject;});
     void wireTeardown.catch(() => undefined); wireTeardowns.push(wireTeardown);
-    let wireCancelling=false;
-    const wireStream=new ReadableStream<Uint8Array>({
+    let wireCancelling = false;
+    let released = false;
+    let releaseFailure: { error: unknown } | undefined;
+    const releaseWireReader = () => {
+      if (!released) {
+        released = true;
+        try { wireReader.releaseLock(); } catch (error) { releaseFailure = { error }; }
+      }
+      return releaseFailure;
+    };
+    const wireStream = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        try { onRead?.();const part=await wireReader.read(); if(part.done){if(!wireCancelling){wireReader.releaseLock();finishWire();controller.close();}}else controller.enqueue(part.value); }
-        catch(error){if(!wireCancelling){failWire(error);controller.error(error);}}
+        try {
+          onRead?.();
+          const part = await wireReader.read();
+          if (wireCancelling) return;
+          if (part.done) {
+            const failure = releaseWireReader();
+            if (failure) failWire(failure.error);
+            else finishWire();
+            controller.close();
+          } else controller.enqueue(part.value);
+        } catch (error) {
+          if (wireCancelling) return;
+          const lockFailure = releaseWireReader();
+          if (lockFailure) failWire(lockFailure.error);
+          else if (isAbortedSignalReason(error)) finishWire();
+          else failWire(error);
+          controller.error(error);
+        }
       },
       async cancel(reason) {
-        wireCancelling=true;
-        try {await cancelBodyReader(wireReader,reason);finishWire();}catch(error){failWire(error);throw error;}
-        finally {wireReader.releaseLock();}
+        wireCancelling = true;
+        let failure: { error: unknown } | undefined;
+        try { await cancelBodyReader(wireReader, reason); }
+        catch (error) { if (!isAbortedSignalReason(error)) failure = { error }; }
+        const lockFailure = releaseWireReader();
+        failure ??= lockFailure;
+        if (failure) { failWire(failure.error); throw failure.error; }
+        finishWire();
       },
-    },{highWaterMark:0});
+    }, { highWaterMark: 0 });
     ownedWireStreams.push(wireStream);return wireStream;
   };
   let instrumentedRawResponse: Response | undefined;
@@ -954,6 +989,7 @@ export async function executeForward(
     }
   };
   let cleanupPromise: Promise<void> | null = null;
+  let cleanupSettlementPromise: Promise<void> | undefined;
   const clearRequestTimeout = () => {
     if (requestTimeoutId) {
       clearTimeout(requestTimeoutId);
@@ -984,12 +1020,20 @@ export async function executeForward(
         .filter(body => body !== null && !body.locked && !bodySourceFor(body)) as ReadableStream<Uint8Array>[];
       const streamTeardown = streamCompletionState?.teardown;
       const requestTeardown = streamCompletionState?.teardownNow?.('attempt cleanup');
-      const cancelPreparedBody = preparedResponseBody?.cancel('attempt cleanup').catch(() => undefined);
+      const secondaryWireCancellation = (work: Promise<void>) => work.catch(error => {
+        // The physical owner is awaited separately; a disposed derived view can
+        // report its synthetic read error even when that cancellation succeeds.
+        if ((error instanceof BodyProcessingError && error.code === 'body_stream_cancelled') || isAbortedSignalReason(error)) return;
+        throw error;
+      });
+      const rawCancelPreparedBody = preparedResponseBody && !preparedResponseBody.locked
+        ? secondaryWireCancellation(preparedResponseBody.cancel('attempt cleanup')) : undefined;
+      const cancelPreparedBody = rawCancelPreparedBody?.catch(() => undefined);
       const waitsForStreamTeardown = Boolean(streamTeardown && preparedResponseBody);
       if (!waitsForStreamTeardown) attemptController.abort('attempt cleanup');
-      const cancel = Promise.all(bodies.map(async (body) => {
-        try { await body.cancel(); } catch (error) { throw error; }
-      }));
+      const bodyCancellations = bodies.map(async body => {
+        try { await body.cancel(); } catch (error) { if (!isAbortedSignalReason(error)) throw error; }
+      });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -997,26 +1041,22 @@ export async function executeForward(
           reject(new AttemptCleanupError('upstream attempt cleanup timed out'));
         }, 250);
       });
-      const secondaryWireCancellation=(work:Promise<void>)=>work.catch(error=>{
-        // A disposed view can error its wrapper while the independently awaited
-        // physical cancellation is still settling. Its synthetic read error is no cancel failure.
-        if(error instanceof BodyProcessingError && error.code==='body_stream_cancelled')return;
-        throw error;
+      const cleanupWork = [
+        ...bodyCancellations,
+        requestTeardown ? secondaryWireCancellation(requestTeardown) : undefined,
+        ...ownedWireStreams.filter(stream => !stream.locked).map(stream => secondaryWireCancellation(stream.cancel('attempt cleanup'))),
+        ...wireTeardowns.map(secondaryWireCancellation),
+        ...ownerStops,
+        attemptLogObservation?.completion,
+        streamTeardown ? secondaryWireCancellation(streamTeardown) : undefined,
+      ];
+      cleanupSettlementPromise = Promise.allSettled([...cleanupWork, rawCancelPreparedBody]).then(results => {
+        for (const entry of results) if (entry.status === 'rejected') throw entry.reason;
       });
+      void cleanupSettlementPromise.catch(() => undefined);
+      attemptOptions?.trackBackgroundSettlement?.(cleanupSettlementPromise);
       try {
-        await Promise.race([
-          Promise.all([
-            cancel,
-            cancelPreparedBody,
-            requestTeardown,
-            ...ownedWireStreams.filter(stream=>!stream.locked).map(stream=>secondaryWireCancellation(stream.cancel('attempt cleanup'))),
-            ...wireTeardowns.map(secondaryWireCancellation),
-            ...ownerStops,
-            attemptLogObservation?.completion,
-            streamTeardown ?? Promise.resolve(),
-          ]),
-          deadline,
-        ]);
+        await Promise.race([Promise.all([...cleanupWork, cancelPreparedBody]), deadline]);
         if (waitsForStreamTeardown) attemptController.abort('attempt cleanup');
       } catch (error) {
         if (error instanceof AttemptCleanupError) throw error;
@@ -1231,14 +1271,14 @@ export async function executeForward(
         };
         proxyRes = await abortable(persistentNative
           ? nativeTurn!.connection.request(nativeOptions, attemptOptions.nativeResponsesScope!, nativeTurn!)
-          : attemptOptions.websocketBridge.requestResponses(nativeOptions),attemptSignal);
+          : attemptOptions.websocketBridge.requestResponses(nativeOptions), attemptSignal, late => late.body, attemptOptions.trackBackgroundSettlement);
       } else {
         reqLogger?.startPhase('upstream_response_wait');
         reqLogger?.beginExecution('http');
         proxyRes = await abortable(fetch(finalTargetUrl.href, fetchOptions).then(response => {
           reqLogger?.recordUpstreamResponse(response.status);
           return response;
-        }), attemptSignal);
+        }), attemptSignal, late => late.body, attemptOptions?.trackBackgroundSettlement);
       }
       if (!attemptOptions?.nativeWebSocket) responsePhase = reqLogger?.startPhase('response_processing');
       upstreamResponse = proxyRes;
@@ -1502,7 +1542,7 @@ export async function executeForward(
           && rawContext.bodyHandle.identity.version === rawView.version ? reportUpstreamProtocol : undefined,
       });
       rawResponse = await abortable(phaseAwareHooks.inbound.onRawResponse!({...rawResponse,response:rawViews.input()},rawContext),attemptSignal,
-        lateResult=>{if(lateResult.response.body)void lateResult.response.body.cancel('request aborted').catch(()=>undefined);});
+        lateResult => lateResult.response.body, attemptOptions?.trackBackgroundSettlement);
       if (!(rawResponse.response instanceof Response) || typeof rawResponse.completion?.then !== 'function')
         throw new Error('strict raw response hook returned an invalid result');
       try{proxyRes=rawViews.materialize(rawViews.accept(rawResponse.response));}
@@ -1606,7 +1646,7 @@ export async function executeForward(
       let responseEndedAt: number;
       try {
         transformed=await abortable(Promise.resolve().then(()=>phaseAwareHooks.inbound.onResponse(views.input(),ctx)),attemptSignal,
-          lateResponse=>{if(lateResponse.body)void lateResponse.body.cancel('request aborted').catch(()=>undefined);});
+          lateResponse => lateResponse.body, attemptOptions?.trackBackgroundSettlement);
       } catch(error) {
         if(!(error instanceof RequestRetryAction))throw error;
         throwIfAttemptCannotDispatch();
@@ -1700,11 +1740,8 @@ export async function executeForward(
         pluginRepresentationChanged,
       ),
       attemptSignal,
-      (lateResponse) => {
-        if (lateResponse.body instanceof ReadableStream) {
-          void lateResponse.body.cancel('request aborted').catch(() => undefined);
-        }
-      },
+      late => late.body instanceof ReadableStream ? late.body : undefined,
+      attemptOptions?.trackBackgroundSettlement,
     );
     const { headers: responseHeaders, body: responseBody } = preparedResponse;
     if (streamCompletionState && responseBody instanceof ReadableStream) {
@@ -1755,6 +1792,7 @@ export async function executeForward(
       } : undefined,
       protocolCompletion: hasRawResponseCallbacks ? rawResponse.completion : undefined,
       cleanup,
+      cleanupSettlement: () => cleanupSettlementPromise,
       streamCompletionState,
       upstreamId: upstream_id,
       credentialLeaseVersion,

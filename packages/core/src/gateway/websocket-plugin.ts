@@ -12,7 +12,6 @@ import { getTrustedDataIdentity, getTrustedWorkerPeer } from '../config-worker/p
 import { canStartRequestLogOperation, hasWorkerAdmissionSession, type WorkerRequestAdmission } from '../data-admission/worker';
 import { DataAdmissionError, normalizeAdmissionError } from '../data-admission/errors';
 import { isUpstreamNetworkError, isUpstreamTimeoutError } from '../worker/request/proxy';
-import { incrementActiveRequests, decrementActiveRequests, releaseHalfOpenSlot } from '../worker/state/runtime-state';
 import { rebaseToUpstream } from '../worker/request/context';
 import type { ExpressionContext } from '../expression-engine';
 import { analyzeExpressionDependencies, hasBodyModification } from '../utils/expression-dependencies';
@@ -36,6 +35,7 @@ export class WebSocketGatewayPlugin implements Plugin {
   }
   private async upgrade(input: GatewayWebSocketInput): Promise<GatewayWebSocketResult> {
     const {request,config,bridge,nativeRequest,server,servingRevision} = input;
+    const runtimeState = input.runtimeState;
     const identity = getTrustedDataIdentity(request);
     const logging = input.logging && hasRequestLogCollector(gatewayHooks()) ? input.logging : undefined;
     const binding = identity?.requestLog && identity.requestLog.observationOwnerId === logging?.ownerId
@@ -56,9 +56,17 @@ export class WebSocketGatewayPlugin implements Plugin {
       return { response: Response.json({ error }, { status }) };
     };
     const signal=AbortSignal.any([request.signal,AbortSignal.timeout(bridge.limits.handshakeTimeoutMs)]);
+    let settleFailure: unknown;
+    let settlementReported = false;
+    const reportSettlement = () => {
+      if (settlementReported) return;
+      settlementReported = true;
+      const outcome = settleFailure === undefined ? { clean: true as const } : { clean: false as const, error: settleFailure };
+      try { input.onSessionSettled?.(outcome); } catch { /* Settlement is independent from forwarding. */ }
+    };
     const invalid = validateWebSocketRequest(request);
-    if (invalid) { connectionCause = { kind: 'rejected', code: 'invalid_websocket_upgrade' }; closeConnection(); return {response:invalid}; }
-    if (hasWorkerAdmissionSession() && !identity) return reject(401,'unauthorized');
+    if (invalid) { connectionCause = { kind: 'rejected', code: 'invalid_websocket_upgrade' }; closeConnection(); reportSettlement(); return {response:invalid}; }
+    if (hasWorkerAdmissionSession() && !identity) { const result = reject(401,'unauthorized'); reportSettlement(); return result; }
     const connectionId = identity?.requestId ?? randomUUID();
     const registry = getScopedPluginRegistry();
     const leases = new Map<string,()=>void>();
@@ -82,9 +90,20 @@ export class WebSocketGatewayPlugin implements Plugin {
     input.retain(completion);
     const finish = async () => {
       if (settled) return; settled=true;
-      for(const frame of [...frames].reverse())await closeFrame(frame,committed);
-      try { await admission?.release(); }
-      finally { for (const release of leases.values()) release(); resolveCompletion(); }
+      try {
+        for(const frame of [...frames].reverse()){
+          try { await closeFrame(frame,committed); } catch (error) { settleFailure ??= error; }
+        }
+        try { await admission?.release({ strict: Boolean(input.onSessionSettled) }); }
+        catch (error) { settleFailure ??= error; }
+      } finally {
+        // Every owner released before the version slot learns this session ended.
+        for (const release of leases.values()) {
+          try { release(); } catch (error) { settleFailure ??= error; }
+        }
+        reportSettlement();
+        resolveCompletion();
+      }
     };
     try {
       const decision = requireGatewayResult(await gatewayHooks().onGatewayRoute.promise({request,config}),'onGatewayRoute');
@@ -173,11 +192,17 @@ export class WebSocketGatewayPlugin implements Plugin {
             });
           },
           onClose: async (code, reason, metrics) => {
-            try { await session.dispose(); await closeRequestLog(code, reason, metrics); }
-            finally { await finish(); }
+            try {
+              try { await session.dispose(); } catch (error) { settleFailure ??= error; }
+              try { await closeRequestLog(code, reason, metrics); } catch (error) { settleFailure ??= error; }
+            } finally { await finish(); }
           },
         });
-        if(response){await session.dispose();connectionCause = { kind: 'rejected', code: 'websocket_upgrade_rejected' };return {response};}
+        if(response){
+          try { await session.dispose(); } catch (error) { settleFailure ??= error; }
+          connectionCause = { kind: 'rejected', code: 'websocket_upgrade_rejected' };
+          return {response};
+        }
         committed=true;return {};
       }
       const handlers=registry?.getGlobalAdmissionHandlers() ?? [];
@@ -195,13 +220,13 @@ export class WebSocketGatewayPlugin implements Plugin {
       const contextFor=(context:WebSocketHandshakeContext):ExpressionContext=>({headers:headerRecord(context.headers),body:undefined,request:{headers:headerRecord(context.headers)},
         url:{pathname:context.url.pathname,search:context.url.search,host:context.url.host,protocol:context.url.protocol},method:'GET',env:process.env as Record<string,string>});
       const dial=async(layer:EffectiveRouteConfig,parent:WebSocketHandshakeContext,ids:string[]):Promise<Response|undefined>=>{
-        const upstreams=layerEndpoints(layer);
-        const coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,references:layerReferences(config,layer),
+        const upstreams=layerEndpoints(layer,runtimeState);
+        const coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,runtimeState,references:layerReferences(config,layer,runtimeState),
           route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,context:contextFor(parent)}),'onGatewayFailover');
         let last:Response|undefined;
         while(coordinator.hasNext()){
           signal.throwIfAborted();
-          const selected=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,context:contextFor(parent),coordinator}),'onGatewaySelect');
+          const selected=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,runtimeState,context:contextFor(parent),coordinator}),'onGatewaySelect');
           if(!selected.upstream && !selected.reference)break;
           let frame:typeof frames[number]|undefined;
           let release:()=>void=()=>{};
@@ -212,15 +237,15 @@ export class WebSocketGatewayPlugin implements Plugin {
               if(ids.includes(service.id))throw new DataAdmissionError(422,'service_reference_cycle');
               const phase=registry?.getPrecompiledHooks(route.path,undefined,service.id).servicePhase ?? null;
               for(const owner of registry?.getServicePluginOwners?.(route.path,service.id) ?? [])retain(owner.pluginName,owner.scopeKey);
-              const key=layer.state_key ?? layer.path;incrementActiveRequests(key,reference.id);
-              frame={phase,id:service.id,kind:'service',release:()=>decrementActiveRequests(key,reference.id),closed:false};frames.push(frame);
+              const key=layer.state_key ?? layer.path;runtimeState?.incrementActiveRequests(key,reference.id);
+              frame={phase,id:service.id,kind:'service',release:()=>runtimeState?.decrementActiveRequests(key,reference.id),closed:false};frames.push(frame);
               if(phase){const run=()=>phase.hooks.onWebSocketHandshake.promise(current);current=registry?await registry.runWithRequestLeases(leases,run):await run();}
               last=await dial(serviceLayer(layer,service),current,[...ids,service.id]);
             }else{
               const upstream=selected.upstream!;
               if(selected.shouldTransitionToHalfOpen)upstream.status='HALF_OPEN';
-              const stateKey=layer.state_key ?? layer.path;incrementActiveRequests(stateKey,upstream.upstream_id);
-              let released=false;release=()=>{if(released)return;released=true;decrementActiveRequests(stateKey,upstream.upstream_id);releaseHalfOpenSlot(stateKey,upstream.upstream_id);};
+              const stateKey=layer.state_key ?? layer.path;runtimeState?.incrementActiveRequests(stateKey,upstream.upstream_id);
+              let released=false;release=()=>{if(released)return;released=true;runtimeState?.decrementActiveRequests(stateKey,upstream.upstream_id);runtimeState?.releaseHalfOpenSlot(stateKey,upstream.upstream_id);};
               const rules=deepMergeRules(route.request ?? {},upstream.request ?? {});
               if(hasBodyModification(rules.body)||analyzeExpressionDependencies(rules,'request').requestBody)throw new DataAdmissionError(422,'websocket_body_rules_unsupported');
               await gatewayHooks().onGatewayHeaderRules.promise(current.headers,rules.headers,contextFor(current));
@@ -275,7 +300,11 @@ export class WebSocketGatewayPlugin implements Plugin {
                 onDownstreamMessage: protocolObservers ? ((message, sequence) => observeProtocolMessage('upstream', message, undefined, undefined, sequence)) : undefined,
                 onDispatch: (message, outcome) => requestLogApplication?.dispatchWebSocket(message, outcome, `${target.origin}${target.pathname}`),
                 onClose:async(code,reason,metrics)=>{
-                  try { await Promise.all([attemptObservers.close({phase:'close',code,reason,metrics}), closeRequestLog(code,reason,metrics)]); }
+                  try {
+                    const results=await Promise.allSettled([attemptObservers.close({phase:'close',code,reason,metrics}),
+                      closeRequestLog(code,reason,metrics)]);
+                    for(const entry of results){if(entry.status==='rejected')settleFailure ??= entry.reason;}
+                  }
                   finally { await finish(); }
                   }});
               attemptSettled = true;
@@ -312,7 +341,12 @@ export class WebSocketGatewayPlugin implements Plugin {
       return { response: Response.json({ error: admissionError?.code ?? 'websocket_handshake_failed' }, { status: admissionError?.status ?? 502 }) };
     } finally {
       // Successful upgrade transfers ownership to native close + observation cleanup.
-      if (!committed) { requestLogApplication?.close('complete', { executionCause: connectionCause }); closeConnection(); await finish(); }
+      if (!committed) {
+        requestLogApplication?.close('complete', { executionCause: connectionCause });
+        closeConnection();
+        try { await finish(); }
+        catch (error) { settleFailure ??= error; reportSettlement(); }
+      }
     }
 
   }

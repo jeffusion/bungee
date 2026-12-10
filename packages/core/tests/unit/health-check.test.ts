@@ -1,4 +1,6 @@
-import { describe, test, expect, beforeEach } from 'bun:test';
+import { describe, test, expect, beforeEach, spyOn } from 'bun:test';
+import type { AppConfig } from '@jeffusion/bungee-types';
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../../src/worker/types';
 import {
   getHealthCheckConfig,
@@ -195,4 +197,79 @@ describe('Health Check - Result Processing', () => {
     expect(upstream.status as RuntimeUpstream['status']).toBe('HEALTHY');
     expect(upstream.is_disabled).toBe(true);
   });
+});
+
+test('each configuration owns its probe timers, selector cursors, counters, and half-open slots', async () => {
+  const config: AppConfig = { routes: [], services: [{ id: 'shared', name: 'shared',
+    endpoints: [{ id: 'a', target: 'http://a.test' }, { id: 'b', target: 'http://b.test' }],
+    health_check: { enabled: true, interval_ms: 10_000, timeout_ms: 3_000 } }] };
+  const serving = createRuntimeStateStore(config, { startHealthChecks: false });
+  const prepared = createRuntimeStateStore(config, { startHealthChecks: false });
+  const pendingProbe = Promise.withResolvers<Response>();
+  const once = new Map<number, () => void>();
+  const recurring = new Map<number, () => void>();
+  let nextTimer = 0;
+  const timeout = spyOn(globalThis, 'setTimeout').mockImplementation((fn, _delay, ...args) => {
+    const id = ++nextTimer;
+    once.set(id, () => { once.delete(id); fn(...args); });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  });
+  const interval = spyOn(globalThis, 'setInterval').mockImplementation((fn, _delay, ...args) => {
+    const id = ++nextTimer;
+    recurring.set(id, () => fn(...args));
+    return id as unknown as ReturnType<typeof setInterval>;
+  });
+  const clearOnce = spyOn(globalThis, 'clearTimeout').mockImplementation(id => { once.delete(Number(id)); });
+  const clearRecurring = spyOn(globalThis, 'clearInterval').mockImplementation(id => { recurring.delete(Number(id)); });
+  const fetchProbe = spyOn(globalThis, 'fetch').mockImplementation(() => pendingProbe.promise);
+  try {
+    const a = serving.get('shared')!.upstreams[0]!;
+    const b = prepared.get('shared')!.upstreams[0]!;
+    expect(a).not.toBe(b);
+    expect(serving.nextRoundRobinIndex('shared', 2)).toBe(0);
+    expect(serving.nextRoundRobinIndex('shared', 2)).toBe(1);
+    expect(prepared.nextRoundRobinIndex('shared', 2)).toBe(0);
+    serving.incrementActiveRequests('shared', 'a');
+    expect(prepared.getActiveRequestCount('shared', 'a')).toBe(0);
+    expect(serving.tryAcquireHalfOpenSlot('shared', 'a')).toBe(true);
+    expect(prepared.tryAcquireHalfOpenSlot('shared', 'a')).toBe(true);
+    expect(serving.tryAcquireHalfOpenSlot('shared', 'a')).toBe(false);
+
+    expect(serving.getActiveSchedulerCount()).toBe(0);
+    expect(once.size + recurring.size).toBe(0);
+    serving.startHealthChecks();
+    serving.startHealthChecks();
+    expect(serving.getActiveSchedulerCount()).toBe(1);
+    expect(prepared.getActiveSchedulerCount()).toBe(0);
+    expect(once.size).toBe(1);
+    expect(recurring.size).toBe(1);
+    recurring.values().next().value!();
+    expect(once.size).toBe(2);
+    serving.stopHealthChecks();
+    expect(once.size + recurring.size).toBe(0);
+    expect(fetchProbe).not.toHaveBeenCalled();
+
+    serving.startHealthChecks();
+    once.values().next().value!();
+    expect(fetchProbe).toHaveBeenCalledTimes(2);
+    serving.stopHealthChecks();
+    prepared.startHealthChecks();
+    expect(serving.getActiveSchedulerCount()).toBe(0);
+    expect(prepared.getActiveSchedulerCount()).toBe(1);
+    pendingProbe.resolve(new Response(null, { status: 503 }));
+    // This timer registry now contains only the other instance's initial probe:
+    // the resolved fetches clear their own timeout in performHealthCheck.
+    await pendingProbe.promise;
+    await Promise.resolve();
+    expect(once.size).toBe(1);
+    expect(a.health_check_failures).toBe(0);
+    expect(b.health_check_failures).toBe(0);
+    expect(serving.get('shared')!.upstreams[0]).toBe(a);
+    expect(serving.getActiveRequestCount('shared', 'a')).toBe(1);
+    expect(serving.tryAcquireHalfOpenSlot('shared', 'a')).toBe(false);
+  } finally {
+    pendingProbe.resolve(new Response(null, { status: 503 }));
+    serving.cleanup(); prepared.cleanup();
+    fetchProbe.mockRestore(); clearRecurring.mockRestore(); clearOnce.mockRestore(); interval.mockRestore(); timeout.mockRestore();
+  }
 });

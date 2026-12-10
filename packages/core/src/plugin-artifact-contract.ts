@@ -7,7 +7,7 @@ import type { PluginConfigValue } from '@jeffusion/bungee-types';
 import type { PluginManifest } from './plugin.types';
 import { parseBoundedJson } from './plugin-manifest-catalog/manifest-json';
 import { parseContributions, parseControl } from './plugin-manifest-catalog/manifest-nested-parser';
-import { parseBindingCapabilities } from './plugin-manifest-catalog/manifest-values';
+import { configUpdatePolicy, parseBindingCapabilities } from './plugin-manifest-catalog/manifest-values';
 import { validateEngineRange } from './plugin-manifest-catalog/manifest-semver';
 import {
   negotiateCapabilities,
@@ -161,6 +161,18 @@ export async function loadPluginArtifactManifest(
   }
   const details = { ...snapshot, schemaVersion, artifactKind, main, capabilities, uiExtensionMode,
     engines: { ...manifest.engines, bungee: bungeeRange } };
+  try {
+    configUpdatePolicy(manifest.configUpdate, {
+      capabilities, hasControl: manifest.control !== undefined, hasIngress: manifest.ingress !== undefined,
+      hasManagement: manifest.management !== undefined, hasServices: manifest.services !== undefined,
+      hasUpstreamSources: (manifest.contributes?.upstreamSources?.length ?? 0) > 0,
+    });
+  } catch (error) {
+    throwManifestValidationError(
+      error instanceof Error ? `artifact validation error: ${error.message}` : String(error),
+      { ...details, validationFailureCode: 'invalid-manifest' },
+    );
+  }
   const control = manifest.control;
   if (capabilities.includes('controlPlane') !== (control !== undefined)) {
     throwManifestValidationError('artifact validation error: controlPlane capability/control declaration mismatch',

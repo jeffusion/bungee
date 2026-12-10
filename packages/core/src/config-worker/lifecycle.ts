@@ -4,6 +4,15 @@ import { hasRequestLogCollector } from '../gateway/request-log';
 import type { AppConfig } from '@jeffusion/bungee-types';
 import type { Server } from 'bun';
 import { dirname, join } from 'node:path';
+import type { RuntimeStateStore } from '../worker/state/runtime-state';
+import { observeTransportResponse, isBodySettlementClaimed, type BodySettlementOutcome } from '../gateway/body-observation-stream';
+import {
+  ServingVersionSlotRegistry,
+  ServingVersionSlotError,
+  type ServingVersionSlotEntry,
+  type ServingVersionSlotSnapshot,
+  type ServingVersionSlotTarget,
+} from './serving-version-slots';
 import {
   ConfigWorkerLifecycleCleanupError,
   ConfigWorkerLifecycleReadinessError,
@@ -14,14 +23,25 @@ import { derivePluginReadiness, requiredPluginNames } from '../config-publicatio
 import type { StartWorkerCommand } from '../config-publication/types';
 import type { PluginRuntimeOrchestratorStatusReport } from '../plugin-runtime-orchestrator';
 import type { RequestLoggerDependencies } from '../logger/request-logger';
-import { getTrustedDataIdentity, parseWorkerTransportSecret, restoreWorkerTransportRequest } from './private-transport';
+import { getTrustedDataIdentity, getTrustedServingTarget, parseWorkerTransportSecret, restoreWorkerTransportRequest } from './private-transport';
+import { isLowercaseUuid } from '../config-storage/validation';
 import { getWorkerPluginStorageFactory } from './runtime-dependencies';
 import type { PluginServiceHost } from '../plugin-services';
+
+type RuntimeStateTarget = {
+  readonly revision: number;
+  readonly content_hash: string;
+  readonly plugin_catalog_hash: string;
+  /** Present when the caller addresses one concrete ingress admission. */
+  readonly admission_sequence?: number;
+};
+export type WorkerRuntimeStateResolver = (target: RuntimeStateTarget) => RuntimeStateStore | null;
 
 type LifecycleServer = Pick<Server<unknown>, 'port' | 'stop'>;
 
 export type ConfigWorkerServingHandle = {
   readonly server: LifecycleServer;
+  readonly runtimeState: RuntimeStateStore;
   readonly websocket?: WebSocketBridge;
   readonly sessions?: Set<Promise<void>>;
   closeTimer?: ReturnType<typeof setTimeout>;
@@ -31,21 +51,33 @@ export type ConfigWorkerServingHandle = {
   stopped: boolean;
   forceStopped: boolean;
   stopPromise: Promise<void> | null;
+  readonly versionSlots: ServingVersionSlotRegistry;
+  /** Creates a candidate version without serving it and without starting its health probes. */
+  prepareVersion(target: ServingVersionSlotTarget & { readonly config: AppConfig }): ServingVersionSlotEntry;
+  /** Promotes a prepared version; the previous active version keeps serving its accepted requests. */
+  promoteVersion(target: ServingVersionSlotTarget): ServingVersionSlotEntry;
+  /** Seals a handed-off version and returns its real reclamation outcome. */
+  sealVersion(target: ServingVersionSlotTarget): 'draining' | 'reclaimed' | 'reclaim_blocked';
+  abortPreparedVersion(target: ServingVersionSlotTarget): void;
+  versionSlotSnapshots(): readonly ServingVersionSlotSnapshot[];
 };
 
 type LifecycleFetch = (request: Request) => Response | Promise<Response>;
 type WebSocketFetch = (request:Request,server?:Bun.Server<WebSocketBridgeData>) => Response|undefined|Promise<Response|undefined>;
 
 export type ServingRequestContext = {
+  readonly runtimeState?: RuntimeStateStore;
   readonly servingRevision: number;
   readonly accessId?: string;
   readonly logging?: RequestLoggerDependencies;
+  readonly onBodySettled?: (outcome: BodySettlementOutcome) => void;
+  readonly trackAuxiliary?: (settlement: Promise<BodySettlementOutcome>) => void;
 };
 
 export type ProductionResources = {
   configureBodyStorage(config: AppConfig): void;
-  initializeRuntimeState(config: AppConfig): void;
-  cleanupRuntimeState(): void;
+  createRuntimeState(config: AppConfig, options?: { readonly startHealthChecks?: boolean }): RuntimeStateStore;
+  cleanupRuntimeState(state: RuntimeStateStore): void;
   readonly requestLogging?: RequestLoggerDependencies;
   initializeRequestLogging?(signal?: AbortSignal): Promise<void>;
   initializePluginContext(): void;
@@ -65,6 +97,11 @@ export type ConfigWorkerLifecycleOptions = {
   readonly transportSecret: string;
   /** Exact worker process UUID:boot_nonce, supplied by the supervised process entry. */
   readonly ownerId?: string;
+  /** This process's own boot nonce; every accepted request must be addressed to it. */
+  readonly bootNonce: string;
+  /** Ingress boot nonce this worker's rate-limit session was issued for; mismatches are refused. */
+  readonly expectedIngressBootNonce?: string;
+  readonly onRuntimeStateResolver?: (resolver: WorkerRuntimeStateResolver) => void;
   readonly loadResources?: () => Promise<ProductionResources>;
   /**
    * Canonical worker-process service host (peer-communication enabled) shared
@@ -97,12 +134,12 @@ export type ConfigWorkerLifecycleOptions = {
   readonly onDrainStart?: () => void;
 };
 
-async function cleanupAll(resources: ProductionResources, observationEnded: boolean): Promise<void> {
+async function cleanupAll(resources: ProductionResources, observationEnded: boolean, cleanupState: () => void): Promise<void> {
   const errors: unknown[] = [];
   const operations = [
     () => resources.cleanupPluginRuntime(),
     () => resources.cleanupPluginContexts(),
-    () => Promise.resolve().then(() => resources.cleanupRuntimeState()),
+    () => Promise.resolve().then(cleanupState),
     () => resources.closeAccessLog(observationEnded),
   ];
   for (const operation of operations) {
@@ -115,6 +152,12 @@ export function createConfigWorkerLifecycle(
   options: ConfigWorkerLifecycleOptions,
 ): ConfigWorkerLifecycle<ConfigWorkerServingHandle> {
   const transportSecret = parseWorkerTransportSecret(options.transportSecret);
+  if (!isLowercaseUuid(options.bootNonce)) throw new Error('config worker boot nonce must be a lowercase UUID');
+  const bootNonce = options.bootNonce;
+  const expectedIngressBootNonce = options.expectedIngressBootNonce;
+  if (expectedIngressBootNonce !== undefined && !isLowercaseUuid(expectedIngressBootNonce)) {
+    throw new Error('expected ingress boot nonce must be a lowercase UUID');
+  }
   const loadResources = options.loadResources ?? (() => {
     if (!options.ownerId) throw new Error('worker_request_log_owner_missing');
     return loadProductionResources(options.ownerId);
@@ -122,16 +165,30 @@ export function createConfigWorkerLifecycle(
   return {
     async start(config: AppConfig, command: StartWorkerCommand, signal?: AbortSignal) {
       const shutdownSignal = signal ?? new AbortController().signal;
+      if (!isLowercaseUuid(command.master_generation) || !isLowercaseUuid(command.worker_instance_id)) {
+        throw new Error('config worker start identity must be lowercase UUIDs');
+      }
       const resources = await loadResources();
       let cleanupPromise: Promise<void> | null = null;
-      const cleanup = (observationEnded = false) => cleanupPromise ??= cleanupAll(resources, observationEnded);
       let server: LifecycleServer | null = null;
       const websocket = createWebSocketBridge(webSocketMessageLimits(config.websocket_max_message_bytes));
       const sessions = new Set<Promise<void>>();
+      // The started version is installed below; candidate versions arrive through prepareVersion.
+      const versionSlots = new ServingVersionSlotRegistry({ cleanupRuntimeState: state => resources.cleanupRuntimeState(state) });
+      const cleanup = (observationEnded = false) => cleanupPromise ??= cleanupAll(resources, observationEnded, () => {
+        versionSlots.cleanupAll();
+      });
       try {
         shutdownSignal.throwIfAborted();
         resources.configureBodyStorage(config);
-        resources.initializeRuntimeState(config);
+        const runtimeState = resources.createRuntimeState(config);
+        try {
+          versionSlots.installActive({ target: command, config, runtimeState });
+        } catch (error) {
+          // The registry never owned this store, so release it exactly once here.
+          resources.cleanupRuntimeState(runtimeState);
+          throw error;
+        }
         resources.initializePluginContext();
         options.onStartTarget?.(command);
         // Real gate, bounded and cancelable: the authenticated peer transport
@@ -165,17 +222,80 @@ export function createConfigWorkerLifecycle(
         const fetchHandler: WebSocketFetch = async (request, nativeServer) => {
           const restored = restoreWorkerTransportRequest(request, transportSecret);
           if (!restored.ok) return new Response(null, { status: restored.status });
-          if (isWebSocketUpgradeRequest(request)) {
-            if (!nativeServer) return Response.json({error:'websocket_unavailable'},{status:503});
-            const result = await runGatewayWebSocket({request:restored.request,nativeRequest:request,server:nativeServer,bridge:websocket,
-              config,servingRevision:command.revision,logging:requestLogging,retain:completion=>{sessions.add(completion);void completion.finally(()=>sessions.delete(completion));}});
-            return result.response;
+          const servingTarget = getTrustedServingTarget(restored.request);
+          if (servingTarget === null
+            || servingTarget.master_generation !== command.master_generation
+            || servingTarget.worker_instance_id !== command.worker_instance_id
+            || servingTarget.boot_nonce !== bootNonce
+            || servingTarget.worker_slot !== command.worker_slot
+            || (expectedIngressBootNonce !== undefined
+              && servingTarget.ingress_boot_nonce !== expectedIngressBootNonce)) {
+            return new Response(null, { status: 403 });
           }
-          return resources.handleRequest(restored.request, config, {
-            accessId: getTrustedDataIdentity(restored.request)?.requestId,
-            servingRevision: command.revision,
-            logging: requestLogging,
-          });
+          // Process identity matched; the version itself is resolved by the slot registry.
+          const isUpgrade = isWebSocketUpgradeRequest(request);
+          const lease = versionSlots.acquire(servingTarget, isUpgrade ? 'websocket' : 'request');
+          if (lease === null) {
+            // This process does not serve that version: refuse, never fall back.
+            return request.method.toUpperCase() === 'HEAD'
+              ? new Response(null, { status: 503 })
+              : Response.json({ error: 'serving_target_unavailable' }, { status: 503 });
+          }
+          if (isUpgrade) {
+            if (!nativeServer) {
+              // No native server means no upgrade: the lease settles with this body.
+              return observeTransportResponse(Response.json({ error: 'websocket_unavailable' }, { status: 503 }),
+                restored.request.signal, () => {}, () => undefined, outcome => lease.settle(outcome));
+            }
+            const sessionGate = Promise.withResolvers<BodySettlementOutcome>();
+            const responseBodyGate = Promise.withResolvers<BodySettlementOutcome>();
+            void Promise.all([sessionGate.promise, responseBodyGate.promise])
+              .then(([session, body]) => lease.settle(session.clean ? body : session));
+            let result: Awaited<ReturnType<typeof runGatewayWebSocket>>;
+            try {
+              result = await runGatewayWebSocket({
+                request: restored.request, nativeRequest: request, server: nativeServer, bridge: websocket,
+                config: lease.slot.config, runtimeState: lease.slot.runtimeState, servingRevision: lease.slot.revision,
+                logging: requestLogging, onSessionSettled: outcome => sessionGate.resolve(outcome),
+                trackAuxiliary: lease.slot.trackAuxiliary,
+                retain: completion => { sessions.add(completion); void completion.finally(() => sessions.delete(completion)); },
+              });
+            } catch (error) {
+              sessionGate.resolve({ clean: false, error });
+              responseBodyGate.resolve({ clean: true });
+              throw error;
+            }
+            if (result.response === undefined) {
+              // A committed upgrade settles through the session gate only.
+              responseBodyGate.resolve({ clean: true });
+              return undefined;
+            }
+            return observeTransportResponse(result.response, restored.request.signal, () => {}, () => undefined,
+              outcome => responseBodyGate.resolve(outcome));
+          }
+          let settled = false;
+          const settle = (outcome: BodySettlementOutcome) => {
+            if (settled) return;
+            settled = true;
+            lease.settle(outcome);
+          };
+          try {
+            const response = await resources.handleRequest(restored.request, lease.slot.config, {
+              accessId: getTrustedDataIdentity(restored.request)?.requestId,
+              servingRevision: lease.slot.revision,
+              runtimeState: lease.slot.runtimeState,
+              logging: requestLogging,
+              onBodySettled: settle,
+              trackAuxiliary: lease.slot.trackAuxiliary,
+            });
+            // The real request pipeline owns its settlement; only a handler that
+            // never took it (a bare injected handler) needs this wrapper.
+            if (settled || isBodySettlementClaimed(settle)) return response;
+            return observeTransportResponse(response, restored.request.signal, () => {}, () => undefined, settle);
+          } catch (error) {
+            if (!isBodySettlementClaimed(settle)) settle({ clean: true });
+            throw error;
+          }
         };
         shutdownSignal.throwIfAborted();
         server = resources.serveWebSocket
@@ -185,18 +305,40 @@ export function createConfigWorkerLifecycle(
         if (!Number.isSafeInteger(boundPort) || boundPort === undefined || boundPort <= 0) {
           throw new Error('Bun server did not bind a positive port');
         }
-        return {
-          handle: {
-            server,
-            websocket,
-            sessions,
-            cleanup,
-            drainPromise: null,
-            drainComplete: false,
-            stopped: false,
-            forceStopped: false,
-            stopPromise: null,
+        options.onRuntimeStateResolver?.((target) => versionSlots.resolveRuntimeState(target));
+        let handle!: ConfigWorkerServingHandle;
+        handle = {
+          server,
+          runtimeState,
+          websocket,
+          sessions,
+          cleanup,
+          drainPromise: null,
+          drainComplete: false,
+          stopped: false,
+          forceStopped: false,
+          stopPromise: null,
+          versionSlots,
+          prepareVersion(target) {
+            if (handle.drainPromise !== null || handle.stopped || handle.forceStopped) {
+              throw new ServingVersionSlotError('slot_closed', 'worker is draining or stopped');
+            }
+            return versionSlots.prepare({
+              target: { revision: target.revision, content_hash: target.content_hash,
+                plugin_catalog_hash: target.plugin_catalog_hash },
+              config: target.config,
+              ...(target.admission_sequence === undefined ? {} : { admission_sequence: target.admission_sequence }),
+              // Created only after every slot check passed, so a refusal never leaks a store.
+              createRuntimeState: () => resources.createRuntimeState(target.config, { startHealthChecks: false }),
+            });
           },
+          promoteVersion: target => versionSlots.promote(target),
+          sealVersion: target => versionSlots.seal(target),
+          abortPreparedVersion: target => versionSlots.abortPrepared(target),
+          versionSlotSnapshots: () => versionSlots.listSnapshots(),
+        };
+        return {
+          handle,
           private_port: boundPort,
           plugin_runtime_generation: pluginRuntime.generation,
           plugin_status: pluginRuntime.status,
@@ -230,6 +372,7 @@ export function createConfigWorkerLifecycle(
       // synchronously, BEFORE the HTTP drain window starts, so no new
       // background/bootstrap work can be admitted while old leases drain.
       try { options.onDrainStart?.(); } catch { /* retirement is best-effort; the drain still proceeds */ }
+      handle.versionSlots.stopAccepting();
       handle.websocket?.stopAccepting();
       if (drainTimeoutMs !== undefined && handle.websocket) {
         // Reserve close confirmation and bounded observer cleanup inside the existing drain window.
@@ -238,6 +381,8 @@ export function createConfigWorkerLifecycle(
       }
       handle.drainPromise = handle.server.stop(false).then(async () => {
         await Promise.all(handle.sessions ?? []);
+        // Auxiliary bodies owned by any version must settle before drain completes.
+        await handle.versionSlots.waitForAuxiliaries();
         clearTimeout(handle.closeTimer);
         handle.drainComplete = true;
       });
@@ -247,6 +392,7 @@ export function createConfigWorkerLifecycle(
     },
     async forceStop(handle) {
       if (!handle.stopped && !handle.drainComplete && !handle.forceStopped) {
+        handle.versionSlots.stopAccepting();
         await handle.websocket?.stop();
         await handle.server.stop(true);
         await Promise.all(handle.sessions ?? []);
@@ -261,6 +407,7 @@ export function createConfigWorkerLifecycle(
         let stopError: unknown;
         if (!handle.drainComplete && !handle.forceStopped) {
           try {
+            handle.versionSlots.stopAccepting();
             await handle.websocket?.stop();
             await handle.server.stop(true);
             await Promise.all(handle.sessions ?? []);
@@ -286,7 +433,7 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
   const { BodyStorageManager } = await import('../logger/body-storage');
   const { HeaderStorageManager } = await import('../logger/header-storage');
   const { createAsyncAccessLog } = await import('../master-runtime/observability-client');
-  const runtimeState = await import('../worker/state/runtime-state');
+  const { createRuntimeStateStore } = await import('../worker/state/runtime-state');
   const pluginContexts = await import('../plugin-context-manager');
   const pluginRuntime = await import('../worker/state/plugin-manager');
   const requestHandler = await import('../worker/request/handler');
@@ -321,8 +468,8 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
         retentionDays: body?.retention_days ?? current.retentionDays,
       });
     },
-    initializeRuntimeState: runtimeState.initializeRuntimeState,
-    cleanupRuntimeState: runtimeState.cleanupRuntimeState,
+    createRuntimeState: createRuntimeStateStore,
+    cleanupRuntimeState: state => state.cleanup(),
     initializePluginContext() {
       pluginContexts.initializePluginContextManager(getWorkerPluginStorageFactory());
     },

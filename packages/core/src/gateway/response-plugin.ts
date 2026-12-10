@@ -1,4 +1,5 @@
 import { createBodySource } from './body-factory';
+import { cancelBodyReader } from './body-service';
 import { sharedSSEResponse } from './sse-response';
 import { readControlledBody } from './controlled-views';
 import { gatewayHooks, requireGatewayResult } from './runtime';
@@ -41,23 +42,69 @@ export function applyHeaderRules(headers: Headers, rules: ModificationRules['hea
 }
 /** Completion follows the consumer, including ordinary binary responses. */
 export function completionStream(source: ReadableStream<Uint8Array>, state?: StreamCompletionState, signal?: AbortSignal): ReadableStream<Uint8Array> {
-  const reader = source.getReader(); let closed = false;
-  let teardownResolve!: () => void;
-  const teardown = new Promise<void>(resolve => { teardownResolve = resolve; });
-  if (state) state.teardown = teardown;
-  const settle = (outcome: RawResponseCompletion) => { if (closed) return; closed = true; state?.complete?.(outcome); teardownResolve(); };
-  const cancel = async (reason?: unknown) => { settle({status: 'cancelled'}); await reader.cancel(reason).catch(() => undefined); };
+  const reader = source.getReader();
+  const teardown = Promise.withResolvers<void>();
+  void teardown.promise.catch(() => undefined);
+  if (state) state.teardown = teardown.promise;
+  let protocolSettled = false;
+  let released = false;
+  let releaseFailure: { error: unknown } | undefined;
+  let cancelling = false;
+  let cancellation: Promise<void> | undefined;
+  const completeProtocol = (outcome: RawResponseCompletion) => {
+    if (protocolSettled) return;
+    protocolSettled = true;
+    state?.complete?.(outcome);
+  };
+  const releaseReader = () => {
+    if (released) return;
+    released = true;
+    try { reader.releaseLock(); } catch (error) { releaseFailure = { error }; }
+  };
+  const cancelReader = (reason?: unknown): Promise<void> => {
+    if (!cancellation) {
+      cancelling = true;
+      cancellation = (async () => {
+        let failure: { error: unknown } | undefined;
+        try { if (!released) await cancelBodyReader(reader, reason); } catch (error) { failure = { error }; }
+        releaseReader();
+        failure ??= releaseFailure;
+        if (failure) {
+          teardown.reject(failure.error);
+          throw failure.error;
+        }
+        teardown.resolve();
+      })();
+    }
+    return cancellation;
+  };
+  const cancel = (reason?: unknown) => {
+    completeProtocol({ status: 'cancelled' });
+    return cancelReader(reason);
+  };
   if (state) state.teardownNow = cancel;
   const completed = new ReadableStream<Uint8Array>({
     async pull(controller) {
-      try { const part = await readBodyChunk(reader, signal);
-        if (part.done) { settle({status:'completed'}); controller.close(); return; } controller.enqueue(part.value);
+      try {
+        const part = await readBodyChunk(reader, signal);
+        if (cancelling) return;
+        if (part.done) {
+          releaseReader();
+          completeProtocol({ status: 'completed' });
+          if (releaseFailure) teardown.reject(releaseFailure.error);
+          else teardown.resolve();
+          try { controller.close(); } catch { /* Consumer already closed. */ }
+          return;
+        }
+        controller.enqueue(part.value);
       } catch (error) {
+        if (cancelling) return;
         if (state) state.interrupted = !signal?.aborted;
         const code = state?.responseHookFailed ? 'response_plugin_failed' : 'stream_read_failed';
-        settle(signal?.aborted ? {status:'cancelled'} : {status:'failed',code});
-        void reader.cancel(error).catch(() => undefined);
-        controller.error(error);
+        completeProtocol(signal?.aborted ? { status: 'cancelled' } : { status: 'failed', code });
+        try { await cancelReader(error); }
+        catch { /* The teardown promise retains the cleanup failure. */ }
+        finally { try { controller.error(error); } catch { /* Consumer already closed. */ } }
       }
     },
     async cancel(reason) { if (state) { state.cancelled = true; state.clientCancelled = true; } await cancel(reason); },

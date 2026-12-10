@@ -10,6 +10,7 @@ import type {
 import type { WorkerDrainedMessage, WorkerDrainFailedMessage, WorkerDrainStartedMessage } from './types';
 import { waitForDrainAck } from './worker-wait';
 import { terminateWithEscalation } from './process-termination';
+import { samePublicationIdentity, samePublicationPolicy } from './message-fields';
 import { bestEffort } from './waiter-safety';
 
 export type WorkerDrainEvidence = {
@@ -52,8 +53,8 @@ function matchesDrainStatus(
     && message.worker_instance_id === worker.process.identity.worker_instance_id
     && message.revision === worker.revision && message.content_hash === worker.content_hash
     && message.plugin_catalog_hash === worker.plugin_catalog_hash
-    && JSON.stringify(message.publication) === JSON.stringify(worker.publication)
-    && JSON.stringify(message.policy) === JSON.stringify(policy)
+    && samePublicationIdentity(message.publication, worker.publication)
+    && samePublicationPolicy(message.policy, policy)
     && (message.status === 'worker-draining' || message.boot_id === worker.process.kernelBootId);
 }
 
@@ -69,11 +70,11 @@ function terminalMatchesWorker(
     && (worker.boot_nonce === undefined || message.boot_nonce === worker.boot_nonce)
     && message.revision === worker.revision && message.content_hash === worker.content_hash
     && message.plugin_catalog_hash === worker.plugin_catalog_hash
-    && JSON.stringify(message.publication) === JSON.stringify(worker.publication)
+    && samePublicationIdentity(message.publication, worker.publication)
     && message.boot_id === worker.process.kernelBootId && message.exit_remaining_ms > 0
     && message.cleanup_state !== 'pending'
     && (task === undefined || (message.drain_id === task.drainId
-      && JSON.stringify(message.policy) === JSON.stringify(task.policy)));
+      && samePublicationPolicy(message.policy, task.policy)));
 }
 
 async function completedTerminalExit(
@@ -118,15 +119,16 @@ async function waitForTerminalDrainStatus(
   policy: PublicationPolicy,
   timeoutMs: number,
   beforePoll: () => void,
+  monotonicNowMs: () => number = () => performance.now(),
 ): Promise<WorkerDrainedMessage | WorkerDrainFailedMessage | null> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = monotonicNowMs() + timeoutMs;
+  while (monotonicNowMs() < deadline) {
     beforePoll();
-    const completed = await completedTerminalExit(worker, scheduler, { drainId, policy }, Math.min(100, deadline - Date.now()));
+    const completed = await completedTerminalExit(worker, scheduler, { drainId, policy }, Math.min(100, deadline - monotonicNowMs()));
     if (completed !== null) return completed.terminalDrain!;
-    if (Date.now() >= deadline) break;
+    if (monotonicNowMs() >= deadline) break;
     try {
-      const message = await worker.process.drainStatus?.(Math.max(1, Math.min(1_000, deadline - Date.now()))) ?? null;
+      const message = await worker.process.drainStatus?.(Math.max(1, Math.min(1_000, deadline - monotonicNowMs()))) ?? null;
       if (message !== null && matchesDrainStatus(message, worker, drainId, bootNonce, policy)) {
         if (message.status === 'worker-drained' || message.status === 'worker-drain-failed') return message;
       }
@@ -134,7 +136,7 @@ async function waitForTerminalDrainStatus(
       // A missing signed status is unknown; retain ownership and retry within E.
     }
     await new Promise<void>((resolve) => {
-      scheduler.schedule(Math.max(1, Math.min(100, deadline - Date.now())), resolve);
+      scheduler.schedule(Math.max(1, Math.min(100, deadline - monotonicNowMs())), resolve);
     });
   }
   return null;
@@ -145,6 +147,7 @@ export async function drainWorkers(
   scheduler: PublicationScheduler,
   publicationPolicy: PublicationPolicy = DEFAULT_PUBLICATION_POLICY,
   beforePoll: () => void = () => undefined,
+  monotonicNowMs: () => number = () => performance.now(),
 ): Promise<readonly WorkerDrainEvidence[]> {
   const policy = Object.freeze({ ...resolvePublicationPolicy(publicationPolicy) });
   return await Promise.all(workers.map(async (worker) => {
@@ -186,7 +189,7 @@ export async function drainWorkers(
     let taskPolicy = Object.freeze({ ...(observed?.policy ?? rememberedTask?.policy ?? policy) });
     if (rememberedTask !== undefined && observed !== null
       && (observed.drain_id !== rememberedTask.drainId
-        || JSON.stringify(observed.policy) !== JSON.stringify(rememberedTask.policy))) {
+        || !samePublicationPolicy(observed.policy, rememberedTask.policy))) {
       return { worker, acknowledgementFailure: { slot: process.slot, code: 'mismatched_message',
         detail: 'worker reported a different drain task than the frozen retirement task',
         recovery_disposition: 'deterministic_protocol_failure' }, exitEvidence: null };
@@ -201,7 +204,7 @@ export async function drainWorkers(
       && (worker.boot_nonce === undefined || observed.boot_nonce === worker.boot_nonce)
       && observed.revision === worker.revision && observed.content_hash === worker.content_hash
       && observed.plugin_catalog_hash === worker.plugin_catalog_hash
-      && JSON.stringify(observed.publication) === JSON.stringify(worker.publication));
+      && samePublicationIdentity(observed.publication, worker.publication));
     if (!identityMatches) {
       return { worker, acknowledgementFailure: { slot: process.slot, code: 'mismatched_message',
         detail: 'existing worker drain status does not match the retired worker', recovery_disposition: 'deterministic_protocol_failure' }, exitEvidence: null };
@@ -308,7 +311,7 @@ export async function drainWorkers(
           terminalStatus = drained.message;
         } else if (drainFailure !== null && process.drainStatus !== undefined) {
           terminalStatus = await waitForTerminalDrainStatus(worker, scheduler, drainId, bootNonce, taskPolicy,
-            taskPolicy.worker_exit_timeout_ms, beforePoll);
+            taskPolicy.worker_exit_timeout_ms, beforePoll, monotonicNowMs);
           terminalPollTimedOut = terminalStatus === null;
         }
         if (terminalStatus === null) {
@@ -382,12 +385,13 @@ export async function drainWorkersUntilKnown(
   scheduler: PublicationScheduler,
   policy: PublicationPolicy,
   beforePoll: () => void = () => undefined,
+  monotonicNowMs: () => number = () => performance.now(),
 ): Promise<readonly WorkerDrainEvidence[]> {
   const latest = new Map<ServingConfigWorker['process'], WorkerDrainEvidence>();
   let retry = [...workers];
   while (retry.length > 0) {
     beforePoll();
-    const evidence = await drainWorkers(retry, scheduler, policy, beforePoll);
+    const evidence = await drainWorkers(retry, scheduler, policy, beforePoll, monotonicNowMs);
     const next: ServingConfigWorker[] = [];
     for (const item of evidence) {
       latest.set(item.worker.process, item);

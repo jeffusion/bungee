@@ -21,6 +21,8 @@
 }
 ```
 
+`runtimeScope` 缺省为 `scoped`。`configUpdate` 缺省为 `static`：任何配置发布都替换 worker 进程。仅无状态 worker hook 插件可显式声明 `"configUpdate": "dynamic"`，此时若该插件自身的激活、绑定、选项与作用域均未变化，可随其他纯配置变更原地热切换；含 `control`、`ingress`、`management`、`services`、`upstreamSources` 或 `requestLogging` 的插件不能声明 `dynamic`。
+
 2. 建立 `plugins/example-header/server/index.ts`：
 
 ```ts

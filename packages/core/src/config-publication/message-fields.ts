@@ -1,4 +1,4 @@
-import type { PluginConfigValue, Sha256Digest } from '@jeffusion/bungee-types';
+import type { PluginConfigValue, PublicationPolicy, Sha256Digest } from '@jeffusion/bungee-types';
 import { JsonSnapshotError, snapshotJsonGraph } from '../config-storage/json-preflight';
 import { isPluginName } from '../config-storage/plugin-name';
 import { validateDigest, validateMutationId } from '../config-storage/repository-validation';
@@ -106,6 +106,12 @@ export function samePublicationIdentity(
   return left.mutation_id === right.mutation_id
     && left.attempt_no === right.attempt_no
     && left.drain_recovery_generation === right.drain_recovery_generation;
+}
+
+export function samePublicationPolicy(left: PublicationPolicy, right: PublicationPolicy): boolean {
+  return left.drain_start_timeout_ms === right.drain_start_timeout_ms
+    && left.drain_timeout_ms === right.drain_timeout_ms
+    && left.worker_exit_timeout_ms === right.worker_exit_timeout_ms;
 }
 
 export function publicationIdentity(

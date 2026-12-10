@@ -1,4 +1,6 @@
-import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type {
+  PluginBindingConfigMode, PluginBindingScope, PluginConfigConstraint, PluginConfigUpdatePolicy, PluginRuntimeScope,
+} from '@jeffusion/bungee-types';
 import type { PluginConfigValue, Sha256Digest } from '@jeffusion/bungee-types';
 import type {
   PluginArtifactKind,
@@ -121,6 +123,8 @@ export type StrictPluginManifest = Readonly<{
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];
   bindingConfigMode?: PluginBindingConfigMode;
+  /** Defaults to `static`; `dynamic` is granted only to stateless worker hooks. */
+  configUpdate?: PluginConfigUpdatePolicy;
   uiExtensionMode: PluginUiExtensionMode;
   engines: Readonly<{ bungee: string; node?: string }>;
   ingress?: Readonly<{ entry: string }>;

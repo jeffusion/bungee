@@ -18,10 +18,11 @@ import { localAdmissionSelector, servingWorker } from '../fixtures/public-listen
 
 test('OAuth HTTP and SSE diagnostics reach clients and durable logs with independent body logging', async () => {
 
-  const [{ handleRequest }, runtime, { accessLogWriter }, { fileLogWriter }] = await Promise.all([
+  const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }, { fileLogWriter }] = await Promise.all([
     import('../../src/worker/request/handler'), import('../../src/worker/state/runtime-state'),
     import('../../src/logger/access-log-writer'), import('../../src/logger/file-log-writer'),
   ]);
+  const runtimeState = createRuntimeStateStore();
   const originalFetch = global.fetch;
   const routeId = '/codex-diagnostics/responses';
   const bodyStorage = new BodyStorageManager({ enabled: true, maxSize: 1024 * 1024 }, dataPlaneBodyLogDir);
@@ -46,7 +47,7 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
   const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../../', import.meta.url)));
   const worker = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
     const restored = restoreWorkerTransportRequest(req, TEST_WORKER_TRANSPORT_SECRET);
-    return restored.ok ? handleRequest(restored.request, config, { logging: { accessLogWriter, fileLogWriter, bodyStorage } })
+    return restored.ok ? handleRequest(restored.request, config, { runtimeState, logging: { accessLogWriter, fileLogWriter, bodyStorage } })
       : new Response(null, { status: restored.status });
   } });
   const listener = createIngressPublicListener({ admission: localAdmissionSelector(() => servingWorker(0, worker.port!)),
@@ -65,7 +66,7 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
     ]) {
       httpError = scenario.httpError;
       config.services![0].failover!.enabled = scenario.failover;
-      runtime.initializeRuntimeState(config);
+      runtimeState.initialize(config);
       const response = await originalFetch(`http://127.0.0.1:${listener.port}${routeId}`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'codex', stream: scenario.stream, input: 'hi' }),
       });
@@ -106,13 +107,13 @@ test('OAuth HTTP and SSE diagnostics reach clients and durable logs with indepen
       expect(entry).toMatchObject({ recordKind: 'attempt', status: httpError ? 429 : 200, protocolOutcome: 'failed', protocolCode: row.protocol_code, errorMessage: row.error_message });
       expect(entry).not.toHaveProperty('success');
       expect(JSON.stringify(entry)).not.toContain('diagnostic_sentinel');
-      expect(runtime.getActiveRequestCount('diagnostics', 'primary')).toBe(0);
+      expect(runtimeState.getActiveRequestCount('diagnostics', 'primary')).toBe(0);
     }
   } finally {
     await stopAdmission();
     global.fetch = originalFetch;
     await listener.stop(); await worker.stop(true); await upstream.stop(true);
-    setScopedPluginRegistry(null); runtime.runtimeState.clear(); await registry.destroy();
+    setScopedPluginRegistry(null); runtimeState.cleanup(); await registry.destroy();
     await accessLogWriter.flush();
     accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path=?').run(routeId);
   }

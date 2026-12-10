@@ -17,6 +17,7 @@ import {
   IngressSupervisionHttpServer,
   parseIngressStatusPayload,
   type AdmissionSet,
+  admissionSetRetiredId,
 } from '../../src/ingress';
 import { discoverIngressIdentity } from '../../src/ingress/supervision-http';
 
@@ -173,6 +174,113 @@ describe('ingress supervision HTTP', () => {
       host.dispose();
     }
   });
+  test('an in-place cutover keeps plugin instances and state, rejects any policy drift and separates logical release', async () => {
+    const registry = new IngressAdmissionRegistry();
+    let loads = 0;
+    const host = new DataAdmissionHost({
+      authorizeWorker: worker => registry.authorizeRateLimitWorker(worker),
+      catalogHash: sequence => [registry.status().active, registry.status().prepared].find(set => set?.admission_sequence === sequence)?.plugin_catalog_hash ?? null,
+      admissionSequence: () => registry.status().active?.admission_sequence ?? null,
+      clock: () => 100,
+      loadPlugin: async () => {
+        loads++;
+        return { createIngress: () => ({
+          bodyRequirements: () => ({ request: 'none' }),
+          resolveIdentity: target => target.principal,
+          keyedState: { capacity: 10, expiresAt: () => 1_000, policyForKey: value => value, reconcile: state => Number(state) + 10 },
+          plan(target, policy, state) {
+            if (target.principal.credentialVersion !== policy) return { denial: { status: 401, error: 'credential_revoked' } };
+            const next = Number(state ?? 0) + 1;
+            return { state: next, snapshot: next };
+          },
+        }) };
+      },
+    });
+    const server = new IngressSupervisionHttpServer({ credential, registry, dataAdmission: host });
+    const controller = client(server);
+    let sequence = 3;
+    const command = (path: string, body: unknown) => controller.command(authority, sequence++, path, body);
+    const worker = (set: AdmissionSet): RateLimitWorkerIdentity => ({ role: 'worker', master_generation: set.master_generation,
+      process_instance_id: set.workers[0]!.worker_instance_id, boot_nonce: set.workers[0]!.boot_nonce, worker_slot: 0 });
+    const target = (credentialVersion: number, keyId = 'key') => ({ requestId: randomUUID(), attemptId: randomUUID(),
+      principal: { domain: 'data', keyId, credentialVersion }, routeId: 'route', serviceId: null, upstreamId: 'upstream',
+      url: 'http://example.test/', model: null, now: 100 });
+    const policy = (set: AdmissionSet, value: number, routes: readonly unknown[] = []) => ({ routeRequirements: routes,
+      plugins: [{ name: 'access', entry: 'access', catalogHash: set.plugin_catalog_hash, policy: value }] });
+    try {
+      await controller.attach(await controller.challenge(authority), authority, 1);
+      await controller.lease(authority, Date.now() + 5_000, 2);
+      const first = admission(1);
+      const second = admission(2);
+      await command('/prepare', prepareBody(first));
+      await command('/commit', { admission: first, dataAdmission: policy(first, 1) });
+      expect(host.admit(target(1), worker(first)).snapshots.access).toBe(1);
+      const inFlight = target(1);
+      const oldGrant = host.admit(inFlight, worker(first));
+      expect(oldGrant.snapshots.access).toBe(2);
+      const loadsBefore = loads, versionBefore = host.status().version;
+      // A request admitted by V1 stays in flight across the cutover. Its lease is
+      // counted against V1, so V1 cannot be logically released until it finishes.
+      const heldV1 = registry.acquire();
+      expect(heldV1.worker).not.toBeNull();
+
+      // Any drift between the candidate and the active data admission is refused before staging.
+      await expect(command('/prepare', { ...prepareBody(second), mode: 'in_place', dataAdmission: policy(second, 2) })).rejects.toThrow('admission_conflict');
+      await expect(command('/prepare', { ...prepareBody(second), mode: 'in_place', dataAdmission: policy(second, 1, [{ plugin: 'access', routeIds: ['route'] }]) })).rejects.toThrow('admission_conflict');
+      await expect(command('/prepare', { ...prepareBody(second), mode: 'in_place', dataAdmission: { routeRequirements: [], plugins: [] } })).rejects.toThrow('admission_conflict');
+      await expect(command('/prepare', { ...prepareBody(second), mode: 'sideways', dataAdmission: policy(second, 1) })).rejects.toThrow('malformed_message');
+      // A changed physical batch cannot be cut over in place even with an identical policy.
+      const other = { ...second, workers: [{ ...second.workers[0]!, private_port: 40_002 }] };
+      await expect(command('/prepare', { ...prepareBody(other), mode: 'in_place', dataAdmission: policy(other, 1) })).rejects.toThrow('admission_conflict');
+      expect(registry.status()).toMatchObject({ active: first, prepared: null });
+      expect(host.status().version).toBe(versionBefore);
+      expect(loads).toBe(loadsBefore);
+
+      const staged = await command('/prepare', { ...prepareBody(second), mode: 'in_place', dataAdmission: policy(second, 1) });
+      expect(staged).toMatchObject({ result: { operation: 'prepared' } });
+      expect(registry.status().prepared).toEqual(second);
+      expect(loads).toBe(loadsBefore);
+      // A staged in-place policy may not be swapped at commit. The refused commit
+      // clears the staged slot so a retry has to stage the exact policy again.
+      await expect(command('/commit', { admission: second, dataAdmission: policy(second, 2), mode: 'in_place' })).rejects.toThrow('admission_conflict');
+      expect(registry.status().prepared).toBeNull();
+      await command('/prepare', { ...prepareBody(second), mode: 'in_place', dataAdmission: policy(second, 1) });
+      await command('/commit', { admission: second, dataAdmission: policy(second, 1), mode: 'in_place' });
+      expect(registry.status()).toMatchObject({ active: second, prepared: null, retired: [] });
+      expect(host.status().version).toBe(versionBefore);
+      expect(loads).toBe(loadsBefore);
+      expect(registry.status().logical_retired?.map((entry) => entry.admission.admission_sequence)).toEqual([1]);
+      const signed = await controller.status(authority, sequence++);
+      expect(signed.registry.logical_retired?.[0]).toMatchObject({ retired_id: admissionSetRetiredId(first), pending: 1, complete: false });
+      const fenced = await controller.fence(authority, sequence++);
+      expect(fenced.registry.logical_retired?.[0]?.admission).toEqual(first);
+      // The previous version's worker keeps its grant; the same worker admits on the new sequence.
+      expect(host.beforeAttempt(inFlight, worker(first))).toBe(oldGrant);
+      expect(host.admit(target(1), worker(second)).snapshots.access).toBe(3);
+      expect(() => host.admit(target(2), worker(second))).toThrow('credential_revoked');
+
+      // Logical release waits for every request admitted by the old version.
+      expect(registry.status().logical_retired?.[0]).toMatchObject({ pending: 1, complete: false });
+      await expect(command('/release-logical-retired', first)).rejects.toMatchObject({ code: 'admission_busy' });
+      expect(registry.status().logical_retired?.[0]?.admission).toEqual(first);
+      heldV1.release();
+      expect(registry.status().logical_retired?.[0]).toMatchObject({ pending: 0, complete: true });
+      await expect(command('/release-retired', first)).rejects.toThrow('admission_conflict');
+      await expect(command('/release-logical-retired', admission(9))).rejects.toThrow('admission_missing');
+      const released = await command('/release-logical-retired', first);
+      expect(released).toMatchObject({ result: { operation: 'logical-retired-released' } });
+      expect(registry.status().logical_retired).toEqual([]);
+      expect(await command('/release-logical-retired', first)).toMatchObject({ result: { operation: 'logical-retired-released' } });
+      // Stale authority and replayed sequences cannot address the new endpoint.
+      await expect(controller.command({ controller_epoch: 0, controller_id: controllerId }, sequence++, '/release-logical-retired', second))
+        .rejects.toMatchObject({ code: 'stale_controller' });
+      await expect(controller.command(authority, 1, '/release-logical-retired', second)).rejects.toMatchObject({ code: 'sequence_replay' });
+      await expect(command('/release-logical-retired', second)).rejects.toThrow('admission_missing');
+    } finally {
+      server.stop();
+      host.dispose();
+    }
+  });
 
   test('status payload pid is a strict positive integer under exact keys', () => {
     const registry = { active: null, handoff: null, prepared: null, retired: [] };
@@ -209,6 +317,41 @@ describe('ingress supervision HTTP', () => {
         registry: { ...root.registry, handoff },
       })).toThrow(SupervisionProtocolError);
     }
+  });
+
+  test('signed registry status reports logically retired admissions under exact consistent keys', () => {
+    const retired = admission(1);
+    const root = {
+      pid: 123,
+      state: 'attached',
+      registry: {
+        active: admission(2),
+        prepared: null,
+        retired: [],
+        logical_retired: [{ admission: retired, retired_id: admissionSetRetiredId(retired), pending: 0, complete: true }],
+        handoff: { retired_id: admissionSetRetiredId(retired), pending: 0, complete: true, remaining_ms: 1_000 },
+      },
+    };
+    const parsed = parseIngressStatusPayload(root);
+    expect(parsed.registry.logical_retired).toEqual(root.registry.logical_retired);
+    expect(Object.isFrozen(parsed.registry.logical_retired)).toBeTrue();
+    for (const entry of [
+      { admission: retired, retired_id: 'stale', pending: 0, complete: true },
+      { admission: retired, retired_id: admissionSetRetiredId(retired), pending: -1, complete: true },
+      { admission: retired, retired_id: admissionSetRetiredId(retired), pending: 1, complete: true },
+      { admission: retired, retired_id: admissionSetRetiredId(retired), pending: 0, complete: false },
+      { admission: retired, retired_id: admissionSetRetiredId(retired), pending: 0 },
+      { admission: retired, retired_id: admissionSetRetiredId(retired), pending: 0, complete: true, unexpected: true },
+      { retired_id: admissionSetRetiredId(retired), pending: 0, complete: true },
+    ]) {
+      expect(() => parseIngressStatusPayload({ ...root, registry: { ...root.registry, logical_retired: [entry] } })).toThrow(SupervisionProtocolError);
+    }
+    expect(() => parseIngressStatusPayload({ ...root, registry: { ...root.registry, logical_retired: null } })).toThrow(SupervisionProtocolError);
+    expect(() => parseIngressStatusPayload({ ...root, registry: { ...root.registry, logical_retired: {} } })).toThrow(SupervisionProtocolError);
+    // The field is optional for an ingress that predates it, and the live registry always reports it.
+    const { logical_retired: _omitted, ...withoutLogical } = root.registry;
+    expect(parseIngressStatusPayload({ ...root, registry: withoutLogical }).registry.logical_retired).toBeUndefined();
+    expect(new IngressAdmissionRegistry().status().logical_retired).toEqual([]);
   });
 
   test('the signed status body reports the server pid and attach exposes isAttached and onAttached', async () => {

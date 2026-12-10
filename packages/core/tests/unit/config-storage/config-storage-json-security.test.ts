@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ConfigurationHashError, canonicalJson } from '../../../src/config-storage/content-hash';
+import { ConfigurationHashError, canonicalJson, canonicalJsonEquals } from '../../../src/config-storage/content-hash';
 import { type ConfigurationCompileOptions } from '../../../src/config-storage/plugin-schema';
 import { parseNormalizeCompile } from '../../../src/config-storage/compiler';
 
@@ -20,6 +20,16 @@ const binding = {
 };
 
 describe('configuration JSON object security', () => {
+  test('compares JSON structures independent of object key order but preserves array order and values', () => {
+    expect(canonicalJsonEquals({ a: [{ x: 1, y: 2 }, undefined], b: undefined },
+      { a: [{ y: 2, x: 1 }, null] })).toBe(true);
+    expect(canonicalJsonEquals({ a: 1, b: 2 }, { b: 2, a: 1 })).toBe(true);
+    expect(canonicalJsonEquals([1, 2], [2, 1])).toBe(false);
+    expect(canonicalJsonEquals({ a: null }, { a: undefined })).toBe(false);
+    expect(canonicalJsonEquals({ a: 1 }, { a: '1' })).toBe(false);
+    expect(canonicalJsonEquals({ a: 1 }, { b: 1 })).toBe(false);
+  });
+
   test('canonicalJson rejects accessors without invoking them and observes only plain JSON snapshots', () => {
     // Given
     let reads = 0;

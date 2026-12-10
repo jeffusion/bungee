@@ -110,13 +110,25 @@ export class BodyEventSession {
     const sub:Subscriber={queue:[],held:0,done:this.ended||this.cancelled,error:this.error,consumer,drainOnCancel};
     if(consumer?.mandatory!==false)try{this.decodedStream?.promote?.();this.wireLease.promote();this.pendingLease?.promote();for(const sub of this.subscribers)for(const frame of sub.queue)frame.lease.promote();}catch(error){sub.done=true;sub.error=error;}
     if(!sub.done)this.subscribers.add(sub);
-    const abort=()=>{sub.error=new BodyProcessingError(408,'body_consumer_cancelled');sub.done=true;this.clear(sub);this.subscribers.delete(sub);this.stopIfIdle();};
+    const cleanup=()=>{sub.done=true;this.clear(sub);this.subscribers.delete(sub);consumer?.signal?.removeEventListener('abort',abort);this.stopIfIdle();};
+    const abort=()=>{sub.error=new BodyProcessingError(408,'body_consumer_cancelled');cleanup();};
     consumer?.signal?.addEventListener('abort',abort,{once:true});if(consumer?.signal?.aborted)abort();
     const session=this;
-    return {async *[Symbol.asyncIterator](){try{while(true){
-      if(sub.current){session.release(sub.current);sub.current=undefined;}
-      while(!sub.queue.length&&!sub.done)await new Promise<void>(resolve=>{sub.wake=resolve;});sub.wake=undefined;
-      if(sub.error&&(!sub.drainOnCancel||!sub.queue.length))throw sub.error;const frame=sub.queue.shift();if(!frame)break;sub.held-=frame.bytes;sub.current=frame;yield frame.event;
-    }}finally{session.clear(sub);session.subscribers.delete(sub);consumer?.signal?.removeEventListener('abort',abort);session.stopIfIdle();}}};
+    return {[Symbol.asyncIterator](){
+      let started=false;
+      const inner=(async function*(){
+        started=true;
+        try{while(true){
+          if(sub.current){session.release(sub.current);sub.current=undefined;}
+          while(!sub.queue.length&&!sub.done)await new Promise<void>(resolve=>{sub.wake=resolve;});sub.wake=undefined;
+          if(sub.error&&(!sub.drainOnCancel||!sub.queue.length))throw sub.error;const frame=sub.queue.shift();if(!frame)break;sub.held-=frame.bytes;sub.current=frame;yield frame.event;
+        }}finally{cleanup();}
+      })();
+      return {
+        next:()=>inner.next(),
+        return(value){if(!started)cleanup();return inner.return(value as never);},
+        throw(error){if(!started)cleanup();return inner.throw(error);},
+      };
+    }};
   }
 }

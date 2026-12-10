@@ -1,5 +1,8 @@
 import { extname } from 'node:path';
-import type { PluginBindingConfigMode, PluginBindingScope, PluginConfigValue, PluginRuntimeScope } from '@jeffusion/bungee-types';
+import type {
+  PluginBindingConfigMode, PluginBindingScope, PluginConfigUpdatePolicy, PluginConfigValue, PluginRuntimeScope,
+} from '@jeffusion/bungee-types';
+import { VALID_PLUGIN_CONFIG_UPDATE_POLICIES } from '@jeffusion/bungee-types';
 import { literal, PluginManifestCatalogError, uniqueStrings } from './parse-utils';
 
 const BINDING_SCOPES = Object.freeze(['route', 'service', 'upstream'] as const);
@@ -96,6 +99,50 @@ export function relativeEntry(value: string, path: string, kind: 'main' | 'ui'):
     throw new PluginManifestCatalogError(path, `has an unsupported ${kind} extension`);
   }
   return value;
+}
+
+/** Host-visible manifest facts that bound which configuration update policy is granted. */
+export type PluginConfigUpdateContext = Readonly<{
+  capabilities: readonly string[];
+  hasControl: boolean;
+  hasIngress: boolean;
+  hasManagement: boolean;
+  hasServices: boolean;
+  hasUpstreamSources: boolean;
+}>;
+
+/**
+ * Resolves the declared configuration update policy. `dynamic` is a request the
+ * host grants only for stateless worker hooks: a plugin that owns ingress,
+ * control-plane, management, service, upstream-source or request-logging
+ * surfaces is replaced for every publication instead.
+ */
+export function configUpdatePolicy(
+  value: PluginConfigValue | undefined,
+  context: PluginConfigUpdateContext,
+): PluginConfigUpdatePolicy | undefined {
+  if (value === undefined) return undefined;
+  const policy = VALID_PLUGIN_CONFIG_UPDATE_POLICIES.find((candidate) => candidate === value);
+  if (policy === undefined) {
+    throw new PluginManifestCatalogError('configUpdate', 'expected static or dynamic');
+  }
+  if (policy === 'static') return policy;
+  if (!context.capabilities.includes('hooks')) {
+    throw new PluginManifestCatalogError('configUpdate', 'dynamic configUpdate requires the hooks capability');
+  }
+  if (context.capabilities.includes('requestLogging')) {
+    throw new PluginManifestCatalogError('configUpdate', 'dynamic configUpdate is not supported for request logging plugins');
+  }
+  for (const [owned, surface] of [
+    [context.hasIngress, 'ingress'], [context.hasManagement, 'management'],
+    [context.hasServices, 'service'], [context.hasUpstreamSources, 'upstream source'],
+    [context.hasControl, 'control plane'],
+  ] as const) {
+    if (owned) {
+      throw new PluginManifestCatalogError('configUpdate', `dynamic configUpdate is not supported for ${surface} plugins`);
+    }
+  }
+  return policy;
 }
 
 export function internalRoute(value: string, path: string): string {

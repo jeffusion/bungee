@@ -1,6 +1,8 @@
 import type { ConfigRepository } from '../config-storage/config-repository';
 import type { HeldProcessLifetimeGuardFacts } from '../supervision/process-lifetime-guard';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
+import type { WorkerPrepareVersionCommand, WorkerVersionTargetCommand } from './worker-runtime-contract';
+import type { WorkerStatusPayload } from '../master-runtime/supervised-worker-client';
 import type {
   ActiveConfigurationPublication,
   ConfigurationOperation,
@@ -47,6 +49,11 @@ export interface ConfigPublicationWorkerProcess {
    * is per process object and must never be shared across processes by PID.
    */
   verifyExactExit?(): Promise<WorkerExitEvidence | null>;
+  /** Authenticated version-slot control of an already serving worker; absent on bare fakes. */
+  prepareVersion?(command: WorkerPrepareVersionCommand, deadline?: number): Promise<WorkerStatusPayload>;
+  promoteVersion?(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload>;
+  sealVersion?(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload>;
+  abortPreparedVersion?(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload>;
 }
 
 /** A durable, freshly-read decision made immediately before any worker is created. */
@@ -101,6 +108,12 @@ export interface ConfigPublicationRepository {
   stopPublicationRetirement?: (...args: Parameters<ConfigRepository['stopPublicationRetirement']>) => Promise<ReturnType<ConfigRepository['stopPublicationRetirement']>>;
   retryPublicationRetirement?: (...args: Parameters<ConfigRepository['retryPublicationRetirement']>) => Promise<ReturnType<ConfigRepository['retryPublicationRetirement']>>;
   markPublicationRetirementReleased?: (...args: Parameters<ConfigRepository['markPublicationRetirementReleased']>) => Promise<ReturnType<ConfigRepository['markPublicationRetirementReleased']>>;
+  getInPlacePublication?: (...args: Parameters<ConfigRepository['getInPlacePublication']>) => Promise<ReturnType<ConfigRepository['getInPlacePublication']>>;
+  getActiveInPlacePublication?: (...args: Parameters<ConfigRepository['getActiveInPlacePublication']>) => Promise<ReturnType<ConfigRepository['getActiveInPlacePublication']>>;
+  markInPlacePublicationCutoverConfirmed?: (...args: Parameters<ConfigRepository['markInPlacePublicationCutoverConfirmed']>) => Promise<ReturnType<ConfigRepository['markInPlacePublicationCutoverConfirmed']>>;
+  markInPlacePublicationSealed?: (...args: Parameters<ConfigRepository['markInPlacePublicationSealed']>) => Promise<ReturnType<ConfigRepository['markInPlacePublicationSealed']>>;
+  markInPlacePublicationReleased?: (...args: Parameters<ConfigRepository['markInPlacePublicationReleased']>) => Promise<ReturnType<ConfigRepository['markInPlacePublicationReleased']>>;
+  markInPlacePublicationAborted?: (...args: Parameters<ConfigRepository['markInPlacePublicationAborted']>) => Promise<ReturnType<ConfigRepository['markInPlacePublicationAborted']>>;
 
   getSnapshot(): RepositorySnapshot;
   getActivePublication(): Promise<ActiveConfigurationPublication | null>;

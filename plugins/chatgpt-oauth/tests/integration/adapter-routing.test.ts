@@ -35,11 +35,12 @@ async function forwardSearch(options: {
   combined?: boolean; entry?: string; rewrite?: boolean; target?: string;
   contributionId?: string; method?: string; status?: number; failover?: boolean;
 } = {}) {
-  const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
+  const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }] = await Promise.all([
     import('../../../../packages/core/src/worker/request/handler'),
     import('../../../../packages/core/src/worker/state/runtime-state'),
     import('../../../../packages/core/src/logger/access-log-writer'),
   ]);
+  const runtimeState = createRuntimeStateStore();
   const routeId = options.entry ?? '/codex/alpha/search';
   const endpointId = 'search-primary', bindingId = 'search-binding', serviceName = 'managed-search';
   const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
@@ -81,22 +82,22 @@ async function forwardSearch(options: {
       routes: [{ path: routeId, service_references:[{id:'ref-'+(serviceName),service_id:serviceName,position:0,weight:100,priority:1,is_disabled:false}],
         ...(options.rewrite === false ? {} : { path_rewrite: { '^/codex/alpha/search$': '/alpha/search' } }) }],
     } as any;
-    runtime.initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const method = options.method ?? 'POST';
     const response = await handleRequest(new Request(`http://localhost${routeId}?request=search`, { method,
       ...(!['GET', 'HEAD'].includes(method) ? { body: searchBody } : {}),
       headers: { 'content-type': 'application/json', Authorization: 'Bearer fixture-caller-token', Cookie: 'fixture-caller-cookie',
         'X-Codex-Turn-Metadata': 'turn-metadata', 'X-Codex-Routing-Hint': 'stale',
         'X-OpenAI-Internal-Codex-Responses-Lite': 'true', 'User-Agent': 'caller', Originator: 'caller' },
-    }), config, { servingRevision: 26 });
+    }), config, { runtimeState, servingRevision: 26 });
     const body = await response.text();
     await accessLogWriter.flush();
     return { status: response.status, headers: response.headers, body, upstreamBody, upstreamCalls, controlCalls,
-      activeRequests: runtime.getActiveRequestCount(serviceName, endpointId),
-      healthFailures: runtime.runtimeState.get(serviceName)?.upstreams.map(upstream => upstream.consecutive_failures) };
+      activeRequests: runtimeState.getActiveRequestCount(serviceName, endpointId),
+      healthFailures: runtimeState.get(serviceName)?.upstreams.map(upstream => upstream.consecutive_failures) };
   } finally {
     accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path = ?').run(routeId);
-    runtime.runtimeState.clear(); setScopedPluginRegistry(null); setPluginRegistry(null); setBoundControlClientProvider(null);
+    runtimeState.cleanup(); setScopedPluginRegistry(null); setPluginRegistry(null); setBoundControlClientProvider(null);
     await registry.destroy(); global.fetch = originalFetch;
   }
 }
@@ -168,11 +169,12 @@ describe('ChatGPT OAuth request handler integration', () => {
     for (const media of native ? ['text/event-stream', '', 'application/octet-stream'] : ['text/event-stream']) {
     for (const terminal of native ? ['completed', 'incomplete', 'failed', 'cancelled'] as const : ['completed', 'incomplete'] as const) {
       test(`real adapter and handler separate ${terminal === 'cancelled' ? 'no protocol terminal after response.created' : `${terminal} protocol`} from cancelled transport at ${routeId} (${scope}, ${media || 'headerless'})`, async () => {
-        const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
+        const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }] = await Promise.all([
           import('../../../../packages/core/src/worker/request/handler'),
           import('../../../../packages/core/src/worker/state/runtime-state'),
           import('../../../../packages/core/src/logger/access-log-writer'),
         ]);
+        const runtimeState = createRuntimeStateStore();
         const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
         for (const binding of scope === 'combined' ? ['upstream', 'service', 'route'] as const : [scope]) {
         await registry.createInstance(binding === 'upstream' ? { type: binding, routeId, upstreamId: 'primary' } : binding === 'service' ? { type: binding, routeId, serviceName: 'terminal' } : { type: binding, routeId },
@@ -194,7 +196,7 @@ describe('ChatGPT OAuth request handler integration', () => {
             endpoints: [{ id: 'primary', target: routeId === '/chat/completions' ? 'https://chatgpt.com/v1' : 'https://chatgpt.com' }] }],
           routes: [{ path: routeId, service_references:[{id:'ref-'+('terminal'),service_id:'terminal',position:0,weight:100,priority:1,is_disabled:false}], ...(native ? { path_rewrite: { '^/chatgpt/responses$': CODEX_RESPONSES_PATH } } : {}) }],
         } as any;
-        runtime.initializeRuntimeState(config);
+        runtimeState.initialize(config);
         try {
           const controller = new AbortController();
           const response = await handleRequest(new Request(`http://localhost${routeId}`, {
@@ -202,7 +204,7 @@ describe('ChatGPT OAuth request handler integration', () => {
             body: JSON.stringify({ model: 'codex', stream: true,
               ...(!chat ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }) }),
             headers: { 'content-type': 'application/json' },
-          }), config, { logging: { accessLogWriter } });
+          }), config, { runtimeState, logging: { accessLogWriter } });
           const reader = response.body!.getReader();
           let received = '';
           const decoder = new TextDecoder();
@@ -221,10 +223,10 @@ describe('ChatGPT OAuth request handler integration', () => {
           expect(row).toEqual({ status: 200, protocol_outcome: terminal === 'cancelled' ? null : terminal,
             transport_outcome: 'cancelled', transport_code: 'client_cancelled' });
           expect(sourceCancelled).toBe(true);
-          expect(runtime.getActiveRequestCount('terminal', 'primary')).toBe(0);
+          expect(runtimeState.getActiveRequestCount('terminal', 'primary')).toBe(0);
         } finally {
           accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path = ?').run(routeId);
-          runtime.runtimeState.clear();
+          runtimeState.cleanup();
           setScopedPluginRegistry(null);
           await registry.destroy();
           global.fetch = originalFetch;
@@ -236,11 +238,12 @@ describe('ChatGPT OAuth request handler integration', () => {
   }
 
   for (const routeId of ['/chat/completions', RESPONSES_PATH]) test(`combined scopes keep converted non-stream JSON at ${routeId}`, async () => {
-    const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
+    const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }] = await Promise.all([
       import('../../../../packages/core/src/worker/request/handler'),
       import('../../../../packages/core/src/worker/state/runtime-state'),
       import('../../../../packages/core/src/logger/access-log-writer'),
     ]);
+    const runtimeState = createRuntimeStateStore();
     const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
     for (const scope of ['upstream', 'service', 'route'] as const) {
       await registry.createInstance(scope === 'upstream' ? { type: scope, routeId, upstreamId: 'primary' } : scope === 'service' ? { type: scope, routeId, serviceName: 'terminal' } : { type: scope, routeId },
@@ -252,12 +255,12 @@ describe('ChatGPT OAuth request handler integration', () => {
       { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
     const config = { services: [{ id:'terminal', name: 'terminal', endpoints: [{ id: 'primary', target: routeId === '/chat/completions' ? 'https://chatgpt.com/v1' : 'https://chatgpt.com' }] }],
       routes: [{ path: routeId, service_references:[{id:'ref-'+('terminal'),service_id:'terminal',position:0,weight:100,priority:1,is_disabled:false}] }] } as any;
-    runtime.initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let completion: Promise<unknown> | undefined;
     try {
       const response = await handleRequest(new Request(`http://localhost${routeId}`, { method: 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'codex', stream: false,
-          ...(routeId === RESPONSES_PATH ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }) }) }), config, { logging: { accessLogWriter },
+          ...(routeId === RESPONSES_PATH ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }) }) }), config, { runtimeState, logging: { accessLogWriter },
           onCompletion(value) { completion = value; },
         });
       expect(response.status).toBe(200);
@@ -270,16 +273,17 @@ describe('ChatGPT OAuth request handler integration', () => {
         .toEqual({ protocol_outcome: 'completed', transport_outcome: 'completed' });
     } finally {
       accessLogWriter.getDatabase().query('DELETE FROM access_logs WHERE path = ?').run(routeId);
-      runtime.runtimeState.clear(); setScopedPluginRegistry(null); await registry.destroy(); global.fetch = originalFetch;
+      runtimeState.cleanup(); setScopedPluginRegistry(null); await registry.destroy(); global.fetch = originalFetch;
     }
   });
 
   test('real adapter and handler preserve a safe upstream 400 without failover or health failure', async () => {
-    const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
+    const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }] = await Promise.all([
       import('../../../../packages/core/src/worker/request/handler'),
       import('../../../../packages/core/src/worker/state/runtime-state'),
       import('../../../../packages/core/src/logger/access-log-writer'),
     ]);
+    const runtimeState = createRuntimeStateStore();
     const routeId = CHAT_COMPLETIONS_PATH;
     const pluginManifestPath = fileURLToPath(new URL('../../manifest.json', import.meta.url));
     expect(await Bun.file(pluginManifestPath).exists()).toBe(true);
@@ -309,7 +313,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       }],
       routes: [{ path: routeId, service_references:[{id:'ref-'+('chatgpt-integration-service'),service_id:'chatgpt-integration-service',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    runtime.initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let completion: Promise<unknown> | undefined;
 
     try {
@@ -317,7 +321,7 @@ describe('ChatGPT OAuth request handler integration', () => {
         method: 'POST',
         body: JSON.stringify({ model: 'codex', messages: [{ role: 'user', content: 'hello' }] }),
         headers: { 'content-type': 'application/json' },
-      }), config, { logging: { accessLogWriter },
+      }), config, { runtimeState, logging: { accessLogWriter },
         onCompletion(value) { completion = value; },
       });
       const body = await response.text();
@@ -332,13 +336,13 @@ describe('ChatGPT OAuth request handler integration', () => {
       expect(body).not.toContain('upstream-secret');
       expect(originalUpstreamResponse?.bodyUsed).toBe(true);
       expect(fetchCount).toBe(1);
-      expect(runtime.runtimeState.get('chatgpt-integration-service')?.upstreams).toEqual(expect.arrayContaining([
+      expect(runtimeState.get('chatgpt-integration-service')?.upstreams).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: 'primary', status: 'HEALTHY', consecutive_failures: 0 }),
       ]));
       expect(row).toEqual({ status: 400, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
       accessLogWriter.getDatabase().prepare('DELETE FROM access_logs WHERE path = ?').run(routeId);
     } finally {
-      runtime.runtimeState.clear();
+      runtimeState.cleanup();
       setScopedPluginRegistry(null);
       await registry.destroy();
       global.fetch = originalFetch;
@@ -346,11 +350,12 @@ describe('ChatGPT OAuth request handler integration', () => {
   });
 
   test('real managed ChatGPT 401 rejects the lease once and returns a safe failed response', async () => {
-    const [{ handleRequest }, runtime, { accessLogWriter }] = await Promise.all([
+    const [{ handleRequest }, { createRuntimeStateStore }, { accessLogWriter }] = await Promise.all([
       import('../../../../packages/core/src/worker/request/handler'),
       import('../../../../packages/core/src/worker/state/runtime-state'),
       import('../../../../packages/core/src/logger/access-log-writer'),
     ]);
+    const runtimeState = createRuntimeStateStore();
     const routeId = CHAT_COMPLETIONS_PATH;
     const endpointId = 'managed-primary';
     const bindingId = 'managed-binding';
@@ -410,7 +415,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       }],
       routes: [{ path: routeId, service_references:[{id:'ref-'+('managed-chatgpt-401'),service_id:'managed-chatgpt-401',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as any;
-    runtime.initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let completion: Promise<unknown> | undefined;
 
     try {
@@ -418,7 +423,7 @@ describe('ChatGPT OAuth request handler integration', () => {
         method: 'POST',
         body: JSON.stringify({ model: 'codex', messages: [{ role: 'user', content: 'hello' }] }),
         headers: { 'content-type': 'application/json' },
-      }), config, { servingRevision: 26, logging: { accessLogWriter },
+      }), config, { runtimeState, servingRevision: 26, logging: { accessLogWriter },
         onCompletion(value) { completion = value; },
       });
       const body = await response.text();
@@ -427,7 +432,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       const row = accessLogWriter.getDatabase().prepare(
         "SELECT status, protocol_outcome, protocol_code FROM access_logs WHERE path = ? AND record_kind = 'attempt' ORDER BY timestamp DESC LIMIT 1",
       ).get(routeId) as { status: number; protocol_outcome: string; protocol_code: string } | null;
-      const selected = runtime.runtimeState.get('managed-chatgpt-401')?.upstreams[0];
+      const selected = runtimeState.get('managed-chatgpt-401')?.upstreams[0];
 
       expect(response.status).toBe(401);
       expect(body).not.toContain('managed-upstream-secret');
@@ -443,7 +448,7 @@ describe('ChatGPT OAuth request handler integration', () => {
       expect(row).toEqual({ status: 401, protocol_outcome: 'failed', protocol_code: 'upstream_http_error' });
       accessLogWriter.getDatabase().prepare('DELETE FROM access_logs WHERE path = ?').run(routeId);
     } finally {
-      runtime.runtimeState.clear();
+      runtimeState.cleanup();
       setScopedPluginRegistry(null);
       setPluginRegistry(null);
       setBoundControlClientProvider(null);

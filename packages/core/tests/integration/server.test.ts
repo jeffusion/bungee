@@ -6,7 +6,8 @@ import type { AppConfig } from '@jeffusion/bungee-types';
 
 // NOW import the server logic after mocks are in place.
 const { handleRequest } = await import('../../src/worker/request/handler');
-const { initializeRuntimeState } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 const { cleanupPluginRegistry, initializePluginRegistryForTests } = await import('../../src/worker/state/plugin-manager');
 
 const mockConfig: AppConfig = {
@@ -130,11 +131,12 @@ describe('Server Request Handler', () => {
     global.fetch = mockedFetch as any;
     mockedFetch.mockClear();
     // Initialize the state before each test based on the mocked config
-    initializeRuntimeState(mockConfig);
+    runtimeState.initialize(mockConfig);
     await initializePluginRegistryForTests(mockConfig, process.cwd());
   });
 
   afterEach(async () => {
+    runtimeState.cleanup();
     try {
       await cleanupPluginRegistry();
     } finally {
@@ -144,7 +146,7 @@ describe('Server Request Handler', () => {
 
   test('should return 404 for /health when no route is configured', async () => {
     const req = new Request('http://localhost/health');
-    const res = await handleRequest(req, mockConfig);
+    const res = await handleRequest(req, mockConfig, { runtimeState });
     expect(res.status).toBe(404);
   });
 
@@ -155,7 +157,7 @@ describe('Server Request Handler', () => {
     };
 
     const req = new Request('http://localhost/health');
-    const res = await handleRequest(req, config);
+    const res = await handleRequest(req, config, { runtimeState });
 
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('proxied');
@@ -174,14 +176,14 @@ describe('Server Request Handler', () => {
       });
     }) as unknown as typeof fetch;
 
-    const response = await handleRequest(new Request('http://localhost/deadline'), config);
+    const response = await handleRequest(new Request('http://localhost/deadline'), config, { runtimeState });
     expect(response.status).toBe(504);
     expect(await response.text()).toContain('Gateway Timeout');
   });
 
   test('should return 404 for unknown routes', async () => {
     const req = new Request('http://localhost/unknown');
-    const res = await handleRequest(req, mockConfig);
+    const res = await handleRequest(req, mockConfig, { runtimeState });
     expect(res.status).toBe(404);
   });
 
@@ -193,7 +195,7 @@ describe('Server Request Handler', () => {
         }
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');
@@ -222,7 +224,7 @@ describe('Server Request Handler', () => {
       headers: { 'Content-Type': 'application/json' },
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions || !fetchOptions.body) throw new Error('fetch was called without a body');
@@ -254,7 +256,7 @@ describe('Server Request Handler', () => {
       },
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions || !fetchOptions.body) {
@@ -283,7 +285,7 @@ describe('Server Request Handler', () => {
       for (let i = 0; i < cases.length; i++) {
         const { random, expected } = cases[i]!;
         Math.random = () => random;
-        const res = await handleRequest(new Request('http://localhost/load-balance/test'), mockConfig);
+        const res = await handleRequest(new Request('http://localhost/load-balance/test'), mockConfig, { runtimeState });
         await res.text(); // consume the body explicitly per existing response semantics
         expect(mockedFetch).toHaveBeenCalledTimes(i + 1);
         expect(String(mockedFetch.mock.calls[i]![0])).toStartWith(expected);
@@ -304,9 +306,9 @@ describe('Server Request Handler', () => {
         ] }
         : service),
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const req = new Request('http://localhost/failover-path');
-    const res = await handleRequest(req, config);
+    const res = await handleRequest(req, config, { runtimeState });
 
     expect(res.status).toBe(200);
     const body = await res.text();
@@ -332,7 +334,7 @@ describe('Server Request Handler', () => {
       services: [...(mockConfig.services ?? []), service],
       routes: [...mockConfig.routes, { path: '/post-safety', service_references:[{id:'ref-'+(service.name),service_id:service.name,position:0,weight:100,priority:1,is_disabled:false}] }],
     } as AppConfig;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let fetchCalls = 0;
     global.fetch = ((_input: Parameters<typeof fetch>[0], _init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
@@ -341,7 +343,7 @@ describe('Server Request Handler', () => {
 
     const response = await handleRequest(new Request('http://localhost/post-safety', {
       method: 'POST', body: JSON.stringify({ message: 'payload' }), headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
     expect(response.status).toBe(503);
     expect(fetchCalls).toBe(1);
   });
@@ -363,7 +365,7 @@ describe('Server Request Handler', () => {
         timeouts: { request_ms: 100, first_response_ms: 10 },
       }],
     } as unknown as AppConfig;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let fetchCalls = 0;
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
@@ -374,7 +376,7 @@ describe('Server Request Handler', () => {
 
     const response = await handleRequest(new Request('http://localhost/post-timeout', {
       method: 'POST', body: JSON.stringify({ message: 'payload' }), headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
     expect(response.status).toBe(504);
     expect(fetchCalls).toBe(1);
   });
@@ -396,7 +398,7 @@ describe('Server Request Handler', () => {
         timeouts: { request_ms: 100, first_response_ms: 10 },
       }],
     } as unknown as AppConfig;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let fetchCalls = 0;
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
@@ -408,7 +410,7 @@ describe('Server Request Handler', () => {
       return Promise.resolve(new Response('upstream unavailable', { status: 503 }));
     }) as unknown as typeof fetch;
 
-    const response = await handleRequest(new Request('http://localhost/get-timeout'), config);
+    const response = await handleRequest(new Request('http://localhost/get-timeout'), config, { runtimeState });
     expect(response.status).toBe(503);
     expect(fetchCalls).toBe(2);
   });
@@ -431,7 +433,7 @@ describe('Server Request Handler', () => {
       for (let i = 0; i < cases.length; i++) {
         const { random, expected } = cases[i]!;
         Math.random = () => random;
-        const res = await handleRequest(new Request('http://localhost/priority-test'), mockConfig);
+        const res = await handleRequest(new Request('http://localhost/priority-test'), mockConfig, { runtimeState });
         await res.text(); // consume the body explicitly per existing response semantics
         expect(mockedFetch).toHaveBeenCalledTimes(i + 1);
         expect(String(mockedFetch.mock.calls[i]![0])).toStartWith(expected);
@@ -446,9 +448,9 @@ describe('Server Request Handler', () => {
     try {
       Math.random = mock(() => 0);
       const req = new Request('http://localhost/default-weight-test');
-      await (await handleRequest(req, mockConfig)).text();
+      await (await handleRequest(req, mockConfig, { runtimeState })).text();
       Math.random = mock(() => 0.999999);
-      await (await handleRequest(req, mockConfig)).text();
+      await (await handleRequest(req, mockConfig, { runtimeState })).text();
 
       expect(mockedFetch).toHaveBeenCalledTimes(2);
       expect(String(mockedFetch.mock.calls[0]![0])).toStartWith('http://no-weight.com');
@@ -483,7 +485,7 @@ describe('Server Request Handler', () => {
       }
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');
@@ -502,7 +504,7 @@ describe('Server Request Handler', () => {
       }
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');
@@ -526,7 +528,7 @@ describe('Server Request Handler', () => {
       headers: { 'Content-Type': 'application/json' },
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions || !fetchOptions.body) throw new Error('fetch was called without a body');
@@ -549,7 +551,7 @@ describe('Server Request Handler', () => {
       headers: { 'Content-Type': 'application/json' },
     });
 
-    await handleRequest(req, mockConfig);
+    await handleRequest(req, mockConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions || !fetchOptions.body) throw new Error('fetch was called without a body');
@@ -585,7 +587,7 @@ describe('Server Request Handler', () => {
       headers: { 'host': 'example.com' }
     });
 
-    await handleRequest(req, dynamicConfig);
+    await handleRequest(req, dynamicConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');
@@ -627,7 +629,7 @@ describe('Server Request Handler', () => {
       }
     });
 
-    await handleRequest(req, dynamicConfig);
+    await handleRequest(req, dynamicConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions || !fetchOptions.body) throw new Error('fetch was called without a body');
@@ -665,7 +667,7 @@ describe('Server Request Handler', () => {
       }
     });
 
-    await handleRequest(req, dynamicConfig);
+    await handleRequest(req, dynamicConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');
@@ -698,7 +700,7 @@ describe('Server Request Handler', () => {
       headers: { 'host': 'example.com' }
     });
 
-    await handleRequest(req, dynamicConfig);
+    await handleRequest(req, dynamicConfig, { runtimeState });
 
     const fetchOptions = mockedFetch.mock.calls[0][1];
     if (!fetchOptions) throw new Error('fetch was called without options');

@@ -1,6 +1,11 @@
 import { kernelMonotonicNowNs } from '../../src/master-runtime/kernel-monotonic-clock';
 import { describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseWorkerDescriptor } from '../../src/supervision/worker-descriptor';
+import { ServingVersionSlotError } from '../../src/config-worker/serving-version-slots';
 import { DEFAULT_PUBLICATION_POLICY } from '@jeffusion/bungee-types';
 import { WorkerControllerClient, WorkerControllerClientError, type WorkerControllerClientTimers } from '../../src/master-runtime/supervised-worker-client';
 import { createConfigWorkerRuntimeController } from '../../src/config-publication';
@@ -16,7 +21,7 @@ import {
   type WorkerRuntimeSnapshot,
   type WorkerRuntimeSnapshotInput,
 } from '../../src/supervision';
-import { drainMessage, startCurrentMessage } from '../helpers/config-publication-worker-runtime';
+import { drainMessage, PLUGIN_CATALOG_HASH, startCurrentMessage } from '../helpers/config-publication-worker-runtime';
 
 const IDENTITY = {
   master_generation: '51000000-0000-4000-8000-000000000001',
@@ -1364,4 +1369,257 @@ describe('worker runtime signed HTTP integration', () => {
       await fixture.worker.stop();
     }
   }, 5_000);
+});
+
+describe('in-place version slot HTTP control', () => {
+  const CANDIDATE_REVISION = 9;
+
+  function slotRuntime() {
+    const calls: string[] = [];
+    let slots: readonly any[] = [];
+    const snapshot = (revision: number, state: 'prepared' | 'active') => ({
+      revision, content_hash: `sha256:${'a'.repeat(63)}${revision % 10}`, plugin_catalog_hash: `sha256:${'b'.repeat(64)}`,
+      state, admission_sequence: null, active_requests: 0, active_websockets: 0, active_auxiliaries: 0,
+      reclaim_blocked: false, health_checks_active: 0,
+    });
+    const runtime = {
+      async apply(input: any) {
+        if (input.command === 'start-current-config-worker' || input.command === 'start-config-worker') {
+          slots = [snapshot(input.revision, 'active')];
+          return { ok: true as const, message: {
+            status: 'config-ready' as const, ...IDENTITY, boot_nonce: BOOT, pid: process.pid,
+            revision: input.revision, content_hash: input.content_hash, plugin_catalog_hash: input.plugin_catalog_hash,
+            private_port: 41_003, plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [], publication: input.publication,
+          } };
+        }
+        return { ok: false as const, error: new Error('unsupported') };
+      },
+      async prepareVersion(command: any) {
+        calls.push(`prepare:${command.revision}`);
+        slots = [...slots, snapshot(command.revision, 'prepared')];
+        return slots;
+      },
+      // Refusals mirror the real registry so the server's 409 mapping is exercised, not bypassed.
+      async promoteVersion(command: any) {
+        const held = slots.find(slot => slot.revision === command.revision);
+        if (held === undefined || held.state !== 'prepared') throw new ServingVersionSlotError('slot_not_found', 'serving version is not held by this process');
+        calls.push(`promote:${command.revision}`);
+        slots = slots.map(slot => slot.revision === command.revision ? snapshot(slot.revision, 'active') : slot);
+        return slots;
+      },
+      async sealVersion(command: any) {
+        const held = slots.find(slot => slot.revision === command.revision);
+        if (held === undefined) throw new ServingVersionSlotError('slot_not_found', 'serving version is not held by this process');
+        calls.push(`seal:${command.revision}`);
+        slots = slots.filter(slot => slot.revision !== command.revision);
+        return { outcome: 'reclaimed' as const, slots };
+      },
+      async abortPreparedVersion(command: any) {
+        const held = slots.find(slot => slot.revision === command.revision);
+        if (held === undefined || held.state !== 'prepared') throw new ServingVersionSlotError('slot_not_found', 'serving version is not held by this process');
+        calls.push(`abort:${command.revision}`);
+        slots = slots.filter(slot => slot.revision !== command.revision);
+        return slots;
+      },
+      versionSlots() { return slots; },
+      drainStatus() { return null; },
+      async failClosed() {},
+    };
+    return { calls, runtime };
+  }
+
+  function versionTarget(revision = CANDIDATE_REVISION) {
+    const content_hash = `sha256:${'a'.repeat(63)}${revision % 10}` as `sha256:${string}`;
+    const plugin_catalog_hash = `sha256:${'b'.repeat(64)}` as const;
+    return { ...IDENTITY, revision, content_hash, plugin_catalog_hash };
+  }
+
+  async function slotFixture() {
+    const { calls, runtime } = slotRuntime();
+    const directory = await mkdtemp(join(tmpdir(), 'bungee-version-slots-'));
+    const descriptorPath = join(directory, 'worker.json');
+    const credential = deriveWorkerSupervisionCredential(
+      deriveWorkerSupervisionSeed(new Uint8Array(32).fill(11), IDENTITY.master_generation, IDENTITY.worker_instance_id, IDENTITY.worker_slot),
+      BOOT,
+    );
+    const worker = new WorkerSupervisionHttpServer({ credential, identity: IDENTITY, runtime: runtime as any,
+      masterControlPort: 3011, controlPort: 0, descriptorPath });
+    await worker.listen();
+    const client = new WorkerControllerClient({ baseUrl: `http://127.0.0.1:${worker.port}`, credential,
+      authority: AUTHORITY, timeoutMs: 1_000, leaseDurationMs: 5_000, renewBeforeMs: 1_000 });
+    const close = async () => {
+      client.disconnect(false);
+      await worker.stop();
+      await rm(directory, { recursive: true, force: true });
+    };
+    return { calls, client, credential, close, port: worker.port, descriptorPath };
+  }
+
+  test('carries prepare, promote and seal through the signed status and rejects a stale transition', async () => {
+    const fixture = await slotFixture();
+    try {
+      await fixture.client.attach();
+      await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
+
+      const prepareBody = { ...versionTarget(), activated_plugin_names: [], aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } };
+      const prepared = await fixture.client.prepareVersion(prepareBody);
+      expect(prepared.version_slots?.map(slot => [slot.revision, slot.state])).toEqual([[7, 'active'], [9, 'prepared']]);
+
+      const promoted = await fixture.client.promoteVersion(versionTarget());
+      expect(promoted.revision).toBe(CANDIDATE_REVISION);
+      expect(promoted.content_hash).toBe(versionTarget().content_hash);
+      expect(promoted.version_slots?.filter(slot => slot.state === 'active').map(slot => slot.revision)).toEqual([7, 9]);
+
+      await expect(fixture.client.promoteVersion(versionTarget(11))).rejects.toMatchObject({ code: 'http' });
+      const sealed = await fixture.client.sealVersion(versionTarget(7));
+      expect(sealed.version_slots?.map(slot => slot.revision)).toEqual([9]);
+      expect(fixture.calls).toEqual(['prepare:9', 'promote:9', 'seal:7']);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('keeps the on-disk descriptor strictly parseable after promotion', async () => {
+    const fixture = await slotFixture();
+    try {
+      await fixture.client.attach();
+      await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
+      await fixture.client.prepareVersion({ ...versionTarget(), activated_plugin_names: [],
+        aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+      await fixture.client.promoteVersion(versionTarget());
+
+      const descriptor = parseWorkerDescriptor(JSON.parse(await readFile(fixture.descriptorPath, 'utf8')), fixture.credential);
+      expect(descriptor.revision).toBe(CANDIDATE_REVISION);
+      expect(descriptor.content_hash).toBe(versionTarget().content_hash);
+      expect(Object.hasOwn(descriptor, 'version_slots')).toBe(false);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('refuses an out-of-band identity, an aborted slot and a version command before serving', async () => {
+    const fixture = await slotFixture();
+    try {
+      await expect(fixture.client.prepareVersion({ ...versionTarget(), worker_slot: 5, activated_plugin_names: [],
+        aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } }))
+        .rejects.toMatchObject({ code: 'http' });
+
+      await fixture.client.attach();
+      await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
+      await fixture.client.prepareVersion({ ...versionTarget(), activated_plugin_names: [],
+        aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+      await fixture.client.abortPreparedVersion(versionTarget());
+      await expect(fixture.client.sealVersion(versionTarget())).rejects.toMatchObject({ code: 'http' });
+      expect(fixture.calls).toEqual(['prepare:9', 'abort:9']);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('rejects a version command signed by a superseded controller epoch without touching the runtime', async () => {
+    const fixture = await slotFixture();
+    try {
+      await fixture.client.attach();
+      await fixture.client.start({ ...startCurrentMessage(), ...IDENTITY });
+      await fixture.client.prepareVersion({ ...versionTarget(), activated_plugin_names: [],
+        aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+      // The worker has leased AUTHORITY (epoch 1); a client from an older epoch is no longer the controller.
+      const superseded = new WorkerControllerClient({
+        baseUrl: `http://127.0.0.1:${fixture.port}`,
+        credential: fixture.credential, authority: { controller_epoch: 0, controller_id: '81000000-0000-4000-8000-000000000009' },
+        timeoutMs: 1_000, leaseDurationMs: 5_000, renewBeforeMs: 1_000,
+      });
+      let failed: unknown;
+      try { await superseded.promoteVersion(versionTarget()); } catch (error) { failed = error; }
+      superseded.disconnect(false);
+
+      expect(failed).toBeInstanceOf(WorkerControllerClientError);
+      expect(fixture.calls).toEqual(['prepare:9']);
+      expect(fixture.client.cachedStatus?.revision).toBe(7);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test('accepts drain for the promoted version and rejects the pre-promotion version', async () => {
+    const candidateContentHash = `sha256:${'a'.repeat(63)}9` as const;
+    const slotSnapshot = (revision: number, contentHash: string, state: 'prepared' | 'active') => ({
+      revision, content_hash: contentHash, plugin_catalog_hash: PLUGIN_CATALOG_HASH,
+      state, admission_sequence: null, active_requests: 0, active_websockets: 0, active_auxiliaries: 0,
+      reclaim_blocked: false, health_checks_active: 0,
+    });
+    const slotCalls: string[] = [];
+    let slots: readonly Record<string, unknown>[] = [];
+    const lifecycle = {
+      async start(_config: unknown, command: { revision: number; content_hash: string }) {
+        slots = [slotSnapshot(command.revision, command.content_hash, 'active')];
+        const handle = {
+          prepareVersion(target: { revision: number; content_hash: string }) {
+            slotCalls.push(`prepare:${target.revision}`);
+            slots = [...slots, slotSnapshot(target.revision, target.content_hash, 'prepared')];
+          },
+          promoteVersion(target: { revision: number; content_hash: string }) {
+            slotCalls.push(`promote:${target.revision}`);
+            slots = slots.map(slot => slot.revision === target.revision ? slotSnapshot(target.revision, target.content_hash, 'active') : slot);
+          },
+          sealVersion(target: { revision: number }) {
+            slotCalls.push(`seal:${target.revision}`);
+            slots = slots.filter(slot => slot.revision !== target.revision);
+            return 'reclaimed' as const;
+          },
+          abortPreparedVersion(target: { revision: number }) {
+            slotCalls.push(`abort:${target.revision}`);
+            slots = slots.filter(slot => slot.revision !== target.revision);
+          },
+          versionSlotSnapshots() { return slots; },
+        };
+        return { handle, private_port: 41_005, plugin_runtime_generation: 1,
+          plugin_status: { generation: 1, appliedAt: new Date().toISOString(), plugins: [], summary: { total: 0, serving: 0, disabled: 0, degraded: 0, quarantined: 0 } } } as any;
+      },
+      async stopAccepting() {},
+      async drain() {},
+      async stop() {},
+      async forceStop() {},
+    };
+    const runtime = createConfigWorkerRuntimeController({ pid: process.pid, identity: IDENTITY, bootNonce: BOOT, bootId: KERNEL_BOOT_ID,
+      lifecycle: lifecycle as any,
+      compileSnapshot: (command) => ({ revision: command.revision, content_hash: command.content_hash, config: { config_version: 4, routes: [] } } as any),
+    });
+    const credential = deriveWorkerSupervisionCredential(
+      deriveWorkerSupervisionSeed(new Uint8Array(32).fill(12), IDENTITY.master_generation, IDENTITY.worker_instance_id, IDENTITY.worker_slot),
+      BOOT,
+    );
+    const worker = new WorkerSupervisionHttpServer({ credential, identity: IDENTITY, runtime,
+      masterControlPort: 3011, controlPort: 0 });
+    await worker.listen();
+    const client = new WorkerControllerClient({ baseUrl: `http://127.0.0.1:${worker.port}`, credential,
+      authority: AUTHORITY, timeoutMs: 1_000, leaseDurationMs: 5_000, renewBeforeMs: 1_000 });
+    const target = (revision: number, contentHash: `sha256:${string}`) =>
+      ({ ...IDENTITY, revision, content_hash: contentHash, plugin_catalog_hash: PLUGIN_CATALOG_HASH });
+    try {
+      await client.attach();
+      const ready = await client.start({ ...startCurrentMessage(), ...IDENTITY });
+      const previous = { revision: ready.revision!, content_hash: ready.content_hash! };
+
+      await client.prepareVersion({ ...target(CANDIDATE_REVISION, candidateContentHash),
+        activated_plugin_names: startCurrentMessage().activated_plugin_names,
+        aggregate: startCurrentMessage().aggregate });
+      const promoted = await client.promoteVersion(target(CANDIDATE_REVISION, candidateContentHash));
+      expect(promoted.revision).toBe(CANDIDATE_REVISION);
+      expect(promoted.content_hash).toBe(candidateContentHash);
+
+      // A drain that still names the version this process was started with is stale.
+      await expect(client.drain({ ...drainBody(client), revision: previous.revision, content_hash: previous.content_hash }))
+        .rejects.toMatchObject({ code: 'http' });
+      // The drain naming the promoted version is accepted and reported against it.
+      const drain = await client.drain(drainBody(client));
+      expect(drain.phase).toBe('draining');
+      expect(drain.evidence.message).toMatchObject({ status: 'worker-draining', revision: CANDIDATE_REVISION });
+      expect(slotCalls).toEqual(['prepare:9', 'promote:9']);
+    } finally {
+      client.disconnect(false);
+      await runtime.failClosed();
+      await worker.stop();
+    }
+  });
 });

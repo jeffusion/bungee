@@ -27,6 +27,7 @@ import { waitForAdmissionHandoff, type AdmissionHandoffResult } from './admissio
 import { cleanupConfirmed, candidateResourcesReleased, OwnedProcessCollection, type ProcessCleanupResult } from './process-cleanup';
 import { waitForApply } from './worker-wait';
 import { ProcessIdentityAllocator, validateReplacementProcess } from './process-identity';
+import { PublicationExecutionState } from './publication-state';
 
 export type PublicationCancellationSignal = AbortSignal;
 
@@ -83,6 +84,7 @@ export type PublicationRunOptions = {
   readonly workerFactory: ConfigPublicationWorkerFactory;
   readonly clock: PublicationClock;
   readonly scheduler: PublicationScheduler;
+  readonly monotonicNowMs?: () => number;
   readonly applyTimeoutMs: number;
   readonly drainTimeoutMs: number;
   readonly owned: OwnedProcessCollection;
@@ -92,6 +94,7 @@ export type PublicationRunOptions = {
   readonly admission: WorkerAdmissionController;
   readonly latestRevision: () => number;
   readonly recoveringMaster: boolean;
+  readonly deferLiveDrain?: boolean;
   readonly priorAttemptExited?: boolean;
   readonly recoveredActive?: { readonly workers: readonly ServingConfigWorker[]; readonly admission: import('./coordinator-types').PreparedWorkerAdmission };
   readonly preparedCandidate?: NonNullable<PublicationRunOptions['recoveredActive']>;
@@ -436,11 +439,8 @@ export async function runPublication(
   const publicationPolicy = Object.freeze({
     ...resolvePublicationPolicy(active.snapshot.aggregate?.logical_configuration?.publication),
   });
-  let admissionCommitted = false;
-  let admissionCommitMayHaveBeenSent = false;
+  const execution = new PublicationExecutionState(oldWorkers.length > 0);
   let preparedAdmission: Awaited<ReturnType<WorkerAdmissionController['prepare']>> | null = options.preparedCandidate?.admission ?? null;
-  let oldWorkersExited = false;
-  let hasRetiredWorkers = oldWorkers.length > 0;
   for (const worker of options.preparedCandidate?.workers ?? []) options.owned.adoptServing(worker);
   try {
     throwIfPublicationCancelled(options.signal);
@@ -478,10 +478,10 @@ export async function runPublication(
     if (options.recoveredActive !== undefined) {
       for (const worker of options.recoveredActive.workers) options.owned.adoptServing(worker);
       preparedAdmission = options.recoveredActive.admission;
-      admissionCommitted = true;
-      admissionCommitMayHaveBeenSent = true;
+      execution.transition('awaiting_handoff');
       await options.workerFactory.markCommitted(options.recoveredActive.workers.map(worker => worker.process));
     } else if (options.preparedCandidate === undefined) {
+      execution.transition('awaiting_replacements');
       const permit = await options.ensureCreationPermitted();
       if (!permit.allowed) {
         return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
@@ -588,7 +588,7 @@ export async function runPublication(
         });
         retirement = await options.repository.freezePublicationRetirement!(mutationId, refreshed.operation.drain_recovery_generation, members, options.clock.now());
       }
-      hasRetiredWorkers ||= retirement.members.length > 0;
+      execution.noteRetiredWorkers(retirement.members.length > 0);
       for (const worker of oldWorkers) {
         const member = retirement.members.find(member => member.identity.worker_instance_id === worker.process.identity.worker_instance_id);
         if (member === undefined) throw new Error('retired worker is outside durable membership');
@@ -599,6 +599,7 @@ export async function runPublication(
     }
     if (options.recoveredActive === undefined) {
       if (preparedAdmission === null) {
+        execution.transition('preparing_admission');
         publicationPhase(options, refreshed, 'admission.prepare', 'enter');
         try {
           preparedAdmission = await options.admission.prepare(options.owned.serving(), options.signal,
@@ -612,6 +613,7 @@ export async function runPublication(
       try {
         if (refreshed.operation.state !== 'draining') {
           throwIfPublicationCancelled(options.signal);
+          execution.transition('marking_draining');
           publicationPhase(options, refreshed, 'markDraining', 'enter');
           try {
             await options.repository.markDraining(refreshed.operation.mutation_id, options.clock.now());
@@ -620,7 +622,7 @@ export async function runPublication(
           }
         }
         throwIfPublicationCancelled(options.signal);
-        admissionCommitMayHaveBeenSent = true;
+        execution.transition('committing_admission');
         publicationPhase(options, refreshed, 'admission.commit', 'enter');
         try {
           await preparedAdmission.commit();
@@ -633,12 +635,12 @@ export async function runPublication(
         }
         // The group is admitted from here on: a failure to persist the durable
         // admitted fact must never abort it, and must never report success.
-        admissionCommitted = true;
+        execution.transition('awaiting_handoff');
         await options.workerFactory.markCommitted(options.owned.serving().map(({ process }) => process));
-        throwIfPublicationCancelled(options.signal, true);
+        throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent);
       } catch (error) {
         if (controlOutcomeUnknown(error)) throw error;
-        if (!admissionCommitted) {
+        if (!execution.admissionCommitted) {
           try { await preparedAdmission.abort(); } catch (abortError) { throw new AggregateError([error, abortError], 'worker admission abort failed'); }
         }
         throw error;
@@ -653,54 +655,66 @@ export async function runPublication(
       return retiredOutcomeUnknown(options, oldWorkers,
       new Error(`retired ingress handoff is unknown: ${handoff.reason}`));
     }
-    publicationPhase(options, refreshed, 'drainWorkers', 'enter');
-    if(options.repository.freezePublicationRetirementDrainStart!==undefined) {
-      let retirement=await options.repository.getPublicationRetirement!(mutationId);
-      if(retirement===null) throw new Error('retirement membership disappeared before drain start');
-      for(const worker of oldWorkers) {
-        const member=retirement.members.find(item=>item.identity.worker_instance_id===worker.process.identity.worker_instance_id)!;
-        const deadline=(kernelMonotonicNowNs()+BigInt(publicationPolicy.drain_start_timeout_ms)*1_000_000n).toString();
-        retirement=await options.repository.freezePublicationRetirementDrainStart(mutationId,member.identity.worker_instance_id,
-          member.deadline_boot_id,deadline,options.clock.now());
-        const saved=retirement.evidence.find(item=>item.member_id===member.identity.worker_instance_id)!;
-        freezeWorkerDrainTask(worker.process,member.drain_id,publicationPolicy,saved.start_boot_id!,saved.start_deadline_ns!);
+    const deferLiveDrain = options.deferLiveDrain === true && options.recoveringMaster
+      && options.recoveredActive !== undefined && oldWorkers.length > 0;
+    let drainEvidence: Awaited<ReturnType<typeof drainWorkersUntilKnown>> = [];
+    if (!deferLiveDrain) {
+      execution.transition('draining_workers');
+      publicationPhase(options, refreshed, 'drainWorkers', 'enter');
+      if(options.repository.freezePublicationRetirementDrainStart!==undefined) {
+        let retirement=await options.repository.getPublicationRetirement!(mutationId);
+        if(retirement===null) throw new Error('retirement membership disappeared before drain start');
+        for(const worker of oldWorkers) {
+          const member=retirement.members.find(item=>item.identity.worker_instance_id===worker.process.identity.worker_instance_id)!;
+          const deadline=(kernelMonotonicNowNs()+BigInt(publicationPolicy.drain_start_timeout_ms)*1_000_000n).toString();
+          retirement=await options.repository.freezePublicationRetirementDrainStart(mutationId,member.identity.worker_instance_id,
+            member.deadline_boot_id,deadline,options.clock.now());
+          const saved=retirement.evidence.find(item=>item.member_id===member.identity.worker_instance_id)!;
+          freezeWorkerDrainTask(worker.process,member.drain_id,publicationPolicy,saved.start_boot_id!,saved.start_deadline_ns!);
+        }
+      }
+      try { drainEvidence = await drainWorkersUntilKnown(oldWorkers, options.scheduler, publicationPolicy,
+        () => throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent),
+        options.monotonicNowMs); }
+      finally { publicationPhase(options, refreshed, 'drainWorkers', 'exit'); }
+      throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent);
+      for (const item of drainEvidence) {
+        const cleanup = item.exitEvidence?.terminalDrain?.cleanup_state;
+        await options.repository.recordPublicationRetirementEvidence?.(mutationId, item.worker.process.identity.worker_instance_id,
+          item.exitEvidence === null ? 'unknown' : 'confirmed', cleanup === 'success' || cleanup === 'failed' ? cleanup : 'unknown', options.clock.now(),
+          item.exitEvidence?.terminalDrain);
       }
     }
-    let drainEvidence: Awaited<ReturnType<typeof drainWorkersUntilKnown>>;
-    try { drainEvidence = await drainWorkersUntilKnown(oldWorkers, options.scheduler, publicationPolicy,
-      () => throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent)); }
-    finally { publicationPhase(options, refreshed, 'drainWorkers', 'exit'); }
-    throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
     const failuresDuringDrain = drainFailures(drainEvidence);
-    for (const item of drainEvidence) {
-      const cleanup = item.exitEvidence?.terminalDrain?.cleanup_state;
-      await options.repository.recordPublicationRetirementEvidence?.(mutationId, item.worker.process.identity.worker_instance_id,
-        item.exitEvidence === null ? 'unknown' : 'confirmed', cleanup === 'success' || cleanup === 'failed' ? cleanup : 'unknown', options.clock.now(),
-        item.exitEvidence?.terminalDrain);
-    }
     // With no adopted old workers, the host must prove prior instances have exited.
-    // This also covers migrations committed before any startup workers existed.
-    const recoveringWithoutOldOwnership = options.recoveringMaster && (oldWorkers.length === 0 || options.repository.getPublicationRetirement!==undefined)
+    // On startup with authenticated target admission, only probe frozen members here;
+    // the recovery queue can resume their drain after management is ready.
+    const needsHostExitProof = deferLiveDrain || (options.recoveringMaster
+      && (oldWorkers.length === 0 || options.repository.getPublicationRetirement !== undefined));
+    const exitProofUnavailable = needsHostExitProof
       && await options.confirmPreviousWorkersExited?.(options.owned.serving()) !== true;
-    throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
-    if (recoveringWithoutOldOwnership) {
+    throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent);
+    if (exitProofUnavailable) {
       await options.repository.stopPublicationRetirement?.(mutationId, 'exit_unknown', options.clock.now());
+      if (deferLiveDrain) {
+        return retiredOutcomeUnknown(options, oldWorkers, new Error('old generation exit proof is pending after master recovery'));
+      }
       return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
         error: new TypeError('old generation exit proof is unavailable after master recovery'),
         serving: [...oldWorkers, ...options.owned.serving()],
         pending: options.owned.pending() };
     }
-    if (!allDrainExitsConfirmed(drainEvidence)) {
+    if (!deferLiveDrain && !allDrainExitsConfirmed(drainEvidence)) {
       await options.repository.stopPublicationRetirement?.(mutationId, 'exit_unknown', options.clock.now());
       return retiredOutcomeUnknown(options, oldWorkers, drainEvidence);
     }
-    oldWorkersExited = true;
+    execution.transition('releasing_retired');
     let releaseError: unknown;
     if (preparedAdmission === null || typeof preparedAdmission.releaseRetiredAfterExitProof !== 'function') {
       releaseError = new TypeError('retired admission release is unavailable');
     } else {
       try {
-        throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
+        throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent);
         await preparedAdmission.releaseRetiredAfterExitProof();
       } catch (error) {
         if (!controlOutcomeUnknown(error)) throw error;
@@ -717,7 +731,7 @@ export async function runPublication(
     // A fenced draining recovery (drain_recovery_generation > 0) may only terminalize as
     // degraded old_worker_drain_failed, now backed by real old_workers_exited evidence.
     const drainedAfterRecoveryFence = refreshed.operation.drain_recovery_generation > 0
-      || (options.recoveringMaster && (initialState !== 'committed' || hasRetiredWorkers));
+      || (options.recoveringMaster && (initialState !== 'committed' || execution.hasRetiredWorkers));
     const outcome: FinalizePublicationOutcome = failuresDuringDrain.length === 0 && !drainedAfterRecoveryFence
       ? { outcome: 'converged', old_workers_exited: true }
       : { outcome: 'degraded', error_code: 'old_worker_drain_failed',
@@ -725,10 +739,12 @@ export async function runPublication(
           ? failureDetail(failuresDuringDrain)
           : 'old generation drained with exact exit proof after master recovery',
         old_workers_exited: true, recovery_disposition: 'retryable' };
-    throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
+    throwIfPublicationCancelled(options.signal, execution.commitMayHaveBeenSent);
+    execution.transition('finalizing');
     const operation = await options.repository.finalizePublication(
       refreshed.operation.mutation_id, outcome, options.clock.now(),
     );
+    execution.transition('completed');
     for (const worker of oldWorkers) worker.process.releaseLifetimeRetirementFence?.();
     return failuresDuringDrain.length === 0 && !drainedAfterRecoveryFence
       ? { kind: 'converged', http_status: 200, operation, serving: options.owned.serving() }
@@ -736,7 +752,7 @@ export async function runPublication(
         recovery_disposition: 'retryable', failures: failuresDuringDrain, operation, serving: options.owned.serving() };
   } catch (error) {
     if (isPublicationCancelled(error)) {
-      if (error.commitMayHaveBeenSent || admissionCommitMayHaveBeenSent) throw error;
+      if (error.commitMayHaveBeenSent || execution.commitMayHaveBeenSent) throw error;
       let abortError: unknown;
       if (preparedAdmission !== null) {
         try { await preparedAdmission.abort(); } catch (cause) { abortError = cause; }
@@ -756,15 +772,15 @@ export async function runPublication(
       throw error;
     }
     if (controlOutcomeUnknown(error)) {
-      if (admissionCommitMayHaveBeenSent) {
-        if (!admissionCommitted) return recoveringOutcome(options, oldWorkers, error);
+      if (execution.commitMayHaveBeenSent) {
+        if (!execution.admissionCommitted) return recoveringOutcome(options, oldWorkers, error);
         return retiredOutcomeUnknown(options, oldWorkers, error);
       }
       if (!options.preparedCandidate) return await cleanupPreCommitFailure(options, oldWorkers, error);
     }
-    if (admissionCommitted) {
+    if (execution.admissionCommitted) {
       return { kind: 'outcome_unknown', fatal: true, code: 'repository_failure',
-        error, serving: oldWorkersExited ? options.owned.serving() : [...oldWorkers, ...options.owned.serving()],
+        error, serving: execution.oldWorkersExited ? options.owned.serving() : [...oldWorkers, ...options.owned.serving()],
         pending: options.owned.pending() };
     }
     if (options.preparedCandidate) {

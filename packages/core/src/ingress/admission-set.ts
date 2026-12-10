@@ -145,3 +145,26 @@ export function admissionSetIdentity(set: AdmissionSet): string {
 export function admissionSetRetiredId(set: AdmissionSet): string {
   return `sha256:${createHash('sha256').update(admissionSetIdentity(set)).digest('hex')}`;
 }
+
+/** True when both lists address the exact same physical worker batch, slot for slot. */
+export function samePhysicalWorkerBatch(left: readonly AdmissionWorker[], right: readonly AdmissionWorker[]): boolean {
+  if (left.length === 0 || left.length !== right.length) return false;
+  return left.every((worker, index) => {
+    const candidate = right[index]!;
+    return worker.worker_slot === index && candidate.worker_slot === index
+      && worker.master_generation === candidate.master_generation
+      && worker.worker_instance_id === candidate.worker_instance_id
+      && worker.boot_nonce === candidate.boot_nonce
+      && worker.private_port === candidate.private_port;
+  });
+}
+
+/** An in-place cutover may only change configuration content, never the serving processes or their limits. */
+export function inPlaceAdmissionCompatible(current: AdmissionSet, next: AdmissionSet): boolean {
+  return current.master_generation === next.master_generation
+    && current.plugin_catalog_hash === next.plugin_catalog_hash
+    && current.websocket_max_connections === next.websocket_max_connections
+    && current.websocket_max_message_bytes === next.websocket_max_message_bytes
+    && current.request_log_collector_entry === next.request_log_collector_entry
+    && samePhysicalWorkerBatch(current.workers, next.workers);
+}

@@ -1,5 +1,6 @@
 import {createPluginHooks, type MutableRequestContext} from '../../src/hooks';
 import {randomUUID} from 'node:crypto';
+import {createRuntimeStateStore} from '../../src/worker/state/runtime-state';
 import {createGatewayHooks,runGatewayRequest} from '../../src/gateway/runtime';
 import {getScopedPluginRegistry,setScopedPluginRegistry} from '../../src/scoped-plugin-registry';
 import {setWorkerAdmissionSession} from '../../src/data-admission/worker';
@@ -12,6 +13,7 @@ import type {DispatchRequestPreparationInput,DispatchRequestPreparationResult} f
 
 /** A real Gateway/HTTP fixture; admission RPC is deterministic and records all debits and settlements. */
 export function gatewayPreparationFixture(options:{prepare:(input:DispatchRequestPreparationInput)=>Promise<DispatchRequestPreparationResult>;deniedRoute?:string;wsBudget?:boolean;upstream?:(request:Request)=>Promise<Response>|Response;credential?:string;logging?:RequestLoggerDependencies;bodyLogging?:boolean;admissionHost?:import('../../src/data-admission/host').DataAdmissionHost;dispatchModel?:string;onAnnotations?:(context:MutableRequestContext)=>void;onInspection?:(target:import('../../src/plugin-extensions').AdmissionTarget)=>Promise<void>}) {
+  const runtimeState=createRuntimeStateStore();
   const previous=getScopedPluginRegistry();const hooks=createGatewayHooks();
   if (options.logging) registerRequestLogs(hooks);
   const calls:{path:string;body:any}[]=[];const operations:{operation:string;target:any}[]=[];
@@ -54,9 +56,9 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
     const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:randomUUID(),principal}),body:source.body,signal});
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');return restored.request;
   };
-  return {calls,operations,budgets,settlements,get prepares(){return prepares;},get dispatches(){return dispatches;},
-    send:(transport?:'websocket',signal?:AbortSignal)=>runGatewayRequest(request(signal),config,{servingRevision:1,transport,logging:options.logging}),
-    config,request,async close(){setWorkerAdmissionSession(null);setScopedPluginRegistry(previous);upstream.stop(true);}};
+  return {calls,operations,budgets,settlements,runtimeState,get prepares(){return prepares;},get dispatches(){return dispatches;},
+    send:(transport?:'websocket',signal?:AbortSignal)=>runGatewayRequest(request(signal),config,{servingRevision:1,runtimeState,transport,logging:options.logging}),
+    config,request,async close(){runtimeState.cleanup();setWorkerAdmissionSession(null);setScopedPluginRegistry(previous);upstream.stop(true);}};
 }
 
 /** Isolated worker module instances validate projection independence from process-local state. */
