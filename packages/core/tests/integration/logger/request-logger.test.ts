@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { observeRequestLogHttp, RequestLogSession } from '../../../src/gateway/request-log';
 import { BodyProcessingError, BodySource } from '../../../src/gateway/body-service';
+import { brotliCompressSync } from 'node:zlib';
 import type { LogSemanticFact, RequestLogFactWriter, RequestLogRecords, RequestLogEvent, RequestLogObserver, RequestLogStreamBody } from '../../../src/gateway/request-log-contracts';
 import { createWebSocketMessageView } from '../../../src/websocket/message';
 import { flushBodyCaptures } from '../../../src/logger/body-capture';
@@ -256,6 +257,76 @@ describe('RequestLogSession facts and observation barriers', () => {
       expect.objectContaining({ kind: 'closed', requestId: 'access', observation: 'complete',
         candidate: { state: 'succeeded', basis: 'protocol', code: undefined, observedAt: 123 } }),
     ]);
+  });
+
+  test('SSE and finite HTTP keep a completed observation when the owner cleans up after wire EOF', async () => {
+    // Streamed SSE: the optional observer is still draining buffered frames when the wire ends.
+    let release!: () => void;let firstReceived!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const received = new Promise<void>(resolve => { firstReceived = resolve; });
+    const seen: string[] = [];
+    const sse = fixture('http', false, { async observe(event) {
+      if (event.kind !== 'http') throw new Error('expected HTTP observation');
+      for await (const frame of event.body.events({ id: 'eof-cleanup-log' })) {
+        seen.push(frame.data);
+        if (seen.length === 1) { firstReceived(); await gate; }
+      }
+    } });
+    const client = new AbortController();
+    const streamed = new BodySource(new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: first\n\ndata: second\n\n'));
+      controller.close();
+    } }), 1024);
+    const response = observeRequestLogHttp(new Response(streamed.take(), { headers: { 'content-type': 'text/event-stream' } }),
+      sse.session, 'access', client.signal, 1024, { responseOrigin: 'upstream' });
+    try {
+      expect(await new Response(response.body).text()).toBe('data: first\n\ndata: second\n\n');
+      await received;
+      await streamed.cancelReading('attempt cleanup');
+      release();
+      await sse.closed;
+      expect(seen).toEqual(['first', 'second']);
+      expect(sse.semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'complete' });
+    } finally { release(); streamed.dispose(); }
+
+    // Finite JSON: the client disconnects immediately after the last byte left the gateway.
+    let parsed: unknown;
+    const finite = fixture('http', false, { async observe(event, records) {
+      if (event.kind !== 'http') throw new Error('expected HTTP observation');
+      const id = await records.start({ protocol: 'responses', operation: 'response.create', requireTerminal: true });
+      parsed = await event.body.json();
+      records.finish(id!, { state: 'succeeded' });
+    } });
+    const leaving = new AbortController();
+    const buffered = new BodySource(new Response('{"status":"completed"}').body!, 1024);
+    const finiteResponse = observeRequestLogHttp(new Response(buffered.take(), { headers: { 'content-type': 'application/json' } }),
+      finite.session, 'access', leaving.signal, 1024, { responseOrigin: 'upstream' });
+    try {
+      expect(await new Response(finiteResponse.body).text()).toBe('{"status":"completed"}');
+      leaving.abort();
+      await buffered.cancelReading('attempt cleanup');
+      await finite.closed;
+      expect(parsed).toEqual({ status: 'completed' });
+      expect(finite.semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'complete',
+        candidate: expect.objectContaining({ state: 'succeeded', basis: 'protocol' }) });
+    } finally { buffered.dispose(); }
+
+    // Brotli: a passthrough br body must be decodable by the optional observer.
+    const wire = new Uint8Array(brotliCompressSync(new TextEncoder().encode('{"status":"completed"}')));
+    let brotliParsed: unknown;
+    const compressed = fixture('http', false, { async observe(event, records) {
+      if (event.kind !== 'http') throw new Error('expected HTTP observation');
+      const id = await records.start({ protocol: 'responses', operation: 'response.create', requireTerminal: true });
+      brotliParsed = await event.body.json();
+      records.finish(id!, { state: 'succeeded' });
+    } });
+    const brotliResponse = observeRequestLogHttp(new Response(wire, { headers: { 'content-type': 'application/json', 'content-encoding': 'br' } }),
+      compressed.session, 'access', new AbortController().signal, 1024, { responseOrigin: 'upstream' });
+    expect(new Uint8Array(await new Response(brotliResponse.body).arrayBuffer())).toEqual(wire);
+    await compressed.closed;
+    expect(brotliParsed).toEqual({ status: 'completed' });
+    expect(compressed.semantic.at(-1)).toMatchObject({ kind: 'closed', observation: 'complete',
+      candidate: expect.objectContaining({ state: 'succeeded', basis: 'protocol' }) });
   });
 
   test('unclaimed HTTP explicitly closes as not applicable', () => {

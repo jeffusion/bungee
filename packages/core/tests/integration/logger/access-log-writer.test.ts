@@ -138,6 +138,52 @@ describe('AccessLogWriter persistent fact reducer', () => {
     writer.writeSemantic({...closedObservation('operation',{state:'succeeded',basis:'protocol',observedAt:60010}),revision:3,requiredOutputSequence:9});
     await writer.flush();expect(await query.getById('operation')).toMatchObject({result:{state:'unconfirmed'}});
   });
+  test('a client-initiated WS close cancels only undelivered operations while server closes stay unconfirmed',async()=>{
+    const {writer,query}=await fixture();
+    const connection=(id:string,closedBy:'client'|undefined,deliveredThrough?:number)=>({requestId:id,ownerId:logOwner(1),revision:2,
+      transport:{transportType:'websocket' as const,httpStatus:null,delivery:'accepted' as const,closeCode:1000,observedAt:60020,
+        ...(deliveredThrough?{deliveredThrough}:{}),...(closedBy?{closedBy}:{})}});
+    const operation=(id:string,accessId:string,candidate?:{state:'succeeded';basis:'protocol';observedAt:number})=>{
+      writer.beginRequest(logInit(id,{accessId,transportType:'websocket',connectionId:accessId}));
+      writer.writeSemantic({...closedObservation(id,candidate),revision:2,
+        claim:{protocol:'responses',operation:'response.create',requireTerminal:true},requiredOutputSequence:5,
+        ...(candidate?{}:{executionCause:{kind:'interrupted' as const,source:'gateway' as const,code:'websocket_peer_closed'}})});
+    };
+    for(const [connectionId,closedBy,deliveredThrough,operationId,candidate] of [
+      ['client-gap','client',undefined,'undelivered',undefined],
+      ['client-delivered','client',5,'delivered',{state:'succeeded' as const,basis:'protocol' as const,observedAt:60010}],
+      ['server-close',undefined,5,'server-closed',undefined],
+    ] as const){
+      writer.beginRequest(logInit(connectionId,{scope:'connection',transportType:'websocket',connectionId}));
+      writer.patchTransport(connection(connectionId,closedBy,deliveredThrough));
+      operation(operationId,connectionId,candidate);
+    }
+    await writer.flush();
+    for(const connectionId of ['client-gap','client-delivered','server-close'])
+      expect(await query.getById(connectionId)).toMatchObject({result:{state:'succeeded',basis:'transport'}});
+    expect(await query.getById('undelivered')).toMatchObject({result:{state:'cancelled',basis:'transport',code:'websocket_client_closed'}});
+    expect(await query.getById('delivered')).toMatchObject({result:{state:'succeeded',basis:'protocol'}});
+    expect(await query.getById('server-closed')).toMatchObject({result:{state:'unconfirmed',reason:'terminal_missing'}});
+
+    const errors=spyOn(console,'error').mockImplementation(()=>{});
+    try{
+      writer.patchTransport({...connection('server-close',undefined,5),revision:3,transport:{...connection('server-close',undefined,5).transport,closedBy:'upstream' as any}});
+      await writer.flush();
+      expect(errors).toHaveBeenCalledWith('Rejected request log fact:','request_log_transport_invalid');
+      expect(await query.getById('server-closed')).toMatchObject({result:{state:'unconfirmed',reason:'terminal_missing'}});
+    }finally{errors.mockRestore();}
+  });
+  test('a delivered candidate survives lost observation while a missing candidate stays unconfirmed',async()=>{
+    const {writer,query}=await fixture();
+    for(const [id,candidate] of [['delivered-lost',{state:'succeeded' as const,basis:'protocol' as const,observedAt:60010}],
+      ['missing-lost',undefined]] as const){
+      writer.beginRequest(logInit(id));writer.patchTransport(httpTransport(id));
+      writer.writeSemantic(closedObservation(id,candidate,'lost'));
+    }
+    await writer.flush();
+    expect(await query.getById('delivered-lost')).toMatchObject({result:{state:'succeeded',basis:'protocol'}});
+    expect(await query.getById('missing-lost')).toMatchObject({result:{state:'unconfirmed',reason:'observation_lost'}});
+  });
   test('attempt diagnostics survive insertion and same-ID updates without defaulting failover or retaining the initial classification',async()=>{
     const {writer,db,query}=await fixture();
     const entry={scope:'request' as const,revision:1,requestId:'diagnostic',timestamp:Date.now(),method:'POST',path:'/entry',status:503,duration:10,

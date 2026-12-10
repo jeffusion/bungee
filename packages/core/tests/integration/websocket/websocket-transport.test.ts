@@ -337,6 +337,30 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     await until(() => gate.bridge.stats.connections === 0);
   });
 
+  test('a client-initiated close is attributed to the client while a server-side close is not', async () => {
+    const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
+    const up = await upstream({ connected: (socket, request) => {
+      if (request.url === '/slow') socket.once('message', () => { /* leave the peers idle */ });
+      else socket.on('message', (data) => socket.send(data.toString()));
+    } });
+    const gate = gateway(up.url, {}, { onDownstreamTransport(value) { facts.push(value); } });
+    const closedByClient = await client(`${gate.url}/slow`);
+    const clientClose = closed(closedByClient); closedByClient.close(1000, 'done');
+    expect((await clientClose).code).toBe(1000);
+    await until(() => facts.at(-1)?.closeCode === 1000);
+    expect(facts.at(-1)).toMatchObject({ closedBy: 'client', closeCode: 1000 });
+    expect(facts.at(-1)?.delivery).not.toBe('cancelled');
+    await until(() => gate.bridge.stats.connections === 0);
+
+    const closedByServer = await client(`${gate.url}/server`);
+    const serverClose = closed(closedByServer); closedByServer.send('close me');
+    up.sockets.forEach((socket) => socket.close(1000));
+    expect((await serverClose).code).toBe(1000);
+    await until(() => facts.at(-1)?.closeCode === 1000);
+    expect(facts.at(-1)?.closedBy).toBeUndefined();
+    await until(() => gate.bridge.stats.connections === 0);
+  });
+
   test('upstream fragmented receive count is bounded independently of payload bytes', async () => {
     const up = await upstream({ connected: (socket) => {
       socket.once('message', () => { socket.send('a', { fin: false }); socket.send('b', { fin: false }); socket.send('c', { fin: true }); });

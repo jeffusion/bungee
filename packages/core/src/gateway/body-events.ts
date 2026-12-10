@@ -84,6 +84,8 @@ export class BodyEventSession {
   }
   end(error?:unknown):void {this.error??=error;this.eof=true;this.wake?.();}
   cancel(error:unknown):void {
+    // A completed decode may still be draining frames; cancellation only applies to unfinished wire work.
+    if(this.ended||(this.eof&&this.error===undefined))return;
     this.cancelled=true;this.end(error);
     // Only the log observer may finish reading the bounded backlog after wire cancellation.
     for(const sub of this.subscribers)if(!sub.drainOnCancel){

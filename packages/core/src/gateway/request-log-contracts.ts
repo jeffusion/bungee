@@ -66,6 +66,8 @@ export type RequestLogTransportFacts =
     readonly observedAt: number;
     readonly code?: string;
     readonly closeCode?: number;
+    /** Present only when the client side closed the connection before the server did. */
+    readonly closedBy?: 'client';
   };
 
 /** HTTP requestId equals accessId. WS protocol identity arrives through semantic facts.
