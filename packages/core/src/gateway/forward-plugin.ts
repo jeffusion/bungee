@@ -1498,7 +1498,7 @@ export async function executeForward(
       // This metadata check reserves no reader and leaves opaque forwarding alone.
       const needsDecodedResponse=Boolean(responseDemand.response?.length || selectedDemand.response?.length || phase1and2Context?.bodyRequirements?.response?.length);
       const responseCoding=(proxyRes.headers.get('content-encoding') ?? '').trim().toLowerCase();
-      if(needsDecodedResponse && responseCoding && !['identity','gzip','zstd'].includes(responseCoding))
+      if(needsDecodedResponse && responseCoding && !['identity','gzip','zstd','br'].includes(responseCoding))
         throw new BodyProcessingError(502,'invalid_response_body');
       const rawView={requestId,attemptId:attemptOptions?.attemptId ?? requestId,direction:'response' as const,stage:'upstream-response' as const,version:0,
         contentType:proxyRes.headers.get('content-type') ?? '',contentEncoding:proxyRes.headers.get('content-encoding') ?? ''};

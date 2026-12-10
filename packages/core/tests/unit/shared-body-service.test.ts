@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { gzipSync, zstdCompressSync } from 'node:zlib';
+import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib';
 import { BodySource, bodySourceFor } from '../../src/gateway/body-service';
 import { snapshotBodyResources } from '../../src/gateway/body-resources';
 import { captureBody } from '../../src/logger/body-capture';
@@ -24,7 +24,7 @@ test('800 KiB and greater than 1 MiB JSON in a single wire chunk are observed co
   }
 });
 test('mandatory parsing, logging and observation share a decode and canonical parse',async()=>{
-  for(const [coding,compress] of [['gzip',gzipSync],['zstd',zstdCompressSync]] as const){
+  for(const [coding,compress] of [['gzip',gzipSync],['zstd',zstdCompressSync],['br',brotliCompressSync]] as const){
     const original=JSON.stringify({input:'x'.repeat(800*1024),usage:{total_tokens:7}});const wire=new Uint8Array(compress(encoder.encode(original)));let saved:unknown;const errors:string[]=[];
     const before=snapshotBodyResources();
     const capture=captureBody(new Response(wire).body!,2*1024*1024,coding,parseLogJson,async value=>{saved=value;},reason=>errors.push(reason));
@@ -61,7 +61,7 @@ test('opaque no-demand representation remains unread until transport pulls',asyn
   source.handle();expect(pulls).toBe(0);expect(new Uint8Array(await new Response(source.take()).arrayBuffer())).toEqual(Uint8Array.of(255,0));source.dispose();
 });
 test('streaming gzip and zstd SSE logging and observation share framing and decoding',async()=>{
-  for(const [coding,compress] of [['gzip',gzipSync],['zstd',zstdCompressSync]] as const){
+  for(const [coding,compress] of [['gzip',gzipSync],['zstd',zstdCompressSync],['br',brotliCompressSync]] as const){
     const text='event: named\ndata: {"usage":{"total_tokens":1}}\n\ndata: [DONE]\n\n';const wire=new Uint8Array(compress(encoder.encode(text)));const before=snapshotBodyResources();let saved:unknown;const reasons:string[]=[];
     const capture=captureBody(new Response(wire).body!,1024,coding,parseLogSse,async value=>{saved=value;},reason=>reasons.push(reason));
     const owner=bodySourceFor(capture.body)!;const events:any[]=[];
@@ -175,4 +175,28 @@ test('buffered SSE replay cannot invent live first-output timestamps',async()=>{
   await source.buffer('mandatory');
   const events=[];for await(const event of source.handle().events({id:'replay',mandatory:false}))events.push(event);
   expect(events).toHaveLength(1);expect(events[0]!.observedAtMonotonicMs).toBeUndefined();source.dispose();
+});
+test('a cleanup after wire EOF neither cancels retained bytes nor truncates a draining observer',async()=>{
+  const before=snapshotBodyResources();
+  const buffered=new BodySource(new Response('{"x":1}').body!,1024);
+  const release=buffered.retain(1024,error=>{throw error;});
+  expect(await new Response(buffered.take()).text()).toBe('{"x":1}');
+  await buffered.cancelReading('attempt cleanup');
+  expect(await buffered.handle().json({id:'log',mandatory:false})).toEqual({x:1});
+  release();buffered.dispose();
+
+  let controller!:ReadableStreamDefaultController<Uint8Array>;
+  const streamed=new BodySource(new ReadableStream<Uint8Array>({start(value){controller=value;}},{highWaterMark:0}),1024,'',undefined,
+    {requestId:'r',attemptId:'a',direction:'response',stage:'client-response',version:0,contentType:'text/event-stream',contentEncoding:''});
+  const wire=streamed.take();
+  const frames:string[]=[];let unblock!:()=>void;const paused=new Promise<void>(resolve=>{unblock=resolve;});
+  const draining=(async()=>{for await(const event of streamed.handle(streamed.identity,true).events({id:'log',mandatory:false})){
+    frames.push(event.data);if(frames.length===1)await paused;
+  }})();
+  controller.enqueue(encoder.encode('data: first\n\n'));controller.enqueue(encoder.encode('data: second\n\n'));controller.close();
+  expect(await new Response(wire).text()).toBe('data: first\n\ndata: second\n\n');
+  await streamed.cancelReading('attempt cleanup');
+  unblock();await draining;
+  expect(frames).toEqual(['first','second']);
+  streamed.dispose();expect(snapshotBodyResources().retainedBytes).toBe(before.retainedBytes);
 });

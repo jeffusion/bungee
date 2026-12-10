@@ -1232,6 +1232,7 @@ class BridgeSession {
   #delivery: 'pending' | 'accepted' | 'failed' | 'cancelled' = 'pending';
   #deliveryCode: string | undefined;
   #publicCloseCode: number | undefined;
+  #closedBy: 'client' | undefined;
   #publishedTransport?: Extract<RequestLogTransportFacts, { transportType: 'websocket' }>;
   #executionCause: LogExecutionCause | undefined;
   readonly #retire = (): void => {
@@ -1518,9 +1519,10 @@ class BridgeSession {
     const deliveredThrough = this.#deliveredThrough || undefined;
     const previous = this.#publishedTransport;
     if (previous && previous.deliveredThrough === deliveredThrough && previous.delivery === this.#delivery
-      && previous.code === this.#deliveryCode && previous.closeCode === this.#publicCloseCode) return;
+      && previous.code === this.#deliveryCode && previous.closeCode === this.#publicCloseCode && previous.closedBy === this.#closedBy) return;
     const facts = Object.freeze({ transportType: 'websocket' as const, httpStatus: null, delivery: this.#delivery,
-      deliveredThrough, observedAt: Date.now(), code: this.#deliveryCode, closeCode: this.#publicCloseCode });
+      deliveredThrough, observedAt: Date.now(), code: this.#deliveryCode, closeCode: this.#publicCloseCode,
+      ...(this.#closedBy ? { closedBy: this.#closedBy } : {}) });
     this.#publishedTransport = facts;
     observe(() => publish(facts));
   }
@@ -1583,11 +1585,15 @@ class BridgeSession {
   }
 
   downstreamClose(code: number, reason: string): void {
-    if (code === 1006 && !this.#closing) {
-      this.#clientDisconnected = true;
-      this.#delivery = 'cancelled';
-      this.#deliveryCode = 'websocket_client_disconnected';
-      transportDiagnostic('websocket_abnormal_close', 'client', this.#limits.maxMessageBytes);
+    // The client closed before any server-side close request: this request did not complete delivery.
+    if (!this.#closing) {
+      this.#closedBy = 'client';
+      if (code === 1006) {
+        this.#clientDisconnected = true;
+        this.#delivery = 'cancelled';
+        this.#deliveryCode = 'websocket_client_disconnected';
+        transportDiagnostic('websocket_abnormal_close', 'client', this.#limits.maxMessageBytes);
+      }
     }
     this.#downstreamGone = true;
     this.close(code, reason);

@@ -729,27 +729,26 @@ export function observeRequestLogHttp(
   const frameOffsets = streaming && options.responseOrigin === 'upstream'
     && identity(contentEncoding) && identity(source.coding) && identity(source.identity.contentEncoding)
     ? new WeakMap<BodyEvent, number>() : undefined;
-  const finiteSignal = AbortSignal.any([signal, controller.signal]);
-  const observationSignal = streaming ? controller.signal : finiteSignal;
+  const observationSignal = controller.signal;
   let deadline: Timer | undefined;
   let settled = false;
   const raw = source.handle({ ...source.identity, direction: 'response', stage: options.stage ?? 'client-response', contentType, contentEncoding }, streaming);
-  const optional = (consumer?: BodyConsumer, viewSignal = finiteSignal): BodyConsumer => ({
+  const optional = (consumer?: BodyConsumer, viewSignal = observationSignal): BodyConsumer => ({
     ...consumer, id: consumer?.id ?? 'request-log-application', mandatory: false,
     signal: consumer?.signal ? AbortSignal.any([viewSignal, consumer.signal]) : viewSignal,
   });
   const finite = async <T>(read: () => Promise<T>): Promise<T> => {
-    finiteSignal.throwIfAborted();
+    observationSignal.throwIfAborted();
     const release = source.retain(maxBytes, () => controller.abort());
     try {
       await source.completion;
-      finiteSignal.throwIfAborted();
+      observationSignal.throwIfAborted();
       return await read();
     } finally { release(); }
   };
   const copyBytes = async (read: () => Promise<Uint8Array>) => {
     const bytes = await read();
-    finiteSignal.throwIfAborted();
+    observationSignal.throwIfAborted();
     if (bytes.byteLength > maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
     allocation.add(bytes.byteLength);
     return new Uint8Array(bytes);
@@ -760,7 +759,7 @@ export function observeRequestLogHttp(
     decoded: (consumer?: BodyConsumer) => finite(() => copyBytes(() => raw.decoded(optional(consumer)))),
     json: (consumer?: BodyConsumer, emptyObject?: boolean) => finite(() => raw.json(optional(consumer), emptyObject)),
     events: (consumer?: BodyConsumer) => {
-      finiteSignal.throwIfAborted();
+      observationSignal.throwIfAborted();
       const offsets = frameOffsets;
       const events = raw.events(optional(consumer, observationSignal));
       return (async function* () {
@@ -786,6 +785,8 @@ export function observeRequestLogHttp(
     settled = true;
     clearTimeout(deadline);
     signal.removeEventListener('abort', startFinishDeadline);
+    signal.removeEventListener('abort', onAbort);
+    observationSignal.removeEventListener('abort', onAbort);
     controller.abort();
     allocation.dispose();
     session.close(observation, { executionCause: options.executionCause?.(), finalUpstreamResponse: options.finalUpstreamResponse });
@@ -798,10 +799,12 @@ export function observeRequestLogHttp(
     deadline.unref();
   }
   options.finishLease?.(startFinishDeadline);
-  const onAbort = () => stop('lost');
+  function onAbort(): void { stop('lost'); }
   if (signal.aborted) onAbort();
   else if (streaming) signal.addEventListener('abort', startFinishDeadline, { once: true });
-  else observationSignal.addEventListener('abort', onAbort, { once: true });
+  else signal.addEventListener('abort', onAbort, { once: true });
+  // A retained-byte overrun still ends the observation.
+  if (!settled) observationSignal.addEventListener('abort', onAbort, { once: true });
   let observing: Promise<void>;
   try {
     observing = Promise.resolve(session.observe({ kind: 'http', responseOrigin: options.responseOrigin, status: response.status,
@@ -815,6 +818,8 @@ export function observeRequestLogHttp(
   // A streaming response can stay open indefinitely; track only its final drain.
   const trackFinish = () => {
     if (settled) return;
+    // The wire is already complete: a later client disconnect must not discard the buffered observation.
+    signal.removeEventListener('abort', onAbort);
     startFinishDeadline();
     trackBodyLogTask(Promise.race([finished, new Promise<void>(resolve => observationSignal.addEventListener('abort', () => resolve(), { once: true }))]));
   };

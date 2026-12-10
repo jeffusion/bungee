@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { constants, createGunzip, createZstdDecompress } from 'node:zlib';
+import { constants, createBrotliDecompress, createGunzip, createZstdDecompress } from 'node:zlib';
 
 const diagnosticCauses = new WeakMap<BodyProcessingError, unknown>();
 export function getBodyProcessingDiagnosticCause(error: BodyProcessingError): unknown {
@@ -90,6 +90,7 @@ export class BodySource {
   private lease = new BodyBufferLease(true);
   private consumed = false;
   private disposed = false;
+  private eof = false;
   private mandatory = false;
   private mandatoryConsumers=new Set<symbol>();
   private activeConsumers=new Set<symbol>();
@@ -119,7 +120,7 @@ export class BodySource {
     this.source = source; this.mode = source ? 'opaque-stream' : 'empty';
     this.completion = new Promise((resolve,reject)=>{this.resolveEOF=resolve;this.rejectEOF=reject;});
     void this.completion.catch(()=>undefined);
-    if(!source) this.resolveEOF();
+    if(!source) {this.eof = true; this.resolveEOF();}
   }
   get replayable(): boolean { return this.mode === 'empty' || this.bytes !== undefined; }
   get hasMandatoryConsumers():boolean {return this.mandatoryConsumers.size>0;}
@@ -128,6 +129,8 @@ export class BodySource {
   /** Cancel the physical reader exactly once, including a source's asynchronous cancel gate. */
   cancelReading(reason:unknown=new BodyProcessingError(408,'body_consumer_cancelled')):Promise<void> {
     if(this.wireCancellation)return this.wireCancellation;
+    // Wire EOF is final: a later owner cleanup must not poison observers draining the completed body.
+    if(this.eof){this.dispose();return this.wireCancellation=Promise.resolve();}
     this.wireError=reason instanceof Error?reason:new BodyProcessingError(400,'body_stream_cancelled');
     const reader=this.wireReader;
     this.wireCancellation=(async()=>{
@@ -280,6 +283,7 @@ export class BodySource {
     }
   }
   private finish(): void {
+    this.eof = true;
     this.endedAtMonotonicMs ??= performance.now();
     this.eventSession?.end();
     if(this.mandatory || this.optionalCache || this.captures.size){
@@ -463,13 +467,15 @@ export function limitStream(source: ReadableStream<Uint8Array>, max: number, sig
 export function decodeStream(source: ReadableStream<Uint8Array>, coding: string, max: number, signal?: AbortSignal, optional = false): OwnedDecodedStream {
   const normalized = coding.trim().toLowerCase();
   if (!normalized || normalized === 'identity') return limitStream(source, max, signal);
-  if (normalized !== 'gzip' && normalized !== 'zstd') throw new BodyProcessingError(415, 'unsupported_content_encoding');
+  if (normalized !== 'gzip' && normalized !== 'zstd' && normalized !== 'br') throw new BodyProcessingError(415, 'unsupported_content_encoding');
   if ((optional ? bodyMetrics.activeOptionalDecoders : bodyMetrics.activeDecoders) >= (optional ? bodyResources.optionalDecoders : bodyResources.mandatoryDecoders)) throw new BodyProcessingError(503, 'body_decoder_capacity');
   bodyMetrics.decompressions++;
   if (optional) bodyMetrics.activeOptionalDecoders++; else bodyMetrics.activeDecoders++;
   let nodeStream: ReturnType<typeof createGunzip>;
   try {
-    nodeStream = normalized === 'gzip' ? createGunzip() : createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: bodyResources.zstdWindowLog } }) as any;
+    nodeStream = normalized === 'gzip' ? createGunzip()
+      : normalized === 'br' ? createBrotliDecompress()
+      : createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: bodyResources.zstdWindowLog } }) as any;
   } catch { (optional ? bodyMetrics.activeOptionalDecoders-- : bodyMetrics.activeDecoders--); throw new BodyProcessingError(400, 'invalid_compressed_body'); }
   const input = Readable.fromWeb(limitStream(source, max, signal) as any);
   const onInputError = (error: Error) => nodeStream.destroy(error);

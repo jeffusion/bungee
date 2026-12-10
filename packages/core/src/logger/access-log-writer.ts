@@ -277,7 +277,8 @@ export class AccessLogWriter {
       if (!Number.isSafeInteger(event.value.revision) || event.value.revision<1) throw new Error('request_log_revision_invalid');
       if (!event.value.ownerId || !transport || !Number.isFinite(transport.observedAt) || (transport.transportType==='http'
         ? !['pending','completed','failed','cancelled','unknown'].includes(transport.outcome) || (transport.httpStatus!==null && (!Number.isInteger(transport.httpStatus)||transport.httpStatus<100||transport.httpStatus>599))
-        : transport.transportType!=='websocket' || transport.httpStatus!==null || (transport.delivery!==undefined && !['pending','accepted','failed','cancelled'].includes(transport.delivery)))) throw new Error('request_log_transport_invalid');
+        : transport.transportType!=='websocket' || transport.httpStatus!==null || (transport.delivery!==undefined && !['pending','accepted','failed','cancelled'].includes(transport.delivery))
+        || (transport.closedBy!==undefined && transport.closedBy!=='client'))) throw new Error('request_log_transport_invalid');
       if (facts.init && facts.init.ownerId !== event.value.ownerId) throw new Error('request_log_owner_conflict');
       if ((facts.binding && facts.binding.ownerId!==event.value.ownerId) || (facts.transport && facts.transport.ownerId!==event.value.ownerId)) throw new Error('request_log_owner_conflict');
       if (transport.transportType==='websocket' && transport.deliveredThrough!==undefined && (!Number.isSafeInteger(transport.deliveredThrough)||transport.deliveredThrough<1)) throw new Error('request_log_transport_invalid');
@@ -370,13 +371,14 @@ export class AccessLogWriter {
         && facts.transport.committedBodyBytes>=closed.requiredHttpBodyBytes) result={state:'succeeded',basis:'protocol',code:candidate.code};
       else if (cause?.kind==='cancelled') result={state:'cancelled',basis:'gateway',code:cause.code};
       else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='failed' : transport?.delivery==='failed')) result={state:'failed',basis:'transport',code:transport?.code};
-      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='cancelled' : transport?.delivery==='cancelled')) result={state:'cancelled',basis:'transport',code:transport?.code};
+      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='cancelled'
+        : transport?.delivery==='cancelled' || transport?.closedBy==='client'))
+        result={state:'cancelled',basis:'transport',code:transport?.code ?? (transport?.transportType==='websocket' && transport.closedBy==='client' ? 'websocket_client_closed' : undefined)};
       else if (transport?.transportType==='http' && transport.httpStatus!==null && transport.httpStatus>=400) result={state:'failed',basis:'http',code:String(transport.httpStatus)};
       else if (candidate && candidate.state!=='succeeded') result = { state: candidate.state, basis: candidate.basis, code: candidate.code };
+      else if (candidate && delivered) result = { state:'succeeded', basis:candidate.basis, code:candidate.code };
       else if (closed.observation === 'lost') result = { state: 'unconfirmed', reason: 'observation_lost' };
-      else if (candidate) {
-        result=delivered?{state:'succeeded',basis:candidate.basis,code:candidate.code}:{state:'unconfirmed',reason:'transport_unconfirmed'};
-      }
+      else if (candidate) result = { state: 'unconfirmed', reason: 'transport_unconfirmed' };
       else if (closed.claim?.requireTerminal) result = { state: 'unconfirmed', reason: 'terminal_missing' };
       else if (transport?.transportType === 'http' && transport.outcome==='completed' && transport.httpStatus !== null)
         result=transport.httpStatus>=200 && transport.httpStatus<400 ? {state:'succeeded',basis:'http',code:String(transport.httpStatus)}
