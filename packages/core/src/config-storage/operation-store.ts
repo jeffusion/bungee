@@ -12,6 +12,7 @@ import {
   getOperation, readOperationWorkers, workerFromRow, WORKER_SELECT, type WorkerRow,
 } from './operation-records';
 import { assertWorkerAttemptLaunchSettled, writeWorkerLaunchReservation } from './worker-launch-store';
+import { readInPlacePublication } from './in-place-publication-store';
 export { getOperation, operationFromRow, readAllOperations, readAllWorkers } from './operation-records';
 export type { OperationRow } from './operation-records';
 
@@ -143,6 +144,23 @@ export function finalizePublication(
   updatedAt: number,
 ): ConfigurationOperation {
   const operation = requireOperation(db, mutationId);
+  // An in-place cutover has no replacement processes; its only legal convergence proof is a
+  // released ledger, and its only legal failure proof is an aborted ledger.
+  const inPlace = readInPlacePublication(db, mutationId);
+  const inPlaceReleased = outcome.outcome === 'converged' && 'in_place_released' in outcome
+    && outcome.in_place_released === true;
+  // Recovery after a downgraded drain reports `old_workers_exited: true` on a degraded outcome,
+  // so the exit proof is independent of the outcome kind.
+  const oldWorkersExited = 'old_workers_exited' in outcome && outcome.old_workers_exited === true;
+  if (inPlace === null && inPlaceReleased) {
+    throw new ConfigRepositoryError('invalid_operation', 'in-place release proof requires an in-place publication');
+  }
+  if (inPlace !== null && outcome.outcome === 'converged' && !inPlaceReleased) {
+    throw new ConfigRepositoryError('invalid_operation', 'in-place publication convergence requires a released ledger');
+  }
+  if (inPlace !== null && inPlaceReleased && inPlace.state !== 'released') {
+    throw new ConfigRepositoryError('invalid_operation', 'in-place publication ledger is not released');
+  }
   const controlReadinessFailure = outcome.outcome === 'degraded'
     && outcome.error_code === 'control_readiness_failed';
   const recoveryWithoutExitProof = outcome.outcome === 'degraded'
@@ -164,7 +182,7 @@ export function finalizePublication(
     if (recoveryWithoutExitProof) {
       throw new ConfigRepositoryError('invalid_operation', 'master recovery evidence is only valid while draining');
     }
-    if (outcome.outcome === 'converged' && outcome.old_workers_exited !== true) {
+    if (outcome.outcome === 'converged' && !oldWorkersExited && !inPlaceReleased) {
       throw new ConfigRepositoryError('invalid_operation', 'old worker exit proof is required');
     }
     if (outcome.outcome === 'degraded' && outcome.error_code === 'old_worker_drain_failed'
@@ -183,6 +201,9 @@ export function finalizePublication(
   }
   requireTimestamp(updatedAt, operation);
   if (controlReadinessFailure) {
+    if (inPlace !== null && inPlace.state !== 'aborted') {
+      throw new ConfigRepositoryError('invalid_operation', 'in-place publication control failure requires an aborted ledger');
+    }
     if (outcome.error_detail.length > 512 || outcome.error_detail.trim().length === 0) {
       throw new ConfigRepositoryError('invalid_operation', 'terminal error detail is invalid');
     }
@@ -195,25 +216,41 @@ export function finalizePublication(
   }
   const workers = sqliteAll<WorkerRow, [string]>(db, `${WORKER_SELECT} WHERE mutation_id=?`, mutationId).map(workerFromRow);
   if (operation.state === 'publishing') {
-    if (outcome.outcome !== 'degraded' || outcome.error_code !== 'replacement_convergence_failed' ||
+    if (inPlace !== null) {
+      // An in-place cutover that failed before reaching the ingress leaves every serving
+      // worker untouched; the aborted ledger is the only acceptable failure evidence.
+      if (outcome.outcome !== 'degraded' || outcome.error_code !== 'replacement_convergence_failed'
+          || inPlace.state !== 'aborted' || workers.some(({ state }) => state === 'pending')) {
+        throw new ConfigRepositoryError('invalid_operation', 'in-place failure prerequisites are not met');
+      }
+    } else if (outcome.outcome !== 'degraded' || outcome.error_code !== 'replacement_convergence_failed' ||
         workers.some(({ state }) => state === 'pending') || !workers.some(({ state }) => state === 'failed')) {
       throw new ConfigRepositoryError('invalid_operation', 'replacement failure prerequisites are not met');
     }
   } else if (operation.state === 'draining') {
     const targetsConverged = workers.every(({ state, attempt_no }) =>
       state === 'converged' && (attempt_no > 0 || retiredWithoutExitProof));
-    const recoveryEvidenceValid = recoveryWithoutExitProof && workers.length > 0
-      && workers.every(({ last_begin_reason, drain_recovery_generation }) =>
-        last_begin_reason === 'master_recovery'
-        && drain_recovery_generation === operation.drain_recovery_generation);
-    const retiredEvidenceValid = retiredWithoutExitProof && workers.length > 0
-      && workers.every(({ state }) => state === 'converged');
-    const exitEvidenceValid = !recoveryWithoutExitProof && !retiredWithoutExitProof
-      && 'old_workers_exited' in outcome && outcome.old_workers_exited === true;
-    if (!targetsConverged || (!recoveryEvidenceValid && !retiredEvidenceValid && !exitEvidenceValid) ||
-        (operation.drain_recovery_generation > 0 && outcome.outcome !== 'degraded') ||
-        (outcome.outcome === 'degraded' && outcome.error_code !== 'old_worker_drain_failed')) {
-      throw new ConfigRepositoryError('invalid_operation', 'drain finalization prerequisites are not met');
+    if (inPlace !== null) {
+      // Draining an in-place cutover only waits for previously admitted streams; there are
+      // no old processes, so neither exit proofs nor drain recovery generations apply.
+      if (outcome.outcome !== 'converged' || !inPlaceReleased || !targetsConverged
+          || operation.drain_recovery_generation > 0) {
+        throw new ConfigRepositoryError('invalid_operation', 'in-place drain finalization prerequisites are not met');
+      }
+    } else {
+      const recoveryEvidenceValid = recoveryWithoutExitProof && workers.length > 0
+        && workers.every(({ last_begin_reason, drain_recovery_generation }) =>
+          last_begin_reason === 'master_recovery'
+          && drain_recovery_generation === operation.drain_recovery_generation);
+      const retiredEvidenceValid = retiredWithoutExitProof && workers.length > 0
+        && workers.every(({ state }) => state === 'converged');
+      const exitEvidenceValid = !recoveryWithoutExitProof && !retiredWithoutExitProof
+        && oldWorkersExited;
+      if (!targetsConverged || (!recoveryEvidenceValid && !retiredEvidenceValid && !exitEvidenceValid) ||
+          (operation.drain_recovery_generation > 0 && outcome.outcome !== 'degraded') ||
+          (outcome.outcome === 'degraded' && outcome.error_code !== 'old_worker_drain_failed')) {
+        throw new ConfigRepositoryError('invalid_operation', 'drain finalization prerequisites are not met');
+      }
     }
   } else throw new ConfigRepositoryError('invalid_operation', 'operation cannot be finalized');
   const errorDetail = outcome.outcome === 'degraded' ? outcome.error_detail : null;

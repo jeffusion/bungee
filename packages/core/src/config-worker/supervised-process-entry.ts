@@ -9,7 +9,7 @@ import { PluginManifestCatalog } from '../plugin-manifest-catalog';
 import { PluginServiceHost } from '../plugin-services';
 import { WorkerPeerBroker, pluginPeerLifecycleIdentity } from '../plugin-services/peer-broker';
 import { HostChannelAdapter } from '../plugin-services/channels';
-import { createConfigWorkerLifecycle } from './lifecycle';
+import { createConfigWorkerLifecycle, type WorkerRuntimeStateResolver } from './lifecycle';
 import { createCatalogSnapshotCompiler } from './snapshot-compiler';
 import { kernelMonotonicNowMs, readKernelDeadlineClockId } from '../master-runtime/kernel-monotonic-clock';
 import {
@@ -32,6 +32,7 @@ import {
 import {
   deriveWorkerSupervisionCredential,
   createWorkerRuntimeSnapshotFromState,
+  WorkerRuntimeSnapshotError,
   WorkerSupervisionHttpServer,
 } from '../supervision';
 import {
@@ -224,6 +225,7 @@ export async function runSupervisedWorkerProcess(
   });
   serviceHostRef.current = services;
 
+  let resolveRuntimeState: WorkerRuntimeStateResolver | undefined;
   const controller = createConfigWorkerRuntimeController({
     pid: process.pid,
     identity: environment.identity,
@@ -239,6 +241,10 @@ export async function runSupervisedWorkerProcess(
         publication: command.publication,
       });
     },
+    observePromotedVersion: (command) => {
+      if (startTarget === null) return;
+      startTarget = Object.freeze({ ...startTarget, revision: command.revision, content_hash: command.content_hash });
+    },
     persistTerminalEvidence: async (message) => {
       if (server === null) throw new Error('worker supervision server is unavailable for terminal evidence persistence');
       await server.persistTerminalEvidence(message);
@@ -247,7 +253,11 @@ export async function runSupervisedWorkerProcess(
     lifecycle: createConfigWorkerLifecycle({
       transportSecret: environment.transportSecret,
       ownerId: `${environment.identity.worker_instance_id}:${bootNonce}`,
+      bootNonce,
+      ...(environment.rateLimitSession === undefined ? {}
+        : { expectedIngressBootNonce: environment.rateLimitSession.expectedIngress.boot_nonce }),
       services,
+      onRuntimeStateResolver: resolver => { resolveRuntimeState = resolver; },
       onStartTarget: (command) => {
         appliedCatalogHash = command.plugin_catalog_hash;
         appliedActivatedPlugins = Object.freeze([...command.activated_plugin_names]);
@@ -292,7 +302,11 @@ export async function runSupervisedWorkerProcess(
     startupWatchdogMs: environment.startupWatchdogMs,
     onStartupTimeout: () => shutdown(1),
     onShutdown: () => shutdown(0),
-    runtimeSnapshotProvider: createWorkerRuntimeSnapshotFromState,
+    runtimeSnapshotProvider: input => {
+      const state = resolveRuntimeState?.(input);
+      if (!state) throw new WorkerRuntimeSnapshotError('runtime_state_invalid', 'runtime state for target revision is unavailable');
+      return createWorkerRuntimeSnapshotFromState(input, state);
+    },
   });
   // Connect as soon as the supervision lease publishes the current authority,
   // so a bootstrap consumption during plugin initialization already has a route.

@@ -3,8 +3,11 @@ import {
   INTERNAL_TRANSPORT_TOKEN_HEADER,
   INTERNAL_TRUSTED_PEER_HEADER,
   INTERNAL_TRUSTED_PEER_MAC_HEADER,
+  INTERNAL_SERVING_TARGET_HEADER,
+  INTERNAL_SERVING_TARGET_MAC_HEADER,
   signWorkerTransportPeer,
   signDataIdentity, INTERNAL_DATA_IDENTITY_HEADER, INTERNAL_DATA_IDENTITY_MAC_HEADER, type TrustedDataIdentity,
+  serializeTrustedServingTarget, signServingTarget, type TrustedServingTarget,
 } from '../config-worker/private-transport';
 
 const HOP_BY_HOP_HEADERS = [
@@ -39,6 +42,7 @@ export function privateRequestHeaders(
   transportSecret: string,
   trustedPeer?: string,
   identity?: TrustedDataIdentity,
+  servingTarget?: TrustedServingTarget,
 ): Headers {
   const originalUrl = new URL(request.url);
   const headers = stripHopByHopHeaders(request.headers);
@@ -59,6 +63,11 @@ export function privateRequestHeaders(
     const wire = JSON.stringify(identity);
     headers.set(INTERNAL_DATA_IDENTITY_HEADER, wire);
     headers.set(INTERNAL_DATA_IDENTITY_MAC_HEADER, signDataIdentity(wire, request.method, request.url, transportSecret));
+  }
+  if (servingTarget !== undefined) {
+    const wire = serializeTrustedServingTarget(servingTarget);
+    headers.set(INTERNAL_SERVING_TARGET_HEADER, wire);
+    headers.set(INTERNAL_SERVING_TARGET_MAC_HEADER, signServingTarget(wire, request.method, request.url, transportSecret));
   }
   headers.set('host', originalUrl.host);
   return headers;

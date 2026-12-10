@@ -36,8 +36,10 @@ const SERVICE_ID = '10000000-0000-4000-8000-000000000101';
 const ENDPOINT_ID = '20000000-0000-4000-8000-000000000101';
 const STREAM_ROUTE_ID = '30000000-0000-4000-8000-000000000101';
 const PROBE_ROUTE_ID = '30000000-0000-4000-8000-000000000102';
+const WS_ROUTE_ID = '30000000-0000-4000-8000-000000000103';
 const STREAM_REFERENCE_ID = '40000000-0000-4000-8000-000000000101';
 const PROBE_REFERENCE_ID = '40000000-0000-4000-8000-000000000102';
+const WS_REFERENCE_ID = '40000000-0000-4000-8000-000000000103';
 const GATE_BINDING_ID = '50000000-0000-4000-8000-000000000101';
 const GATE_PLUGIN_NAME = 'candidate-gate';
 const encoder = new TextEncoder();
@@ -133,6 +135,7 @@ type SnapshotBody = Readonly<{ revision?: number; content_hash?: string }>;
 function aggregate(
   targetPort: number,
   gateUrl?: string,
+  options?: { readonly websocketMaxMessageBytes?: number },
 ): ConfigurationAggregate {
   const reference = (id: string, position: number) => ({
     id, position, service_id: SERVICE_ID, weight: 100, priority: 1, is_disabled: false,
@@ -140,6 +143,9 @@ function aggregate(
   return {
     plugin_activations: gateUrl === undefined ? [] : [{ plugin_name: GATE_PLUGIN_NAME }],
     logical_configuration: {
+      // A non-default limit is a global configuration change: it forces a cold swap even
+      // when the endpoint target is the only other difference.
+      ...(options?.websocketMaxMessageBytes === undefined ? {} : { websocket_max_message_bytes: options.websocketMaxMessageBytes }),
       plugins: gateUrl === undefined ? [] : [{
         id: GATE_BINDING_ID, position: 1, name: GATE_PLUGIN_NAME, enabled: true,
         options: { gate_url: gateUrl },
@@ -175,6 +181,13 @@ function aggregate(
         position: 2,
         path: '/probe',
         service_references: [reference(PROBE_REFERENCE_ID, 1)],
+        plugins: [],
+      }, {
+        id: WS_ROUTE_ID,
+        position: 3,
+        path: '/ws',
+        websocket: { enabled: true },
+        service_references: [reference(WS_REFERENCE_ID, 2)],
         plugins: [],
       }],
     },
@@ -581,7 +594,10 @@ describe.serial('configuration updates while the old generation drains', () => {
       expect(new TextDecoder().decode(firstChunk.value)).toContain('first');
 
       const mutationB = randomUUID();
-      await commit(management, revisionA, mutationB, aggregate(upstreamB.port!), currentFixture);
+      // A non-default WebSocket message limit is a global change, so this publication
+      // must replace the workers instead of cutting over in place.
+      await commit(management, revisionA, mutationB,
+        aggregate(upstreamB.port!, undefined, { websocketMaxMessageBytes: 8 * 1024 * 1024 }), currentFixture);
       const revisionB = revisionA + 1;
       const workersB = await waitForServing(management, revisionB, firstMaster, currentFixture);
       await recordOwnedWorkers(firstMaster, workersB);
@@ -740,7 +756,10 @@ describe.serial('configuration updates while the old generation drains', () => {
       expect(new TextDecoder().decode(firstChunk.value)).toContain('first');
 
       const mutationB = randomUUID();
-      await commit(management, revisionA, mutationB, aggregate(upstreamB.port!), currentFixture);
+      // A non-default WebSocket message limit is a global change, so this publication
+      // must replace the workers instead of cutting over in place.
+      await commit(management, revisionA, mutationB,
+        aggregate(upstreamB.port!, undefined, { websocketMaxMessageBytes: 8 * 1024 * 1024 }), currentFixture);
       const revisionB = revisionA + 1;
       const workersB = await waitForServing(management, revisionB, firstMaster, currentFixture);
       await recordOwnedWorkers(firstMaster, workersB);
@@ -875,4 +894,181 @@ describe.serial('configuration updates while the old generation drains', () => {
       }
     }
   }, 150_000);
+
+  test('pure configuration change hot-swaps in place while keeping worker PIDs and active HTTP/WebSocket streams', async () => {
+    if (fixture === undefined || lease === undefined || master === undefined) {
+      testFailed = true;
+      throw new Error('real-process fixture did not initialize');
+    }
+    const currentFixture = fixture;
+    const currentLease = lease;
+    const currentMaster = master;
+    const management = `http://127.0.0.1:${currentLease.base}`;
+    const proxy = `http://127.0.0.1:${currentLease.block.ports[1]}`;
+    const proxyPort = currentLease.block.ports[1];
+    const streamAbort = new AbortController();
+    const released = Promise.withResolvers<void>();
+    let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let inPlaceDb: Database | undefined;
+    let oldSocket: WebSocket | undefined;
+    let newSocket: WebSocket | undefined;
+    let oldUpstream: ReturnType<typeof Bun.serve> | undefined;
+    let newUpstream: ReturnType<typeof Bun.serve> | undefined;
+    /** Reads the next text frame; a socket failure rejects instead of hanging. */
+    const nextText = (socket: WebSocket, timeoutMs: number): Promise<string> => new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (settle: () => void): void => { clearTimeout(timer); socket.removeEventListener('message', onMessage); socket.removeEventListener('close', onClose); settle(); };
+      const onMessage = (event: MessageEvent): void => {
+        if (typeof event.data !== 'string') return;
+        finish(() => resolve(event.data));
+      };
+      const onClose = (): void => finish(() => reject(new Error('fixture WebSocket closed before it answered')));
+      timer = setTimeout(() => finish(() => reject(new Error(`fixture WebSocket did not answer within ${timeoutMs}ms`))), timeoutMs);
+      socket.addEventListener('message', onMessage);
+      socket.addEventListener('close', onClose);
+    });
+    const opened = (url: string): Promise<WebSocket> => new Promise((resolve, reject) => {
+      const socket = new WebSocket(url);
+      socket.addEventListener('open', () => resolve(socket), { once: true });
+      socket.addEventListener('error', () => reject(new Error(`fixture WebSocket ${url} failed to open`)), { once: true });
+    });
+    const send = async (socket: WebSocket, text: string, timeoutMs = 10_000): Promise<string> => {
+      const answer = nextText(socket, timeoutMs);
+      socket.send(text);
+      return await answer;
+    };
+    const closed = (socket: WebSocket): Promise<void> => new Promise((resolve) => {
+      if (socket.readyState === WebSocket.CLOSED) { resolve(); return; }
+      socket.addEventListener('close', () => resolve(), { once: true });
+      socket.close(1000, 'fixture release');
+    });
+    const physicalBatch = (workers: readonly RuntimeWorker[]) => workers
+      .map(({ worker_instance_id, pid, boot_nonce }) => ({ worker_instance_id, pid, boot_nonce }))
+      .sort((left, right) => left.worker_instance_id.localeCompare(right.worker_instance_id));
+    const inPlaceState = (mutationId: string): string | null => (inPlaceDb!.query(
+      'SELECT state FROM configuration_in_place_publications WHERE mutation_id = ?',
+    ).get(mutationId) as { state: string } | null)?.state ?? null;
+    const upstream = (marker: string, holdStream: boolean) => Bun.serve<{ marker: string }>({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (request, server) => {
+        const url = new URL(request.url);
+        if (url.pathname === '/probe') return new Response(marker, { headers: { 'content-type': 'text/plain' } });
+        if (url.pathname === '/ws') {
+          if (server.upgrade(request, { data: { marker } })) return undefined as never;
+          return new Response('fixture WebSocket upgrade failed', { status: 500 });
+        }
+        if (url.pathname !== '/stream') return new Response('fixture not found', { status: 404 });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('first\n'));
+            void (holdStream ? released.promise : Promise.resolve()).then(() => {
+              try {
+                controller.enqueue(encoder.encode('last\n'));
+                controller.close();
+              } catch {
+                // The client cancelled or the test already failed.
+              }
+            });
+          },
+        }), { headers: { 'content-type': 'text/plain' } });
+      },
+      websocket: {
+        message(socket, text) { socket.send(`${socket.data.marker}:${String(text)}`); },
+      },
+    });
+
+    try {
+      oldUpstream = upstream('old', true);
+      newUpstream = upstream('new', false);
+      if (oldUpstream.port === undefined || newUpstream.port === undefined) {
+        throw new Error('in-place fixture upstreams did not bind');
+      }
+
+      const initial = await snapshot(management, currentFixture);
+      const mutationSetup = randomUUID();
+      await commitWhenReady(management, initial.revision, mutationSetup, aggregate(oldUpstream.port), currentFixture);
+      const revisionSetup = initial.revision + 1;
+      expect((await waitForOperation(management, mutationSetup, ['converged'], currentFixture)).operation)
+        .toMatchObject({ mutation_id: mutationSetup, committed_revision: revisionSetup, state: 'converged' });
+      const workersBefore = await waitForServing(management, revisionSetup, currentMaster, currentFixture);
+      await recordOwnedWorkers(currentMaster, workersBefore);
+      const workerIdsBefore = workersBefore.map((worker) => worker.worker_instance_id);
+      const batchBefore = physicalBatch(workersBefore);
+      expect(await probe(proxy, currentFixture)).toBe('old');
+
+      const streamResponse = await fetch(`${proxy}/stream`, {
+        signal: AbortSignal.any([streamAbort.signal, AbortSignal.timeout(60_000)]),
+      });
+      expect(streamResponse.status).toBe(200);
+      if (streamResponse.body === null) throw new Error('stream response body is missing');
+      streamReader = streamResponse.body.getReader();
+      const firstChunk = await readBounded(streamReader, 10_000);
+      if (firstChunk.done || firstChunk.value === undefined) throw new Error('stream ended before its first chunk');
+      expect(new TextDecoder().decode(firstChunk.value)).toContain('first');
+      oldSocket = await opened(`ws://127.0.0.1:${proxyPort}/ws`);
+      expect(await send(oldSocket, 'before')).toBe('old:before');
+
+      // Only the endpoint target changes: the serving processes keep their identity.
+      const mutationHotSwap = randomUUID();
+      await commit(management, revisionSetup, mutationHotSwap, aggregate(newUpstream.port), currentFixture);
+      const revisionHotSwap = revisionSetup + 1;
+      const workersAfter = await waitForServing(management, revisionHotSwap, currentMaster, currentFixture);
+      await recordOwnedWorkers(currentMaster, workersAfter);
+      expect(physicalBatch(workersAfter)).toEqual(batchBefore);
+      expect(await exactWorkerCount(currentMaster, workerIdsBefore)).toBe(2);
+
+      // Every new request reaches the new version on both workers, while the streams that
+      // the previous version already accepted keep their serving target.
+      for (let attempt = 0; attempt < 4; attempt += 1) expect(await probe(proxy, currentFixture)).toBe('new');
+      newSocket = await opened(`ws://127.0.0.1:${proxyPort}/ws`);
+      expect(await send(newSocket, 'fresh')).toBe('new:fresh');
+      await closed(newSocket);
+      newSocket = undefined;
+      expect(await send(oldSocket, 'during')).toBe('old:during');
+
+      expect((await waitForOperation(management, mutationHotSwap, ['draining'], currentFixture)).operation)
+        .toMatchObject({ mutation_id: mutationHotSwap, committed_revision: revisionHotSwap, state: 'draining' });
+      inPlaceDb = new Database(currentFixture.configDbPath, { readonly: true });
+      inPlaceDb.exec('PRAGMA busy_timeout = 5000');
+      // The previous version is sealed but cannot be reclaimed while its streams are open.
+      await waitUntil(() => inPlaceState(mutationHotSwap) === 'sealed',
+        'in-place ledger did not reach sealed while the previous streams were open', 20_000);
+      expect(await exactWorkerCount(currentMaster, workerIdsBefore)).toBe(2);
+
+      released.resolve();
+      const tail = await readRemaining(streamReader, 20_000);
+      expect(tail).toContain('last');
+      streamReader = undefined;
+      await closed(oldSocket);
+      oldSocket = undefined;
+
+      expect((await waitForOperation(management, mutationHotSwap, ['converged'], currentFixture)).operation)
+        .toMatchObject({ mutation_id: mutationHotSwap, committed_revision: revisionHotSwap, state: 'converged', result_status: 200 });
+      expect(inPlaceState(mutationHotSwap)).toBe('released');
+      expect(inPlaceDb.query('SELECT mutation_id FROM configuration_retirements WHERE mutation_id = ?')
+        .get(mutationHotSwap)).toBeNull();
+      expect(physicalBatch(await waitForServing(management, revisionHotSwap, currentMaster, currentFixture))).toEqual(batchBefore);
+      expect(await probe(proxy, currentFixture)).toBe('new');
+    } catch (error) {
+      testFailed = true;
+      const diagnostics = (await currentMaster.diagnostics?.().catch((cause) => safeGatewayError(cause, currentFixture)) ?? '').slice(-12_000);
+      throw new Error(safeGatewayError(new Error(`${safeGatewayError(error, currentFixture)}; master exit=${currentMaster.child.exitCode ?? currentMaster.child.signalCode ?? 'running'}; diagnostics=${diagnostics}`), currentFixture, 24_576));
+    } finally {
+      released.resolve();
+      streamAbort.abort();
+      if (streamReader !== undefined) await streamReader.cancel().catch(() => undefined);
+      for (const socket of [oldSocket, newSocket]) {
+        if (socket === undefined) continue;
+        socket.close(1000, 'fixture cleanup');
+        await closed(socket).catch(() => undefined);
+      }
+      inPlaceDb?.close();
+      let upstreamsClosed = true;
+      for (const server of [oldUpstream, newUpstream]) {
+        try { await server?.stop(true); } catch { upstreamsClosed = false; }
+      }
+      if (!upstreamsClosed) { testFailed = true; throw new Error('in-place fixture upstreams did not stop'); }
+    }
+  }, 120_000);
 });

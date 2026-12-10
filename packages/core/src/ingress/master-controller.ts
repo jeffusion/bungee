@@ -9,8 +9,9 @@ import { DAEMON_PROCESS_IDENTITY_MARKER_PREFIX, DEFAULT_PUBLICATION_POLICY, DEFA
 import { validateDigest } from '../config-storage/repository-validation';
 import { isLowercaseUuid } from '../config-storage/validation';
 import type { PreparedWorkerAdmission, ServingConfigWorker, WorkerAdmissionController } from '../config-publication';
-import { admissionSetIdentity, admissionSetRetiredId, type AdmissionSet } from './admission-set';
-import { canonicalJson } from '../config-storage/content-hash';
+import { admissionSetIdentity, admissionSetRetiredId, inPlaceAdmissionCompatible, type AdmissionSet } from './admission-set';
+import type { AdmissionTransitionMode } from './admission-registry';
+import { canonicalJson, canonicalJsonEquals } from '../config-storage/content-hash';
 import {
   deriveSupervisionProcessKey,
   serializeSupervisionCredential,
@@ -23,6 +24,7 @@ import {
   discoverIngressIdentity,
   IngressDiscoveryError,
   IngressControllerClient,
+  type IngressHandoffStatus,
   type IngressStatusPayload,
 } from './supervision-http';
 import { SupervisionProtocolError } from '../supervision';
@@ -36,6 +38,27 @@ import type { SupervisedWorkerRateLimitSession } from '../config-worker/process-
 import { recordShutdownFailure, shutdownElapsedMs, type ShutdownEvidence } from '../master-runtime/shutdown-diagnostics';
 
 type PreparedIngressAdmission = PreparedWorkerAdmission & { commit(dataAdmission?: CandidateDataAdmission): Promise<void> };
+
+export type PrepareInPlaceAdmissionOptions = {
+  readonly workers: readonly ServingConfigWorker[];
+  readonly signal?: AbortSignal;
+  readonly handoffTimeoutMs?: number;
+  readonly websocketMaxConnections?: number | null;
+  readonly websocketMaxMessageBytes?: number;
+  readonly requestLogCollectorEntry?: string;
+  readonly preparedPolicy?: CandidateDataAdmission;
+  readonly admissionSequence?: number;
+};
+
+export type PreparedInPlaceIngressAdmission = {
+  readonly admission: AdmissionSet;
+  readonly previousActive: AdmissionSet;
+  readonly ingressIdentity: ProcessIdentity;
+  commit(dataAdmission?: CandidateDataAdmission): Promise<void>;
+  abort(): Promise<void>;
+  handoffStatus(): Promise<IngressHandoffStatus | null>;
+  releaseLogicalRetired(): Promise<void>;
+};
 
 export type MasterIngressControllerOptions = {
   readonly rootKey: SupervisionRootKeyMaterial;
@@ -141,6 +164,11 @@ function immutableRegistry(registry: IngressStatusPayload['registry'] | null): I
     active: immutableAdmission(registry.active),
     prepared: immutableAdmission(registry.prepared),
     retired: Object.freeze(registry.retired.map((set) => immutableAdmission(set)!)),
+    ...(registry.logical_retired === undefined ? {} : {
+      logical_retired: Object.freeze(registry.logical_retired.map((entry) => Object.freeze({
+        ...entry, admission: immutableAdmission(entry.admission)!,
+      }))),
+    }),
   });
 }
 
@@ -220,11 +248,14 @@ export class MasterIngressController implements WorkerAdmissionController {
   private readonly probeSleep: (ms: number) => Promise<void>;
   private readonly probeIntervalMs: number;
   private pendingRetiredRelease: { readonly identity: string; readonly set: AdmissionSet } | null = null;
+  private pendingLogicalRetiredRelease: { readonly identity: string; readonly set: AdmissionSet } | null = null;
+  private pendingInPlaceAdmission: { readonly fingerprint: string; readonly promise: Promise<PreparedInPlaceIngressAdmission> } | null = null;
   private uncertainAdmission: {
     readonly target: AdmissionSet;
     readonly identity: string;
     readonly previousActive: AdmissionSet | null;
     readonly dataAdmission?: CandidateDataAdmission;
+    readonly mode: AdmissionTransitionMode;
     pendingResolution: 'committed' | 'not_committed' | null;
     resolutionPromise: Promise<void> | null;
   } | null = null;
@@ -268,6 +299,10 @@ export class MasterIngressController implements WorkerAdmissionController {
   get controlPort(): number { return this.options.controlPort; }
   get publicPort(): number { return this.options.publicPort; }
 
+  attachedIngressIdentity(): ProcessIdentity | null {
+    return this.authenticatedIngressIdentity === null ? null : Object.freeze({ ...this.authenticatedIngressIdentity });
+  }
+
   authenticatedRateLimitSession(token?: IngressBootRecoveryToken): SupervisedWorkerRateLimitSession | null {
     const identity = this.authenticatedIngressIdentity;
     if (!this.sessionPublicationAllowed || this.client === null || identity === null
@@ -305,8 +340,8 @@ export class MasterIngressController implements WorkerAdmissionController {
     const active = status.registry.active;
     if (active === null) return { ready: false, reason: 'active_missing' };
     if (status.registry.prepared !== null) return { ready: false, reason: 'prepared_pending' };
-    if (status.registry.retired.length > 0) return { ready: false, reason: 'retired_pending' };
-    if (this.pendingRetiredRelease !== null) return { ready: false, reason: 'retired_release_pending' };
+    if (status.registry.retired.length > 0 || (status.registry.logical_retired?.length ?? 0) > 0) return { ready: false, reason: 'retired_pending' };
+    if (this.pendingRetiredRelease !== null || this.pendingLogicalRetiredRelease !== null) return { ready: false, reason: 'retired_release_pending' };
     if (evidence === undefined) return { ready: true };
     if (evidence.hasActiveOperation) return { ready: false, reason: 'active_operation' };
     if (active.revision !== evidence.revision) return { ready: false, reason: 'active_revision_mismatch' };
@@ -328,8 +363,10 @@ export class MasterIngressController implements WorkerAdmissionController {
       && this.trustedStatusAuthority?.controller_epoch === this.authority.controller_epoch
       && this.trustedStatusAt >= 0 && this.monotonicNow() < this.leaseDeadline - freshnessMargin
       && status.registry.prepared === null && status.registry.retired.length === 0
+      && (status.registry.logical_retired?.length ?? 0) === 0
       && this.pendingAdmission === null && this.uncertainAdmission === null
-      && this.pendingRetiredRelease === null;
+      && this.pendingRetiredRelease === null && this.pendingLogicalRetiredRelease === null
+      && this.pendingInPlaceAdmission === null;
   }
 
   hasTrustedActiveAdmission(): boolean {
@@ -367,14 +404,18 @@ export class MasterIngressController implements WorkerAdmissionController {
       statusRefreshed = this.trustedStatus !== null;
     }
     const registry = this.trustedStatus?.registry ?? null;
+    const hasPendingAdmission = this.pendingAdmission !== null || this.pendingInPlaceAdmission !== null;
+    const hasPendingRetiredRelease = this.pendingRetiredRelease !== null || this.pendingLogicalRetiredRelease !== null;
+    const hasLogicalRetired = (registry?.logical_retired?.length ?? 0) > 0;
     const safeEmpty = this.ingressOrigin === 'spawned'
       && statusRefreshed
       && registry !== null
       && registry.active === null
       && registry.prepared === null
-      && this.pendingAdmission === null
-      && this.uncertainAdmission === null
-      && this.pendingRetiredRelease === null;
+      && !hasLogicalRetired
+      && !hasPendingAdmission
+      && !hasPendingRetiredRelease
+      && this.uncertainAdmission === null;
     const disposition = this.ingressOrigin === 'adopted'
       ? this.startupFailureDisposition('preserved', statusRefreshed, 'adopted')
       : safeEmpty ? Object.freeze({
@@ -391,8 +432,8 @@ export class MasterIngressController implements WorkerAdmissionController {
       : this.startupFailureDisposition('preserved', statusRefreshed,
         this.ingressOrigin === null ? 'unowned' as const
           : !statusRefreshed ? 'status_unavailable' as const
-            : this.uncertainAdmission !== null || this.pendingAdmission !== null || this.pendingRetiredRelease !== null ? 'uncertain' as const
-              : registry?.active !== null ? 'active' as const : 'prepared' as const);
+            : this.uncertainAdmission !== null || hasPendingAdmission || hasPendingRetiredRelease ? 'uncertain' as const
+              : registry?.active !== null || hasLogicalRetired ? 'active' as const : 'prepared' as const);
     if (disposition.kind === 'shutdown_safe_empty') {
       await this.shutdownDataPlane();
     } else {
@@ -412,9 +453,9 @@ export class MasterIngressController implements WorkerAdmissionController {
       evidence: Object.freeze({
         registry: immutableRegistry(this.trustedStatus?.registry ?? null),
         statusRefreshed,
-        pendingAdmission: this.pendingAdmission !== null,
+        pendingAdmission: this.pendingAdmission !== null || this.pendingInPlaceAdmission !== null,
         uncertainAdmission: this.uncertainAdmission !== null,
-        pendingRetiredRelease: this.pendingRetiredRelease !== null,
+        pendingRetiredRelease: this.pendingRetiredRelease !== null || this.pendingLogicalRetiredRelease !== null,
         reason,
       }),
     });
@@ -454,6 +495,7 @@ export class MasterIngressController implements WorkerAdmissionController {
       this.admissionSequence,
       status.registry.active?.admission_sequence ?? 0,
       status.registry.prepared?.admission_sequence ?? 0,
+      ...(status.registry.logical_retired ?? []).map((entry) => entry.admission.admission_sequence),
     );
     if (status.registry.retired.length > 0 && this.pendingRetiredRelease === null) {
       this.markControlRecovering(new Error('retired ingress admission has no local exit proof'));
@@ -617,6 +659,228 @@ export class MasterIngressController implements WorkerAdmissionController {
     return promise;
   }
 
+  /**
+   * In-place cutover swaps only the configuration version on the same physical worker batch.
+   * The candidate must match the active admission in process identity, catalog and limits;
+   * in-flight streams of the previous version keep their serving target and are not cancelled.
+   */
+  prepareInPlace(options: PrepareInPlaceAdmissionOptions): Promise<PreparedInPlaceIngressAdmission> {
+    this.requireMutation();
+    throwIfAborted(options.signal);
+    const handoffBudgetMs = options.handoffTimeoutMs ?? DEFAULT_PUBLICATION_POLICY.drain_timeout_ms;
+    if (!Number.isSafeInteger(handoffBudgetMs) || handoffBudgetMs <= 0 || handoffBudgetMs > 2_147_483_000) {
+      throw new MasterIngressControllerError('invalid_options', 'handoff timeout is invalid');
+    }
+    const currentActive = this.trustedStatus?.registry.active ?? null;
+    const ingressIdentity = this.attachedIngressIdentity();
+    if (currentActive === null || ingressIdentity === null) {
+      throw new MasterIngressControllerError('not_attached', 'in-place cutover requires an active admission and an authenticated ingress');
+    }
+    let candidateSequence: number;
+    if (options.admissionSequence !== undefined) {
+      if (!Number.isSafeInteger(options.admissionSequence) || options.admissionSequence <= currentActive.admission_sequence
+        || options.admissionSequence <= this.admissionSequence) {
+        throw new MasterIngressControllerError('invalid_options', 'in-place admission sequence must advance');
+      }
+      candidateSequence = options.admissionSequence;
+    } else {
+      candidateSequence = Math.max(this.admissionSequence, currentActive.admission_sequence) + 1;
+    }
+    const set = this.buildAdmissionSet(options.workers,
+      options.websocketMaxConnections === undefined ? DEFAULT_WEBSOCKET_MAX_CONNECTIONS : options.websocketMaxConnections,
+      options.websocketMaxMessageBytes ?? DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES,
+      options.requestLogCollectorEntry, candidateSequence);
+    if (!inPlaceAdmissionCompatible(currentActive, set)) {
+      throw new MasterIngressControllerError('invalid_options', 'candidate admission is not compatible with active admission for in-place cutover');
+    }
+    const body = { admission: set, handoff_timeout_ms: handoffBudgetMs, mode: 'in_place' as const,
+      ...(options.preparedPolicy === undefined ? {} : { dataAdmission: options.preparedPolicy }) };
+    const fingerprint = canonicalJson({ ...body, admission: { ...set, admission_sequence: 0 } });
+    if (this.pendingInPlaceAdmission?.fingerprint === fingerprint) return this.pendingInPlaceAdmission.promise;
+    this.admissionSequence = Math.max(this.admissionSequence, set.admission_sequence);
+    const scope = this.captureAdmissionHandleScope();
+    this.beginPrepareRecovery(set);
+    let pending: NonNullable<typeof this.pendingInPlaceAdmission>;
+    const promise = (async (): Promise<PreparedInPlaceIngressAdmission> => {
+      const task = this.enqueueTask(async (queueSignal) => {
+        try {
+          this.assertAdmissionHandleScope(scope);
+          await this.command('/prepare', body, scope, queueSignal);
+          throwIfAborted(queueSignal);
+          await this.statusNow(scope, queueSignal);
+          throwIfAborted(queueSignal);
+          this.assertAdmissionHandleScope(scope);
+        }
+        catch (cause) {
+          throwIfAborted(queueSignal);
+          this.assertAdmissionHandleScope(scope);
+          const observed = await this.statusAfterFailure(cause, scope, queueSignal);
+          throwIfAborted(queueSignal);
+          this.assertAdmissionHandleScope(scope);
+          const identity = admissionSetIdentity(set);
+          const prepared = observed.registry.prepared !== null && admissionSetIdentity(observed.registry.prepared) === identity;
+          const active = observed.registry.active !== null && admissionSetIdentity(observed.registry.active) === identity;
+          if (!prepared && !active) this.admissionOutcomeUnknown('ingress in-place prepare outcome is unknown', cause);
+        }
+      }, options.signal, this.startupTimeoutMs);
+      try {
+        await task.result;
+      }
+      catch (cause) {
+        if (!(cause instanceof MasterIngressControllerError) || cause.code !== 'control_recovering'
+          || this.pendingPrepareRecovery?.identity !== admissionSetIdentity(set)) throw cause;
+        const control = await this.recoverControl();
+        if (control.recovered) {
+          if (control.event === 'new_boot') void this.invokeRecovered().catch(() => undefined);
+          else await this.invokeRecovered();
+        }
+        this.assertAdmissionHandleScope(scope);
+        const recovery = this.pendingPrepareRecovery;
+        if (recovery === null || recovery.outcome === null || recovery.outcome === 'absent') {
+          throw new MasterIngressControllerError('admission_not_committed', 'ingress in-place prepare was not applied; abort is safe');
+        }
+      }
+      let commitPromise: Promise<void> | null = null;
+      return {
+        admission: set,
+        previousActive: currentActive,
+        ingressIdentity,
+        commit: (dataAdmission?: CandidateDataAdmission) => {
+          const run = async (): Promise<void> => {
+            try {
+              throwIfAborted(options.signal);
+              this.assertAdmissionHandleScope(scope);
+              this.beginUncertainAdmission(set, dataAdmission, 'in_place');
+              const commitTask = this.enqueueTask((queueSignal) => this.commitAdmission(set, scope, queueSignal), options.signal, this.startupTimeoutMs);
+              let outcome: 'committed' | 'not_committed';
+              let resolvedByRecovery = false;
+              try {
+                outcome = await commitTask.result;
+              }
+              catch (cause) {
+                const uncertain = this.uncertainAdmission;
+                if (!(cause instanceof MasterIngressControllerError) || cause.code !== 'control_recovering'
+                  || uncertain?.identity !== admissionSetIdentity(set)) throw cause;
+                const recovery = await this.recoverControl();
+                if (recovery.recovered) {
+                  if (recovery.event === 'new_boot') void this.invokeRecovered().catch(() => undefined);
+                  else await this.invokeRecovered();
+                }
+                this.assertAdmissionHandleScope(scope);
+                const active = this.trustedStatus?.registry.active;
+                if (uncertain.pendingResolution === 'not_committed') {
+                  throw new MasterIngressControllerError('admission_not_committed', 'ingress in-place commit was not applied; abort is safe');
+                }
+                if (!active || admissionSetIdentity(active) !== uncertain.identity) {
+                  throw new MasterIngressControllerError('outcome_unknown', 'ingress recovery has not confirmed the in-place commit', { cause });
+                }
+                outcome = 'committed';
+                resolvedByRecovery = true;
+              }
+              throwIfAborted(options.signal);
+              this.assertAdmissionHandleScope(scope);
+              if (!resolvedByRecovery) await this.resolveAdmission(set, outcome, scope, options.signal);
+              this.assertAdmissionHandleScope(scope);
+              if (outcome === 'not_committed') {
+                throw new MasterIngressControllerError('admission_not_committed', 'ingress in-place commit was not applied; abort is safe');
+              }
+            } finally { if (this.pendingInPlaceAdmission === pending) this.pendingInPlaceAdmission = null; }
+          };
+          if (commitPromise === null) {
+            commitPromise = run().catch((error) => {
+              commitPromise = null;
+              throw error;
+            });
+          }
+          return commitPromise;
+        },
+        abort: async () => {
+          try { this.assertAdmissionHandleScope(scope); await this.abortAdmission(set, scope); }
+          finally { if (this.pendingInPlaceAdmission === pending) this.pendingInPlaceAdmission = null; }
+        },
+        handoffStatus: async () => {
+          this.assertAdmissionHandleScope(scope);
+          throwIfAborted(options.signal);
+          const status = await this.enqueue((queueSignal) => this.statusNow(scope, queueSignal), options.signal);
+          this.assertAdmissionHandleScope(scope);
+          return this.inPlaceHandoffStatus(status, currentActive);
+        },
+        releaseLogicalRetired: async () => {
+          try {
+            this.assertAdmissionHandleScope(scope);
+            await this.enqueue((queueSignal) => this.releaseLogicalRetiredAdmission(currentActive, scope, queueSignal), options.signal);
+          } finally {
+            if (this.pendingInPlaceAdmission === pending) this.pendingInPlaceAdmission = null;
+          }
+        },
+      };
+    })();
+    pending = { fingerprint, promise };
+    this.pendingInPlaceAdmission = pending;
+    void promise.catch(() => { if (this.pendingInPlaceAdmission === pending) this.pendingInPlaceAdmission = null; });
+    void promise.then(() => {
+      if (this.pendingPrepareRecovery?.identity === admissionSetIdentity(set)) this.pendingPrepareRecovery = null;
+    }, () => {
+      if (this.pendingPrepareRecovery?.identity === admissionSetIdentity(set)) this.pendingPrepareRecovery = null;
+    });
+    return promise;
+  }
+
+  private inPlaceHandoffStatus(status: IngressStatusPayload, currentActive: AdmissionSet): IngressHandoffStatus | null {
+    const expectedRetiredId = admissionSetRetiredId(currentActive);
+    const logical = (status.registry.logical_retired ?? []).find((entry) => entry.retired_id === expectedRetiredId);
+    const handoff = status.registry.handoff ?? null;
+    if (logical === undefined) {
+      if (handoff !== null && handoff.retired_id === expectedRetiredId) {
+        this.admissionOutcomeUnknown('signed ingress status lost the logically retired admission while its handoff is still reported', status);
+      }
+      return null;
+    }
+    if (handoff === null || handoff.retired_id !== expectedRetiredId
+      || handoff.pending !== logical.pending || handoff.complete !== logical.complete) {
+      this.admissionOutcomeUnknown('signed ingress status does not match the logically retired handoff identity', status);
+    }
+    return handoff;
+  }
+
+  /** A recovered in-place commit has no new prepare/commit side effect. Only observation and release remain. */
+  async recoverInPlaceAdmission(expected: AdmissionSet, retiredLogical: AdmissionSet): Promise<PreparedInPlaceIngressAdmission> {
+    const scope = this.captureAdmissionHandleScope();
+    const ingressIdentity = this.attachedIngressIdentity();
+    if (ingressIdentity === null) throw new MasterIngressControllerError('not_attached', 'ingress identity is unavailable');
+    const expectedIdentity = admissionSetIdentity(expected);
+    const retiredIdentity = admissionSetIdentity(retiredLogical);
+    const check = async (allowReleased: boolean): Promise<IngressStatusPayload> => {
+      const status = await this.status(scope);
+      const logical = status.registry.logical_retired ?? [];
+      if (status.registry.active === null || admissionSetIdentity(status.registry.active) !== expectedIdentity
+        || status.registry.prepared !== null || status.registry.retired.length !== 0
+        || (allowReleased ? logical.length !== 0
+          : logical.length !== 1 || admissionSetIdentity(logical[0]!.admission) !== retiredIdentity)) {
+        throw new MasterIngressControllerError('control_recovering', 'recovered in-place admission membership changed');
+      }
+      return status;
+    };
+    await check(false);
+    return {
+      admission: expected,
+      previousActive: retiredLogical,
+      ingressIdentity,
+      commit: async () => { throw new MasterIngressControllerError('invalid_options', 'recovered admission is already committed'); },
+      abort: async () => { throw new MasterIngressControllerError('invalid_options', 'recovered admission cannot be aborted'); },
+      handoffStatus: async () => {
+        const status = await check(false);
+        const expectedRetiredId = admissionSetRetiredId(retiredLogical);
+        return status.registry.handoff?.retired_id === expectedRetiredId ? status.registry.handoff : null;
+      },
+      releaseLogicalRetired: async () => {
+        await check(false);
+        await this.enqueue((signal) => this.releaseLogicalRetiredAdmission(retiredLogical, scope, signal));
+        await check(true);
+      },
+    };
+  }
+
   async status(scope?: AdmissionHandleScope): Promise<IngressStatusPayload> {
     return this.enqueue((signal) => this.statusNow(scope, signal));
   }
@@ -650,6 +914,22 @@ export class MasterIngressController implements WorkerAdmissionController {
         await check();
       },
     };
+  }
+
+  /**
+   * Drops a candidate that never became the committed admission. The candidate must be
+   * absent from prepared, active and every retired membership before this resolves.
+   */
+  async abortPreparedAdmission(set: AdmissionSet): Promise<void> {
+    const scope = this.captureAdmissionHandleScope();
+    this.assertAdmissionHandleScope(scope);
+    await this.abortAdmission(set, scope);
+  }
+
+  /** Releases the logically retired admission once its last in-flight stream is gone. */
+  async releaseLogicalRetired(set: AdmissionSet): Promise<void> {
+    const scope = this.captureAdmissionHandleScope();
+    await this.enqueue((signal) => this.releaseLogicalRetiredAdmission(set, scope, signal));
   }
 
   private async statusNow(scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<IngressStatusPayload> {
@@ -921,8 +1201,8 @@ export class MasterIngressController implements WorkerAdmissionController {
     }
     this.ingressOrigin = 'spawned';
     this.child.unref();
-    const deadline = Date.now() + this.startupTimeoutMs;
-    while (Date.now() < deadline) {
+    const deadline = this.monotonicNow() + this.startupTimeoutMs;
+    while (this.monotonicNow() < deadline) {
       try {
         throwIfAborted(signal);
         const identity = await discoverIngressIdentity(this.baseUrl(), this.fetch, DISCOVERY_TIMEOUT_MS, signal);
@@ -941,7 +1221,7 @@ export class MasterIngressController implements WorkerAdmissionController {
         // startup watchdog and exits by itself when this controller never attaches.
         if (error instanceof SupervisionProtocolError) throw error;
         if (!(error instanceof IngressDiscoveryError) || error.code !== 'unavailable') throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - this.monotonicNow()))));
         throwIfAborted(signal);
         this.assertRecoveryEligible(lifecycle);
       }
@@ -1150,6 +1430,13 @@ export class MasterIngressController implements WorkerAdmissionController {
       }
       const pendingRelease = this.pendingRetiredRelease;
       if (!newBoot && pendingRelease !== null) await this.releaseRetiredAfterExitProof(pendingRelease.set, undefined, signal);
+      const pendingLogicalRelease = this.pendingLogicalRetiredRelease;
+      if (!newBoot && pendingLogicalRelease !== null) {
+        try { await this.releaseLogicalRetiredAdmission(pendingLogicalRelease.set, undefined, signal); }
+        catch (error) {
+          if (!(error instanceof SupervisionProtocolError) || (error.code as string) !== 'admission_busy') throw error;
+        }
+      }
       const recoveredStatus = this.trustedStatus;
       if (!newBoot && recoveredStatus !== null && recoveredStatus.registry.retired.length > 0) {
         this.setState('control_recovering');
@@ -1242,6 +1529,8 @@ export class MasterIngressController implements WorkerAdmissionController {
     this.pendingPrepareRecovery = null;
     this.uncertainAdmission = null;
     this.pendingRetiredRelease = null;
+    this.pendingLogicalRetiredRelease = null;
+    this.pendingInPlaceAdmission = null;
     // The previous boot's OS identity is stale; only a fresh capture may repopulate it.
     this.capturedIngressIdentity = null;
     this.bootGeneration += 1;
@@ -1399,7 +1688,9 @@ export class MasterIngressController implements WorkerAdmissionController {
     if (this.uncertainAdmission !== null
       || this.pendingPrepareRecovery?.recovering === true
       || this.pendingRetiredRelease !== null
-      || (this.trustedStatus !== null && this.trustedStatus.registry.retired.length !== 0)) {
+      || this.pendingLogicalRetiredRelease !== null
+      || (this.trustedStatus !== null && this.trustedStatus.registry.retired.length !== 0)
+      || (this.trustedStatus !== null && (this.trustedStatus.registry.logical_retired?.length ?? 0) !== 0)) {
       throw new MasterIngressControllerError('control_recovering', 'retired ingress admission release is pending');
     }
   }
@@ -1435,7 +1726,7 @@ export class MasterIngressController implements WorkerAdmissionController {
       else signal.addEventListener('abort', listener, { once: true });
       return { signal, listener };
     });
-    const deadlineAt = Date.now() + this.startupTimeoutMs;
+    const deadlineAt = this.monotonicNow() + this.startupTimeoutMs;
     const deadlineReason = new MasterIngressControllerError('control_recovering', 'ingress control queue deadline expired');
     const abortGeneration = (): void => {
       itemController.abort(deadlineReason);
@@ -1450,7 +1741,7 @@ export class MasterIngressController implements WorkerAdmissionController {
     deadlineTimer = setTimeout(() => {
       if (started) return;
       abortGeneration();
-    }, Math.max(0, deadlineAt - Date.now()));
+    }, Math.max(0, deadlineAt - this.monotonicNow()));
     const pending = this.queue.then(() => {
       started = true;
       if (deadlineTimer !== null) clearTimeout(deadlineTimer);
@@ -1510,7 +1801,7 @@ export class MasterIngressController implements WorkerAdmissionController {
     if (this.client === null) throw new MasterIngressControllerError('not_attached', 'ingress controller is not connected');
     const resolvingPreparedAdmission = path === '/commit' && this.uncertainAdmission !== null;
     const abortingPreparedAdmission = path === '/abort' && scope !== undefined && this.uncertainAdmission === null;
-    if (path !== '/shutdown' && path !== '/release-retired' && path !== '/admission/fence'
+    if (path !== '/shutdown' && path !== '/release-retired' && path !== '/release-logical-retired' && path !== '/admission/fence'
       && !resolvingPreparedAdmission && !abortingPreparedAdmission && this.state !== 'attached') {
       throw new MasterIngressControllerError('control_recovering', 'ingress mutations are paused');
     }
@@ -1521,6 +1812,7 @@ export class MasterIngressController implements WorkerAdmissionController {
       if (scope !== undefined) this.assertAdmissionHandleScope(scope);
       return result;
     } catch (error) {
+      if (error instanceof SupervisionProtocolError && (error.code as string) === 'admission_busy') throw error;
       this.clearFreshness();
       this.markControlRecovering(error);
       throw error;
@@ -1535,13 +1827,13 @@ export class MasterIngressController implements WorkerAdmissionController {
     this.notifyEligibilityChange();
   }
 
-  private beginUncertainAdmission(set: AdmissionSet, dataAdmission?: CandidateDataAdmission): void {
+  private beginUncertainAdmission(set: AdmissionSet, dataAdmission?: CandidateDataAdmission, mode: AdmissionTransitionMode = 'replacement'): void {
     const identity = admissionSetIdentity(set);
     if (this.uncertainAdmission !== null) {
       if (this.uncertainAdmission.identity !== identity) {
         throw new MasterIngressControllerError('outcome_unknown', 'a different uncertain admission is already being resolved');
       }
-      if (JSON.stringify(this.uncertainAdmission.dataAdmission) !== JSON.stringify(dataAdmission)) {
+      if (this.uncertainAdmission.mode !== mode || !canonicalJsonEquals(this.uncertainAdmission.dataAdmission, dataAdmission)) {
         throw new MasterIngressControllerError('outcome_unknown', 'uncertain admission policy changed');
       }
       return;
@@ -1551,12 +1843,17 @@ export class MasterIngressController implements WorkerAdmissionController {
       identity,
       previousActive: this.trustedStatus?.registry.active ?? null,
       ...(dataAdmission === undefined ? {} : { dataAdmission: structuredClone(dataAdmission) }),
+      mode,
       pendingResolution: null,
       resolutionPromise: null,
     };
   }
 
-  private sendAdmissionCommit(set: AdmissionSet, dataAdmission?: CandidateDataAdmission, scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<unknown> {
+  private sendAdmissionCommit(set: AdmissionSet, dataAdmission?: CandidateDataAdmission, mode: AdmissionTransitionMode = 'replacement',
+    scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<unknown> {
+    if (mode === 'in_place') {
+      return this.command('/commit', dataAdmission === undefined ? { admission: set, mode: 'in_place' } : { admission: set, dataAdmission, mode: 'in_place' }, scope, signal);
+    }
     return this.command('/commit', dataAdmission === undefined ? set : { admission: set, dataAdmission }, scope, signal);
   }
 
@@ -1577,7 +1874,7 @@ export class MasterIngressController implements WorkerAdmissionController {
     if (!uncertain || uncertain.identity !== admissionSetIdentity(set)) this.admissionOutcomeUnknown('ingress commit identity is no longer pending');
     let status: IngressStatusPayload;
     try {
-      await this.sendAdmissionCommit(set, uncertain.dataAdmission, scope, signal);
+      await this.sendAdmissionCommit(set, uncertain.dataAdmission, uncertain.mode, scope, signal);
       status = await this.statusNow(scope, signal);
     } catch (cause) {
       throwIfAborted(signal);
@@ -1639,7 +1936,7 @@ export class MasterIngressController implements WorkerAdmissionController {
         return 'committed';
       }
       if (status.registry.prepared !== null && admissionSetIdentity(status.registry.prepared) === targetIdentity) {
-        try { await this.sendAdmissionCommit(uncertain.target, uncertain.dataAdmission, scope, signal); }
+        try { await this.sendAdmissionCommit(uncertain.target, uncertain.dataAdmission, uncertain.mode, scope, signal); }
         catch (cause) { throwIfAborted(signal); await this.statusAfterFailure(cause, scope, signal); }
         throwIfAborted(signal);
         const confirmed = await this.statusNow(scope, signal);
@@ -1673,7 +1970,7 @@ export class MasterIngressController implements WorkerAdmissionController {
           return 'committed';
         }
         if (fenced.registry.prepared !== null && admissionSetIdentity(fenced.registry.prepared) === targetIdentity) {
-          try { await this.sendAdmissionCommit(uncertain.target, uncertain.dataAdmission, scope, signal); }
+          try { await this.sendAdmissionCommit(uncertain.target, uncertain.dataAdmission, uncertain.mode, scope, signal); }
           catch (cause) { throwIfAborted(signal); await this.statusAfterFailure(cause, scope, signal); }
           throwIfAborted(signal);
           const committed = await this.statusNow(scope, signal);
@@ -1753,6 +2050,62 @@ export class MasterIngressController implements WorkerAdmissionController {
     }
   }
 
+  private async releaseLogicalRetiredAdmission(target: AdmissionSet, scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<void> {
+    if (scope !== undefined) this.assertAdmissionHandleScope(scope);
+    throwIfAborted(signal);
+    const pending = this.pendingLogicalRetiredRelease;
+    const identity = admissionSetIdentity(target);
+    if (pending !== null && pending.identity !== identity) {
+      throw new MasterIngressControllerError('invalid_options', 'a different logically retired admission release is pending');
+    }
+    this.pendingLogicalRetiredRelease = { identity, set: target };
+    try {
+      let status = await this.releaseLogicalRetiredAttempt(target, scope, signal);
+      throwIfAborted(signal);
+      if ((status.registry.logical_retired ?? []).some((entry) => admissionSetIdentity(entry.admission) === identity)) {
+        status = await this.releaseLogicalRetiredAttempt(target, scope, signal);
+        throwIfAborted(signal);
+        if ((status.registry.logical_retired ?? []).some((entry) => admissionSetIdentity(entry.admission) === identity)) {
+          this.admissionOutcomeUnknown('logically retired admission release was not confirmed', status);
+        }
+      }
+      this.pendingLogicalRetiredRelease = null;
+      this.trustStatus(status);
+      if (status.state === 'attached' && !this.disconnected && this.client !== null && status.registry.retired.length === 0) {
+        this.setState('attached');
+        this.recoveryAttempt = 0;
+        this.startLeaseRenewal();
+      }
+    } catch (error) {
+      if (error instanceof SupervisionProtocolError) {
+        this.pendingLogicalRetiredRelease = null;
+        throw error;
+      }
+      if (error instanceof MasterIngressControllerError && error.code === 'outcome_unknown') throw error;
+      this.admissionOutcomeUnknown('logically retired admission release outcome is unknown', error);
+    }
+  }
+
+  private async releaseLogicalRetiredAttempt(set: AdmissionSet, scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<IngressStatusPayload> {
+    try {
+      await this.command('/release-logical-retired', set, scope, signal);
+      return await this.statusNow(scope, signal);
+    } catch (cause) {
+      throwIfAborted(signal);
+      if (cause instanceof SupervisionProtocolError) throw cause;
+      try {
+        return await this.statusNow(scope, signal);
+      } catch (statusError) {
+        throwIfAborted(signal);
+        if (statusError instanceof SupervisionProtocolError) throw statusError;
+        this.markControlRecovering(statusError);
+        throw new MasterIngressControllerError('outcome_unknown', 'logically retired admission release status is unknown', {
+          cause: new AggregateError([cause, statusError], 'logically retired admission release and status failed'),
+        });
+      }
+    }
+  }
+
   private async releaseRetiredAttempt(set: AdmissionSet, scope?: AdmissionHandleScope, signal?: AbortSignal): Promise<IngressStatusPayload> {
     try {
       await this.command('/release-retired', set, scope, signal);
@@ -1780,7 +2133,9 @@ export class MasterIngressController implements WorkerAdmissionController {
 
   private safeToAbort(status: IngressStatusPayload, targetIdentity: string): boolean {
     return status.registry.prepared === null
-      && [status.registry.active, ...status.registry.retired].every(set => set === null || admissionSetIdentity(set) !== targetIdentity);
+      && [status.registry.active, ...status.registry.retired,
+        ...(status.registry.logical_retired ?? []).map((entry) => entry.admission)]
+        .every(set => set === null || admissionSetIdentity(set) !== targetIdentity);
   }
 
   private async abortAdmission(set: AdmissionSet, scope?: AdmissionHandleScope): Promise<void> {
@@ -1825,7 +2180,8 @@ export class MasterIngressController implements WorkerAdmissionController {
     this.admissionSequence = Math.max(this.admissionSequence,
       status.registry.active?.admission_sequence ?? 0,
       status.registry.prepared?.admission_sequence ?? 0,
-      ...status.registry.retired.map((set) => set.admission_sequence));
+      ...status.registry.retired.map((set) => set.admission_sequence),
+      ...(status.registry.logical_retired ?? []).map((entry) => entry.admission.admission_sequence));
     this.trustedStatus = status;
     this.trustedStatusAt = this.monotonicNow();
     this.trustedStatusAuthority = { ...this.authority };
@@ -1849,6 +2205,14 @@ export class MasterIngressController implements WorkerAdmissionController {
 
   private toAdmissionSet(workers: readonly ServingConfigWorker[], websocketMaxConnections: number | null, websocketMaxMessageBytes: number,
     requestLogCollectorEntry?: string): AdmissionSet {
+    const set = this.buildAdmissionSet(workers, websocketMaxConnections, websocketMaxMessageBytes, requestLogCollectorEntry, this.admissionSequence + 1);
+    this.admissionSequence = set.admission_sequence;
+    return set;
+  }
+
+  /** Builds a candidate admission set without reserving an admission sequence. */
+  private buildAdmissionSet(workers: readonly ServingConfigWorker[], websocketMaxConnections: number | null, websocketMaxMessageBytes: number,
+    requestLogCollectorEntry: string | undefined, admissionSequence: number): AdmissionSet {
     if (!Number.isSafeInteger(websocketMaxMessageBytes) || websocketMaxMessageBytes < 1
       || websocketMaxMessageBytes > MAX_WEBSOCKET_MAX_MESSAGE_BYTES) {
       throw new MasterIngressControllerError('invalid_options', 'WebSocket message limit is invalid');
@@ -1863,7 +2227,7 @@ export class MasterIngressController implements WorkerAdmissionController {
       throw new MasterIngressControllerError('invalid_options', 'worker admission digest is invalid');
     }
     const masterGeneration = first.process.identity.master_generation;
-    const normalized = workers.map((worker) => {
+    const ordered = workers.map((worker) => {
       if (worker.process.identity.master_generation !== masterGeneration
         || worker.revision !== first.revision || worker.content_hash !== first.content_hash
         || worker.plugin_catalog_hash !== first.plugin_catalog_hash
@@ -1880,7 +2244,6 @@ export class MasterIngressController implements WorkerAdmissionController {
         private_port: worker.private_port,
       };
     }).sort((left, right) => left.worker_slot - right.worker_slot);
-    const ordered = normalized;
     const slots = new Set(ordered.map(({ worker_slot }) => worker_slot));
     const ports = new Set(ordered.map(({ private_port }) => private_port));
     const workerIds = new Set(ordered.map(({ worker_instance_id }) => worker_instance_id));
@@ -1888,10 +2251,9 @@ export class MasterIngressController implements WorkerAdmissionController {
       || ordered.some((worker, index) => worker.worker_slot !== index)) {
       throw new MasterIngressControllerError('invalid_options', 'worker admission slots or ports are not unique');
     }
-    this.admissionSequence += 1;
     return {
       master_generation: masterGeneration,
-      admission_sequence: this.admissionSequence,
+      admission_sequence: admissionSequence,
       revision: first.revision,
       content_hash: first.content_hash as Sha256Digest,
       plugin_catalog_hash: first.plugin_catalog_hash as Sha256Digest,

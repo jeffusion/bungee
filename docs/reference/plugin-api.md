@@ -17,6 +17,7 @@
 | `runtimeScope` | `scoped`（缺省）、`global` 或 `global-and-scoped`；双作用域插件自动发布全局服务，显式绑定运行自身配置，详见 [LLM 协议适配器](llm-protocol-adapter.md) |
 | `bindingScopes` | 允许直接绑定的作用域：`route`、`service`、`upstream`（Endpoint）。显式声明必须为非空、无重复的列表；`scoped` 和 `global-and-scoped` 缺省允许三者，`global` 不允许声明此字段或直接绑定到这些作用域。 |
 | `bindingConfigMode` | `inline`（缺省）按 `configSchema` 编辑，无字段时不提供编辑操作。`settings-page` 只用于作用域绑定，要求 `contributes.settings` 显式声明静态路径，或在没有设置路径时提供唯一一个静态 `contributes.navigation` 入口。 |
+| `configUpdate` | `static`（缺省）或 `dynamic`。`static` 在每次配置发布中替换 worker；`dynamic` 允许在自身激活、绑定、选项与作用域均未变化时随其他纯配置变更原地热切换。仅无状态 worker hook 插件可声明，含 `control`、`ingress`、`management`、`services`、`upstreamSources` 或 `requestLogging` 的声明被拒绝 |
 | `capabilities` | 运行、控制面及 UI 能力，见下表 |
 | `engines.bungee` | 可运行的宿主版本范围 |
 | `control.entry`, `control.rpc` | 控制面入口、声明的 bound-attempt RPC |

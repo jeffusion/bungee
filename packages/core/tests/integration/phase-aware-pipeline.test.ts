@@ -1,3 +1,5 @@
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
@@ -22,9 +24,6 @@ const { createGatewayHooks, runWithGatewayHooks } = await import('../../src/gate
 const gatewayHooks = createGatewayHooks();
 registerRequestLogs(gatewayHooks);
 const handleRequest: typeof requestHandler = (...args) => runWithGatewayHooks(gatewayHooks, () => requestHandler(...args));
-let initializeRuntimeState: typeof import('../../src/worker/state/runtime-state').initializeRuntimeState;
-let runtimeState: typeof import('../../src/worker/state/runtime-state').runtimeState;
-let getActiveRequestCount: typeof import('../../src/worker/state/runtime-state').getActiveRequestCount;
 let accessLogWriter: typeof import('../../src/logger/access-log-writer').accessLogWriter;
 
 function createPrecompiledHooks(options: {
@@ -156,7 +155,6 @@ function createFailoverConfig(): AppConfig {
 
 beforeAll(async () => {
 
-  ({ initializeRuntimeState, runtimeState, getActiveRequestCount } = await import('../../src/worker/state/runtime-state'));
   ({ accessLogWriter } = await import('../../src/logger/access-log-writer'));
 });
 
@@ -165,14 +163,14 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  runtimeState.clear();
+  runtimeState.cleanup();
   setScopedPluginRegistry(null);
   global.fetch = originalFetch;
   logger.warn = originalWarn;
 });
 
 afterEach(() => {
-  runtimeState.clear();
+  runtimeState.cleanup();
   setScopedPluginRegistry(null);
   global.fetch = originalFetch;
   logger.warn = originalWarn;
@@ -203,7 +201,7 @@ describe('phase-aware request pipeline', () => {
       }));
       const response = await handleRequest(new Request('http://proxy.test/api'), {
         routes: [{ path: '/api', endpoints: [{ id: 'local', target: upstream.url.href }] }],
-      });
+      }, { runtimeState });
       expect(response.status).toBe(200);
       expect(await response.text()).toBe('UPSTREAM-BODY');
       expect(called).toBe(true);
@@ -246,14 +244,14 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: routePath, service_references:[{id:'ref-'+(serviceName),service_id:serviceName,position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const { entries, logging } = createTestLogging();
 
     const requestCount = status === 400 ? 3 : 1;
     let response!: Response;
     let body = '';
     for (let attempt = 0; attempt < requestCount; attempt++) {
-      response = await handleRequest(new Request(`http://localhost${routePath}`), config, { logging });
+      response = await handleRequest(new Request(`http://localhost${routePath}`), config, { runtimeState, logging });
       body = await response.text();
     }
     const logEntries = [...entries.values()].filter((entry) => entry.path === routePath);
@@ -279,23 +277,23 @@ describe('phase-aware request pipeline', () => {
 
   test('finite body EOF retains the deadline for a pending strict raw proof', async () => {
     const base=createFailoverConfig();const config:AppConfig={...base,routes:base.routes.map(route=>({...route,timeouts:{request_ms:30}}))};
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const raw=async(result:RawResponseResult):Promise<RawResponseResult>=>({...result,completion:new Promise(()=>{})});
     installPhaseHooks(()=>({routePhase:createPrecompiledHooks({onRawResponse:raw}),servicePhase:null,upstreamPhase:createPrecompiledHooks(),inbound:createInboundChain(undefined,raw)}));
     setFetchMock(async()=>new Response('finite'));
     const {entries,logging}=createTestLogging();
-    const response=await handleRequest(new Request('http://proxy.test/api'),config,{logging});
+    const response=await handleRequest(new Request('http://proxy.test/api'),config,{runtimeState,logging});
     const body=await Promise.race([response.text(),Bun.sleep(500).then(()=>{throw new Error('strict proof exceeded attempt deadline');})]);
     expect(body).toBe('finite');
     const entry=[...entries.values()].find(entry=>entry.isFailoverAttempt);
     expect(entry?.protocolOutcome).toBeUndefined();expect(entry?.protocolCode).toBeUndefined();
     expect(entry?.errorMessage).toBe('Response stream failed (request_timeout)');
-    expect(getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
+    expect(runtimeState.getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
   });
 
   test.each(['throw','locked-throw','deadline'] as const)('host releases abandoned raw decoder after %s',async(mode)=>{
     const base=createFailoverConfig();const config:AppConfig={...base,services:base.services!.map(service=>({...service,failover:{enabled:false}})),routes:base.routes.map(route=>({...route,timeouts:{request_ms:30}}))};
-    initializeRuntimeState(config);let abandon=true;
+    runtimeState.initialize(config);let abandon=true;
     const raw=async(result:RawResponseResult,context:RawResponseContext):Promise<RawResponseResult>=>{
       const decoded=context.bodyHandle!;
       if(abandon){if(mode==='locked-throw')void decoded.decoded().catch(()=>undefined);if(mode==='deadline')return new Promise(()=>{});throw new Error('raw decoder abandoned');}
@@ -305,19 +303,19 @@ describe('phase-aware request pipeline', () => {
     let coding:'gzip'|'zstd'='gzip';
     setFetchMock(async()=>new Response(new Uint8Array(coding==='gzip'?gzipSync(Buffer.from('data: {"x":1}\n\n')):zstdCompressSync(Buffer.from('data: {"x":1}\n\n'))),{headers:{'content-type':'text/event-stream','content-encoding':coding}}));
     for(let i=0;i<2;i++){
-      const pending=handleRequest(new Request('http://proxy.test/api'),config);
+      const pending=handleRequest(new Request('http://proxy.test/api'),config, { runtimeState });
       if(mode==='deadline'){const response=await pending;expect(response.status).toBeGreaterThanOrEqual(400);await response.text();}
       else await expect(pending).rejects.toThrow('raw decoder abandoned');
     }
-    expect(getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
+    expect(runtimeState.getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
     abandon=false;
     // The short deadline injects failure; recovery checks decoder reuse, not decoding speed.
     const recoveryConfig: AppConfig = {
       ...config,
       routes: config.routes.map(route => ({ ...route, timeouts: { request_ms: 1_000 } })),
     };
-    for(coding of ['gzip','zstd'] as const){const response=await handleRequest(new Request('http://proxy.test/api'),recoveryConfig);expect(response.status).toBe(200);expect(await response.text()).toBe('data: {"x":1}\n\n');}
-    expect(getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
+    for(coding of ['gzip','zstd'] as const){const response=await handleRequest(new Request('http://proxy.test/api'),recoveryConfig, { runtimeState });expect(response.status).toBe(200);expect(await response.text()).toBe('data: {"x":1}\n\n');}
+    expect(runtimeState.getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
   });
 
   test.each(['reject', 'hang'] as const)('cleanup failure (%s) after a request deadline prevents GET failover', async (mode) => {
@@ -326,7 +324,7 @@ describe('phase-aware request pipeline', () => {
       ...base,
       routes: base.routes.map((route) => ({ ...route, timeouts: { request_ms: 15 } })),
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     let fetchCalls = 0;
     let cancelCalls = 0;
     installPhaseHooks(() => ({
@@ -346,7 +344,7 @@ describe('phase-aware request pipeline', () => {
     });
     const { entries, logging } = createTestLogging();
 
-    const response = await handleRequest(new Request('http://proxy.test/api'), config, { logging });
+    const response = await handleRequest(new Request('http://proxy.test/api'), config, { runtimeState, logging });
     expect(response.status).toBe(503);
     expect(fetchCalls).toBe(1);
     expect(cancelCalls).toBe(1);
@@ -387,11 +385,11 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/explicit-400-retry', service_references:[{id:'ref-'+('explicit-400-retry'),service_id:'explicit-400-retry',position:0,weight:100,priority:1,is_disabled:false}] }],
     } as AppConfig;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     let response!: Response;
     for (let attempt = 0; attempt < 3; attempt++) {
-      response = await handleRequest(new Request('http://localhost/explicit-400-retry'), config, { logging: { accessLogWriter } });
+      response = await handleRequest(new Request('http://localhost/explicit-400-retry'), config, { runtimeState, logging: { accessLogWriter } });
       expect(response.status).toBe(200);
       expect(await response.text()).toBe('sibling-ok');
     }
@@ -448,18 +446,18 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/stream-safe-client-error', service_references:[{id:'ref-'+('stream-safe-client-error'),service_id:'stream-safe-client-error',position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     const response = await handleRequest(new Request('http://localhost/stream-safe-client-error', {
       method: 'POST',
       body: JSON.stringify({ stream: true }),
       headers: { 'content-type': 'application/json' },
-    }), config);
+    }), config, { runtimeState });
 
     expect(response.status).toBe(503);
     expect(await response.text()).not.toContain('secret');
     expect(originalResponse?.bodyUsed).toBe(true);
-    expect(getActiveRequestCount('stream-safe-client-error', 'primary')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('stream-safe-client-error', 'primary')).toBe(0);
   });
 
   test.each([
@@ -493,12 +491,12 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/unsafe-raw-completion', service_references:[{id:'ref-'+('unsafe-raw-completion'),service_id:'unsafe-raw-completion',position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost/unsafe-raw-completion'), config);
+    const response = await handleRequest(new Request('http://localhost/unsafe-raw-completion'), config, { runtimeState });
 
     expect(response.status).toBe(503);
-    expect(getActiveRequestCount('unsafe-raw-completion', 'primary')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('unsafe-raw-completion', 'primary')).toBe(0);
   });
 
   test('neutral HALF_OPEN client errors release the slot and preserve recovery state', async () => {
@@ -523,14 +521,14 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/half-open-neutral', service_references:[{id:'ref-'+('half-open-neutral'),service_id:'half-open-neutral',position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const selected = runtimeState.get('half-open-neutral')!.upstreams[0]!;
     selected.status = 'HALF_OPEN';
     selected.consecutive_failures = 2;
     selected.consecutive_successes = 1;
     selected.recovery_attempt_count = 3;
 
-    const response = await handleRequest(new Request('http://localhost/half-open-neutral'), config);
+    const response = await handleRequest(new Request('http://localhost/half-open-neutral'), config, { runtimeState });
 
     expect(response.status).toBe(400);
     await response.text();
@@ -540,7 +538,7 @@ describe('phase-aware request pipeline', () => {
       consecutive_successes: 1,
       recovery_attempt_count: 3,
     });
-    expect(getActiveRequestCount('half-open-neutral', 'primary')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('half-open-neutral', 'primary')).toBe(0);
   });
 
   test('three neutral 400 responses do not open the circuit before a real 200 success', async () => {
@@ -570,16 +568,16 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/neutral-then-success', service_references:[{id:'ref-'+('neutral-then-success'),service_id:'neutral-then-success',position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const response = await handleRequest(new Request('http://localhost/neutral-then-success'), config);
+      const response = await handleRequest(new Request('http://localhost/neutral-then-success'), config, { runtimeState });
       expect(response.status).toBe(400);
     }
     const beforeSuccess = runtimeState.get('neutral-then-success')!.upstreams[0]!;
     expect(beforeSuccess).toMatchObject({ status: 'HEALTHY', consecutive_failures: 0 });
 
-    const success = await handleRequest(new Request('http://localhost/neutral-then-success'), config);
+    const success = await handleRequest(new Request('http://localhost/neutral-then-success'), config, { runtimeState });
 
     expect(success.status).toBe(200);
     expect(await success.text()).toBe('real-success');
@@ -603,12 +601,12 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: '/legacy-completed-500', service_references:[{id:'ref-'+('legacy-completed-500'),service_id:'legacy-completed-500',position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const selected = runtimeState.get('legacy-completed-500')!.upstreams[0]!;
     selected.consecutive_failures = 1;
     selected.consecutive_successes = 2;
 
-    const response = await handleRequest(new Request('http://localhost/legacy-completed-500'), config);
+    const response = await handleRequest(new Request('http://localhost/legacy-completed-500'), config, { runtimeState });
 
     expect(response.status).toBe(500);
     await response.text();
@@ -647,11 +645,11 @@ describe('phase-aware request pipeline', () => {
       }],
       routes: [{ path: routePath, service_references:[{id:'ref-'+(serviceName),service_id:serviceName,position:0,weight:100,priority:1,is_disabled:false}] }],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     let response!: Response;
     for (let attempt = 0; attempt < 3; attempt++) {
-      response = await handleRequest(new Request(`http://localhost${routePath}`), config);
+      response = await handleRequest(new Request(`http://localhost${routePath}`), config, { runtimeState });
       expect(response.status).toBe(status);
       await response.text();
     }
@@ -676,7 +674,7 @@ describe('phase-aware request pipeline', () => {
     setFetchMock(async () => new Response('origin', { status: 200 }));
     const config = createSingleEndpointConfig();
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('origin');
@@ -701,7 +699,7 @@ describe('phase-aware request pipeline', () => {
     });
     const config = createSingleEndpointConfig();
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(209);
     expect(await response.text()).toBe('route-hit');
@@ -722,9 +720,9 @@ describe('phase-aware request pipeline', () => {
       return new Response('origin', { status: 200 });
     });
     const config = createFailoverConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(210);
     expect(await response.text()).toBe('service-hit');
@@ -744,9 +742,9 @@ describe('phase-aware request pipeline', () => {
     }));
     setFetchMock(async () => new Response('origin', { status: 200 }));
     const config = createFailoverConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('origin');
@@ -769,9 +767,9 @@ describe('phase-aware request pipeline', () => {
       return new Response('secondary-ok', { status: 200 });
     });
     const config = createFailoverConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('secondary-ok');
@@ -792,7 +790,7 @@ describe('phase-aware request pipeline', () => {
     }));
     const config = createSingleEndpointConfig();
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(211);
     expect(await response.text()).toBe('endpoint-hit');
@@ -809,7 +807,7 @@ describe('phase-aware request pipeline', () => {
     setFetchMock(async () => Response.json('origin', { status: 200 }));
     const config = createSingleEndpointConfig();
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('origin>endpoint>service>route>global');
@@ -832,9 +830,9 @@ describe('phase-aware request pipeline', () => {
       return new Response('ok', { status: 200 });
     });
     const config = createFailoverConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost/api/test'), config);
+    const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
     expect(response.status).toBe(200);
   await response.text();
@@ -853,9 +851,9 @@ test('onFinally closes failed Endpoints and request-level frames', async () => {
   }));
   setFetchMock(async () => new Response('error', { status: 503 }));
   const config = createFailoverConfig();
-  initializeRuntimeState(config);
+  runtimeState.initialize(config);
 
-  const response = await handleRequest(new Request('http://localhost/api/test'), config);
+  const response = await handleRequest(new Request('http://localhost/api/test'), config, { runtimeState });
 
   expect(response.status).toBe(503);
   await response.text();

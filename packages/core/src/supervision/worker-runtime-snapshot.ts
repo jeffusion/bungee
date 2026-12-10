@@ -1,7 +1,7 @@
 import { validateDigest } from '../config-storage/repository-validation';
 import { isLowercaseUuid } from '../config-storage/validation';
 import {
-  getRuntimeStateSnapshot,
+  type RuntimeStateStore,
   MAX_RUNTIME_STATE_SNAPSHOT_RECORDS,
   RuntimeStateSnapshotError,
 } from '../worker/state/runtime-state';
@@ -269,9 +269,9 @@ export function normalizeWorkerRuntimeSnapshotBody(value: unknown): WorkerRuntim
 }
 
 /** Creates a bounded, identity-preserving snapshot body from runtime state. */
-export function createWorkerRuntimeSnapshotFromState(input: WorkerRuntimeSnapshotInput): WorkerRuntimeSnapshot {
+export function createWorkerRuntimeSnapshotFromState(input: WorkerRuntimeSnapshotInput, runtimeState: RuntimeStateStore): WorkerRuntimeSnapshot {
   let runtime;
-  try { runtime = getRuntimeStateSnapshot(); }
+  try { runtime = runtimeState.getSnapshot(); }
   catch (cause) {
     if (cause instanceof RuntimeStateSnapshotError) {
       throw new WorkerRuntimeSnapshotError('runtime_state_invalid', cause.message, cause);

@@ -173,3 +173,32 @@ test('lazy observation preserves source failure and rejects a real cancel failur
   const rejected=observeBodyStream(new ReadableStream<Uint8Array>({cancel(){cancelled++;throw failure;}},{highWaterMark:0}),second);
   await expect(rejected.cancel()).rejects.toBe(failure);await second.completion;expect(cancelled).toBe(1);
 });
+
+
+test('dispose during active body reads preserves cached bytes until the last consumer finishes',async()=>{
+  const before=snapshotBodyResources();
+  const input=new ReadableStream<Uint8Array>({pull(controller){controller.enqueue(encode('{"output":"complete"}'));controller.close();}},{highWaterMark:0});
+  const source=new BodySource(input,1024);
+  const handle=source.handle();
+  const disposing=source.completion.then(()=>source.dispose());
+  const [first,second]=await Promise.all([handle.json(),handle.json()]);
+  await disposing;
+  expect(first).toEqual({output:'complete'});
+  expect(first).toBe(second);
+  expect(Object.isFrozen(first)).toBe(true);
+  expect(snapshotBodyResources().retainedBytes).toBe(before.retainedBytes);
+});
+
+test('cancelling an unread shared SSE stream releases its event consumer and buffer lease',async()=>{
+  const before=snapshotBodyResources();
+  const input=new ReadableStream<Uint8Array>({pull(){throw Error('unexpected pull');}},{highWaterMark:0});
+  const source=new BodySource(input,1024,'',undefined,identity);
+  const context={headers:{},url:{pathname:'/',search:'',host:'test',protocol:'http:'},method:'GET',env:{}};
+  const body=sharedSSEResponse(source.take() as ReadableStream<Uint8Array>,source.handle(),undefined,context);
+  expect(source.hasActiveConsumers).toBe(true);
+  await body.cancel();
+  source.dispose();
+  expect(source.hasActiveConsumers).toBe(false);
+  expect(input.locked).toBe(false);
+  expect(snapshotBodyResources().retainedBytes).toBe(before.retainedBytes);
+});

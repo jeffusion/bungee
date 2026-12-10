@@ -464,4 +464,22 @@ export class AsyncConfigRepository {
   observeRuntimeRecoveryHealth(...args: Parameters<ConfigRepository['observeRuntimeRecoveryHealth']>): Promise<ReturnType<ConfigRepository['observeRuntimeRecoveryHealth']>> {
     return this.rpc('observeRuntimeRecoveryHealth', ...args);
   }
+  getInPlacePublication(...args: Parameters<ConfigRepository['getInPlacePublication']>): Promise<ReturnType<ConfigRepository['getInPlacePublication']>> {
+    return this.rpc('getInPlacePublication', ...args);
+  }
+  getActiveInPlacePublication(...args: Parameters<ConfigRepository['getActiveInPlacePublication']>): Promise<ReturnType<ConfigRepository['getActiveInPlacePublication']>> {
+    return this.rpc('getActiveInPlacePublication', ...args);
+  }
+  markInPlacePublicationCutoverConfirmed(...args: Parameters<ConfigRepository['markInPlacePublicationCutoverConfirmed']>): Promise<ReturnType<ConfigRepository['markInPlacePublicationCutoverConfirmed']>> {
+    return this.rpc('markInPlacePublicationCutoverConfirmed', ...args);
+  }
+  markInPlacePublicationSealed(...args: Parameters<ConfigRepository['markInPlacePublicationSealed']>): Promise<ReturnType<ConfigRepository['markInPlacePublicationSealed']>> {
+    return this.rpc('markInPlacePublicationSealed', ...args);
+  }
+  markInPlacePublicationReleased(...args: Parameters<ConfigRepository['markInPlacePublicationReleased']>): Promise<ReturnType<ConfigRepository['markInPlacePublicationReleased']>> {
+    return this.rpc('markInPlacePublicationReleased', ...args);
+  }
+  markInPlacePublicationAborted(...args: Parameters<ConfigRepository['markInPlacePublicationAborted']>): Promise<ReturnType<ConfigRepository['markInPlacePublicationAborted']>> {
+    return this.rpc('markInPlacePublicationAborted', ...args);
+  }
 }

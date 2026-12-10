@@ -19,6 +19,7 @@ export const STORAGE_METHODS = [
   'beginPublication', 'beginWorkerAttempt', 'beginDrainingRecovery', 'recordWorkerResult',
   'finalizePublication', 'markDraining', 'verify', 'getPublicationServingSet', 'freezePublicationServingSet', 'confirmPublicationServingMemberExit',
   'getRetirementDescriptorCleanupState', 'getRetiredWorkerInstanceIds', 'getPublicationRetirement', 'freezePublicationRetirement', 'recordPublicationRetirementEvidence', 'stopPublicationRetirement', 'retryPublicationRetirement', 'markPublicationRetirementReleased', 'getRuntimeRecoveryBudget', 'consumeRuntimeRecoveryRestartTicket', 'getRuntimeRecoveryStartupGate', 'observeRuntimeRecoveryHealth',
+  'getInPlacePublication', 'getActiveInPlacePublication', 'markInPlacePublicationCutoverConfirmed', 'markInPlacePublicationSealed', 'markInPlacePublicationReleased', 'markInPlacePublicationAborted',
 ] as const satisfies readonly (keyof ConfigRepository)[];
 
 export type StorageMethod = typeof STORAGE_METHODS[number];
@@ -32,6 +33,7 @@ export const READ_METHODS: ReadonlySet<StorageMethod> = new Set([
   'getOperation', 'getOperationState',
   'getCurrentOperationState', 'getRecovery', 'getCurrentRecovery', 'getPublicationRecoveryBarrier', 'getLatestRecovery', 'verify',
   'getRetirementDescriptorCleanupState', 'getRetiredWorkerInstanceIds', 'getPublicationRetirement', 'getRuntimeRecoveryBudget', 'getRuntimeRecoveryStartupGate',
+  'getInPlacePublication', 'getActiveInPlacePublication',
 ]);
 
 export type StorageRequest =

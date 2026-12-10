@@ -47,5 +47,30 @@ export {
   type WorkerAdmissionController,
   type WorkerExitEvidence,
 } from './coordinator-types';
+export {
+  classifyHotSwapEligibility,
+  type HotSwapEligibilityContext,
+  type HotSwapEligibilityResult,
+  type HotSwapIneligibilityReason,
+} from './hot-swap-eligibility';
+export {
+  abortPreparedOnWorkers,
+  hasLiveSlot,
+  hasSlot,
+  promoteAllWorkers,
+  recoverInPlacePublication,
+  runInPlacePublication,
+  sealAndAwaitReclaim,
+  versionTargetOf,
+  workerProofsOf,
+  type InPlacePublicationOutcome,
+  type InPlacePublicationRepository,
+  type InPlaceRecoveryIngress,
+  type RecoverInPlacePublicationOptions,
+  type RunInPlacePublicationOptions,
+  type SealAndAwaitReclaimOptions,
+  type SealAndAwaitReclaimResult,
+} from './in-place-publication';
 export { WorkerAdmissionRegistry } from '../public-listener/admission-registry';
 export type { ProcessCleanupResult } from './process-cleanup';
+export { PublicationExecutionState, PublicationStateTransitionError, type PublicationExecutionStage } from './publication-state';

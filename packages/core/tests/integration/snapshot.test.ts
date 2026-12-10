@@ -6,7 +6,8 @@ import { describe, test, expect } from 'bun:test';
 const { createRequestSnapshot, readSnapshotJson, RequestBodyTooLargeError } = await import('../../src/worker/request/snapshot');
 const { createPluginHooks } = await import('../../src/hooks');
 const { getScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
-const { initializeRuntimeState, runtimeState } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 const { handleRequest } = await import('../../src/worker/request/handler');
 
 const encoder = new TextEncoder();
@@ -78,13 +79,13 @@ describe('Request Snapshot', () => {
     const inbound = { async onResponse(res: Response) { return res; }, async onRawResponse(result: any) { return result; }, async onStreamChunk(chunk: any) { return [chunk]; }, async onFlushStream(chunks: any[]) { return chunks; }, async onError() {} };
     setScopedPluginRegistry({ runWithRequestLeases<T>(_leases: ReadonlyMap<string, () => void>, run: () => T): T { return run(); }, async dispatchRequest() { return undefined; }, getPrecompiledHooks() { return { routePhase: empty, upstreamPhase: phase, servicePhase: null, globalPrecompiled: null, routePrecompiled: empty, inbound }; }, getGlobalAdmissionHandlers() { return []; }, getAttemptObservationOwners() { return []; } } as any);
     const config = { services: [{ id:'snapshot-isolation', name: 'snapshot-isolation', failover: { enabled: true, retry_on: [503] }, endpoints: [{ id: 'a', target: 'http://snapshot-a.test', priority: 1 }, { id: 'b', target: 'http://snapshot-b.test', priority: 2 }] }], routes: [{ path: '/snapshot-isolation', service_references:[{id:'ref-'+('snapshot-isolation'),service_id:'snapshot-isolation',position:0,weight:100,priority:1,is_disabled:false}] }] };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     global.fetch = (async (_input: any, init: RequestInit) => { sentBodies.push(JSON.parse(init.body as string)); return new Response('ok', { status: sentBodies.length === 1 ? 503 : 200 }); }) as any;
     try {
-      const response = await handleRequest(new Request('http://local/snapshot-isolation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"nested":{"value":42}}' }), config, { logging: { accessLogWriter: requestLogWriter, fileLogWriter: { async write() {} } } });
+      const response = await handleRequest(new Request('http://local/snapshot-isolation', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"nested":{"value":42}}' }), config, { runtimeState, logging: { accessLogWriter: requestLogWriter, fileLogWriter: { async write() {} } } });
       expect(response.status).toBe(200); await response.text();
       expect(initialValues).toEqual([42, 42]); expect(sentBodies).toEqual([{ nested: { value: 43 } }, { nested: { value: 43 } }]);
-    } finally { global.fetch = previousFetch; setScopedPluginRegistry(previousRegistry); runtimeState.clear(); }
+    } finally { global.fetch = previousFetch; setScopedPluginRegistry(previousRegistry); runtimeState.cleanup(); }
   });
 });
 

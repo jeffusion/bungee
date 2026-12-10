@@ -6,6 +6,7 @@
 import { sortBy } from 'lodash-es';
 import type { EffectiveRouteConfig, RuntimeUpstream, RuntimeCandidate } from '../types';
 import type { ExpressionContext } from '../../expression-engine';
+import type { RuntimeStateStore } from '../state/runtime-state';
 import { PriorityGroup } from './priority-group';
 import { filterByCondition } from './condition-filter';
 
@@ -57,10 +58,11 @@ export class FailoverCoordinator<T extends RuntimeCandidate = RuntimeUpstream> {
     upstreams: T[],
     route: EffectiveRouteConfig,
     recoveryIntervalMs: number,
-    context?: ExpressionContext
+    context?: ExpressionContext,
+    runtimeState?: RuntimeStateStore,
   ) {
     // 1. Group upstreams by priority (with condition filtering)
-    this.priorityGroups = this.groupByPriority(upstreams, route, recoveryIntervalMs, context);
+    this.priorityGroups = this.groupByPriority(upstreams, route, recoveryIntervalMs, context, runtimeState);
 
     // 2. Sort priorities (ascending order: lower number = higher priority)
     this.sortedPriorities = sortBy(Array.from(this.priorityGroups.keys()));
@@ -188,7 +190,8 @@ export class FailoverCoordinator<T extends RuntimeCandidate = RuntimeUpstream> {
     upstreams: T[],
     route: EffectiveRouteConfig,
     recoveryIntervalMs: number,
-    context?: ExpressionContext
+    context?: ExpressionContext,
+    runtimeState?: RuntimeStateStore,
   ): Map<number, PriorityGroup<T>> {
     const groups = new Map<number, PriorityGroup<T>>();
 
@@ -205,7 +208,7 @@ export class FailoverCoordinator<T extends RuntimeCandidate = RuntimeUpstream> {
       const priority = upstream.priority ?? 1;
 
       if (!groups.has(priority)) {
-        groups.set(priority, new PriorityGroup<T>(priority, route, recoveryIntervalMs, context));
+        groups.set(priority, new PriorityGroup<T>(priority, route, recoveryIntervalMs, context, runtimeState));
       }
 
       groups.get(priority)!.addUpstream(upstream);

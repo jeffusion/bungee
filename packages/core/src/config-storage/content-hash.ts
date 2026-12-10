@@ -20,6 +20,24 @@ export function canonicalJson(value: unknown): string {
   }
 }
 
+/** Compare JSON-shaped data without making object key order significant. */
+export function canonicalJsonEquals(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!canonicalJsonEquals(left[index] ?? null, right[index] ?? null)) return false;
+    }
+    return true;
+  }
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const keys = Object.keys(a).filter(key => a[key] !== undefined);
+  return keys.length === Object.keys(b).filter(key => b[key] !== undefined).length
+    && keys.every(key => Object.hasOwn(b, key) && b[key] !== undefined && canonicalJsonEquals(a[key], b[key]));
+}
+
 export function hashConfigurationContent(value: unknown): Sha256Digest {
   const bytes = new TextEncoder().encode(canonicalJson(value));
   const hex = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');

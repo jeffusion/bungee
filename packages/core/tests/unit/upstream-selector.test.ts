@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, spyOn } from 'bun:test';
 import { selectUpstream } from '../../src/worker/upstream/selector';
-import { cleanupRuntimeState, runtimeState, tryAcquireHalfOpenSlot, releaseHalfOpenSlot } from '../../src/worker/state/runtime-state';
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../../src/worker/types';
 import type { ExpressionContext } from '../../src/expression-engine';
 
@@ -23,8 +24,8 @@ function createUpstream(overrides: Partial<RuntimeUpstream> = {}): RuntimeUpstre
 }
 
 describe('selectUpstream', () => {
-  beforeEach(() => cleanupRuntimeState());
-  afterEach(() => cleanupRuntimeState());
+  beforeEach(() => runtimeState.cleanup());
+  afterEach(() => runtimeState.cleanup());
 
   const baseContext: ExpressionContext = {
     headers: {},
@@ -35,7 +36,7 @@ describe('selectUpstream', () => {
   };
 
   it('should return undefined for empty array', () => {
-    const result = selectUpstream([]);
+    const result = selectUpstream([], undefined, undefined, runtimeState);
     expect(result).toBeUndefined();
   });
 
@@ -45,7 +46,7 @@ describe('selectUpstream', () => {
         target: 'http://localhost:3000',
       })
     ];
-    const result = selectUpstream(upstreams);
+    const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
     expect(result).toBe(upstreams[0]);
   });
 
@@ -58,7 +59,7 @@ describe('selectUpstream', () => {
         target: 'http://server2:3000',
       })
     ];
-    const result = selectUpstream(upstreams);
+    const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
     expect(result).toBeDefined();
     expect([upstreams[0], upstreams[1]]).toContain(result!);
   });
@@ -77,7 +78,7 @@ describe('selectUpstream', () => {
 
     // Run multiple times to ensure priority 1 always wins
     for (let i = 0; i < 10; i++) {
-      const result = selectUpstream(upstreams);
+      const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
       expect(result?.priority).toBe(1);
       expect(result?.target).toBe('http://priority1:3000');
     }
@@ -98,7 +99,7 @@ describe('selectUpstream', () => {
     // Run 100 times and check distribution
     const counts = { heavy: 0, light: 0 };
     for (let i = 0; i < 100; i++) {
-      const result = selectUpstream(upstreams);
+      const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
       if (result?.target === 'http://heavy:3000') counts.heavy++;
       if (result?.target === 'http://light:3000') counts.light++;
     }
@@ -128,9 +129,9 @@ describe('selectUpstream', () => {
     const random = spyOn(Math, 'random');
     try {
       random.mockReturnValue(0.49);
-      expect(selectUpstream(upstreams)).toBe(upstreams[0]);
+      expect(selectUpstream(upstreams, undefined, undefined, runtimeState)).toBe(upstreams[0]);
       random.mockReturnValue(0.51);
-      expect(selectUpstream(upstreams)).toBe(upstreams[1]);
+      expect(selectUpstream(upstreams, undefined, undefined, runtimeState)).toBe(upstreams[1]);
     } finally {
       random.mockRestore();
     }
@@ -155,9 +156,9 @@ describe('selectUpstream', () => {
     const random = spyOn(Math, 'random');
     try {
       random.mockReturnValue(0.49);
-      expect(selectUpstream(upstreams)).toBe(upstreams[0]);
+      expect(selectUpstream(upstreams, undefined, undefined, runtimeState)).toBe(upstreams[0]);
       random.mockReturnValue(0.51);
-      expect(selectUpstream(upstreams)).toBe(upstreams[1]);
+      expect(selectUpstream(upstreams, undefined, undefined, runtimeState)).toBe(upstreams[1]);
     } finally {
       random.mockRestore();
     }
@@ -177,7 +178,7 @@ describe('selectUpstream', () => {
       })
     ];
 
-    const result = selectUpstream(upstreams);
+    const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
     expect(result?.target).toBe('http://normal:3000');
   });
 
@@ -203,7 +204,7 @@ describe('selectUpstream', () => {
 
     // Should always select from priority 1
     for (let i = 0; i < 20; i++) {
-      const result = selectUpstream(upstreams);
+      const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
       expect(result?.priority).toBe(1);
       expect(['http://p1-a:3000', 'http://p1-b:3000']).toContain(result!.target);
     }
@@ -216,7 +217,7 @@ describe('selectUpstream', () => {
     ];
 
     for (let i = 0; i < 5; i++) {
-      const result = selectUpstream(upstreams, undefined, baseContext);
+      const result = selectUpstream(upstreams, undefined, baseContext, runtimeState);
       expect(result?.target).toBe('http://match');
     }
   });
@@ -226,7 +227,7 @@ describe('selectUpstream', () => {
       createUpstream({ target: 'http://filtered', condition: "{{ body.model === 'claude-3' }}" })
     ];
 
-    const result = selectUpstream(upstreams, undefined, baseContext);
+    const result = selectUpstream(upstreams, undefined, baseContext, runtimeState);
     expect(result).toBeUndefined();
   });
 
@@ -235,7 +236,7 @@ describe('selectUpstream', () => {
       createUpstream({ target: 'http://conditional', condition: "{{ body.model === 'claude-3' }}" })
     ];
 
-    const result = selectUpstream(upstreams, undefined, undefined);
+    const result = selectUpstream(upstreams, undefined, undefined, runtimeState);
     expect(result?.target).toBe('http://conditional');
   });
 
@@ -279,11 +280,11 @@ describe('consistent_hash (formerly stickySession)', () => {
       ];
 
       const context = createStickyContext('conv-42');
-      const first = selectUpstream(upstreams, stickyRoute, context);
+      const first = selectUpstream(upstreams, stickyRoute, context, runtimeState);
 
       expect(first).toBeDefined();
       for (let i = 0; i < 25; i++) {
-        const selected = selectUpstream(upstreams, stickyRoute, context);
+        const selected = selectUpstream(upstreams, stickyRoute, context, runtimeState);
         expect(selected?.target).toBe(first?.target);
       }
     });
@@ -296,7 +297,7 @@ describe('consistent_hash (formerly stickySession)', () => {
       ];
 
       for (let i = 0; i < 10; i++) {
-        const result = selectUpstream(upstreams, stickyRoute, createStickyContext(`conv-${i}`));
+        const result = selectUpstream(upstreams, stickyRoute, createStickyContext(`conv-${i}`), runtimeState);
         expect(result?.priority).toBe(1);
       }
     });
@@ -314,7 +315,7 @@ describe('consistent_hash (formerly stickySession)', () => {
 
       const counts = { heavy: 0, light: 0 };
       for (let i = 0; i < 100; i++) {
-        const result = selectUpstream(upstreams, stickyRoute, noSessionContext);
+        const result = selectUpstream(upstreams, stickyRoute, noSessionContext, runtimeState);
         if (result?.target === 'http://heavy:3000') counts.heavy++;
         if (result?.target === 'http://light:3000') counts.light++;
       }
@@ -337,11 +338,11 @@ describe('consistent_hash (formerly stickySession)', () => {
       ];
 
       for (let i = 0; i < 50; i++) {
-        const result = selectUpstream(upstreams, route);
+        const result = selectUpstream(upstreams, route, undefined, runtimeState);
         expect(result?.status).not.toBe('UNHEALTHY');
       }
 
-      expect(selectUpstream([upstreams[1]], route)).toBeUndefined();
+      expect(selectUpstream([upstreams[1]], route, undefined, runtimeState)).toBeUndefined();
     });
 
     it('consistent_hash should NOT select UNHEALTHY upstream', () => {
@@ -359,7 +360,7 @@ describe('consistent_hash (formerly stickySession)', () => {
       };
 
       for (let i = 0; i < 25; i++) {
-        const result = selectUpstream(upstreams, hashRoute, context);
+        const result = selectUpstream(upstreams, hashRoute, context, runtimeState);
         expect(result?.status).not.toBe('UNHEALTHY');
       }
     });
@@ -377,15 +378,15 @@ describe('consistent_hash (formerly stickySession)', () => {
       });
       const upstreams = [halfOpenUpstream, healthyUpstream];
 
-      const acquired = tryAcquireHalfOpenSlot('health-test', 'half-open');
+      const acquired = runtimeState.tryAcquireHalfOpenSlot('health-test', 'half-open');
       expect(acquired).toBe(true);
 
-      const selected = selectUpstream(upstreams, route);
+      const selected = selectUpstream(upstreams, route, undefined, runtimeState);
       expect(selected?.upstream_id).not.toBe('half-open');
 
-      releaseHalfOpenSlot('health-test', 'half-open');
+      runtimeState.releaseHalfOpenSlot('health-test', 'half-open');
 
-      const afterRelease = selectUpstream(upstreams, route);
+      const afterRelease = selectUpstream(upstreams, route, undefined, runtimeState);
       expect(['half-open', 'healthy']).toContain(afterRelease?.upstream_id ?? '');
     });
   });

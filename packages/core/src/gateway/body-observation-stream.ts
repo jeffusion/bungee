@@ -28,14 +28,44 @@ export function observeBodyStream(source:ReadableStream<Uint8Array>,observer:Byt
   },{highWaterMark:0});
 }
 
+export type BodySettlementOutcome =
+  | { readonly clean: true }
+  | { readonly clean: false; readonly error: unknown };
+
+/**
+ * Marks a settlement callback as owned by the gateway request pipeline, which
+ * already waits for stream finalization and background settlements. Callers
+ * must not wrap a response again once their own callback is claimed.
+ */
+const claimedSettlementCallbacks = new WeakSet<(outcome: BodySettlementOutcome) => void>();
+
+export function claimBodySettlementOwnership(
+  callback: ((outcome: BodySettlementOutcome) => void) | undefined,
+): void {
+  if (callback !== undefined) claimedSettlementCallbacks.add(callback);
+}
+
+export function isBodySettlementClaimed(
+  callback: ((outcome: BodySettlementOutcome) => void) | undefined,
+): boolean {
+  return callback !== undefined && claimedSettlementCallbacks.has(callback);
+}
+
 /** No decoding, prefetching or protocol inference; preserves consumer backpressure. */
 export function observeTransportResponse(
   response: Response,
   signal: AbortSignal,
   record: (outcome: TransportOutcome, code?: string, committedBodyBytes?: number) => void,
   failureCode: () => string | undefined = () => undefined,
+  onBodySettled?: (outcome: BodySettlementOutcome) => void,
 ): Response {
   let settled = false;
+  let bodySettled = false;
+  const settleBody = (outcome: BodySettlementOutcome) => {
+    if (bodySettled) return;
+    bodySettled = true;
+    try { onBodySettled?.(outcome); } catch { /* Settlement is independent of forwarding. */ }
+  };
   let committedBodyBytes: number | undefined;
   const observedFailureCode = () => {
     try { return failureCode(); } catch { return undefined; }
@@ -53,9 +83,14 @@ export function observeTransportResponse(
   };
   if (!response.body) {
     finish(signal.aborted ? 'cancelled' : 'completed', signal.aborted ? 'client_cancelled' : undefined);
+    settleBody({ clean: true });
     return response;
   }
   const reader = response.body.getReader();
+  const releaseLockAndSettle = (failure?: { error: unknown }) => {
+    try { reader.releaseLock(); } catch (error) { failure ??= { error }; }
+    settleBody(failure ? { clean: false, error: failure.error } : { clean: true });
+  };
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
   const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
   if (mediaType === 'text/event-stream' && (!contentEncoding || contentEncoding === 'identity')) committedBodyBytes = 0;
@@ -67,7 +102,10 @@ export function observeTransportResponse(
       try {
         const part = await reader.read();
         if (cancelling) return;
-        if (part.done) { finish('completed'); controller.close(); reader.releaseLock(); }
+        if (part.done) {
+          finish('completed');
+          try { controller.close(); } finally { releaseLockAndSettle(); }
+        }
         else {
           controller.enqueue(part.value);
           // Controller commitment does not imply a network ACK or client consumption.
@@ -79,15 +117,17 @@ export function observeTransportResponse(
         if (cancelling) return;
         const code = observedFailureCode();
         finish(signal.aborted && !code ? 'cancelled' : 'failed', code ?? (signal.aborted ? 'client_cancelled' : 'stream_read_failed'));
-        controller.error(error);
-        reader.releaseLock();
+        try { controller.error(error); } finally { releaseLockAndSettle(); }
       }
     },
     async cancel(reason) {
       cancelling = true;
       const code = observedFailureCode();
       finish(code ? 'failed' : 'cancelled', code);
-      try { await reader.cancel(reason); } finally { reader.releaseLock(); }
+      let failure: { error: unknown } | undefined;
+      try { await reader.cancel(reason); }
+      catch (error) { failure = { error }; throw error; }
+      finally { releaseLockAndSettle(failure); }
     },
   }, { highWaterMark: 0 });
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });

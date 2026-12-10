@@ -1,4 +1,4 @@
-import type { DataAdmissionHost, DataAdmissionPublication, PreparedDataAdmission } from '../data-admission/host';
+import type { CandidateDataAdmission, DataAdmissionHost, DataAdmissionPublication, PreparedDataAdmission } from '../data-admission/host';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { snapshotJsonGraph } from '../config-storage/json-preflight';
@@ -23,9 +23,15 @@ import {
   type SupervisionProcessCredential,
   type StatusMessage,
 } from '../supervision';
-import { AdmissionRegistryError, IngressAdmissionRegistry, type AdmissionRegistryStatus } from './admission-registry';
+import {
+  AdmissionRegistryError,
+  IngressAdmissionRegistry,
+  type AdmissionRegistryStatus,
+  type AdmissionTransitionMode,
+  type LogicalRetiredAdmission,
+} from './admission-registry';
 import { AdmissionSetError } from './admission-set';
-import { admissionSetIdentity, parseAdmissionSet, type AdmissionSet } from './admission-set';
+import { admissionSetIdentity, admissionSetRetiredId, inPlaceAdmissionCompatible, parseAdmissionSet, type AdmissionSet } from './admission-set';
 
 export const DEFAULT_INGRESS_SUPERVISION_BODY_BYTES = 1_048_576;
 const DEFAULT_BODY_TIMEOUT_MS = 5_000;
@@ -86,8 +92,28 @@ export function parseIngressStatusPayload(value: unknown): IngressStatusPayload 
     throw new SupervisionProtocolError('malformed_message', 'ingress status state is invalid');
   }
   const registry = plain(root.registry);
-  exact(registry, ['active', 'handoff', 'prepared', 'retired']);
+  exact(registry, registry.logical_retired === undefined ? ['active', 'handoff', 'prepared', 'retired'] : ['active', 'handoff', 'logical_retired', 'prepared', 'retired']);
   if (!Array.isArray(registry.retired)) throw new SupervisionProtocolError('malformed_message', 'retired is invalid');
+  let logicalRetired: readonly LogicalRetiredAdmission[] | undefined;
+  if (registry.logical_retired !== undefined) {
+    if (!Array.isArray(registry.logical_retired)) throw new SupervisionProtocolError('malformed_message', 'logical retired status is invalid');
+    logicalRetired = Object.freeze(registry.logical_retired.map((item) => {
+      const entry = plain(item);
+      exact(entry, ['admission', 'complete', 'pending', 'retired_id']);
+      const admission = parseAdmissionSet(entry.admission);
+      if (typeof entry.retired_id !== 'string' || entry.retired_id !== admissionSetRetiredId(admission)
+        || typeof entry.pending !== 'number' || !Number.isSafeInteger(entry.pending) || entry.pending < 0
+        || typeof entry.complete !== 'boolean' || entry.complete !== (entry.pending === 0)) {
+        throw new SupervisionProtocolError('malformed_message', 'logical retired status is invalid');
+      }
+      return Object.freeze({
+        admission,
+        retired_id: entry.retired_id,
+        pending: entry.pending,
+        complete: entry.complete,
+      });
+    }));
+  }
   let handoff: IngressHandoffStatus | null = null;
   if (registry.handoff !== null) {
     const value = plain(registry.handoff);
@@ -115,6 +141,7 @@ export function parseIngressStatusPayload(value: unknown): IngressStatusPayload 
       handoff,
       prepared: optionalAdmission(registry.prepared),
       retired: Object.freeze(registry.retired.map((item) => parseAdmissionSet(item))),
+      ...(logicalRetired === undefined ? {} : { logical_retired: logicalRetired }),
     }),
   });
 }
@@ -301,12 +328,24 @@ function errorResponse(error: unknown): Response {
     return Response.json({ error: error.code }, { status });
   }
   if (error instanceof AdmissionRegistryError) {
-    const status = error.code === 'missing' || error.code === 'frozen' ? 409
+    const status = error.code === 'missing' || error.code === 'frozen' || error.code === 'busy' ? 409
       : error.code === 'capacity' ? 429 : 400;
     return Response.json({ error: `admission_${error.code}` }, { status });
   }
   if (error instanceof AdmissionSetError) return Response.json({ error: `admission_set_${error.code}` }, { status: 400 });
   return Response.json({ error: 'supervision_failure' }, { status: 500 });
+}
+
+function parseTransitionMode(value: unknown): AdmissionTransitionMode {
+  if (value === undefined) return 'replacement';
+  if (value === 'replacement' || value === 'in_place') return value;
+  throw new SupervisionProtocolError('malformed_message', 'admission transition mode is invalid');
+}
+
+function parseCandidateDataAdmission(value: unknown): CandidateDataAdmission {
+  const policy = plain(value);
+  exact(policy, ['plugins', 'routeRequirements']);
+  return policy as unknown as CandidateDataAdmission;
 }
 
 function publicIdentity(credential: SupervisionProcessCredential): ProcessIdentity {
@@ -330,7 +369,10 @@ export class IngressSupervisionHttpServer {
   private attached = false;
   private frozen = true;
   private admissionFence = 0;
-  private preparedPolicy: { set: AdmissionSet; input: string; data: PreparedDataAdmission } | null = null;
+  private preparedPolicy:
+    | { readonly kind: 'replacement'; readonly set: AdmissionSet; readonly input: string; readonly data: PreparedDataAdmission }
+    | { readonly kind: 'in_place'; readonly set: AdmissionSet; readonly input: string | null }
+    | null = null;
   private deadline: number | null = null;
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   private statusSequence = 1;
@@ -576,12 +618,20 @@ export class IngressSupervisionHttpServer {
       }
       if (message.path === '/__supervision/prepare' || message.path === '/prepare') {
         const body = plain(commandBody);
-        exact(body, body.dataAdmission === undefined ? ['admission', 'handoff_timeout_ms'] : ['admission', 'handoff_timeout_ms', 'dataAdmission']);
+        exact(body, [
+          'admission', 'handoff_timeout_ms',
+          ...(body.dataAdmission === undefined ? [] : ['dataAdmission']),
+          ...(body.mode === undefined ? [] : ['mode']),
+        ]);
         if (typeof body.handoff_timeout_ms !== 'number' || !Number.isSafeInteger(body.handoff_timeout_ms)
           || body.handoff_timeout_ms <= 0 || body.handoff_timeout_ms > 2_147_483_000) {
           throw new SupervisionProtocolError('malformed_message', 'handoff timeout is invalid');
         }
         const admission = parseAdmissionSet(body.admission);
+        const mode = parseTransitionMode(body.mode);
+        if (mode === 'in_place') {
+          return this.prepareInPlace(body, admission, assertStillAuthorized);
+        }
         let requestLoggingEnabled = false;
         if (admission.request_log_collector_entry !== undefined) {
           const entry = pathToFileURL(admission.request_log_collector_entry);
@@ -603,7 +653,7 @@ export class IngressSupervisionHttpServer {
         }
         assertStillAuthorized();
         const staged = this.preparedPolicy;
-        if (staged && staged.set === this.registry.status().prepared) {
+        if (staged && staged.kind === 'replacement' && staged.set === this.registry.status().prepared) {
           if (admissionSetIdentity(staged.set) !== admissionSetIdentity(admission) || staged.input !== JSON.stringify(body.dataAdmission)) {
             throw new AdmissionRegistryError('conflict', 'prepared admission policy changed');
           }
@@ -616,7 +666,7 @@ export class IngressSupervisionHttpServer {
           try {
             assertStillAuthorized();
             const set = this.registry.prepare(admission, body.handoff_timeout_ms, requestLoggingEnabled);
-            if (policy) this.preparedPolicy = { set, input: JSON.stringify(body.dataAdmission), data: policy };
+            if (policy) this.preparedPolicy = { kind: 'replacement', set, input: JSON.stringify(body.dataAdmission), data: policy };
           } catch (error) {
             policy?.abort();
             throw error;
@@ -626,33 +676,76 @@ export class IngressSupervisionHttpServer {
       }
       if (message.path === '/__supervision/commit' || message.path === '/commit') {
         const host = this.options.dataAdmission;
-        if (!host) this.registry.commit(commandBody);
-        else {
+        if (!host) {
+          const raw = plain(commandBody);
+          if ('mode' in raw) {
+            exact(raw, ['admission', 'mode']);
+            this.registry.commit(raw.admission, undefined, parseTransitionMode(raw.mode));
+          } else this.registry.commit(commandBody, undefined, 'replacement');
+        } else {
           const body = plain(commandBody);
-          const set = this.registry.commitTarget(body.admission);
-          if (set === null) exact(body, ['admission', 'dataAdmission']);
+          const mode = parseTransitionMode(body.mode);
+          const expectedKeys = body.mode === undefined ? ['admission', 'dataAdmission'] : ['admission', 'dataAdmission', 'mode'];
+          const set = this.registry.commitTarget(body.admission, mode);
+          if (set === null) exact(body, expectedKeys);
           else {
             const staged = this.preparedPolicy?.set === set ? this.preparedPolicy : null;
-            let prepared: PreparedDataAdmission;
-            try {
-              exact(body, ['admission', 'dataAdmission']);
-              if (staged && staged.input !== JSON.stringify(body.dataAdmission)) {
-                throw new AdmissionRegistryError('conflict', 'commit policy does not match prepared admission');
-              }
-              prepared = staged?.data ?? await this.loadCandidatePolicy(set, body.dataAdmission, assertStillAuthorized);
-              assertStillAuthorized();
-            } catch (error) {
-              assertStillAuthorized();
-              if (this.registry.status().prepared === set) this.registry.abort(set);
-              if (staged) this.clearPreparedPolicy();
-              throw error;
-            }
-            if (this.registry.status().prepared !== set) throw new AdmissionRegistryError('stale', 'prepared admission changed during policy loading');
-            try { this.registry.commit(set, () => prepared.commit()); }
-            finally {
-              if (staged) {
+            if (mode === 'in_place') {
+              let policy: CandidateDataAdmission;
+              let active: AdmissionSet;
+              try {
+                exact(body, expectedKeys);
+                if (staged === null || staged.kind !== 'in_place') {
+                  throw new AdmissionRegistryError('conflict', 'commit policy does not match prepared admission');
+                }
+                if (staged.input !== null && staged.input !== JSON.stringify(body.dataAdmission)) {
+                  throw new AdmissionRegistryError('conflict', 'commit policy does not match prepared admission');
+                }
+                policy = parseCandidateDataAdmission(body.dataAdmission);
+                const currentActive = this.registry.status().active;
+                if (currentActive === null) throw new AdmissionRegistryError('conflict', 'in-place cutover requires an active admission');
+                active = currentActive;
+                assertStillAuthorized();
+              } catch (error) {
+                assertStillAuthorized();
                 if (this.registry.status().prepared === set) this.registry.abort(set);
                 this.clearPreparedPolicy();
+                throw error;
+              }
+              if (this.registry.status().prepared !== set) throw new AdmissionRegistryError('stale', 'prepared admission changed during policy loading');
+              try {
+                this.registry.commit(set, () => this.prepareInPlacePolicy(
+                  active.admission_sequence, set.admission_sequence, set.plugin_catalog_hash, policy), 'in_place');
+              } finally {
+                if (this.registry.status().prepared === set) this.registry.abort(set);
+                this.clearPreparedPolicy();
+              }
+            } else {
+              let prepared: PreparedDataAdmission;
+              try {
+                exact(body, expectedKeys);
+                if (staged && staged.kind !== 'replacement') {
+                  throw new AdmissionRegistryError('conflict', 'commit mode does not match prepared admission');
+                }
+                if (staged && staged.input !== JSON.stringify(body.dataAdmission)) {
+                  throw new AdmissionRegistryError('conflict', 'commit policy does not match prepared admission');
+                }
+                prepared = (staged?.kind === 'replacement' ? staged.data : null)
+                  ?? await this.loadCandidatePolicy(set, body.dataAdmission, assertStillAuthorized);
+                assertStillAuthorized();
+              } catch (error) {
+                assertStillAuthorized();
+                if (this.registry.status().prepared === set) this.registry.abort(set);
+                if (staged) this.clearPreparedPolicy();
+                throw error;
+              }
+              if (this.registry.status().prepared !== set) throw new AdmissionRegistryError('stale', 'prepared admission changed during policy loading');
+              try { this.registry.commit(set, () => prepared.commit()); }
+              finally {
+                if (staged) {
+                  if (this.registry.status().prepared === set) this.registry.abort(set);
+                  this.clearPreparedPolicy();
+                }
               }
             }
           }
@@ -667,6 +760,10 @@ export class IngressSupervisionHttpServer {
       if (message.path === '/__supervision/release-retired' || message.path === '/release-retired') {
         this.registry.releaseRetired(commandBody);
         return { operation: 'retired-released', status: this.registry.status() };
+      }
+      if (message.path === '/__supervision/release-logical-retired' || message.path === '/release-logical-retired') {
+        this.registry.releaseLogicalRetired(commandBody);
+        return { operation: 'logical-retired-released', status: this.registry.status() };
       }
       if (message.path === '/__supervision/admission/fence' || message.path === '/admission/fence'
         || message.path === '/fence') {
@@ -696,9 +793,61 @@ export class IngressSupervisionHttpServer {
     return response;
   }
 
+  /**
+   * An in-place cutover keeps the plugin instances, keyed state and in-flight grants: the
+   * candidate policy is only verified against the active one and never re-loaded.
+   */
+  private async prepareInPlace(body: PlainObject, admission: AdmissionSet, assertAuthority: () => void): Promise<unknown> {
+    const active = this.registry.status().active;
+    if (active === null || !inPlaceAdmissionCompatible(active, admission)) {
+      throw new AdmissionRegistryError('conflict', 'in-place admission is not compatible with the active admission');
+    }
+    const requestLoggingEnabled = this.registry.requestLoggingEnabled;
+    if ((admission.request_log_collector_entry !== undefined) !== requestLoggingEnabled) {
+      throw new AdmissionRegistryError('conflict', 'request logging capability does not match the active admission');
+    }
+    const serializedPolicy = body.dataAdmission === undefined ? null : JSON.stringify(body.dataAdmission);
+    if (body.dataAdmission !== undefined) {
+      const host = this.options.dataAdmission;
+      if (!host) throw new Error('data admission unavailable');
+      const policy = parseCandidateDataAdmission(body.dataAdmission);
+      try {
+        host.verifyInPlaceEquivalence({
+          fromAdmissionSequence: active.admission_sequence,
+          catalogHash: admission.plugin_catalog_hash,
+          policy,
+        });
+      } catch (error) {
+        throw new AdmissionRegistryError('conflict', error instanceof Error ? error.message : 'in-place data admission policy is not equivalent');
+      }
+    }
+    assertAuthority();
+    const staged = this.preparedPolicy;
+    if (staged && staged.kind === 'in_place' && staged.set === this.registry.status().prepared) {
+      if (admissionSetIdentity(staged.set) !== admissionSetIdentity(admission) || staged.input !== serializedPolicy) {
+        throw new AdmissionRegistryError('conflict', 'prepared admission policy changed');
+      }
+      this.registry.prepare(admission, body.handoff_timeout_ms as number, requestLoggingEnabled, 'in_place');
+    } else {
+      this.clearPreparedPolicy();
+      const set = this.registry.prepare(admission, body.handoff_timeout_ms as number, requestLoggingEnabled, 'in_place');
+      this.preparedPolicy = { kind: 'in_place', set, input: serializedPolicy };
+    }
+    return { operation: 'prepared', status: this.registry.status() };
+  }
+
   private clearPreparedPolicy(): void {
-    this.preparedPolicy?.data.abort();
+    if (this.preparedPolicy?.kind === 'replacement') this.preparedPolicy.data.abort();
     this.preparedPolicy = null;
+  }
+
+  private prepareInPlacePolicy(fromAdmissionSequence: number, toAdmissionSequence: number, catalogHash: string,
+    policy: CandidateDataAdmission): () => void {
+    try {
+      return this.options.dataAdmission!.prepareInPlaceCutover({ fromAdmissionSequence, toAdmissionSequence, catalogHash, policy });
+    } catch (error) {
+      throw new AdmissionRegistryError('conflict', error instanceof Error ? error.message : 'in-place data admission policy is not equivalent');
+    }
   }
 
   private async loadCandidatePolicy(set: AdmissionSet, value: unknown, assertAuthority: () => void,

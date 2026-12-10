@@ -99,7 +99,7 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
     return closed;
   };
   try {
-    const registry = new IngressAdmissionRegistry();
+    const registry = new IngressAdmissionRegistry(undefined, options.credential.identity.boot_nonce);
     const dataAdmission = admissionHost = new DataAdmissionHost({
       authorizeWorker: registry.authorizeRateLimitWorker.bind(registry),
       catalogHash: (sequence) => {

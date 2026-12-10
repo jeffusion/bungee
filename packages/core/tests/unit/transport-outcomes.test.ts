@@ -131,3 +131,51 @@ test('an evidenced deadline retains priority when a client cancellation arrives 
   abort.abort(); await response.body!.cancel();
   expect(records).toEqual([['failed', 'request_timeout']]);
 });
+
+test('body settlement follows empty, EOF or read-error termination and unlocked ownership', async () => {
+  for (const kind of ['empty', 'eof', 'read-error']) {
+    const error = new Error('unreadable');
+    const source = kind === 'empty' ? null : new ReadableStream<Uint8Array>({
+      pull(controller) { if (kind === 'eof') controller.close(); else controller.error(error); },
+    }, { highWaterMark: 0 });
+    const calls: unknown[] = [];
+    const response = observeTransportResponse(new Response(source), new AbortController().signal, () => {}, undefined,
+      outcome => calls.push([outcome, source?.locked ?? false]));
+    if (kind === 'read-error') await expect(response.text()).rejects.toBe(error);
+    else expect(await response.text()).toBe('');
+    expect(calls).toEqual([[{ clean: true }, false]]);
+  }
+});
+
+test('abort records cancellation but settlement waits for the physical cancel and unlock', async () => {
+  const signal = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const unblock = Promise.withResolvers<void>();
+  const source = new ReadableStream<Uint8Array>({ cancel() { started.resolve(); return unblock.promise; } });
+  const records: unknown[] = [];
+  const calls: unknown[] = [];
+  const response = observeTransportResponse(new Response(source), signal.signal, v => records.push(v), undefined,
+    outcome => calls.push([outcome, source.locked]));
+  try {
+    signal.abort();
+    expect(records).toEqual(['cancelled']);
+    expect(calls).toEqual([]);
+    const closing = response.body!.cancel();
+    await started.promise;
+    expect(source.locked).toBe(true);
+    expect(calls).toEqual([]);
+    unblock.resolve();
+    await closing;
+    expect(calls).toEqual([[{ clean: true }, false]]);
+  } finally { unblock.resolve(); }
+});
+
+test('rejecting cancellation is unclean even when the rejection reason is undefined', async () => {
+  const source = new ReadableStream<Uint8Array>({ cancel: () => Promise.reject(undefined) });
+  const calls: unknown[] = [];
+  const response = observeTransportResponse(new Response(source), new AbortController().signal, () => {}, undefined,
+    outcome => calls.push([outcome, source.locked]));
+  const result = await Promise.allSettled([response.body!.cancel()]);
+  expect(result).toEqual([{ status: 'rejected', reason: undefined }]);
+  expect(calls).toEqual([[{ clean: false, error: undefined }, false]]);
+});

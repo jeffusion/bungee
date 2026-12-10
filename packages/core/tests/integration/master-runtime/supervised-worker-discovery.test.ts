@@ -12,7 +12,7 @@ import {
 import { discoverSupervisedWorkers } from '../../../src/master-runtime/supervised-worker-discovery';
 import { WorkerControllerClient, type WorkerStatusPayload } from '../../../src/master-runtime/supervised-worker-client';
 import type { ConfigWorkerRuntimeController } from '../../../src/config-publication';
-import { startCurrentMessage } from '../../helpers/config-publication-worker-runtime';
+import { startCurrentMessage, PLUGIN_CATALOG_HASH } from '../../helpers/config-publication-worker-runtime';
 
 const ROOT = new Uint8Array(32).fill(8);
 const AUTHORITY = { controller_epoch: 3, controller_id: '80000000-0000-4000-8000-000000000001' } as const;
@@ -155,6 +155,138 @@ test('discovery preserves a leased worker authority and reattaches only a frozen
   } finally {
     client.disconnect(false);
     await server.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const CANDIDATE_HASH = `sha256:${'c'.repeat(64)}` as const;
+const PROMOTED_REVISION = 2;
+
+function candidateAdmission(workerInstanceId: string, bootNonce: string, privatePort: number, sequence = 2) {
+  return {
+    master_generation: GENERATION, websocket_max_connections: 512, websocket_max_message_bytes: 16 * 1024 * 1024,
+    admission_sequence: sequence, revision: PROMOTED_REVISION, content_hash: CANDIDATE_HASH, plugin_catalog_hash: PLUGIN_CATALOG_HASH,
+    workers: [{ master_generation: GENERATION, worker_instance_id: workerInstanceId, worker_slot: 0,
+      boot_nonce: bootNonce, private_port: privatePort }],
+  };
+}
+
+type SlotSnapshot = NonNullable<WorkerStatusPayload['version_slots']>[number];
+
+/** A serving worker whose version-slot registry is driven by the signed version commands. */
+function versionSlotRuntime() {
+  const snapshot = (revision: number, contentHash: string, state: SlotSnapshot['state'], sequence: number | null): SlotSnapshot => ({
+    revision, content_hash: contentHash, plugin_catalog_hash: PLUGIN_CATALOG_HASH, state, admission_sequence: sequence,
+    active_requests: 0, active_websockets: 0, active_auxiliaries: 0, reclaim_blocked: false, health_checks_active: 0,
+  });
+  let slots: SlotSnapshot[] = [];
+  return {
+    get slots() { return slots; },
+    async apply(command: { command: string; revision: number; content_hash: string; plugin_catalog_hash: string }) {
+      if (command.command !== 'start-current-config-worker' && command.command !== 'start-config-worker') {
+        return { ok: false as const, error: new Error('unsupported') };
+      }
+      slots = [snapshot(command.revision, command.content_hash, 'active', null)];
+      return { ok: true as const, message: {
+        status: 'config-ready' as const, master_generation: GENERATION, worker_instance_id: '40000000-0000-4000-8000-000000000005',
+        worker_slot: 0, boot_nonce: '50000000-0000-4000-8000-000000000005', pid: process.pid, revision: command.revision,
+        content_hash: command.content_hash, plugin_catalog_hash: command.plugin_catalog_hash, private_port: 44105,
+        plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [], publication: command.publication ?? null,
+      } };
+    },
+    async prepareVersion(command: { revision: number; content_hash: string; admission_sequence?: number }) {
+      slots = [...slots, snapshot(command.revision, command.content_hash, 'prepared', command.admission_sequence ?? null)];
+      return slots;
+    },
+    async promoteVersion(command: { revision: number; content_hash: string; admission_sequence?: number }) {
+      const held = slots.find(entry => entry.revision === command.revision);
+      if (held === undefined) throw new Error('slot_not_found');
+      slots = slots.map(entry => entry.revision === command.revision
+        ? snapshot(entry.revision, entry.content_hash, 'active', command.admission_sequence ?? null) : entry);
+      return slots;
+    },
+    async sealVersion(command: { revision: number }) {
+      slots = slots.filter(entry => entry.revision !== command.revision);
+      return { outcome: 'reclaimed' as const, slots };
+    },
+    async abortPreparedVersion(command: { revision: number }) {
+      slots = slots.filter(entry => entry.revision !== command.revision);
+      return slots;
+    },
+    versionSlots() { return slots; },
+    drainStatus() { return null; },
+    async failClosed() {},
+  };
+}
+
+test('a promoted worker is adopted by the candidate admission through its refreshed signed facts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bungee-discovery-promoted-'));
+  const value = worker('40000000-0000-4000-8000-000000000005', '50000000-0000-4000-8000-000000000005', 43105, process.pid, 44105);
+  const identity = { master_generation: GENERATION, worker_instance_id: value.status.worker_instance_id, worker_slot: 0 };
+  const runtime = versionSlotRuntime();
+  const server = new WorkerSupervisionHttpServer({
+    credential: value.credential, identity, controlPort: 43105, masterControlPort: 3011,
+    descriptorPath: join(directory, 'worker.json'), runtime: runtime as unknown as ConfigWorkerRuntimeController,
+  });
+  const client = new WorkerControllerClient({
+    baseUrl: 'http://127.0.0.1:43105', credential: value.credential, authority: AUTHORITY,
+    fetch: (async (input, init) => server.fetch(new Request(String(input), init))) as typeof globalThis.fetch,
+  });
+  try {
+    await client.attach();
+    await client.start({ ...startCurrentMessage(1), ...identity });
+    await client.prepareVersion({ ...identity, revision: PROMOTED_REVISION, content_hash: CANDIDATE_HASH,
+      plugin_catalog_hash: PLUGIN_CATALOG_HASH, admission_sequence: 2, activated_plugin_names: [],
+      aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+    const promoted = await client.promoteVersion({ ...identity, revision: PROMOTED_REVISION, content_hash: CANDIDATE_HASH,
+      plugin_catalog_hash: PLUGIN_CATALOG_HASH, admission_sequence: 2 });
+    expect(promoted.revision).toBe(PROMOTED_REVISION);
+    expect(promoted.content_hash).toBe(CANDIDATE_HASH);
+    expect(promoted.evidence.message?.revision).toBe(PROMOTED_REVISION);
+    expect(promoted.evidence.message?.content_hash).toBe(CANDIDATE_HASH);
+    const discovered = await discoverSupervisedWorkers({
+      runtimeWorkersDirectory: directory, rootKey: ROOT, authority: AUTHORITY, masterControlPort: 3011, mode: 'exact-admission',
+      expectedAdmission: candidateAdmission(value.status.worker_instance_id, value.status.boot_nonce!, 44105), clientFor: () => client,
+    });
+    expect(discovered.issues).toEqual([]);
+    expect(discovered.workers).toHaveLength(1);
+    expect(discovered.workers[0]!.status.revision).toBe(PROMOTED_REVISION);
+  } finally {
+    client.disconnect(false);
+    await server.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('only in-place recovery may adopt a worker whose candidate slot is still prepared', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bungee-discovery-prepared-'));
+  const value = worker('40000000-0000-4000-8000-000000000006', '50000000-0000-4000-8000-000000000006', 43106, process.pid, 44106);
+  const preparedSlot: SlotSnapshot = {
+    revision: PROMOTED_REVISION, content_hash: CANDIDATE_HASH, plugin_catalog_hash: PLUGIN_CATALOG_HASH, state: 'prepared', admission_sequence: 2,
+    active_requests: 0, active_websockets: 0, active_auxiliaries: 0, reclaim_blocked: false, health_checks_active: 0,
+  };
+  const staleClient = { attach: async () => ({ ...value.status, version_slots: [preparedSlot] }) } as unknown as WorkerControllerClient;
+  const discover = (expectedPrivatePort: number, allowPreparedInPlaceCandidate?: boolean) => discoverSupervisedWorkers({
+    runtimeWorkersDirectory: directory, rootKey: ROOT, authority: AUTHORITY, masterControlPort: 3011, mode: 'exact-admission',
+    expectedAdmission: candidateAdmission(value.status.worker_instance_id, value.status.boot_nonce!, expectedPrivatePort),
+    clientFor: () => staleClient,
+    ...(allowPreparedInPlaceCandidate === undefined ? {} : { allowPreparedInPlaceCandidate }),
+  });
+  try {
+    await writeFile(join(directory, 'worker.json'), JSON.stringify(value.descriptor));
+
+    const refused = await discover(44106);
+    expect(refused.workers).toHaveLength(0);
+    expect(refused.issues.some((item) => item.kind === 'stale')).toBe(true);
+
+    const admitted = await discover(44106, true);
+    expect(admitted.issues).toEqual([]);
+    expect(admitted.workers).toHaveLength(1);
+
+    const wrongPort = await discover(44199, true);
+    expect(wrongPort.workers).toHaveLength(0);
+    expect(wrongPort.issues.some((item) => item.kind === 'stale')).toBe(true);
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });

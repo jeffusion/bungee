@@ -109,6 +109,7 @@ export type FinalizePublicationOutcome =
   | { readonly outcome: 'degraded'; readonly error_code: 'replacement_convergence_failed' | 'control_readiness_failed'; readonly error_detail: string;
       readonly recovery_disposition: ConfigurationRecoveryDisposition }
   | { readonly outcome: 'converged'; readonly old_workers_exited: true }
+  | { readonly outcome: 'converged'; readonly in_place_released: true }
   | { readonly outcome: 'degraded'; readonly error_code: 'old_worker_drain_failed'; readonly error_detail: string;
       readonly old_workers_exited: true; readonly recovery_disposition: ConfigurationRecoveryDisposition }
   | { readonly outcome: 'degraded'; readonly error_code: 'old_worker_drain_failed'; readonly error_detail: string;

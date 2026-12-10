@@ -24,7 +24,8 @@ const { MODELS_DEV_CATALOG_SERVICE_ID } = await import('../../../../plugins/mode
 const { rawCatalogService } = await import('../../../../plugins/token-stats/tests/helpers/catalog-service');
 import type { PluginRegistry } from '../../src/plugin-registry';
 const { handleRequest } = await import('../../src/worker/request/handler');
-const { initializeRuntimeState, runtimeState } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 
 const originalFetch = global.fetch;
 
@@ -137,7 +138,7 @@ describe('proxy credential regressions', () => {
     global.fetch = originalFetch;
     setPluginRegistry(null);
     setScopedPluginRegistry(null);
-    runtimeState.clear();
+    runtimeState.cleanup();
     setBoundControlClientProvider(null);
   });
 
@@ -447,7 +448,7 @@ describe('proxy credential regressions', () => {
       services: [{ id:'managed-service', name: 'managed-service', endpoints: [managedEndpoint] }],
       routes: [{ path: '/v1/chat', service_references:[{id:'ref-'+('managed-service'),service_id:'managed-service',position:0,weight:100,priority:1,is_disabled:false}], timeouts: { request_ms: 100, first_response_ms: 10 } }],
     } as unknown as AppConfig;
-    initializeRuntimeState(handlerConfig);
+    runtimeState.initialize(handlerConfig);
     setBoundControlClientProvider(() => ({
       call: async <T>(method: string): Promise<T> => {
         if (method === 'getCredential') {
@@ -500,7 +501,7 @@ describe('proxy credential regressions', () => {
       body: JSON.stringify({ input: 'hello' }),
       headers: { 'content-type': 'application/json' },
       signal: controller.signal,
-    }), handlerConfig, { logging: logging as unknown as RequestLoggerDependencies, servingRevision: 7 });
+    }), handlerConfig, { runtimeState, logging: logging as unknown as RequestLoggerDependencies, servingRevision: 7 });
     await onErrorStarted;
     controller.abort('client cancelled after deadline');
     const response = await responsePromise;

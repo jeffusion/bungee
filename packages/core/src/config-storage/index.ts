@@ -4,7 +4,7 @@ export { AsyncConfigRepository } from './async-config-repository';
 export type { AsyncConfigRepositoryOptions } from './async-config-repository';
 export { ConfigurationStorageResultUnknownError } from './storage-protocol';
 export { withConsistentRead } from './consistent-read';
-export { canonicalJson, ConfigurationHashError, hashConfigurationContent, hashConfigurationRequest } from './content-hash';
+export { canonicalJson, canonicalJsonEquals, ConfigurationHashError, hashConfigurationContent, hashConfigurationRequest } from './content-hash';
 export { parseNormalizeCompile } from './compiler';
 export {
   assertCompatibleScopedPluginBindings, findInvalidScopedPluginBindings, formatInvalidScopedPluginBindings,
@@ -67,3 +67,14 @@ export type { PublicationRetirement, PublicationRetirementMember, RetirementClea
 export type { RuntimeRecoveryBudget, RuntimeRecoverySample, RuntimeRecoveryStartupGate } from './runtime-recovery-budget';
 
 export type { PublicationServingMember, PublicationServingSet } from './retirement-store';
+export type {
+  InPlacePublicationRecord,
+  InPlacePublicationState,
+  InPlacePublicationWorkerProof,
+  CreateInPlacePublicationInput,
+} from './in-place-publication-store';
+export type {
+  PreparedConfigurationPublication,
+  PreparedInPlaceConfigurationPublication,
+  PreparedReplacementConfigurationPublication,
+} from './config-repository';

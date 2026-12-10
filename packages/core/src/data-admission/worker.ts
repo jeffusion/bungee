@@ -109,7 +109,13 @@ export class WorkerRequestAdmission {
     }
     throw new DataAdmissionError(503,'admission_publication_busy');
   }
-  async release(): Promise<void> {
-    if(this.grant && session) await session.admission('release',{requestId:this.targetBase.requestId}).catch(()=>undefined);
+  async release(options?: { readonly strict?: boolean }): Promise<void> {
+    if (!this.grant) return;
+    if (!session) {
+      if (options?.strict) throw new DataAdmissionError(503, 'admission_release_session_missing');
+      return;
+    }
+    const released = session.admission('release', { requestId: this.targetBase.requestId });
+    await (options?.strict ? released : released.catch(() => undefined));
   }
 }

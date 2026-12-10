@@ -19,7 +19,7 @@ import type {
   ConfigProcessIdentity,
 } from './types';
 import { assertNeverConfigPublicationMessage, ConfigPublicationMessageError } from './types';
-import { sameProcessIdentity, samePublicationIdentity } from './message-fields';
+import { sameProcessIdentity, samePublicationIdentity, samePublicationPolicy } from './message-fields';
 import { derivePluginReadiness, requiredPluginNames } from './worker-runtime-plugins';
 import {
   ConfigWorkerLifecycleCleanupError,
@@ -31,8 +31,13 @@ import {
   type ConfigWorkerRuntimeController,
   type ConfigWorkerRuntimeResult,
   type ServingState,
+  type WorkerPrepareVersionCommand,
   type WorkerStartAttempt,
+  type WorkerVersionSlots,
+  type WorkerVersionTargetCommand,
 } from './worker-runtime-contract';
+import type { AppConfig } from '@jeffusion/bungee-types';
+import type { ServingVersionSlotReclaimOutcome } from '../config-worker/serving-version-slots';
 export {
   ConfigWorkerRuntimeError,
   type ConfigWorkerLifecycle,
@@ -54,6 +59,11 @@ export function createConfigWorkerRuntimeController<ServingHandle>(options: {
    * when initialization is cancelled before the lifecycle begins.
    */
   readonly observeStartCommand?: (command: StartWorkerCommand) => void;
+  /**
+   * Observed after an in-place promotion committed on this process. The serving version
+   * advanced; holders of the previous start target must follow it.
+   */
+  readonly observePromotedVersion?: (command: WorkerVersionTargetCommand) => void;
   readonly requestShutdown?: () => void;
   readonly persistTerminalEvidence?: (message: WorkerDrainedMessage | WorkerDrainFailedMessage) => Promise<void>;
   readonly lifecycle: ConfigWorkerLifecycle<ServingHandle>;
@@ -137,6 +147,54 @@ export function createConfigWorkerRuntimeController<ServingHandle>(options: {
 
   function shutdownError(): ConfigWorkerRuntimeResult {
     return { ok: false, error: new ConfigWorkerRuntimeError('shutdown', 'worker runtime is shut down') };
+  }
+
+  /** The lifecycle handle only exposes version slots when the real worker server was built. */
+  interface ConfigWorkerServingHandleLike {
+    prepareVersion?(target: { readonly revision: number; readonly content_hash: string; readonly plugin_catalog_hash: string;
+      readonly admission_sequence?: number; readonly config: AppConfig }): unknown;
+    promoteVersion?(target: { readonly revision: number; readonly content_hash: string; readonly plugin_catalog_hash: string;
+      readonly admission_sequence?: number }): unknown;
+    sealVersion?(target: { readonly revision: number; readonly content_hash: string; readonly plugin_catalog_hash: string;
+      readonly admission_sequence?: number }): ServingVersionSlotReclaimOutcome;
+    abortPreparedVersion?(target: { readonly revision: number; readonly content_hash: string; readonly plugin_catalog_hash: string;
+      readonly admission_sequence?: number }): void;
+    versionSlotSnapshots?(): WorkerVersionSlots;
+  }
+
+  function slotsOf(handle: ServingHandle): ConfigWorkerServingHandleLike {
+    return handle as unknown as ConfigWorkerServingHandleLike;
+  }
+
+  type SlotTarget = Omit<WorkerVersionTargetCommand, keyof ConfigProcessIdentity>;
+
+  function versionTarget(command: WorkerVersionTargetCommand): SlotTarget {
+    const { master_generation: _generation, worker_instance_id: _instance, worker_slot: _slot, ...target } = command;
+    return target;
+  }
+
+  function requireVersionSlots(command: WorkerVersionTargetCommand): { readonly state: ServingState<ServingHandle>; readonly slots: ConfigWorkerServingHandleLike } {
+    if (shutdownRequested || serving === null || serving.stopped === true || serving.drainStarted !== undefined) {
+      throw new ConfigWorkerRuntimeError('invalid_state', 'worker has no serving runtime that owns version slots');
+    }
+    if (!sameProcessIdentity(command, identity)) {
+      throw new ConfigWorkerRuntimeError('invalid_message', 'version command process identity mismatch');
+    }
+    if (command.plugin_catalog_hash !== serving.command.plugin_catalog_hash) {
+      throw new ConfigWorkerRuntimeError('invalid_state', 'plugin catalog hash does not match the serving worker');
+    }
+    return { state: serving, slots: slotsOf(serving.handle) };
+  }
+
+  function requireSlotMethod<Key extends 'prepareVersion' | 'promoteVersion' | 'sealVersion' | 'abortPreparedVersion'>(
+    command: WorkerVersionTargetCommand, key: Key,
+  ): { readonly state: ServingState<ServingHandle>; readonly method: NonNullable<ConfigWorkerServingHandleLike[Key]> } {
+    const { state, slots } = requireVersionSlots(command);
+    const method = slots[key];
+    if (typeof method !== 'function') {
+      throw new ConfigWorkerRuntimeError('invalid_state', 'the serving lifecycle does not provide serving version slots');
+    }
+    return { state, method: method as NonNullable<ConfigWorkerServingHandleLike[Key]> };
   }
 
   function stopServing(state: ServingState<ServingHandle>): Promise<void> {
@@ -289,7 +347,7 @@ export function createConfigWorkerRuntimeController<ServingHandle>(options: {
     }
     if (serving.drainStarted !== undefined) {
       if (serving.drainStarted.drain_id !== command.drain_id
-        || JSON.stringify(serving.drainStarted.policy) !== JSON.stringify(command.policy)) {
+        || !samePublicationPolicy(serving.drainStarted.policy, command.policy)) {
         return { ok: false, error: new ConfigWorkerRuntimeError('invalid_state', 'conflicting worker drain task') };
       }
       return serving.drainResult ?? { ok: true, message: { ...serving.drainStarted,
@@ -383,6 +441,50 @@ export function createConfigWorkerRuntimeController<ServingHandle>(options: {
     return result;
   }
 
+  async function prepareVersionImpl(command: WorkerPrepareVersionCommand): Promise<WorkerVersionSlots> {
+    const { state, method } = requireSlotMethod(command, 'prepareVersion');
+    const servingActivated = state.command.activated_plugin_names;
+    if (command.activated_plugin_names.length !== servingActivated.length
+      || command.activated_plugin_names.some((name, index) => name !== servingActivated[index])) {
+      throw new ConfigWorkerRuntimeError('invalid_state', 'activated plugins of a prepared version must match the serving worker');
+    }
+    const compiled = await compileSnapshot(
+      { revision: command.revision, content_hash: command.content_hash, aggregate: command.aggregate },
+      { ...state.command, revision: command.revision, content_hash: command.content_hash, aggregate: command.aggregate,
+        activated_plugin_names: [...command.activated_plugin_names] },
+    );
+    method.call(slotsOf(state.handle), { ...versionTarget(command), config: compiled.config });
+    return snapshots(state);
+  }
+
+  function promoteVersionImpl(command: WorkerVersionTargetCommand): WorkerVersionSlots {
+    const { state, method } = requireSlotMethod(command, 'promoteVersion');
+    method.call(slotsOf(state.handle), versionTarget(command));
+    // The process now serves this version: drain and failure evidence must describe it,
+    // not the version the process was started with.
+    state.command = { ...state.command, revision: command.revision, content_hash: command.content_hash };
+    options.observePromotedVersion?.(command);
+    return snapshots(state);
+  }
+
+  function sealVersionImpl(command: WorkerVersionTargetCommand): { readonly outcome: ServingVersionSlotReclaimOutcome; readonly slots: WorkerVersionSlots } {
+    const { state, method } = requireSlotMethod(command, 'sealVersion');
+    const outcome = method.call(slotsOf(state.handle), versionTarget(command));
+    return { outcome, slots: snapshots(state) };
+  }
+
+  function abortPreparedVersionImpl(command: WorkerVersionTargetCommand): WorkerVersionSlots {
+    const { state, method } = requireSlotMethod(command, 'abortPreparedVersion');
+    method.call(slotsOf(state.handle), versionTarget(command));
+    return snapshots(state);
+  }
+
+  function snapshots(state: ServingState<ServingHandle>): WorkerVersionSlots {
+    const list = slotsOf(state.handle).versionSlotSnapshots;
+    if (typeof list !== 'function') throw new ConfigWorkerRuntimeError('invalid_state', 'the serving lifecycle does not report serving version slots');
+    return list.call(slotsOf(state.handle));
+  }
+
   async function applyParsed(message: ConfigMasterMessage): Promise<ConfigWorkerRuntimeResult> {
     if (shutdownRequested) return shutdownError();
     if (!sameProcessIdentity(message, identity)) {
@@ -445,6 +547,31 @@ export function createConfigWorkerRuntimeController<ServingHandle>(options: {
       });
       queue = result.then(() => undefined, () => undefined);
       return result;
+    },
+    prepareVersion(command: WorkerPrepareVersionCommand): Promise<WorkerVersionSlots> {
+      const result = queue.then(() => prepareVersionImpl(command));
+      queue = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    promoteVersion(command: WorkerVersionTargetCommand): Promise<WorkerVersionSlots> {
+      const result = queue.then(() => promoteVersionImpl(command));
+      queue = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    sealVersion(command: WorkerVersionTargetCommand): Promise<{ readonly outcome: ServingVersionSlotReclaimOutcome; readonly slots: WorkerVersionSlots }> {
+      const result = queue.then(() => sealVersionImpl(command));
+      queue = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    abortPreparedVersion(command: WorkerVersionTargetCommand): Promise<WorkerVersionSlots> {
+      const result = queue.then(() => abortPreparedVersionImpl(command));
+      queue = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    versionSlots(): WorkerVersionSlots | undefined {
+      if (serving === null || serving.stopped === true) return undefined;
+      const list = slotsOf(serving.handle).versionSlotSnapshots;
+      return typeof list === 'function' ? list.call(slotsOf(serving.handle)) : undefined;
     },
     failClosed(stopSupervision?: () => Promise<void>): Promise<void> {
       shutdownRequested = true;

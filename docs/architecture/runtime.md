@@ -28,11 +28,23 @@ HTTP bodies are opaque streams by default. Worker rules, explicit plugin require
 
 If preparation fails or storage rejects the write, the master aborts the candidate admission and shuts down the candidate workers. An unknown storage result requires authoritative evidence for the original operation and candidate before the master can authorize cutover. Durable storage and verified ingress admission remain separate facts.
 
+### In-place hot swap
+
+A change that leaves the serving processes' contract untouched is published on the serving workers themselves instead of by replacement. The master only considers this path when the plugin catalog hash, data admission policy, global configuration, plugin activations, plugin bindings and scopes, route topology and cold route policies, and managed upstreams are all unchanged, the serving batch is the complete exact admission, and every activated plugin declares `configUpdate: 'dynamic'` in its validated manifest. Every other change, and any change whose safety cannot be proven, uses replacement.
+
+1. Each serving worker compiles the candidate revision into a second version slot and reports the prepared slot. Nothing durable has happened yet, so a refusal here only discards the candidate.
+2. The ingress prepares the candidate admission for the same physical worker batch while the previous admission keeps serving.
+3. The configuration transaction commits the aggregate, the publication ownership, and an immutable in-place ledger in one step (see [storage and lifecycle](storage.md)).
+4. A single ingress commit is the atomic cutover point: every new request is admitted on the candidate revision, while HTTP streams, SSE responses and WebSocket connections the previous revision already accepted keep their serving target. Worker processes are neither forked nor exited, so the serving revision advances while worker PIDs and instance IDs stay the same.
+5. The workers switch their new-request routing, the master waits for the ingress handoff, then seals the previous version slot on every worker. A worker reclaims the slot only after the previous revision has no active request, WebSocket connection or auxiliary; until then the operation stays `draining` with the ledger `sealed`. The previous admission is released, the ledger becomes `released` and the operation converges.
+
+A proven refusal from the ingress before the cutover discards the candidate slot and the prepared admission, marks the ledger `aborted` and ends the operation as a retryable `degraded` result; the publication queue then converges it by replacement. An unknown cutover result, a drain deadline that passes before every slot is reclaimed, or a master restart leaves the ledger pending (`cutover_pending`, `cutover_confirmed` or `sealed`), and recovery resumes from the ledger state together with the signed ingress status instead of cutting over again.
+
 The master serializes ingress preparation, the durable write and cutover with admission-policy publication and settlement. Ingress reconciles live keyed state before acknowledging prepare. During preparation, old ingress requests continue to update their active state and mirror compatible updates into the prepared state. A request whose keyed update the candidate cannot represent receives a temporary admission failure before either state is debited. Cutover activates the already reconciled state. Rate-limit policy changes begin accruing credit when ingress switches.
 
 The same publication queue handles revisions already saved by startup maintenance, offline tools and recovery. Unclaimed saved targets may be superseded without application. Once a claimed operation starts admission preparation, recovery follows its frozen identity and retirement authority.
 
-Normal updates allow at most the serving batch plus one candidate or draining batch: `2N` workers for a configured count of `N`, excluding the master and ingress. There is no third prewarming batch during drain. Unconfirmed exits continue to occupy capacity, including after master recovery.
+Normal updates allow at most the serving batch plus one candidate or draining batch: `2N` workers for a configured count of `N`, excluding the master and ingress. There is no third prewarming batch during drain. Unconfirmed exits continue to occupy capacity, including after master recovery. An in-place hot swap starts no worker process and occupies no candidate capacity.
 
 Before admission changes, the configuration database freezes the complete retired membership and replacement serving authority for the exact attempt. Drain-command deadlines are frozen after ingress handoff and before the first command; recovery reuses those deadlines. A recovering master validates and adopts active admission before starting another attempt. The subset it successfully adopts cannot substitute for the complete retirement set.
 
@@ -46,7 +58,9 @@ For previously admitted startup launches without a publication allocation, recov
 
 For a cancelled owner that has not begun admission preparation, the existing serial recovery scheduler rechecks late exit and cleanup evidence with capped backoff, including after master restart. These observations do not initialize workers or consume initialization-recovery attempts. Stopped safety-unknown barriers remain closed.
 
-Failure before the admission switch keeps the previous admitted set. After the master may have sent a switch, recovery checks which cohort ingress serves. Missing exit or release evidence blocks another online configuration publication and save. If an admitted worker later exits, supervision republishes using validated survivors and spawns only missing slots.
+Publication advances through explicit execution stages: replacement readiness, ingress preparation, recording the drain boundary, cutover, ingress handoff, worker drain and exit proof, retirement release, and finalization. A run resumes at a later stage only with the corresponding evidence. The control gate evaluates storage health, durable publication and recovery records, signed ingress membership, and exit and cleanup evidence independently. A fatal publication or master shutdown cannot be reopened by a late nonfatal recovery callback.
+
+Failure before the admission switch keeps the previous admitted set. If a restarted master authenticates the target cohort already serving, it completes ingress handoff and probes the frozen retired members. If exit is unconfirmed, management can become ready while further saves remain blocked; the serialized recovery queue resumes drain and proof after readiness. Unconfirmed exit or release never frees capacity. If an admitted worker later exits, supervision republishes using validated survivors and spawns only missing slots.
 
 ## Configuration Truth
 

@@ -8,7 +8,8 @@ const { createPluginHooks } = await import('../../../src/hooks');
 import type { PhaseAwareHooks, PrecompiledHooks, ScopedPluginRegistry } from '../../../src/scoped-plugin-registry';
 const { setScopedPluginRegistry } = await import('../../../src/scoped-plugin-registry');
 const { handleRequest } = await import('../../../src/worker/request/handler');
-const { initializeRuntimeState, runtimeState } = await import('../../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 
 const originalFetch = global.fetch;
 
@@ -119,13 +120,13 @@ function createSSEStream(chunks: string[], options?: { error?: Error }): Readabl
 }
 
 beforeEach(() => {
-  runtimeState.clear();
+  runtimeState.cleanup();
   setScopedPluginRegistry(null);
   global.fetch = originalFetch;
 });
 
 afterEach(() => {
-  runtimeState.clear();
+  runtimeState.cleanup();
   setScopedPluginRegistry(null);
   global.fetch = originalFetch;
 });
@@ -152,9 +153,9 @@ describe('plugin onFinally lifecycle', () => {
     }));
 
     const config = createBaseConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost:8088/api/success'), config);
+    const response = await handleRequest(new Request('http://localhost:8088/api/success'), config, { runtimeState });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
 
@@ -203,7 +204,7 @@ describe('plugin onFinally lifecycle', () => {
     ));
 
     const config = createBaseConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     const request = new Request('http://localhost:8088/api/stream', {
       method: 'POST',
@@ -212,7 +213,7 @@ describe('plugin onFinally lifecycle', () => {
     });
 
     let completion: Promise<unknown> | undefined;
-    const response = await handleRequest(request, config, { onCompletion: value => { completion = value; } });
+    const response = await handleRequest(request, config, { runtimeState, onCompletion: value => { completion = value; } });
     expect(response.status).toBe(200);
     const bodyText = await response.text();
     expect(bodyText.includes('data: [DONE]')).toBeTrue();
@@ -256,7 +257,7 @@ describe('plugin onFinally lifecycle', () => {
     ));
 
     const config = createBaseConfig();
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     const request = new Request('http://localhost:8088/api/stream-abort', {
       method: 'POST',
@@ -264,7 +265,7 @@ describe('plugin onFinally lifecycle', () => {
       body: JSON.stringify({ stream: true }),
     });
 
-    const response = await handleRequest(request, config);
+    const response = await handleRequest(request, config, { runtimeState });
     expect(response.status).toBe(200);
     await expect(response.text()).rejects.toThrow();
 
@@ -328,10 +329,10 @@ describe('plugin onFinally lifecycle', () => {
         },
       ],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
     let completion: Promise<unknown> | undefined;
-    const response = await handleRequest(new Request('http://localhost:8088/api/failover'), config, { onCompletion: value => { completion = value; } });
+    const response = await handleRequest(new Request('http://localhost:8088/api/failover'), config, { runtimeState, onCompletion: value => { completion = value; } });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ upstream: 'secondary' });
     expect(completion).toBeDefined();
@@ -384,9 +385,9 @@ describe('plugin onFinally lifecycle', () => {
         },
       ],
     };
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
 
-    const response = await handleRequest(new Request('http://localhost:8088/api/error'), config);
+    const response = await handleRequest(new Request('http://localhost:8088/api/error'), config, { runtimeState });
     expect(response.status).toBe(503);
 
     const payload = await response.json();

@@ -16,12 +16,13 @@ import {generateWorkerTransportSecret, restoreWorkerTransportRequest} from '../.
 import {privateRequestHeaders} from '../../src/public-listener/headers';
 const { DataAdmissionError } = await import('../../src/data-admission/errors');
 const { setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
-const { runtimeState, getActiveRequestCount } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 import type { RuntimeUpstream } from '../../src/worker/types';
 
 const previousRegistry = getScopedPluginRegistry();
 const originalFetch = globalThis.fetch;
-afterEach(() => {globalThis.fetch=originalFetch;setScopedPluginRegistry(previousRegistry);setWorkerAdmissionSession(null);});
+afterEach(() => { runtimeState.cleanup();globalThis.fetch=originalFetch;setScopedPluginRegistry(previousRegistry);setWorkerAdmissionSession(null);});
 const logging = {accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
 function fixtures(responseJson = false, observers: Array<{name:string;scope?:string;callback:(event:AttemptObservationEvent)=>Promise<void>}> = []) {
   const hooks=createPluginHooks();
@@ -86,7 +87,7 @@ describe('registered gateway pipeline',()=>{
         default: throw new Error(`unexpected fixture admission operation: ${operation}`);
       }
     }});
-    const response=await handleRequest(restored.request,config,{accessId:requestId,logging:{...logging,ownerId:observationOwnerId,
+    const response=await handleRequest(restored.request,config,{runtimeState,accessId:requestId,logging:{...logging,ownerId:observationOwnerId,
       accessLogWriter:{...requestLogWriter,writeSemantic(fact){
         if(fact.kind!=='closed')return;
         closed.push(structuredClone(fact));firstClosed();
@@ -128,7 +129,7 @@ describe('registered gateway pipeline',()=>{
       expect(context.responseOrigin).toBe('gateway');
       return Response.json(await context.bodyHandle!.json());
     });
-    const run=()=>handleRequest(new Request('http://local/gateway-test'),config,{operationLog:{
+    const run=()=>handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,operationLog:{
       operationId:crypto.randomUUID(),connectionId:crypto.randomUUID(),logging:dependencies,
       onExecutionMetadata(value){metadata.push(value);},
     }});
@@ -185,7 +186,7 @@ describe('registered gateway pipeline',()=>{
     try{
       await Promise.race([
         (async()=>{
-          const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{}',headers:{'content-type':'application/json'},signal:abort.signal}),config,{operationLog:{
+          const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{}',headers:{'content-type':'application/json'},signal:abort.signal}),config,{runtimeState,operationLog:{
             operationId:crypto.randomUUID(),connectionId:crypto.randomUUID(),
             logging:{...logging,accessLogWriter:{...requestLogWriter,writeAttempt(entry){attempt.resolve(structuredClone(entry));}}},
             onExecutionMetadata(value){if(value.settled)metadata.resolve(value);},
@@ -210,7 +211,7 @@ describe('registered gateway pipeline',()=>{
     await registry.initializeFromConfig({routes:[]});setScopedPluginRegistry(registry);
     try{
       expect(registry.getGatewayHooks().onGatewayBody.getStats().tapCount).toBe(1);
-      expect((await handleRequest(new Request('http://local/health'),{routes:[]} as AppConfig,{logging})).status).toBe(404);
+      expect((await handleRequest(new Request('http://local/health'),{routes:[]} as AppConfig,{runtimeState,logging})).status).toBe(404);
     }finally{await registry.destroy();}
   });
   test('a required SSE converter can suppress an early frame without stalling the client reader',async()=>{
@@ -219,7 +220,7 @@ describe('registered gateway pipeline',()=>{
     const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);
     globalThis.fetch=Object.assign(async()=>new Response('data: {"value":1}\n\ndata: {"value":2}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}}),{preconnect(){}}) as typeof fetch;
     try{
-      const response=await handleRequest(new Request('http://local/filtered'),config,{logging});
+      const response=await handleRequest(new Request('http://local/filtered'),config,{runtimeState,logging});
       const wire=await response.text();expect(wire).not.toContain('"value":1');expect(wire).toContain('"value":2');expect(wire).toContain('[DONE]');
     }finally{await registry.destroy();}
   });
@@ -232,7 +233,7 @@ describe('registered gateway pipeline',()=>{
     const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);
     globalThis.fetch=Object.assign(async()=>new Response(Uint8Array.from(gzipSync('{"value":1}')),{headers:{'content-type':'application/json','content-encoding':'gzip'}}),{preconnect(){}}) as typeof fetch;
     try{
-      const response=await handleRequest(new Request('http://local/views'),config,{logging});expect(await response.json()).toEqual({value:3});
+      const response=await handleRequest(new Request('http://local/views'),config,{runtimeState,logging});expect(await response.json()).toEqual({value:3});
       expect(response.headers.get('content-encoding')).toBeNull();
       expect((globalThis as any)[key]).toEqual([
         {value:1,version:0,type:'application/json',coding:'gzip',metadata:true},
@@ -259,7 +260,7 @@ describe('registered gateway pipeline',()=>{
   });
   test('HTTP decisions, forwarding, response rules and final logging execute registered providers',async()=>{
     const {providers,config}=fixtures();
-    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{"value":1}',headers:{'content-type':'application/json'}}),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{"value":1}',headers:{'content-type':'application/json'}}),config,{runtimeState,logging});
     expect((await response.json() as any).value).toBe(1);
     for(const name of ['onGatewayBody','onGatewayRequest','onGatewayRoute','onGatewayAdmission','onGatewaySelect','onGatewayRetry','onGatewayForward','onGatewayResponseRules','onRequestLog'] as const)
       expect(providers[name].getStats().callCount).toBeGreaterThan(0);
@@ -285,10 +286,10 @@ describe('registered gateway pipeline',()=>{
       if (!restored.ok) throw new Error('trusted cache fixture rejected');
       return restored.request;
     };
-    const allowed = await handleRequest(request(), config, {logging});
+    const allowed = await handleRequest(request(), config, {runtimeState,logging});
     expect(allowed.status).toBe(200); expect(await allowed.json()).toEqual({cached: true});
     denied = true;
-    const rejected = await handleRequest(request(), config, {logging});
+    const rejected = await handleRequest(request(), config, {runtimeState,logging});
     expect(rejected.status).toBe(403); expect(await rejected.json()).toEqual({error: 'cache_access_denied'});
     expect(inspections).toBe(2); expect(fetches).toBe(0);
   });
@@ -310,16 +311,16 @@ describe('registered gateway pipeline',()=>{
     globalThis.fetch=Object.assign(async()=>{fetches++;return Response.json({value:1});},{preconnect(){}}) as typeof fetch;
     try{
       for(let i=0;i<5;i++){
-        const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{logging});
+        const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{runtimeState,logging});
         expect(response.status).toBe(422);
         expect(await response.json()).toEqual({error:'llm_adapter_unsupported_reasoning',...new BundledAdmissionError().details});
         expect(fetches).toBe(0);
         expect(upstream).toMatchObject({status:'HEALTHY',consecutive_failures:0,recovery_attempt_count:0});
         expect(upstream.last_failure_time).toBeUndefined();
-        expect(getActiveRequestCount(stateKey,'primary')).toBe(0);
+        expect(runtimeState.getActiveRequestCount(stateKey,'primary')).toBe(0);
       }
       reject=false;
-      const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{logging});
+      const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{runtimeState,logging});
       expect(response.status).toBe(200);expect(await response.json()).toEqual({value:1});expect(fetches).toBe(1);
       expect(upstream).toMatchObject({status:'HEALTHY',consecutive_failures:0});
     }finally{if(saved)runtimeState.set(stateKey,saved);else runtimeState.delete(stateKey);}
@@ -332,7 +333,7 @@ describe('registered gateway pipeline',()=>{
       setScopedPluginRegistry({getGatewayHooks(){return replacement;}} as any);
       return Response.json({value:1});
     },{preconnect(){}}) as typeof fetch;
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     expect(await response.json()).toEqual({value:1});
     expect(providers.onGatewayBody.getStats().callCount).toBeGreaterThan(1);
     expect(replacement.onGatewayBody.getStats().callCount).toBe(0);
@@ -342,7 +343,7 @@ describe('registered gateway pipeline',()=>{
     const healthy:AttemptObservationEvent[]=[];const broken:AttemptObservationEvent[]=[];
     const {config}=fixtures(false,[{name:'broken',async callback(event){broken.push(event);if(event.phase==='request')throw new Error('broken request observer');}},
       {name:'healthy',async callback(event){healthy.push(event);}}]);
-    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{"value":1}',headers:{'content-type':'application/json'}}),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',body:'{"value":1}',headers:{'content-type':'application/json'}}),config,{runtimeState,logging});
     expect((await response.json() as any).usage.output_tokens).toBe(7);
     await settled(healthy);
     expect(healthy.filter(event=>event.phase==='incomplete')).toHaveLength(0);
@@ -361,7 +362,7 @@ describe('registered gateway pipeline',()=>{
       response.headers.set('x-reader','yes');return response;
     });
     const before=bodyMetrics.jsonParses;
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     expect((await response.json() as any).value).toBe(1);expect(response.headers.get('x-reader')).toBe('yes');expect(reads).toBe(1);
     // One request empty-body canonical parse and one response parse; repeated SDK reads add none.
     expect(bodyMetrics.jsonParses-before).toBeLessThanOrEqual(2);
@@ -378,7 +379,7 @@ describe('registered gateway pipeline',()=>{
       expect(context.bodyHandle!.identity.contentEncoding).toBe('gzip');
       expect(response.headers.get('content-length')).toBe(String(bytes.byteLength));return response;
     });
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     expect(response.headers.get('content-encoding')).toBe('gzip');expect(response.headers.get('content-length')).toBe(String(bytes.byteLength));
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(bytes));
   });
@@ -386,7 +387,7 @@ describe('registered gateway pipeline',()=>{
     const healthy:AttemptObservationEvent[]=[];const broken:AttemptObservationEvent[]=[];
     const {config}=fixtures(false,[{name:'usage',scope:'route:/broken',async callback(event){broken.push(event);if(event.phase==='response')throw new Error('broken response observer');}},
       {name:'usage',scope:'global',async callback(event){healthy.push(event);}}]);
-    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),config,{runtimeState,logging});
     expect((await response.json() as any).usage.output_tokens).toBe(7);await settled(healthy);
     expect(healthy.filter(event=>event.phase==='incomplete')).toHaveLength(0);
     expect(healthy.find(event=>event.phase==='response')).toMatchObject({consumerId:'usage\0global',body:{usage:{output_tokens:7}}});
@@ -401,7 +402,7 @@ describe('registered gateway pipeline',()=>{
       expect((await context.bodyHandle!.json({id:'raw-reader'})) as any).toMatchObject({value:1});return result;
     });
     const before=bodyMetrics.jsonParses;
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     expect((await response.json() as any).value).toBe(1);await settled(observations);
     expect(bodyMetrics.jsonParses-before).toBe(1);
     expect(observations.some(event=>event.phase==='response')).toBe(true);
@@ -418,7 +419,7 @@ describe('registered gateway pipeline',()=>{
       return {...result,response:new Response(frames.join(''),{status:result.response.status,headers})};
     });
     const before={...bodyMetrics};
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     expect(await response.text()).toBe(wire);await settled(observations);
     expect(bodyMetrics.decompressions-before.decompressions).toBe(1);
     expect(bodyMetrics.sseParses-before.sseParses).toBe(1);
@@ -431,7 +432,7 @@ describe('registered gateway pipeline',()=>{
     const wire=control+'id: abc\r\nretry: 007\r\ndata: {"value":1,"usage":{"output_tokens":7}}\r\n\r\ndata: [DONE]\r\n\r\n';
     globalThis.fetch=Object.assign(async ()=>new Response(Uint8Array.from(gzipSync(wire)),{headers:{'content-type':'text/event-stream','content-encoding':'gzip'}}),{preconnect(){}}) as typeof fetch;
     const before={...bodyMetrics};
-    const response=await handleRequest(new Request('http://local/gateway-test'),config,{logging});
+    const response=await handleRequest(new Request('http://local/gateway-test'),config,{runtimeState,logging});
     const result=await response.text();
     expect({status:response.status,body:result.startsWith(control)?control:result}).toEqual({status:200,body:control});
     expect(result).toContain('"value":2');expect(result).toContain('retry: 007');

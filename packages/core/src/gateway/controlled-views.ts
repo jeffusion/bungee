@@ -35,7 +35,10 @@ export function controlledBodyHandle(source:BodySource,input:ReadableStream<Uint
     events:(consumer?:BodyConsumer)=>{
       consumer=consumerWithSignal(consumer);
       const iterable=handle.events(consumer);
-      return {async *[Symbol.asyncIterator](){
+      return {[Symbol.asyncIterator](){
+        let started=false;
+        const inner=(async function*(){
+        started=true;
         if(!input || input.locked || bodySourceFor(input)!==source){yield* iterable;return;}
         const iterator=iterable[Symbol.asyncIterator]();const reader=input.getReader();let eof=false;let failed=false;
         let pendingRead:Promise<Awaited<ReturnType<typeof reader.read>>>|undefined;
@@ -64,6 +67,13 @@ export function controlledBodyHandle(source:BodySource,input:ReadableStream<Uint
             if(failed)void cleanup();else await cleanup();
           }
         }
+        })();
+        const releaseBeforeStart=()=>iterable[Symbol.asyncIterator]().return?.();
+        return {
+          next:()=>inner.next(),
+          async return(value?: unknown){if(!started)await releaseBeforeStart();return inner.return(value as never);},
+          async throw(error?: unknown){if(!started)await releaseBeforeStart();return inner.throw(error);},
+        };
       }};
     },
   });

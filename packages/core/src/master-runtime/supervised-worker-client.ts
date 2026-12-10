@@ -3,6 +3,8 @@ import { snapshotJsonGraph } from '../config-storage/json-preflight';
 import { validateDigest } from '../config-storage/repository-validation';
 import { isLowercaseUuid } from '../config-storage/validation';
 import type { ConfigMasterMessage } from '../config-publication/types';
+import type { WorkerPrepareVersionCommand, WorkerVersionTargetCommand } from '../config-publication/worker-runtime-contract';
+import type { ServingVersionSlotSnapshot, ServingVersionSlotState } from '../config-worker/serving-version-slots';
 import {
   hashSupervisionBody,
   parseWorkerRuntimeSnapshot,
@@ -39,6 +41,7 @@ export type WorkerStatusPayload = {
   readonly request_correlation: string;
   readonly replay: { readonly sequence: number; readonly request_id: string };
   readonly evidence: WorkerDescriptorEvidence;
+  readonly version_slots?: readonly ServingVersionSlotSnapshot[];
 };
 
 export type WorkerControllerClientOptions = {
@@ -74,6 +77,38 @@ const STATUS_KEYS = [
   'role', 'schema', 'snapshot_hash', 'started_at', 'worker_instance_id', 'worker_slot',
 ] as const;
 const STATUS_KEYS_WITH_MASTER_CONTROL = [...STATUS_KEYS, 'master_control_port'] as const;
+const VERSION_SLOT_KEYS = ['revision', 'content_hash', 'plugin_catalog_hash', 'state', 'admission_sequence',
+  'active_requests', 'active_websockets', 'active_auxiliaries', 'reclaim_blocked', 'health_checks_active'] as const;
+const VERSION_SLOT_STATES: readonly ServingVersionSlotState[] = ['prepared', 'active', 'handoff_draining', 'draining'];
+
+function parseVersionSlots(value: unknown): readonly ServingVersionSlotSnapshot[] {
+  if (!Array.isArray(value)) throw new WorkerControllerClientError('protocol', 'version_slots is invalid');
+  return Object.freeze(value.map((item): ServingVersionSlotSnapshot => {
+    const slot = plain(item);
+    exact(slot, VERSION_SLOT_KEYS);
+    const state = slot.state;
+    if (typeof state !== 'string' || !VERSION_SLOT_STATES.includes(state as ServingVersionSlotState)) {
+      throw new WorkerControllerClientError('protocol', 'version slot state is invalid');
+    }
+    const count = (name: string): number => {
+      const raw = slot[name];
+      if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) throw new WorkerControllerClientError('protocol', `${name} is invalid`);
+      return raw;
+    };
+    if (typeof slot.revision !== 'number' || !Number.isSafeInteger(slot.revision) || slot.revision < 1
+      || digest(slot.content_hash, 'version slot content_hash') === null || digest(slot.plugin_catalog_hash, 'version slot plugin_catalog_hash') === null
+      || typeof slot.reclaim_blocked !== 'boolean') {
+      throw new WorkerControllerClientError('protocol', 'version slot is invalid');
+    }
+    const admission = slot.admission_sequence === null ? null : integer(slot.admission_sequence, 'version slot admission_sequence', 1);
+    return Object.freeze({
+      revision: slot.revision, content_hash: slot.content_hash as `sha256:${string}`,
+      plugin_catalog_hash: slot.plugin_catalog_hash as `sha256:${string}`, state: state as ServingVersionSlotState,
+      admission_sequence: admission, active_requests: count('active_requests'), active_websockets: count('active_websockets'),
+      active_auxiliaries: count('active_auxiliaries'), reclaim_blocked: slot.reclaim_blocked, health_checks_active: count('health_checks_active'),
+    });
+  }));
+}
 
 function plain(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)
@@ -120,7 +155,11 @@ function parseUniqueJson(bytes: Uint8Array): unknown {
 
 function parseStatusBody(value: unknown): WorkerStatusPayload {
   const input = plain(snapshotJsonGraph(value));
-  exact(input, input.master_control_port === undefined ? STATUS_KEYS : STATUS_KEYS_WITH_MASTER_CONTROL);
+  const versionSlots = input.version_slots === undefined ? undefined : parseVersionSlots(input.version_slots);
+  exact(input, [
+    ...(input.master_control_port === undefined ? STATUS_KEYS : STATUS_KEYS_WITH_MASTER_CONTROL),
+    ...(versionSlots === undefined ? [] : ['version_slots']),
+  ]);
   if (input.schema !== 'bungee-worker-status-v1' || input.role !== 'worker') throw new WorkerControllerClientError('protocol', 'status schema is invalid');
   const phase = input.phase;
   if (phase !== 'candidate' && phase !== 'serving' && phase !== 'draining' && phase !== 'stopped') throw new WorkerControllerClientError('protocol', 'status phase is invalid');
@@ -155,6 +194,7 @@ function parseStatusBody(value: unknown): WorkerStatusPayload {
     started_at: integer(input.started_at, 'started_at', 0), snapshot_hash: snapshotHash as `sha256:${string}`,
     authority: { controller_epoch: integer(authority.controller_epoch, 'controller_epoch', 0), controller_id: uuid(authority.controller_id, 'controller_id') },
     request_correlation: requestId, replay: { sequence: integer(replay.sequence, 'replay.sequence', 1), request_id: replayRequestId }, evidence,
+    ...(versionSlots === undefined ? {} : { version_slots: versionSlots }),
   };
 }
 
@@ -661,7 +701,8 @@ export class WorkerControllerClient {
     });
   }
 
-  private async commandOnce(path: '/start' | '/drain' | '/shutdown', body: unknown, signal?: AbortSignal,
+  private async commandOnce(path: '/start' | '/drain' | '/shutdown' | '/version/prepare' | '/version/promote' | '/version/seal' | '/version/abort',
+    body: unknown, signal?: AbortSignal,
     allowTerminating = false, deadline?: number): Promise<WorkerStatusPayload> {
     const requestId = randomUUID();
     const sequence = this.nextSequence();
@@ -669,6 +710,30 @@ export class WorkerControllerClient {
       ...this.options.credential.identity, ...this.options.authority, sequence, request_id: requestId, method: 'POST', path,
       body_hash: hashSupervisionBody(body) }, this.options.credential);
     return this.acceptStatus(await this.fetchJson('/__supervision/command', { message, body }, signal, deadline), requestId, allowTerminating);
+  }
+
+  private versionCommand(path: '/version/prepare' | '/version/promote' | '/version/seal' | '/version/abort',
+    command: WorkerVersionTargetCommand | WorkerPrepareVersionCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    const effective = deadline === undefined || this.leaseDeadlineAt === null ? deadline : Math.min(deadline, this.leaseDeadlineAt);
+    return this.enqueue(() => effective !== undefined && performance.now() >= effective
+      ? Promise.reject(new WorkerControllerClientError('timeout', 'worker version command deadline expired'))
+      : this.commandOnce(path, command, this.ordinaryAbort.signal, false, effective));
+  }
+
+  prepareVersion(command: WorkerPrepareVersionCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand('/version/prepare', command, deadline);
+  }
+
+  promoteVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand('/version/promote', command, deadline);
+  }
+
+  sealVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand('/version/seal', command, deadline);
+  }
+
+  abortPreparedVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand('/version/abort', command, deadline);
   }
 
   start(message: ConfigMasterMessage): Promise<WorkerStatusPayload> {

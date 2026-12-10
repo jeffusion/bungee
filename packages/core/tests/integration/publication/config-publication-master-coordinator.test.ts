@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1591,66 +1591,61 @@ describe('MasterConfigPublicationCoordinator', () => {
   test('requires exact drain hash and publication before accepting drained ACK', async () => {
     // Given / When / Then
     for (const mismatch of ['hash', 'publication'] as const) {
-      let fakeNow = Date.now();
-      const now = spyOn(Date, 'now').mockImplementation(() => fakeNow);
-      try {
-        const { repository } = openRepository();
-        commit(repository, `drain-ack-${mismatch}`, [0], { ...AGGREGATE,
-          logical_configuration: { ...AGGREGATE.logical_configuration,
-            publication: { ...DEFAULT_PUBLICATION_POLICY, worker_exit_timeout_ms: 1_000 } } });
-        const active = repository.getActivePublication();
-        if (active === null) throw new Error('active publication missing');
-        const factory = new FakeFactory([]);
-        const old = new FakeWorker(0, mismatch === 'hash' ? 40 : 41, []);
-        const timers = new Set<{ delayMs: number; callback: () => void }>();
-        const scheduler: PublicationScheduler = {
-          schedule(delayMs, callback) {
-            const entry = { delayMs, callback };
-            timers.add(entry);
-            return { cancel() { timers.delete(entry); } };
-          },
-        };
-        const coordinator = new MasterConfigPublicationCoordinator({
-          repository, workerFactory: factory, workerCount: 1, scheduler,
-          clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
-        });
-        let settled = false;
-        const pending = coordinator.publish(active, [serving(old, 1, active.snapshot.content_hash)])
-          .finally(() => { settled = true; });
+      let fakeNow = 0;
+      const { repository } = openRepository();
+      commit(repository, `drain-ack-${mismatch}`, [0], { ...AGGREGATE,
+        logical_configuration: { ...AGGREGATE.logical_configuration,
+          publication: { ...DEFAULT_PUBLICATION_POLICY, worker_exit_timeout_ms: 1_000 } } });
+      const active = repository.getActivePublication();
+      if (active === null) throw new Error('active publication missing');
+      const factory = new FakeFactory([]);
+      const old = new FakeWorker(0, mismatch === 'hash' ? 40 : 41, []);
+      const timers = new Set<{ delayMs: number; callback: () => void }>();
+      const scheduler: PublicationScheduler = {
+        schedule(delayMs, callback) {
+          const entry = { delayMs, callback };
+          timers.add(entry);
+          return { cancel() { timers.delete(entry); } };
+        },
+      };
+      const coordinator = new MasterConfigPublicationCoordinator({
+        repository, workerFactory: factory, workerCount: 1, scheduler, monotonicNowMs: () => fakeNow,
+        clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
+      });
+      let settled = false;
+      const pending = coordinator.publish(active, [serving(old, 1, active.snapshot.content_hash)])
+        .finally(() => { settled = true; });
+      await flushMicrotasks();
+      const replacement = factory.workers[0];
+      const target = repository.getActivePublication()?.targets[0];
+      if (replacement === undefined || target === undefined) throw new Error('replacement missing');
+      publicationReady(replacement, { mutation_id: active.operation.mutation_id,
+        attempt_no: target.attempt_no, drain_recovery_generation: target.drain_recovery_generation },
+      active.snapshot.revision, active.snapshot.content_hash);
+      await flushMicrotasks();
+      await waitForDrainTerminalSubscription(old);
+      old.emit({ status: 'worker-drained', pid: old.pid, revision: 1,
+        content_hash: mismatch === 'hash' ? `sha256:${'f'.repeat(64)}` : active.snapshot.content_hash,
+        plugin_catalog_hash: PLUGIN_CATALOG_HASH,
+        publication: mismatch === 'publication'
+          ? { mutation_id: 'wrong', attempt_no: 1, drain_recovery_generation: 0 } : null });
+      old.drainStatus = async () => old.drainEvidence;
+      old.exit();
+      for (let round = 0; round < 50 && !settled; round++) {
         await flushMicrotasks();
-        const replacement = factory.workers[0];
-        const target = repository.getActivePublication()?.targets[0];
-        if (replacement === undefined || target === undefined) throw new Error('replacement missing');
-        publicationReady(replacement, { mutation_id: active.operation.mutation_id,
-          attempt_no: target.attempt_no, drain_recovery_generation: target.drain_recovery_generation },
-        active.snapshot.revision, active.snapshot.content_hash);
-        await flushMicrotasks();
-        await waitForDrainTerminalSubscription(old);
-        old.emit({ status: 'worker-drained', pid: old.pid, revision: 1,
-          content_hash: mismatch === 'hash' ? `sha256:${'f'.repeat(64)}` : active.snapshot.content_hash,
-          plugin_catalog_hash: PLUGIN_CATALOG_HASH,
-          publication: mismatch === 'publication'
-            ? { mutation_id: 'wrong', attempt_no: 1, drain_recovery_generation: 0 } : null });
-        old.drainStatus = async () => old.drainEvidence;
-        old.exit();
-        for (let round = 0; round < 50 && !settled; round++) {
-          await flushMicrotasks();
-          if (settled || timers.size === 0) continue;
-          const entries = [...timers];
-          fakeNow += Math.min(...entries.map(entry => entry.delayMs));
-          for (const entry of entries) if (timers.delete(entry)) entry.callback();
-        }
-        expect(settled).toBe(true);
-        const outcome = await pending;
-
-        expect(await old.verifyExactExit()).toMatchObject({ exited: true, pid: old.pid });
-        expect(old.events.some((event) => event.startsWith(`terminate:${old.pid}:`))).toBeFalse();
-        expect(repository.getActivePublication()?.operation.state).toBe('draining');
-        expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
-          error: [expect.objectContaining({ acknowledgementFailure: expect.objectContaining({ code: 'mismatched_message' }), exitEvidence: null })] });
-      } finally {
-        now.mockRestore();
+        if (settled || timers.size === 0) continue;
+        const entries = [...timers];
+        fakeNow += Math.min(...entries.map(entry => entry.delayMs));
+        for (const entry of entries) if (timers.delete(entry)) entry.callback();
       }
+      expect(settled).toBe(true);
+      const outcome = await pending;
+
+      expect(await old.verifyExactExit()).toMatchObject({ exited: true, pid: old.pid });
+      expect(old.events.some((event) => event.startsWith(`terminate:${old.pid}:`))).toBeFalse();
+      expect(repository.getActivePublication()?.operation.state).toBe('draining');
+      expect(outcome).toMatchObject({ kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
+        error: [expect.objectContaining({ acknowledgementFailure: expect.objectContaining({ code: 'mismatched_message' }), exitEvidence: null })] });
     }
   });
 

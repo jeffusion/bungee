@@ -1,10 +1,11 @@
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import {afterAll,afterEach,describe,expect,test,spyOn} from 'bun:test';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
 const runtime=await createDataPlaneRuntime();
 import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 const {ScopedPluginRegistry,getScopedPluginRegistry,setScopedPluginRegistry}=await import('../../src/scoped-plugin-registry');
 const {handleRequest}=await import('../../src/worker/request/handler');
-const {initializeRuntimeState,cleanupRuntimeState,runtimeState,getActiveRequestCount}=await import('../../src/worker/state/runtime-state');
 const {setWorkerAdmissionSession}=await import('../../src/data-admission/worker');
 const {DataAdmissionError}=await import('../../src/data-admission/errors');
 const {generateWorkerTransportSecret,restoreWorkerTransportRequest}=await import('../../src/config-worker/private-transport');
@@ -19,19 +20,19 @@ const service=(id:string,endpoints:Endpoint[],extra:Partial<Service>={}):Service
 const configFor=(services:Service[],references:ServiceReference[],failover=true):AppConfig=>({services,routes:[{id:'entry',path:'/entry',service_references:references,failover:{enabled:failover,retry_on:[503]},load_balancing:{policy:'round_robin'}}]});
 const fetchMock=(callback:(url:URL,options:RequestInit)=>Response|Promise<Response>)=>{globalThis.fetch=Object.assign(async(input:any,options:any)=>callback(new URL(typeof input==='string'?input:input.url??input.href),options),{preconnect(){}}) as typeof fetch;};
 const completions=new WeakMap<Response,Promise<unknown>>();
-async function send(config:AppConfig,signal?:AbortSignal){let completion:Promise<unknown>|undefined;const response=await handleRequest(new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/json'},body:'{"seed":true}',signal}),config,{logging,onCompletion:value=>{completion=value;}});if(completion)completions.set(response,completion);return response;}
+async function send(config:AppConfig,signal?:AbortSignal){let completion:Promise<unknown>|undefined;const response=await handleRequest(new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/json'},body:'{"seed":true}',signal}),config,{runtimeState,logging,onCompletion:value=>{completion=value;}});if(completion)completions.set(response,completion);return response;}
 async function consume(response:Response){const text=await response.text();await completions.get(response);return text;}
 let registry:InstanceType<typeof ScopedPluginRegistry>|undefined;
 const stateKeys:string[]=[];
-async function install(config:AppConfig){registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);initializeRuntimeState(config);}
-afterEach(async()=>{globalThis.fetch=originalFetch;setWorkerAdmissionSession(null);setScopedPluginRegistry(originalRegistry);cleanupRuntimeState();await registry?.destroy();registry=undefined;for(const key of stateKeys.splice(0))delete (globalThis as any)[key];});
+async function install(config:AppConfig){registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);runtimeState.initialize(config);}
+afterEach(async()=>{globalThis.fetch=originalFetch;setWorkerAdmissionSession(null);setScopedPluginRegistry(originalRegistry);runtimeState.cleanup();await registry?.destroy();registry=undefined;for(const key of stateKeys.splice(0))delete (globalThis as any)[key];});
 afterAll(()=>runtime.close());
 describe('layered Service execution',()=>{
   test('an existing Endpoint selector override still selects within a leaf Service',async()=>{
     const config=configFor([service('a',[endpoint('first'),endpoint('second')])],[ref('a')],false);
     await install(config);const calls:string[]=[];fetchMock(url=>{calls.push(url.hostname);return Response.json({ok:true});});
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(new Request('http://client/entry'),config,{logging,onCompletion:value=>{completion=value;}},upstreams=>upstreams.at(-1));
+    const response=await handleRequest(new Request('http://client/entry'),config,{runtimeState,logging,onCompletion:value=>{completion=value;}},upstreams=>upstreams.at(-1));
     expect(response.status).toBe(200);await response.text();await completion;
     expect(calls).toEqual(['second.test']);
   });
@@ -59,12 +60,12 @@ describe('layered Service execution',()=>{
     registerRequestLogs(registry!.getGatewayHooks());
     const failingLogging={...logging,accessLogWriter:{...logging.accessLogWriter,writeAttempt(){writes++;throw Error('controlled access log failure');}}};
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(restored.request,config,{logging:failingLogging,onCompletion:value=>{completion=value;}});
+    const response=await handleRequest(restored.request,config,{runtimeState,logging:failingLogging,onCompletion:value=>{completion=value;}});
     expect(response.status).toBe(403);expect(await response.json()).toEqual({error:'fixture.scope_denied'});
     await completion;
     expect(writes).toBeGreaterThan(0);expect(sends).toBe(0);
     expect(trace.filter(value=>value.endsWith(':finally'))).toEqual(['E:finally','S:finally','R:finally','G:finally']);
-    expect(getActiveRequestCount('entry','ref-a')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);
   });
   test.each(['allowed','forbidden'])('Service local responses authorize the current frame model %s and identity',async(model)=>{
     const key=`local-${crypto.randomUUID()}`;stateKeys.push(key);(globalThis as any)[key]=[];
@@ -86,7 +87,7 @@ describe('layered Service execution',()=>{
     const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:crypto.randomUUID(),principal:{domain:'data',keyId:'fixture-key',credentialVersion:1}}),body:source.body});
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(restored.request,config,{logging,onCompletion:value=>{completion=value;}});
+    const response=await handleRequest(restored.request,config,{runtimeState,logging,onCompletion:value=>{completion=value;}});
     await response.text();await completion;
     expect(response.status).toBe(model==='allowed'?200:403);
     expect(authorized).toHaveLength(1);expect(authorized[0]).toMatchObject({model,serviceId:'a',url:'http://client/service-local'});
@@ -100,10 +101,10 @@ describe('layered Service execution',()=>{
     const request=new Request('http://client/entry',{headers:{connection:'Upgrade',upgrade:'websocket','sec-websocket-key':'dGhlIHNhbXBsZSBub25jZQ==','sec-websocket-version':'13'}});
     const calls:string[]=[];let completion:Promise<void>|undefined;
     const bridge={limits:{handshakeTimeoutMs:1000},async upgrade(_request:Request,_server:unknown,options:any){calls.push(options.url.hostname);return undefined;}};
-    const result=await registry!.getGatewayHooks().onGatewayWebSocket.promise({request,nativeRequest:request,config,bridge:bridge as any,server:{} as any,servingRevision:1,retain:value=>{completion=value;}});
+    const result=await registry!.getGatewayHooks().onGatewayWebSocket.promise({request,nativeRequest:request,config,runtimeState,bridge:bridge as any,server:{} as any,servingRevision:1,retain:value=>{completion=value;}});
     expect(result?.response?.status).toBe(handshakeError==='admission'?403:502);
     expect(await result!.response!.json()).toEqual({error:handshakeError==='admission'?'fixture.scope_denied':'websocket_handshake_failed'});
-    await completion;expect(calls).toEqual([]);expect(getActiveRequestCount('entry','ref-a')).toBe(0);
+    await completion;expect(calls).toEqual([]);expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);
   });
   test('a mixed pool at 60/40 and its child at 25/75 select 60/10/30 independently',async()=>{
     const config=configFor([service('a',[endpoint('e1',{weight:60,position:0})],{service_references:[{...ref('b',40),position:1}]}),
@@ -142,13 +143,13 @@ describe('layered Service execution',()=>{
     expect(trace.filter(item=>item.endsWith(':request'))).toEqual(['R:request','A:request','S:request','E:request','B:request','S:request','E:request']);
     expect(trace.indexOf('S:finally')).toBeLessThan(trace.indexOf('B:request'));expect(trace.indexOf('A:finally')).toBeLessThan(trace.indexOf('B:request'));
     expect(trace.filter(item=>item.endsWith(':response')).slice(-5)).toEqual(['E:response','S:response','B:response','R:response','G:response']);
-    expect(getActiveRequestCount('entry','ref-a')).toBe(0);expect(getActiveRequestCount('entry','ref-b')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);expect(runtimeState.getActiveRequestCount('entry','ref-b')).toBe(0);
   });
   test('cancellation stops all layers without opening another upstream',async()=>{
     const config=configFor([service('a',[endpoint('a1'),endpoint('a2')],{failover:{enabled:true,retry_on:[503]}}),service('b',[endpoint('b1')])],[ref('a'),ref('b')]);
     const controller=new AbortController();let sends=0;fetchMock(()=>{sends++;controller.abort();throw new DOMException('cancelled','AbortError');});
     await install(config);try{await send(config,controller.signal);}catch{}expect(sends).toBe(1);
-    expect(getActiveRequestCount('entry','ref-a')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);
   });
   test('physical retry budget deduplicates a shared Endpoint across repeated DAG paths',async()=>{
     const config=configFor([service('a',[],{service_references:[ref('shared')]}),service('b',[],{service_references:[ref('shared')]}),service('c',[],{service_references:[ref('shared')]}),
@@ -157,7 +158,7 @@ describe('layered Service execution',()=>{
     await install(config);let sends=0;fetchMock(()=>{sends++;return Response.json({ok:false},{status:503});});
     const response=await send(config);await consume(response);
     expect(response.status).toBe(503);expect(sends).toBe(3);
-    expect(getActiveRequestCount('entry','ref-c')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('entry','ref-c')).toBe(0);
   });
   test('SSE uses the winning Service stack and a committed stream never switches upstream',async()=>{
     const key=`sse-${crypto.randomUUID()}`;stateKeys.push(key);const trace:string[]=[];(globalThis as any)[key]=trace;
@@ -167,7 +168,7 @@ describe('layered Service execution',()=>{
     fetchMock(()=>{sends++;return new Response('data: {"value":1}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});});
     const response=await send(config);expect(await consume(response)).toContain('data: {"value":1}');
     expect(trace.filter(value=>value.endsWith(':chunk')).slice(0,3)).toEqual(['E:chunk','A:chunk','R:chunk']);expect(sends).toBe(1);
-    expect(getActiveRequestCount('entry','ref-a')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);
   });
   test('WebSocket handshake fails over inside a Service before its parent and retains only the connected branch',async()=>{
     const key=`ws-${crypto.randomUUID()}`;stateKeys.push(key);const trace:string[]=[];(globalThis as any)[key]=trace;
@@ -178,12 +179,12 @@ describe('layered Service execution',()=>{
     const request=new Request('http://client/entry',{headers:{connection:'Upgrade',upgrade:'websocket','sec-websocket-key':'dGhlIHNhbXBsZSBub25jZQ==','sec-websocket-version':'13'}});
     const calls:string[]=[];let connected:any;let completion:Promise<void>|undefined;
     const bridge={limits:{handshakeTimeoutMs:1000},async upgrade(_request:Request,_server:unknown,options:any){calls.push(options.url.hostname);if(options.url.hostname!=='b1.test')return new Response('retry',{status:503});connected=options;await options.onOpen();return undefined;}};
-    const result=await registry!.getGatewayHooks().onGatewayWebSocket.promise({request,nativeRequest:request,config,bridge:bridge as any,server:{} as any,servingRevision:1,retain:value=>{completion=value;}});
+    const result=await registry!.getGatewayHooks().onGatewayWebSocket.promise({request,nativeRequest:request,config,runtimeState,bridge:bridge as any,server:{} as any,servingRevision:1,retain:value=>{completion=value;}});
     expect(result?.response).toBeUndefined();expect(calls).toEqual(['a1.test','a2.test','b1.test']);
     expect(trace.filter(value=>value.endsWith(':handshake'))).toEqual(['R:handshake','A:handshake','E1:handshake','E2:handshake','B:handshake','E3:handshake']);
-    expect(trace.indexOf('A:finally')).toBeLessThan(trace.indexOf('B:handshake'));expect(getActiveRequestCount('entry','ref-b')).toBe(1);
+    expect(trace.indexOf('A:finally')).toBeLessThan(trace.indexOf('B:handshake'));expect(runtimeState.getActiveRequestCount('entry','ref-b')).toBe(1);
     await connected.onClose(1000,'closed',{durationMs:1,clientMessages:0,upstreamMessages:0,clientBytes:0,upstreamBytes:0});await completion;
-    expect(getActiveRequestCount('entry','ref-b')).toBe(0);expect(calls).toHaveLength(3);
+    expect(runtimeState.getActiveRequestCount('entry','ref-b')).toBe(0);expect(calls).toHaveLength(3);
   });
 
   test('unselected Service conditions do not force JSON decoding of an opaque request',async()=>{
@@ -191,7 +192,7 @@ describe('layered Service execution',()=>{
     await install(config);const wire=Uint8Array.from([255,0,3]);let sent:Uint8Array|undefined;
     fetchMock(async(_url,options)=>{sent=new Uint8Array(await new Response(options.body as BodyInit).arrayBuffer());return new Response('ok');});
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/octet-stream'},body:wire}),config,{logging,onCompletion:value=>{completion=value;}});
+    const response=await handleRequest(new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/octet-stream'},body:wire}),config,{runtimeState,logging,onCompletion:value=>{completion=value;}});
     expect(await response.text()).toBe('ok');await completion;expect(sent).toEqual(wire);
   });
 
@@ -204,7 +205,7 @@ describe('layered Service execution',()=>{
       return new Response('data: {"type":"response.created","response":{"id":"r1","created_at":1,"model":"codex"}}\n\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});});
     let completion:Promise<unknown>|undefined;
     const response=await handleRequest(new Request('http://client/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({model:'codex',messages:[{role:'user',content:'hello'}],stream:false})}),config,{logging,onCompletion:value=>{completion=value;}});
+      body:JSON.stringify({model:'codex',messages:[{role:'user',content:'hello'}],stream:false})}),config,{runtimeState,logging,onCompletion:value=>{completion=value;}});
     const body=await response.json();await completion;expect(response.status).toBe(200);expect(body.choices[0].message.content).toBe('ok');expect(sends).toBe(2);
   });
 
@@ -226,9 +227,9 @@ describe('layered Service execution',()=>{
     const config=configFor([service('a',[endpoint('e1',{position:1})],{load_balancing:{policy:'least_requests'},service_references:[{...ref('b'),position:0}]}),service('b',[endpoint('b1')])],[ref('a')],false);
     await install(config);const calls:string[]=[];fetchMock(url=>{calls.push(url.hostname);return Response.json({host:url.hostname});});
     const first=await send(config);let second:Response|undefined;
-    try{expect(getActiveRequestCount('a','ref-b')).toBe(1);second=await send(config);expect(calls).toEqual(['b1.test','e1.test']);}
+    try{expect(runtimeState.getActiveRequestCount('a','ref-b')).toBe(1);second=await send(config);expect(calls).toEqual(['b1.test','e1.test']);}
     finally{await consume(first);if(second)await consume(second);}
-    expect(getActiveRequestCount('a','ref-b')).toBe(0);
+    expect(runtimeState.getActiveRequestCount('a','ref-b')).toBe(0);
   });
 
 });

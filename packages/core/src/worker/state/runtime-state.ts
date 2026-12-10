@@ -7,15 +7,10 @@ import { map } from 'lodash-es';
 import { logger } from '../../logger';
 import type { AppConfig, Endpoint, LoadBalancingConfig } from '@jeffusion/bungee-types';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../types';
-import { startHealthCheckScheduler, stopAllHealthCheckSchedulers } from '../health/scheduler';
+import { createHealthCheckSchedulerManager } from '../health/scheduler';
 
-/**
- * Global runtime state tracking upstream health per route
- * Map key: route path
- * Map value: upstreams with runtime status
- */
-export const roundRobinCursors = new Map<string,number>();
-export const runtimeState = new Map<string, { upstreams: RuntimeUpstream[]; load_balancing?: LoadBalancingConfig }>();
+export type RuntimeRouteState = { upstreams: RuntimeUpstream[]; load_balancing?: LoadBalancingConfig };
+type RuntimeStateOptions = { readonly startHealthChecks?: boolean };
 
 export const MAX_RUNTIME_STATE_SNAPSHOT_RECORDS = 1024;
 
@@ -47,64 +42,6 @@ export interface RuntimeStateSnapshot {
   readonly overflow: number;
 }
 
-/**
- * Initializes runtime state for routes that need upstream runtime tracking
- *
- * This function should be called during server startup to set up
- * health tracking for upstream servers. Routes with failover enabled or
- * load balancing configured have runtime state tracking.
- *
- * **Initialization rules:**
- * - All upstreams start in HEALTHY status
- * - last_failure_time is undefined initially
- * - Routes with failover enabled or load balancing configured are tracked
- * - Active health checks are started if configured
- *
- * @param config - Application configuration containing route definitions
- *
- * @example
- * ```typescript
- * const config: AppConfig = {
- *   routes: [
- *     {
- *       path: '/api',
- *       failover: { enabled: true },
- *       upstreams: [
- *         { target: 'http://server1:3000', weight: 100 },
- *         { target: 'http://server2:3000', weight: 100 }
- *       ]
- *     }
- *   ]
- * };
- * initializeRuntimeState(config);
- * // Now runtimeState.get('/api') contains upstreams with HEALTHY status
- * ```
- */
-export function initializeRuntimeState(config: AppConfig): void {
-  // Stop any existing health check schedulers
-  stopAllHealthCheckSchedulers();
-
-  runtimeState.clear();
-  roundRobinCursors.clear();
-
-  for (const service of config.services ?? []) {
-    if (!service.id) throw new Error('service_id_required');
-    const stateKey = service.id;
-    const upstreams = createRuntimeUpstreams(service.endpoints);
-    runtimeState.set(stateKey, {upstreams, load_balancing: service.load_balancing});
-    if (service.health_check?.enabled) {
-      const healthRoute: EffectiveRouteConfig = {path: '/', endpoints: service.endpoints, failover: service.failover,
-        service_health_check: service.health_check, load_balancing: service.load_balancing, state_key: stateKey};
-      startHealthCheckScheduler(stateKey, healthRoute, upstreams);
-    }
-  }
-  for (const route of config.routes) {
-    runtimeState.set(route.id ?? route.path, {upstreams:createRuntimeUpstreams(route.endpoints ?? []), load_balancing:route.load_balancing});
-  }
-
-  logger.info('Runtime state initialized.');
-}
-
 export function createRuntimeUpstreams(endpoints: Endpoint[]): RuntimeUpstream[] {
   return map(endpoints, (endpoint, index) => ({
     ...endpoint,
@@ -121,104 +58,160 @@ export function createRuntimeUpstreams(endpoints: Endpoint[]): RuntimeUpstream[]
   })) as RuntimeUpstream[];
 }
 
-const upstreamActiveCounters = new Map<string, number>();
+/** Mutable upstream state owned by one serving configuration. */
+export class RuntimeStateStore {
+  private readonly routes = new Map<string, RuntimeRouteState>();
+  private readonly roundRobinCursors = new Map<string, number>();
+  private readonly upstreamActiveCounters = new Map<string, number>();
+  private readonly halfOpenInFlight = new Set<string>();
+  private readonly healthSchedulers = createHealthCheckSchedulerManager();
+  private pendingHealthChecks: Array<{ stateKey: string; healthRoute: EffectiveRouteConfig; upstreams: RuntimeUpstream[] }> = [];
+  private healthChecksStarted = false;
 
-export function incrementActiveRequests(stateKey: string, upstreamId: string): void {
-  const key = `${stateKey}::${upstreamId}`;
-  upstreamActiveCounters.set(key, (upstreamActiveCounters.get(key) ?? 0) + 1);
-}
+  get(stateKey: string): RuntimeRouteState | undefined { return this.routes.get(stateKey); }
+  set(stateKey: string, state: RuntimeRouteState): void { this.routes.set(stateKey, state); }
+  delete(stateKey: string): boolean { return this.routes.delete(stateKey); }
+  has(stateKey: string): boolean { return this.routes.has(stateKey); }
+  clear(): void { this.routes.clear(); this.roundRobinCursors.clear(); }
+  entries() { return this.routes.entries(); }
+  values() { return this.routes.values(); }
 
-export function decrementActiveRequests(stateKey: string, upstreamId: string): void {
-  const key = `${stateKey}::${upstreamId}`;
-  const current = upstreamActiveCounters.get(key);
-  if (current === undefined) return;
-  if (current <= 1) {
-    upstreamActiveCounters.delete(key);
-  } else {
-    upstreamActiveCounters.set(key, current - 1);
-  }
-}
-
-export function getActiveRequestCount(stateKey: string, upstreamId: string): number {
-  return upstreamActiveCounters.get(`${stateKey}::${upstreamId}`) ?? 0;
-}
-
-/**
- * Synchronously copies the observable upstream state. `active_request_count`
- * deliberately comes from the live counter map, not RuntimeUpstream's field.
- */
-export function getRuntimeStateSnapshot(): RuntimeStateSnapshot {
-  let upstream_count = 0;
-  for (const state of runtimeState.values()) {
-    const count = state.upstreams.length;
-    if (!Number.isSafeInteger(count) || count < 0 || upstream_count > Number.MAX_SAFE_INTEGER - count) {
-      throw new RuntimeStateSnapshotError('unsafe_count', 'runtime upstream count is unsafe');
-    }
-    upstream_count += count;
-  }
-
-  if (upstream_count > MAX_RUNTIME_STATE_SNAPSHOT_RECORDS) {
-    return { records: [], overflow: upstream_count - MAX_RUNTIME_STATE_SNAPSHOT_RECORDS };
-  }
-
-  const records: RuntimeStateSnapshotRecord[] = [];
-  const seen = new Set<string>();
-  for (const [state_key, state] of runtimeState) {
-    for (const upstream of state.upstreams) {
-      const unique_key = JSON.stringify([state_key, upstream.upstream_id]);
-      if (seen.has(unique_key)) {
-        throw new RuntimeStateSnapshotError(
-          'duplicate_upstream_id',
-          `duplicate runtime upstream identity: ${state_key}/${upstream.upstream_id}`,
-        );
+  initialize(config: AppConfig, options?: RuntimeStateOptions): void {
+    this.cleanup();
+    for (const service of config.services ?? []) {
+      if (!service.id) throw new Error('service_id_required');
+      const stateKey = service.id;
+      const upstreams = createRuntimeUpstreams(service.endpoints);
+      this.routes.set(stateKey, { upstreams, load_balancing: service.load_balancing });
+      if (service.health_check?.enabled) {
+        const healthRoute: EffectiveRouteConfig = { path: '/', endpoints: service.endpoints, failover: service.failover,
+          service_health_check: service.health_check, load_balancing: service.load_balancing, state_key: stateKey };
+        this.pendingHealthChecks.push({ stateKey, healthRoute, upstreams });
       }
-      seen.add(unique_key);
-      records.push({
-        state_key,
-        upstream_id: upstream.upstream_id,
-        circuit_state: upstream.status,
-        active_request_count: getActiveRequestCount(state_key, upstream.upstream_id),
-        last_used_time: upstream.last_used_time ?? null,
-        last_failure_time: upstream.last_failure_time ?? null,
-        consecutive_failures: upstream.consecutive_failures,
-        consecutive_successes: upstream.consecutive_successes,
-        health_check_successes: upstream.health_check_successes ?? 0,
-        health_check_failures: upstream.health_check_failures ?? 0,
-        recovery_attempt_count: upstream.recovery_attempt_count,
-      });
+    }
+    for (const route of config.routes) {
+      this.routes.set(route.id ?? route.path, { upstreams: createRuntimeUpstreams(route.endpoints ?? []), load_balancing: route.load_balancing });
+    }
+    if (options?.startHealthChecks !== false) this.startHealthChecks();
+    logger.info('Runtime state initialized.');
+  }
+
+  startHealthChecks(): void {
+    if (this.healthChecksStarted) return;
+    this.healthChecksStarted = true;
+    for (const { stateKey, healthRoute, upstreams } of this.pendingHealthChecks) this.healthSchedulers.start(stateKey, healthRoute, upstreams);
+  }
+
+  stopHealthChecks(): void {
+    this.healthSchedulers.stopAll();
+    this.healthChecksStarted = false;
+  }
+
+  cleanup(): void {
+    this.stopHealthChecks();
+    this.pendingHealthChecks = [];
+    this.clear();
+    this.upstreamActiveCounters.clear();
+    this.halfOpenInFlight.clear();
+  }
+
+  getActiveSchedulerCount(): number { return this.healthSchedulers.getActiveCount(); }
+
+  nextRoundRobinIndex(stateKey: string, length: number): number {
+    const cursor = this.roundRobinCursors.get(stateKey) ?? 0;
+    this.roundRobinCursors.set(stateKey, cursor + 1);
+    return cursor % length;
+  }
+
+  incrementActiveRequests(stateKey: string, upstreamId: string): void {
+    const key = `${stateKey}::${upstreamId}`;
+    this.upstreamActiveCounters.set(key, (this.upstreamActiveCounters.get(key) ?? 0) + 1);
+  }
+
+  decrementActiveRequests(stateKey: string, upstreamId: string): void {
+    const key = `${stateKey}::${upstreamId}`;
+    const current = this.upstreamActiveCounters.get(key);
+    if (current === undefined) return;
+    if (current <= 1) {
+      this.upstreamActiveCounters.delete(key);
+    } else {
+      this.upstreamActiveCounters.set(key, current - 1);
     }
   }
 
-  records.sort((left, right) => left.state_key < right.state_key ? -1
-    : left.state_key > right.state_key ? 1
-      : left.upstream_id < right.upstream_id ? -1
-        : left.upstream_id > right.upstream_id ? 1 : 0);
+  getActiveRequestCount(stateKey: string, upstreamId: string): number {
+    return this.upstreamActiveCounters.get(`${stateKey}::${upstreamId}`) ?? 0;
+  }
 
-  return { records, overflow: 0 };
+  /**
+   * Synchronously copies the observable upstream state. `active_request_count`
+   * deliberately comes from the live counter map, not RuntimeUpstream's field.
+   */
+  getSnapshot(): RuntimeStateSnapshot {
+    let upstream_count = 0;
+    for (const state of this.routes.values()) {
+      const count = state.upstreams.length;
+      if (!Number.isSafeInteger(count) || count < 0 || upstream_count > Number.MAX_SAFE_INTEGER - count) {
+        throw new RuntimeStateSnapshotError('unsafe_count', 'runtime upstream count is unsafe');
+      }
+      upstream_count += count;
+    }
+
+    if (upstream_count > MAX_RUNTIME_STATE_SNAPSHOT_RECORDS) {
+      return { records: [], overflow: upstream_count - MAX_RUNTIME_STATE_SNAPSHOT_RECORDS };
+    }
+
+    const records: RuntimeStateSnapshotRecord[] = [];
+    const seen = new Set<string>();
+    for (const [state_key, state] of this.routes) {
+      for (const upstream of state.upstreams) {
+        const unique_key = JSON.stringify([state_key, upstream.upstream_id]);
+        if (seen.has(unique_key)) {
+          throw new RuntimeStateSnapshotError(
+            'duplicate_upstream_id',
+            `duplicate runtime upstream identity: ${state_key}/${upstream.upstream_id}`,
+          );
+        }
+        seen.add(unique_key);
+        records.push({
+          state_key,
+          upstream_id: upstream.upstream_id,
+          circuit_state: upstream.status,
+          active_request_count: this.getActiveRequestCount(state_key, upstream.upstream_id),
+          last_used_time: upstream.last_used_time ?? null,
+          last_failure_time: upstream.last_failure_time ?? null,
+          consecutive_failures: upstream.consecutive_failures,
+          consecutive_successes: upstream.consecutive_successes,
+          health_check_successes: upstream.health_check_successes ?? 0,
+          health_check_failures: upstream.health_check_failures ?? 0,
+          recovery_attempt_count: upstream.recovery_attempt_count,
+        });
+      }
+    }
+
+    records.sort((left, right) => left.state_key < right.state_key ? -1
+      : left.state_key > right.state_key ? 1
+        : left.upstream_id < right.upstream_id ? -1
+          : left.upstream_id > right.upstream_id ? 1 : 0);
+
+    return { records, overflow: 0 };
+  }
+
+  tryAcquireHalfOpenSlot(stateKey: string, upstreamId: string): boolean {
+    const key = `${stateKey}::${upstreamId}`;
+    if (this.halfOpenInFlight.has(key)) return false;
+    this.halfOpenInFlight.add(key);
+    return true;
+  }
+
+  releaseHalfOpenSlot(stateKey: string, upstreamId: string): void {
+    this.halfOpenInFlight.delete(`${stateKey}::${upstreamId}`);
+  }
+
 }
 
-const halfOpenInFlight = new Set<string>();
-
-export function tryAcquireHalfOpenSlot(stateKey: string, upstreamId: string): boolean {
-  const key = `${stateKey}::${upstreamId}`;
-  if (halfOpenInFlight.has(key)) return false;
-  halfOpenInFlight.add(key);
-  return true;
-}
-
-export function releaseHalfOpenSlot(stateKey: string, upstreamId: string): void {
-  halfOpenInFlight.delete(`${stateKey}::${upstreamId}`);
-}
-
-/**
- * Cleanup runtime state and stop all health check schedulers
- * Should be called on server shutdown
- */
-export function cleanupRuntimeState(): void {
-  stopAllHealthCheckSchedulers();
-  runtimeState.clear();
-  roundRobinCursors.clear();
-  upstreamActiveCounters.clear();
-  halfOpenInFlight.clear();
-  logger.info('Runtime state cleaned up.');
+export function createRuntimeStateStore(config?: AppConfig, options?: RuntimeStateOptions): RuntimeStateStore {
+  const state = new RuntimeStateStore();
+  if (config !== undefined) state.initialize(config, options);
+  return state;
 }

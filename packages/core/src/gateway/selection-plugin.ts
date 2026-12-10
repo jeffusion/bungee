@@ -12,13 +12,13 @@ export class SelectionPlugin implements Plugin {
     hooks.onGatewaySelect.tap('builtin.selection', input => {
       const selection = input.coordinator?.selectNext();
       const candidate = input.coordinator ? selection?.upstream
-        : input.references?.length ? selectUpstream(orderedCandidates(input.upstreams,input.references),input.route,input.context)
-        : (input.selector ?? selectUpstream)(input.upstreams,input.route,input.context);
+        : input.references?.length ? selectUpstream(orderedCandidates(input.upstreams,input.references),input.route,input.context,input.runtimeState)
+        : (input.selector ?? selectUpstream)(input.upstreams,input.route,input.context,input.runtimeState);
       if (!candidate) return {};
       return {...(isServiceReference(candidate) ? {reference:candidate} : {upstream:candidate}),
         shouldTransitionToHalfOpen:selection?.shouldTransitionToHalfOpen};
     });
     hooks.onGatewayFailover.tap('builtin.selection', input =>
-      new FailoverCoordinator(orderedCandidates(input.upstreams,input.references),input.route,input.recoveryIntervalMs,input.context));
+      new FailoverCoordinator(orderedCandidates(input.upstreams,input.references),input.route,input.recoveryIntervalMs,input.context,input.runtimeState));
   }
 }

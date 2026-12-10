@@ -12,6 +12,7 @@ import {
   PLUGIN_MANIFEST_SCHEMA_MISMATCH_ERROR,
   PLUGIN_MANIFEST_UNSUPPORTED_CAPABILITY_ERROR,
   SUPPORTED_PLUGIN_CAPABILITIES,
+  PluginManifestValidationError,
   loadPluginArtifactManifest,
 } from '../../../src/plugin-artifact-contract';
 import { parsePluginManifestText } from '../../../src/plugin-manifest-catalog';
@@ -155,6 +156,37 @@ describe('plugin manifest vNext contract', () => {
       });
       await expect(loadPluginArtifactManifest(dir)).rejects.toThrow('runtimeScope');
     }
+  });
+
+  test('artifact validation rejects invalid or overreaching configuration update policies', async () => {
+    const root = createTempRoot();
+    const base = {
+      version: '1.0.0', schemaVersion: 3, artifactKind: 'runtime-plugin', main: 'server/index.ts',
+      uiExtensionMode: 'none', engines: { bungee: `^${CORE_HOST_VERSION}` },
+    };
+    const cases = [
+      { name: 'invalid-config-update', manifest: { capabilities: ['hooks', 'dynamicRuntimeLoad'], configUpdate: 'hot' }, fragment: 'configUpdate' },
+      { name: 'dynamic-hookless', manifest: { capabilities: ['api', 'dynamicRuntimeLoad'], configUpdate: 'dynamic' }, fragment: 'requires the hooks capability' },
+      { name: 'dynamic-with-ingress', manifest: {
+        capabilities: ['hooks', 'dynamicRuntimeLoad'], configUpdate: 'dynamic', ingress: { entry: 'server/index.ts' },
+      }, fragment: 'ingress plugins' },
+      { name: 'dynamic-with-services', manifest: {
+        capabilities: ['hooks', 'dynamicRuntimeLoad'], configUpdate: 'dynamic',
+        services: { provides: [{ id: 'counter', version: 1, process: 'worker' }] },
+      }, fragment: 'service plugins' },
+    ] as const;
+    for (const { name, manifest, fragment } of cases) {
+      const dir = createPluginArtifact(root, name, { name, ...base, ...manifest });
+      const error = await loadPluginArtifactManifest(dir).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(PluginManifestValidationError);
+      expect((error as PluginManifestValidationError).message).toContain(fragment);
+      expect((error as PluginManifestValidationError).message).toStartWith('artifact validation error:');
+      expect((error as PluginManifestValidationError).details.validationFailureCode).toBe('invalid-manifest');
+    }
+    const accepted = createPluginArtifact(root, 'dynamic-stateless-hook', {
+      name: 'dynamic-stateless-hook', ...base, capabilities: ['hooks', 'dynamicRuntimeLoad'], configUpdate: 'dynamic',
+    });
+    expect((await loadPluginArtifactManifest(accepted)).configUpdate).toBe('dynamic');
   });
 
   test('accepts a builtin native settings component and preserves its settings route', () => {

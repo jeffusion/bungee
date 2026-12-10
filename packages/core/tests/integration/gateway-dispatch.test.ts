@@ -1,3 +1,5 @@
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
@@ -17,19 +19,17 @@ for(const type of ['route','service'] as const) for(const trailing of [false,tru
     {id:'target',path:trailing?'/target/':'/target',plugins:[plugin('route')],endpoints:[{id:'target-up',target:'http://route.test',plugins:[plugin('upstream')]}]}],
     services:[{id:'service-target',name:'service',plugins:[plugin('service')],endpoints:[{id:'service-up',target:'http://service.test',plugins:[plugin('upstream')]}]}]};
   const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);
-  const {initializeRuntimeState,runtimeState}=await import('../../src/worker/state/runtime-state');
-  initializeRuntimeState(config);
+  runtimeState.initialize(config);
   const seen:any[]=[];globalThis.fetch=Object.assign(async(input:any,init:any)=>{seen.push({url:String(input),headers:new Headers(init.headers),body:JSON.parse(await new Response(init.body).text())});return Response.json({object:'response',id:'r',output:[]});},{preconnect(){}}) as any;
   try{
-    const response=await handleRequest(new Request('http://local/codex/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'alias',input:'hello',target:{type:'route',id:'evil'}})}),config,{logging});
+    const response=await handleRequest(new Request('http://local/codex/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'alias',input:'hello',target:{type:'route',id:'evil'}})}),config,{runtimeState,logging});
     expect(response.status).toBe(200);await response.text();expect(seen).toHaveLength(1);expect(seen[0].body.model).toBe('actual');
     expect(seen[0].url).toContain(type==='route'?'route.test/target/responses':'service.test/responses');
     expect(seen[0].headers.get('x-upstream')).toBe('yes');expect(seen[0].headers.get(type==='route'?'x-route':'x-service')).toBe('yes');
     expect(seen[0].headers.get('x-entry')).toBe(type==='route'?null:'yes');
-  }finally{runtimeState.clear();await registry.destroy();}
+  }finally{runtimeState.cleanup();await registry.destroy();}
 });
 test('dispatch annotations cross route, service and replacement upstream contexts with frozen independent failover attempts',async()=>{
-  const {initializeRuntimeState,runtimeState}=await import('../../src/worker/state/runtime-state');
   const key=`dispatch-annotations-${crypto.randomUUID()}`;
   const state={before:[] as any[],attempts:[] as any[],validations:[] as any[],frozen:[] as boolean[][],mutations:[] as boolean[]};
   (globalThis as any)[key]=state;
@@ -41,11 +41,11 @@ test('dispatch annotations cross route, service and replacement upstream context
       {id:'primary',target:'http://primary.test',priority:0,plugins:[scoped('upstream')]},
       {id:'secondary',target:'http://secondary.test',priority:1,plugins:[scoped('upstream')]}]}]};
   const registry=new ScopedPluginRegistry(import.meta.dir);
-  expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);initializeRuntimeState(config);
+  expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);runtimeState.initialize(config);
   const fetched:string[]=[];
   globalThis.fetch=Object.assign(async(input:any)=>{fetched.push(String(input));return Response.json({ok:true},{status:String(input).includes('primary.test')?503:200});},{preconnect(){}}) as any;
   try{
-    const response=await handleRequest(new Request('http://local/entry/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'alias',input:'hello'})}),config,{logging});
+    const response=await handleRequest(new Request('http://local/entry/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'alias',input:'hello'})}),config,{runtimeState,logging});
     expect(response.status).toBe(200);await response.text();expect(fetched).toHaveLength(2);
     expect(state.before.map(record=>record.mark)).toEqual(['route','service','upstream','upstream']);
     expect(state.before[0].annotations).toEqual({trace:{stages:['dispatch'],detail:{value:'baseline'}}});
@@ -58,7 +58,7 @@ test('dispatch annotations cross route, service and replacement upstream context
     }
     expect(state.validations[0].annotations).not.toBe(state.validations[1].annotations);
     expect(state.frozen).toEqual([Array(5).fill(true),Array(5).fill(true)]);expect(state.mutations).toEqual([false,false]);
-  }finally{runtimeState.clear();await registry.destroy();delete (globalThis as any)[key];}
+  }finally{runtimeState.cleanup();await registry.destroy();delete (globalThis as any)[key];}
 });
 test('key admission checks and pins both protected route scopes without a second plan',()=>{
   const ingress=createIngress();const principal={domain:'data',keyId:'k',credentialVersion:1};
@@ -71,18 +71,17 @@ test('key admission checks and pins both protected route scopes without a second
 });
 
 test.each(['HEALTHY','HALF_OPEN'] as const)('a failed child Endpoint keeps one parent failover log chain (%s)',async(status)=>{
-  const {initializeRuntimeState,runtimeState}=await import('../../src/worker/state/runtime-state');
   const references=['first','second'].map((service_id,position)=>({id:`ref-${service_id}`,service_id,position,weight:100,priority:position+1,is_disabled:false}));
   const config:any={routes:[{id:'entry',path:'/entry',service_references:references,failover:{enabled:true,retry_on:[503]}}],
     services:['first','second'].map(id=>({id,name:id,endpoints:[{id:`endpoint-${id}`,target:`http://${id}.test`}]}))};
-  const registry=new ScopedPluginRegistry(import.meta.dir);await registry.initializeFromConfig(config);setScopedPluginRegistry(registry);initializeRuntimeState(config);
+  const registry=new ScopedPluginRegistry(import.meta.dir);await registry.initializeFromConfig(config);setScopedPluginRegistry(registry);runtimeState.initialize(config);
   registerRequestLogs(registry.getGatewayHooks());
   runtimeState.get('first')!.upstreams[0].status=status;
   const rows:any[]=[];
   globalThis.fetch=Object.assign(async(input:any)=>{if(String(input).includes('first.test'))throw Object.assign(new Error('fixture refused'),{code:'ECONNREFUSED'});return Response.json({ok:true});},{preconnect(){}}) as any;
   try{
     let completion:Promise<unknown>|undefined;
-    const response=await handleRequest(new Request('http://local/entry'),config,{logging:{...logging,accessLogWriter:{...logging.accessLogWriter,writeAttempt(row:any){const index=rows.findIndex(entry=>entry.requestId===row.requestId);if(index<0)rows.push(structuredClone(row));else rows[index]=structuredClone(row);}}},onCompletion:value=>{completion=value;}});
+    const response=await handleRequest(new Request('http://local/entry'),config,{runtimeState,logging:{...logging,accessLogWriter:{...logging.accessLogWriter,writeAttempt(row:any){const index=rows.findIndex(entry=>entry.requestId===row.requestId);if(index<0)rows.push(structuredClone(row));else rows[index]=structuredClone(row);}}},onCompletion:value=>{completion=value;}});
     expect(response.status).toBe(200);await response.text();expect(completion).toBeDefined();await completion;
     const completed=rows;
     expect(completed).toHaveLength(2);
@@ -95,7 +94,7 @@ test.each(['HEALTHY','HALF_OPEN'] as const)('a failed child Endpoint keeps one p
     }
     expect(rows.every(row=>row.transportType==='http')).toBe(true);
     expect(new Set(completed.map(row=>row.parentRequestId)).size).toBe(1);expect(completed.every(row=>row.isFailoverAttempt)).toBe(true);
-  }finally{runtimeState.clear();await registry.destroy();}
+  }finally{runtimeState.cleanup();await registry.destroy();}
 });
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());

@@ -42,11 +42,10 @@ class FakeScheduler implements PublicationScheduler {
     } };
   }
 
-  fireNext(now: { value: number }): void {
+  fireNext(): void {
     const index = this.pending.reduce((best, entry, candidate) => entry.deadlineMs < this.pending[best]?.deadlineMs! ? candidate : best, 0);
     const entry = this.pending.splice(index, 1)[0];
     if (entry === undefined) return;
-    now.value += entry.deadlineMs - this.elapsed;
     this.elapsed = entry.deadlineMs;
     entry.callback();
   }
@@ -64,23 +63,33 @@ class FakeProcess implements ConfigPublicationWorkerProcess {
   private readonly exitListeners = new Set<(evidence: WorkerExitEvidence) => void>();
   private terminalMessage: any = null;
   private currentDrainStatus: WorkerDrainStartedMessage | WorkerDrainedMessage | WorkerDrainFailedMessage | null = null;
-  constructor(private readonly acknowledge: boolean) {}
+  constructor(private readonly acknowledge: boolean, private readonly reorder = false) {}
 
   send(message: ConfigMasterMessage): Promise<void> {
     if (this.acknowledge && message.command === 'drain-worker') {
+      const policy = this.reorder ? {
+        worker_exit_timeout_ms: message.policy.worker_exit_timeout_ms,
+        drain_timeout_ms: message.policy.drain_timeout_ms,
+        drain_start_timeout_ms: message.policy.drain_start_timeout_ms,
+      } : message.policy;
+      const publication = this.reorder && message.publication !== null ? {
+        drain_recovery_generation: message.publication.drain_recovery_generation,
+        attempt_no: message.publication.attempt_no,
+        mutation_id: message.publication.mutation_id,
+      } : message.publication;
       this.currentDrainStatus = {
         status: 'worker-draining', ...IDENTITY, boot_nonce: message.boot_nonce, pid: message.pid,
         revision: 1, content_hash: WORKER.content_hash, plugin_catalog_hash: WORKER.plugin_catalog_hash,
-        drain_id: message.drain_id, policy: message.policy, remaining_ms: message.policy.drain_timeout_ms,
-        publication: null,
+        drain_id: message.drain_id, policy, remaining_ms: policy.drain_timeout_ms,
+        publication,
       };
       for (const listener of this.messageListeners) listener(this.currentDrainStatus);
       this.markTerminal({
         status: 'worker-drained', ...IDENTITY, boot_nonce: message.boot_nonce, pid: message.pid,
         revision: 1, content_hash: WORKER.content_hash, plugin_catalog_hash: WORKER.plugin_catalog_hash,
-        drain_id: message.drain_id, policy: message.policy, boot_id: KERNEL_BOOT_ID,
-        exit_deadline_ns: '123456789000', exit_remaining_ms: message.policy.worker_exit_timeout_ms,
-        cleanup_state: 'pending', publication: null,
+        drain_id: message.drain_id, policy, boot_id: KERNEL_BOOT_ID,
+        exit_deadline_ns: '123456789000', exit_remaining_ms: policy.worker_exit_timeout_ms,
+        cleanup_state: 'pending', publication,
       });
       for (const listener of this.messageListeners) listener(this.terminalMessage);
     }
@@ -237,33 +246,15 @@ async function runWithFakeClock(
   scheduler: FakeScheduler,
   policy: PublicationPolicy,
 ): Promise<readonly [number[], ('graceful' | 'force')[], number]> {
-  const realNow = Date.now;
-  const now = { value: 1_000_000 };
-  Date.now = () => now.value;
-  try {
-    const pending = drainWorkers([{ ...WORKER, process }], scheduler, policy);
-    await flushMicrotasks();
-    while (scheduler.size > 0) {
-      scheduler.fireNext(now);
-      await flushMicrotasks();
-    }
-    await pending;
-    return [scheduler.delays, process.calls, scheduler.elapsed];
-  } finally {
-    Date.now = realNow;
-  }
+  await drainEvidenceWithFakeClock(process, scheduler, policy);
+  return [scheduler.delays, process.calls, scheduler.elapsed];
 }
 
 async function drainEvidenceWithFakeClock(process: FakeProcess, scheduler: FakeScheduler, policy: PublicationPolicy) {
-  const realNow = Date.now;
-  const now = { value: 1_000_000 };
-  Date.now = () => now.value;
-  try {
-    const pending = drainWorkers([{ ...WORKER, process }], scheduler, policy);
-    await flushMicrotasks();
-    while (scheduler.size > 0) { scheduler.fireNext(now); await flushMicrotasks(); }
-    return await pending;
-  } finally { Date.now = realNow; }
+  const pending = drainWorkers([{ ...WORKER, process }], scheduler, policy, undefined, () => scheduler.elapsed);
+  await flushMicrotasks();
+  while (scheduler.size > 0) { scheduler.fireNext(); await flushMicrotasks(); }
+  return await pending;
 }
 
 describe('drainWorkers', () => {
@@ -277,6 +268,16 @@ describe('drainWorkers', () => {
     expect(elapsed).toBeLessThanOrEqual(100);
     expect(delays).toEqual([100,policy.drain_start_timeout_ms, policy.worker_exit_timeout_ms]);
     expect(calls).toEqual(['graceful']);
+  });
+
+  test('accepts exact drain evidence with reordered publication and policy fields', async () => {
+    const process = new FakeProcess(true, true);
+    const scheduler = new FakeScheduler();
+    const publication = { mutation_id: 'reordered-drain', attempt_no: 1, drain_recovery_generation: 0 };
+    const result = await drainWorkers([{ ...WORKER, process, publication }], scheduler, policy);
+    expect(drainFailures(result)).toEqual([]);
+    expect(result[0]?.exitEvidence?.terminalDrain).toMatchObject({ publication, policy, cleanup_state: 'success' });
+    expect(scheduler.size).toBe(0);
   });
 
   test('retains ownership without force when start is unconfirmed and drain has no proof', async () => {
@@ -376,21 +377,16 @@ describe('drainWorkers', () => {
   test('keeps one task across a C timeout until signed terminal status resolves', async () => {
     const scheduler = new FakeScheduler();
     const process = new CRecoveryProcess();
-    const realNow = Date.now;
-    const now = { value: 1_000_000 };
-    Date.now = () => now.value;
-    try {
-      const pending = drainWorkersUntilKnown([{ ...WORKER, process }], scheduler, policy);
-      await flushMicrotasks();
-      while (scheduler.size > 0) { scheduler.fireNext(now); await flushMicrotasks(); }
-      const evidence = await pending;
-      expect(process.sent).toHaveLength(1);
-      expect(evidence[0]?.acknowledgementFailure).toBeNull();
-      const sent = process.sent[0];
-      const sentDrainId = sent?.command === 'drain-worker' ? sent.drain_id : undefined;
-      expect(evidence[0]?.exitEvidence?.terminalDrain?.drain_id).toBe(sentDrainId);
-      expect(process.calls).toEqual([]);
-    } finally { Date.now = realNow; }
+    const pending = drainWorkersUntilKnown([{ ...WORKER, process }], scheduler, policy, undefined, () => scheduler.elapsed);
+    await flushMicrotasks();
+    while (scheduler.size > 0) { scheduler.fireNext(); await flushMicrotasks(); }
+    const evidence = await pending;
+    expect(process.sent).toHaveLength(1);
+    expect(evidence[0]?.acknowledgementFailure).toBeNull();
+    const sent = process.sent[0];
+    const sentDrainId = sent?.command === 'drain-worker' ? sent.drain_id : undefined;
+    expect(evidence[0]?.exitEvidence?.terminalDrain?.drain_id).toBe(sentDrainId);
+    expect(process.calls).toEqual([]);
   });
 
   test('signed cleanup failure plus exact exit is degraded and cannot converge', async () => {
@@ -433,6 +429,31 @@ describe('drainWorkers', () => {
     expect(result[0]?.exitEvidence).toBeNull();
     expect(scheduler.elapsed).toBeLessThanOrEqual(process.originalPolicy.worker_exit_timeout_ms + 1);
     expect(process.calls).toEqual([]);
+  });
+
+  test('wall-clock rollback cannot extend terminal polling past its monotonic deadline', async () => {
+    const process = new StalledExitProbeProcess(false);
+    const scheduler = new FakeScheduler();
+    const realNow = Date.now;
+    const deadline = 1 + process.originalPolicy.worker_exit_timeout_ms;
+    let wallNow = 60_000;
+    Date.now = () => wallNow;
+    try {
+      const pending = drainWorkersUntilKnown([{ ...WORKER, process }], scheduler, policy, undefined, () => scheduler.elapsed);
+      await flushMicrotasks();
+      scheduler.fireNext();
+      await flushMicrotasks();
+      wallNow -= 30_000;
+      while (scheduler.size > 0 && scheduler.elapsed < deadline) {
+        scheduler.fireNext();
+        await flushMicrotasks();
+      }
+      expect(scheduler.elapsed).toBe(deadline);
+      expect(scheduler.size).toBe(0);
+      const [result] = await pending;
+      expect(result).toMatchObject({ unknownStage: 'exit', exitEvidence: null });
+      expect(process.calls).toEqual([]);
+    } finally { Date.now = realNow; }
   });
 
   test('terminal polling checks cancellation again after a stalled OS probe', async () => {

@@ -48,6 +48,7 @@ export interface WebSocketHandshakeContext {
   headers: Headers;
 }
 export interface GatewayWebSocketInput {
+  readonly runtimeState?: import('../worker/state/runtime-state').RuntimeStateStore;
   readonly request: Request;
   readonly nativeRequest: Request;
   readonly server: Bun.Server<import('../websocket').WebSocketBridgeData>;
@@ -55,6 +56,10 @@ export interface GatewayWebSocketInput {
   readonly config: import('@jeffusion/bungee-types').AppConfig;
   readonly servingRevision: number;
   readonly logging?: import('../logger/request-logger').RequestLoggerDependencies;
+  /** Reports how the session's resources settled; exactly once, after every owner released. */
+  readonly onSessionSettled?: (outcome: import('./body-observation-stream').BodySettlementOutcome) => void;
+  /** Registers a background body this version must outlive; rejects once its slot closed. */
+  readonly trackAuxiliary?: (settlement: Promise<import('./body-observation-stream').BodySettlementOutcome>) => void;
   /** Host shutdown barrier; retains observer/credential owners until close cleanup. */
   readonly retain: (completion: Promise<void>) => void;
 }

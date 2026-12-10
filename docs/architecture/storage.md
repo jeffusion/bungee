@@ -112,6 +112,10 @@ HTTP 访问主记录使用 `scope='request'`、`main_request=1`，关联的执�
 
 配置库迁移 12 允许在线保存事务为已经就绪的进程绑定一次发布尝试。启动意图在 fork 前写入。保存事务核对同一进程的身份和原始生命周期锁，再绑定发布尝试。进程身份与锁记录始终不可修改。
 
+配置库迁移 13（`in_place_publication_ledger`）添加原地发布账本 `configuration_in_place_publications`。每次原地热切换写入一行不可变记录：前一个 revision 与内容 hash、catalog hash、ingress 实例与 boot nonce、前后两份 admission、各 worker 的准备证明，以及状态。状态只能按 `cutover_pending` → `cutover_confirmed` → `sealed` → `released` 推进，或在切流被证明未发生时进入 `aborted`；`released` 与 `aborted` 为终态。触发器禁止删除行、修改绑定身份字段和改写终态行。仅支持迁移 12 的可执行程序不会打开已迁移到 13 的数据库。
+
+原地发布不 fork 进程，但配置提交事务仍按发布约束为每个 slot 写入尝试记录。同一事务内立即把这些记录围栏为“未启动”，因此原地发布不欠下它无法产生的物理退出债务；这些尝试直接记录为已收敛到目标 revision。活跃的原地账本（处于非终态且属于当前运行 epoch）与未完成的替换发布互斥：在线保存返回 `active_publication_in_progress`，重启后由原地恢复优先接管。
+
 `configuration_state.schema_version=4` 是内部状态记录格式，不是数据库迁移编号。配置 revision、监督 epoch 和插件记录版本分别标识不同对象。
 
 新实例初始化配置库及同目录的插件状态库，日志库随正常启动创建。启动只接受受支持的迁移前缀及结构，不会自动重置不匹配的数据库。初始化不创建核心账户；身份仍归选中的管理插件。
@@ -136,6 +140,8 @@ HTTP 访问主记录使用 `scope='request'`、`main_request=1`，关联的执�
 配置库保存当前规范化的 settings、services、routes、upstreams、service references、插件 binding 和 activation，以及 revision、操作、发布、恢复和监督元数据。插件业务状态不能写进配置聚合；会话触碰也不能产生成套配置历史。
 
 在线配置先编译校验，等待候选 Worker 实际就绪及 Ingress 准备完成，再用 `expected_revision` 在短事务中比较并提交。该事务同时记录候选发布归属、接流证据及退役清单。CAS 成功才替换已保存的内存投影并允许切流。旧发布、恢复或排空占用发布能力时，在线保存需要等待发布队列可用。配置冲突需重新读取后编辑。数据库 revision 与正在接流的 revision 分开查询。
+
+可证明安全的纯配置变更（判定条件见[运行架构](runtime.md#in-place-hot-swap)）不创建替换 Worker：现有服务 Worker 先在第二个版本槽编译候选版本，Ingress 为同一批物理进程准备候选 admission，提交事务在同一事务内写入配置与原地账本，随后 Ingress 的单次提交完成切流。数据库 revision、正在接流的 revision 与 Worker 进程身份因此可以同时表现为“revision 已推进、PID 未变化”。
 
 正在执行的发布由独立的持久归属及冻结快照标识，不随最新配置变化。后台空闲时领取最新目标；尚未领取的中间目标可被取代。已经启动的候选只能在流量切换准备前取消，并在确认退出与必要资源清理后记录被取代、释放归属。进入准备阶段后，切换和恢复沿原目标身份继续。未知退出、清理或释放结果不能通过提交新配置抹除。
 

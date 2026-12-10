@@ -16,7 +16,8 @@ import { FileLogWriter } from '../../../src/logger/file-log-writer';
 import { MigrationManager } from '../../../src/migrations/migration-manager';
 import { handleRequest } from '../../../src/worker/request/handler';
 import { setPluginRegistry } from '../../../src/worker/state/plugin-manager';
-import { cleanupRuntimeState, initializeRuntimeState, runtimeState } from '../../../src/worker/state/runtime-state';
+import { createRuntimeStateStore } from '../../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import { startAnonymousAdmission } from '../../helpers/anonymous-admission';
 import { registerRequestLogs } from '../../helpers/request-log';
 import { createLogGateway } from '../../helpers/request-log-facts';
@@ -60,6 +61,7 @@ type AccessRow = {
 };
 
 afterEach(async () => {
+  runtimeState.cleanup();
   for (const database of databases.splice(0)) database.close(true);
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -97,7 +99,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
   };
   try {
     const serve = async (config: AppConfig) => {
-      const server = await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks, () => handleRequest(request,config,{servingRevision:1,logging:{...logging,ownerId}})));
+      const server = await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks, () => handleRequest(request,config,{runtimeState,servingRevision:1,logging:{...logging,ownerId}})));
       gateways.push(server);
       return server;
     };
@@ -167,7 +169,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         }],
         routes: [{ path: '/control-unavailable', service_references:[{id:'ref-'+('managed'),service_id:'managed',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
-      initializeRuntimeState(config);
+      runtimeState.initialize(config);
       const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/control-unavailable`, {
         method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify({ input: 'test' }),
@@ -195,7 +197,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         }],
         routes: [{ path: '/failover', service_references:[{id:'ref-'+('failover'),service_id:'failover',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
-      initializeRuntimeState(config);
+      runtimeState.initialize(config);
       const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/failover`, { method: 'POST', headers: { connection: 'close' }, body: '{}' });
       await response.text();
@@ -214,7 +216,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
       const config = (scenario === 'finite-recovery'
         ? { services: [{ id:'recovery', name: 'recovery', endpoints, failover: { enabled: true } }], routes: [{ path: '/finite', service_references:[{id:'ref-'+('recovery'),service_id:'recovery',position:0,weight:100,priority:1,is_disabled:false}] }] }
         : { routes: [{ path: '/finite', endpoints }] }) as AppConfig;
-      initializeRuntimeState(config);
+      runtimeState.initialize(config);
       if (scenario === 'finite-recovery') runtimeState.get('recovery')!.upstreams[0].status = 'HALF_OPEN';
       const gateway = await serve(config);
       const response = await fetch(`http://127.0.0.1:${gateway.port}/finite`, { headers: { connection: 'close' } });
@@ -269,7 +271,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         }],
         routes: [{ path, service_references:[{id:'ref-'+('sse'),service_id:'sse',position:0,weight:100,priority:1,is_disabled:false}], ...(scenario === 'timed-out' ? { timeouts: { request_ms: 100 } } : {}) }],
       } as any;
-      initializeRuntimeState(config);
+      runtimeState.initialize(config);
       const gateway = await serve(config);
       const controller = new AbortController();
       cleanups.push(() => controller.abort('fixture cleanup'));
@@ -345,7 +347,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         ] }],
         routes: [{ path: '/aborted', service_references:[{id:'ref-'+('aborted'),service_id:'aborted',position:0,weight:100,priority:1,is_disabled:false}] }],
       } as any;
-      initializeRuntimeState(config);
+      runtimeState.initialize(config);
       const gateway = await serve(config);
       const controller = new AbortController();
       cleanups.push(() => controller.abort('fixture cleanup'));
@@ -387,7 +389,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         { path: '/after-attempt', service_references:[{id:'ref-'+('edges'),service_id:'edges',position:0,weight:100,priority:1,is_disabled:false}] },
       ],
     } as any;
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const gateway = await serve(config);
     const before = await fetch(`http://127.0.0.1:${gateway.port}/before-attempt`, { headers: { connection: 'close' } });
     const after = await fetch(`http://127.0.0.1:${gateway.port}/after-attempt`, { headers: { connection: 'close' } });
@@ -407,7 +409,7 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
     for (const server of servers) await dispose(() => server.stop(true));
     setPluginRegistry(null);
     setBoundControlClientProvider(null);
-    cleanupRuntimeState();
+    runtimeState.cleanup();
     await dispose(() => accessLogWriter.close());
     await dispose(() => fileLogWriter.close());
     if (failures.length) throw new AggregateError(failures, 'stats scenario cleanup failed');

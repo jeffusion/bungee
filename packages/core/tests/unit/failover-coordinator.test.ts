@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect } from 'bun:test';
 import { FailoverCoordinator } from '../../src/worker/upstream/failover-coordinator';
-import { cleanupRuntimeState, runtimeState } from '../../src/worker/state/runtime-state';
+import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../../src/worker/types';
 import type { ExpressionContext } from '../../src/expression-engine';
 
@@ -37,15 +38,15 @@ function createMockRoute(overrides: Partial<EffectiveRouteConfig> = {}): Effecti
 }
 
 describe('FailoverCoordinator', () => {
-  beforeEach(() => cleanupRuntimeState());
-  afterEach(() => cleanupRuntimeState());
+  beforeEach(() => runtimeState.cleanup());
+  afterEach(() => runtimeState.cleanup());
 
   it('should initialize with endpoints', () => {
     const endpoints = [
       createMockUpstream({ target: 'http://s1.com', status: 'HEALTHY' }),
       createMockUpstream({ target: 'http://s2.com', status: 'HEALTHY' })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
 
     const stats = coordinator.getStats();
     expect(stats.total).toBe(2);
@@ -58,7 +59,7 @@ describe('FailoverCoordinator', () => {
       createMockUpstream({ target: 'http://s1.com', is_disabled: false }),
       createMockUpstream({ target: 'http://s2.com', is_disabled: true }),
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
     expect(coordinator.getStats().total).toBe(1);
   });
 
@@ -67,7 +68,7 @@ describe('FailoverCoordinator', () => {
       createMockUpstream({ target: 'http://p1.com', priority: 1, status: 'HEALTHY' }),
       createMockUpstream({ target: 'http://p2.com', priority: 2, status: 'HEALTHY' })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
 
     expect(coordinator.selectNext()!.upstream.target).toBe('http://p1.com');
     expect(coordinator.selectNext()!.upstream.target).toBe('http://p2.com');
@@ -83,7 +84,7 @@ describe('FailoverCoordinator', () => {
       }),
       createMockUpstream({ target: 'http://healthy.com', status: 'HEALTHY', priority: 2 })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
 
     const first = coordinator.selectNext();
     expect(first!.upstream.target).toBe('http://healthy.com');
@@ -99,7 +100,7 @@ describe('FailoverCoordinator', () => {
       }),
       createMockUpstream({ target: 'http://healthy.com', status: 'HEALTHY', priority: 2 })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
     const result = coordinator.selectNext();
     expect(result).not.toBeNull();
     expect(result!.upstream.target).toBe('http://recovering.com');
@@ -136,8 +137,8 @@ describe('FailoverCoordinator', () => {
       env: {}
     };
 
-    const first = new FailoverCoordinator(endpoints, route, 5000, context).selectNext();
-    const second = new FailoverCoordinator(endpoints, route, 5000, context).selectNext();
+    const first = new FailoverCoordinator(endpoints, route, 5000, context, runtimeState).selectNext();
+    const second = new FailoverCoordinator(endpoints, route, 5000, context, runtimeState).selectNext();
 
     expect(first).not.toBeNull();
     expect(second).not.toBeNull();
@@ -149,7 +150,7 @@ describe('FailoverCoordinator', () => {
       createMockUpstream({ target: 'http://shared.com', upstream_id: 'id-1', status: 'HEALTHY', priority: 1 }),
       createMockUpstream({ target: 'http://shared.com', upstream_id: 'id-2', status: 'HEALTHY', priority: 1 })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
 
     const first = coordinator.selectNext();
     expect(first).not.toBeNull();
@@ -165,7 +166,7 @@ describe('FailoverCoordinator', () => {
       createMockUpstream({ target: 'http://p0.com', priority: 0, status: 'HEALTHY', upstream_id: 'p0' }),
       createMockUpstream({ target: 'http://p1.com', priority: 1, status: 'HEALTHY', upstream_id: 'p1' })
     ];
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), 5000, undefined, runtimeState);
 
     const first = coordinator.selectNext();
     expect(first).not.toBeNull();
@@ -193,7 +194,7 @@ describe('FailoverCoordinator', () => {
       }),
     ];
 
-    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), recoveryIntervalMs);
+    const coordinator = new FailoverCoordinator(endpoints, createMockRoute(), recoveryIntervalMs, undefined, runtimeState);
     const result = coordinator.selectNext();
 
     expect(result).not.toBeNull();

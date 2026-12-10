@@ -139,12 +139,10 @@ test('parent cancellation aborts a default auxiliary body, settles once, and pre
 
 test('a local preparation error leaves the final upstream health and active counters unchanged',async()=>{
   const {DataAdmissionError}=await import('../../src/data-admission/errors');
-  const {runtimeState,getActiveRequestCount}=await import('../../src/worker/state/runtime-state');
-  const previous=runtimeState.get('/final');
   const selected:any={upstream_id:'final-up',target:'http://unused.invalid',status:'HEALTHY',consecutive_failures:2,consecutive_successes:4,recovery_attempt_count:0};
-  runtimeState.set('/final',{upstreams:[selected]});const before=structuredClone(selected);
   const env=gatewayPreparationFixture({prepare:async()=>{throw new DataAdmissionError(422,'invalid_preparation');}});
-  try{const response=await env.send();expect(response.status).toBe(422);await response.text();expect(selected).toEqual(before);expect(getActiveRequestCount('/final','final-up')).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);}finally{await env.close();if(previous)runtimeState.set('/final',previous);else runtimeState.delete('/final');}
+  env.runtimeState.set('final',{upstreams:[selected]});const before=structuredClone(selected);
+  try{const response=await env.send();expect(response.status).toBe(422);await response.text();expect(selected).toEqual(before);expect(env.runtimeState.getActiveRequestCount('final','final-up')).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);}finally{await env.close();}
 });
 
 test('native and managed credential scopes are stable across independently initialized workers',async()=>{
@@ -263,4 +261,56 @@ test('auxiliary requests start without parent annotations and cannot mutate the 
  try{const response=await env.send();expect(response.status).toBe(200);await response.text();
    expect(seen).toEqual([{routeId:'/aux',annotations:undefined},{routeId:'/final',annotations:{identity:{wireModel:'main-model',catalog:{provider:'p',model:'main'}}}}]);
  }finally{await env.close();}
+});
+
+test('parent settlement waits for physical cleanup of its cancelled auxiliary', async () => {
+  const {DataAdmissionError}=await import('../../src/data-admission/errors');
+  const {runGatewayRequest}=await import('../../src/gateway/runtime');
+  const controller=new AbortController();
+  const released=Promise.withResolvers<void>();
+  const cancelStarted=Promise.withResolvers<void>();
+  const settled=Promise.withResolvers<unknown>();
+  const calls: unknown[]=[];
+  const env=gatewayPreparationFixture({prepare:async input=>{
+    const result=await input.executeAuxiliary(auxiliary);
+    if(result.kind!=='response')throw Error('expected response');
+    controller.abort('parent cancelled');
+    throw new DataAdmissionError(422,'parent_cancelled');
+  }});
+  const originalFetch=global.fetch;
+  global.fetch=(async()=>new Response(new ReadableStream<Uint8Array>({
+    cancel(){cancelStarted.resolve();return released.promise;},
+  }))) as typeof fetch;
+  try {
+    const response=await runGatewayRequest(env.request(controller.signal),env.config,{
+      runtimeState:env.runtimeState,servingRevision:1,onBodySettled(value){calls.push(value);settled.resolve(value);},
+    });
+    expect(response.status).toBe(422);
+    await response.text();
+    await cancelStarted.promise;
+    expect(calls).toEqual([]);
+    released.resolve();
+    expect(await settled.promise).toEqual({clean:true});
+    expect(calls).toEqual([{clean:true}]);
+  } finally { released.resolve();global.fetch=originalFetch;await env.close(); }
+});
+
+test('a missing admission release session does not invalidate the response or certify cleanup', async () => {
+  const {setWorkerAdmissionSession}=await import('../../src/data-admission/worker');
+  const {runGatewayRequest}=await import('../../src/gateway/runtime');
+  const settled=Promise.withResolvers<unknown>();
+  const calls: unknown[]=[];
+  const env=gatewayPreparationFixture({prepare:async()=>({})});
+  try {
+    const response=await runGatewayRequest(env.request(),env.config,{
+      runtimeState:env.runtimeState,servingRevision:1,onBodySettled(value){calls.push(value);settled.resolve(value);},
+    });
+    expect(response.status).toBe(200);
+    expect(env.operations.some(v=>v.operation==='admit')).toBe(true);
+    setWorkerAdmissionSession(null);
+    expect(await response.json()).toMatchObject({output:'auxiliary value'});
+    const expected={clean:false,error:expect.objectContaining({code:'admission_release_session_missing'})};
+    expect(await settled.promise).toEqual(expected);
+    expect(calls).toEqual([expected]);
+  } finally { await env.close(); }
 });

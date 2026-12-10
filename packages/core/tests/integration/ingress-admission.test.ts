@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { generateWorkerTransportSecret } from '../../src/config-worker/private-transport';
+import {
+  INTERNAL_SERVING_TARGET_HEADER,
+  INTERNAL_SERVING_TARGET_MAC_HEADER,
+  getTrustedServingTarget,
+  restoreWorkerTransportRequest,
+  type TrustedServingTarget,
+} from '../../src/config-worker/private-transport';
 import { admissionSetRetiredId, IngressAdmissionRegistry, AdmissionRegistryError, parseAdmissionSet, type AdmissionSet } from '../../src/ingress';
 import { createIngressPublicListener } from '../../src/public-listener';
 import { createWebSocketBridge } from '../../src/websocket';
@@ -424,4 +431,210 @@ test('native policy failure keeps the prepared admission retryable without publi
     expect(nativeLimit).toBe(128 * 1024 * 1024);
     expect(bridge.processBufferLimit).toBeGreaterThan(beforeBudget);
   } finally { unsubscribe(); await bridge.stop(); }
+});
+
+test('signs the admitted version end to end so HTTP and WebSocket reach exactly that target', async () => {
+  const { default: WebSocket } = await import('@bungee/ws-client');
+  const secret = generateWorkerTransportSecret();
+  const ingressBootNonce = '93000000-0000-4000-8000-000000000001';
+  const observed: Array<{ readonly target: TrustedServingTarget | null;
+    readonly hasTargetHeader: boolean; readonly hasMacHeader: boolean }> = [];
+  const worker = Bun.serve({ hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      const restored = restoreWorkerTransportRequest(request, secret);
+      if (!restored.ok) return new Response(null, { status: restored.status });
+      const target = getTrustedServingTarget(restored.request);
+      const observation = { target,
+        hasTargetHeader: restored.request.headers.has(INTERNAL_SERVING_TARGET_HEADER),
+        hasMacHeader: restored.request.headers.has(INTERNAL_SERVING_TARGET_MAC_HEADER) };
+      observed.push(observation);
+      if (request.headers.get('upgrade')?.trim().toLowerCase() === 'websocket') {
+        // The native request owns the handshake; the restored one only carries the trusted facts.
+        if (server.upgrade(request)) return;
+        return new Response('upgrade required', { status: 426 });
+      }
+      return Response.json(observation);
+    },
+    websocket: { message(socket, message) { socket.send(message); } },
+  });
+  const registry = new IngressAdmissionRegistry(undefined, ingressBootNonce);
+  const set: AdmissionSet = { ...admission(1), workers: [{ ...admission(1).workers[0]!, private_port: worker.port! }] };
+  registry.prepare(set);
+  registry.commit(set);
+  const listener = createIngressPublicListener({ hostname: '127.0.0.1', port: 0,
+    transportSecret: secret, admission: registry });
+  const clients: Array<InstanceType<typeof WebSocket>> = [];
+  listener.start();
+  const expected = Object.freeze({
+    master_generation: set.master_generation,
+    worker_instance_id: set.workers[0]!.worker_instance_id,
+    boot_nonce: set.workers[0]!.boot_nonce,
+    worker_slot: set.workers[0]!.worker_slot,
+    revision: set.revision,
+    content_hash: set.content_hash,
+    plugin_catalog_hash: set.plugin_catalog_hash,
+    admission_sequence: set.admission_sequence,
+    ingress_boot_nonce: ingressBootNonce,
+  });
+  // A client cannot smuggle a target: only ingress may mint one.
+  const forged = { [INTERNAL_SERVING_TARGET_HEADER]: JSON.stringify({ ...expected, revision: 99 }),
+    [INTERNAL_SERVING_TARGET_MAC_HEADER]: 'f'.repeat(64) };
+  try {
+    const http = await fetch(`http://127.0.0.1:${listener.port}/health`, { headers: forged });
+    expect(http.status).toBe(200);
+    expect(await http.json()).toEqual({ target: expected, hasTargetHeader: false, hasMacHeader: false });
+
+    const socket = new WebSocket(`ws://127.0.0.1:${listener.port}/echo`, { headers: forged });
+    clients.push(socket);
+    socket.on('error', () => {});
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', () => resolve()).once('error', reject);
+    });
+    const echoed = await new Promise<string>((resolve, reject) => {
+      socket.once('message', data => resolve(data.toString()));
+      socket.send('signed-target');
+    });
+    expect(echoed).toBe('signed-target');
+    expect(observed).toHaveLength(2);
+    for (const observation of observed) {
+      expect(observation).toEqual({ target: expected, hasTargetHeader: false, hasMacHeader: false });
+    }
+  } finally {
+    for (const socket of clients) socket.terminate();
+    await listener.stop();
+    await worker.stop(true);
+  }
+});
+
+describe('in-place admission cutover', () => {
+  const collector = new URL('../../../../plugins/request-logs/ingress/index.ts', import.meta.url).pathname;
+  const otherCatalog = 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
+  const rejectedCode = (operation: () => unknown): string => {
+    try { operation(); } catch (error) { return (error as { code?: string }).code ?? String(error); }
+    throw new Error('expected the registry to reject the operation');
+  };
+
+  test('rejects any change to the physical batch or its limits and keeps mode, retirement and release strict', () => {
+    const registry = new IngressAdmissionRegistry(() => 1_000);
+    const first = admission(1);
+    registry.prepare(first);
+    registry.commit(first);
+    const firstLease = registry.acquire();
+
+    const variants: readonly [string, AdmissionSet][] = [
+      ['boot_nonce', { ...admission(2, 2), workers: [{ ...first.workers[0]!, boot_nonce: '92000000-0000-4000-8000-000000000009' }, first.workers[1]!] }],
+      ['private_port', { ...admission(2, 2), workers: [{ ...first.workers[0]!, private_port: 40_009 }, first.workers[1]!] }],
+      ['plugin_catalog_hash', { ...admission(2, 2), plugin_catalog_hash: otherCatalog }],
+      ['websocket_max_connections', { ...admission(2, 2), websocket_max_connections: 256 }],
+      ['websocket_max_message_bytes', { ...admission(2, 2), websocket_max_message_bytes: 8 * 1024 * 1024 }],
+      ['request_log_collector_entry', { ...admission(2, 2), request_log_collector_entry: collector }],
+    ];
+    for (const [label, candidate] of variants) {
+      expect(rejectedCode(() => registry.prepare(candidate, 1000, false, 'in_place')), label).toBe('conflict');
+      expect(registry.status().prepared, label).toBeNull();
+    }
+    expect(rejectedCode(() => registry.prepare(admission(2, 2), 1000, true, 'in_place'))).toBe('conflict');
+    expect(rejectedCode(() => registry.prepare(admission(2, 2), 1000, false, 'sideways' as never))).toBe('conflict');
+    expect(registry.status().prepared).toBeNull();
+
+    // A set prepared in one mode can only be committed in that same mode.
+    const second = admission(2, 2);
+    registry.prepare(second, 1000, false, 'in_place');
+    expect(rejectedCode(() => registry.commit(second))).toBe('conflict');
+    expect(registry.status().prepared).toEqual(second);
+    registry.commit(second, undefined, 'in_place');
+    expect(registry.status()).toMatchObject({ active: second, prepared: null, retired: [] });
+    expect(registry.status().logical_retired?.map((entry) => entry.admission.admission_sequence)).toEqual([1]);
+
+    // The in-flight lease keeps the shared transport even after the handoff deadline.
+    expect(registry.status().handoff).toMatchObject({ retired_id: admissionSetRetiredId(first), pending: 1, complete: false });
+    expect(firstLease.retirementSignal?.aborted).toBeFalse();
+    expect(rejectedCode(() => registry.releaseRetired(first))).toBe('conflict');
+    expect(rejectedCode(() => registry.releaseLogicalRetired(first))).toBe('busy');
+    firstLease.release();
+    expect(registry.status().handoff).toMatchObject({ pending: 0, complete: true });
+    expect(firstLease.retirementSignal?.aborted).toBeFalse();
+    registry.releaseLogicalRetired(first);
+    expect(registry.status().logical_retired).toEqual([]);
+    expect(() => registry.releaseLogicalRetired(first)).not.toThrow();
+    expect(() => registry.commit(first, undefined, 'in_place')).not.toThrow();
+    expect(registry.status().active).toEqual(second);
+
+    // Only a replacement rotates the transport; in-place cutovers never did.
+    const replacement = { ...admission(3, 3), workers: admission(3, 3).workers.map((candidate) => ({
+      ...candidate,
+      worker_instance_id: `91000000-0000-4000-8000-${String(candidate.worker_slot + 11).padStart(12, '0')}`,
+      boot_nonce: `92000000-0000-4000-8000-${String(candidate.worker_slot + 11).padStart(12, '0')}`,
+    })) };
+    expect(rejectedCode(() => registry.prepare(replacement, 1000, false, 'in_place'))).toBe('conflict');
+    registry.prepare(replacement, 1000);
+    registry.commit(replacement, undefined, 'replacement');
+    const replacementLease = registry.acquire();
+    expect(replacementLease.retirementSignal).not.toBe(firstLease.retirementSignal);
+    expect(firstLease.retirementSignal?.aborted).toBeFalse();
+  });
+
+  test('routes new requests to the new version while an old streaming response finishes untouched', async () => {
+    const secret = generateWorkerTransportSecret();
+    let releaseTail!: () => void, started!: () => void;
+    const streamStarted = new Promise<void>((resolve) => { started = resolve; });
+    const tail = new Promise<void>((resolve) => { releaseTail = resolve; });
+    const worker = Bun.serve({ hostname: '127.0.0.1', port: 0,
+      async fetch(request) {
+        const restored = restoreWorkerTransportRequest(request, secret);
+        if (!restored.ok) return new Response(null, { status: restored.status });
+        const target = getTrustedServingTarget(restored.request);
+        if (new URL(request.url).pathname === '/stream') {
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode(`first:${target!.revision};`));
+              started();
+              await tail;
+              controller.enqueue(new TextEncoder().encode(`last:${target!.revision}`));
+              controller.close();
+            },
+          });
+          return new Response(stream);
+        }
+        return Response.json(target);
+      },
+    });
+    const registry = new IngressAdmissionRegistry();
+    const physical = admission(1).workers[0]!;
+    const first: AdmissionSet = { ...admission(1, 1), workers: [{ ...physical, private_port: worker.port! }] };
+    const second: AdmissionSet = { ...first, admission_sequence: 2, revision: 2 };
+    registry.prepare(first);
+    registry.commit(first);
+    const listener = createIngressPublicListener({ hostname: '127.0.0.1', port: 0,
+      transportSecret: secret, admission: registry });
+    listener.start();
+    try {
+      const oldStream = await fetch(`http://127.0.0.1:${listener.port}/stream`);
+      expect(oldStream.status).toBe(200);
+      const reader = oldStream.body!.getReader();
+      const head = await reader.read();
+      expect(new TextDecoder().decode(head.value)).toBe('first:1;');
+      expect(registry.status().logical_retired).toEqual([]);
+      registry.prepare(second, 60_000, false, 'in_place');
+      registry.commit(second, undefined, 'in_place');
+      const fresh = await (await fetch(`http://127.0.0.1:${listener.port}/health`)).json() as { revision: number; admission_sequence: number };
+      expect(fresh).toMatchObject({ revision: 2, admission_sequence: 2 });
+      // Handoff counts acceptance up to the response headers; the body belongs to the signal.
+      expect(registry.status().handoff).toMatchObject({ retired_id: admissionSetRetiredId(first), pending: 0, complete: true });
+      expect(rejectedCode(() => registry.releaseRetired(first))).toBe('conflict');
+      registry.releaseLogicalRetired(first);
+      expect(registry.status().logical_retired).toEqual([]);
+      // The already accepted stream still finishes on the old version after its logical release.
+      releaseTail();
+      const rest = await reader.read();
+      expect(rest.done).toBeFalse();
+      expect(new TextDecoder().decode(rest.value)).toBe('last:1');
+      expect((await reader.read()).done).toBeTrue();
+      expect(registry.status().active).toEqual(second);
+    } finally {
+      releaseTail();
+      await listener.stop();
+      await worker.stop(true);
+    }
+  });
 });

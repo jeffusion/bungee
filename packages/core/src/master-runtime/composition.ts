@@ -5,7 +5,7 @@ import { PluginJournalRecovery } from './plugin-journal-recovery';
 import { kernelMonotonicNowNs, readKernelDeadlineClockId } from './kernel-monotonic-clock';
 import {ComponentRecoveryStopped, type ComponentRecovery} from './component-recovery';
 import type {HeldProcessLifetimeGuardFacts} from '../supervision/process-lifetime-guard';
-import {resolvePublicationPolicy, type DaemonMetadataV1, type DaemonRuntimeStatus, type Sha256Digest} from '@jeffusion/bungee-types';
+import {DEFAULT_WEBSOCKET_MAX_CONNECTIONS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES, resolvePublicationPolicy, type DaemonMetadataV1, type DaemonRuntimeStatus, type PluginConfigUpdatePolicy, type Sha256Digest} from '@jeffusion/bungee-types';
 import type { AsyncConfigRepository, AsyncConfigRepositoryOptions } from '../config-storage/async-config-repository';
 import { PluginStateClient, type PluginStateOpenOptions } from '../plugin-state/client';
 import { PLUGIN_STORAGE_OPERATIONS, type PluginStorageOperation } from '../plugin-state/storage-rpc';
@@ -48,6 +48,12 @@ import {
   type PublicationCancellationSignal,
 } from '../config-publication/publication-runner';
 import {
+  classifyHotSwapEligibility,
+  recoverInPlacePublication,
+  runInPlacePublication,
+  type PublicationScheduler,
+} from '../config-publication';
+import {
   MasterIngressController,
   MasterIngressControllerError,
   type MasterIngressControllerOptions,
@@ -55,10 +61,10 @@ import {
   type MasterIngressRecoveryResult,
   type MasterIngressStartupFailureDisposition,
 } from '../ingress/master-controller';
-import { assertCompatibleScopedPluginBindings, ConfigRepositoryError, compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate, type CommitConfigurationCommandV1,
+import { assertCompatibleScopedPluginBindings, canonicalJsonEquals, ConfigRepositoryError, compileRuntimeConfigSnapshot, hashConfigurationContent, parseNormalizeCompileAggregate, type CommitConfigurationCommandV1,
   type ActiveConfigurationPublication,
   type CommitConfigurationResult, type ConfigurationOperationState,
-  type ConfigRepositoryOptions, type RepositorySnapshot, type ServingSnapshotKey, type UnsettledWorkerLaunch, type WorkerLaunch as DurableWorkerLaunch,
+  type ConfigRepositoryOptions, type PreparedInPlaceConfigurationPublication, type RepositorySnapshot, type ServingSnapshotKey, type UnsettledWorkerLaunch, type WorkerLaunch as DurableWorkerLaunch,
   } from '../config-storage';
 import type { CatalogPathResolver } from '../plugin-manifest-catalog/catalog';
 import type { ConfigurationRecovery, ConfigurationRecoveryReasonCode } from '../config-storage/repository-types';
@@ -91,6 +97,7 @@ import { logCleanupMethod } from '../api/handlers/logs';
 import { runtimeUpstreams } from './runtime-upstreams';
 import { serializeErrorChain } from './error-chain';
 import { PublicationTaskManager } from './publication-task-manager';
+import { MasterPublicationControlState } from './publication-control-state';
 import { ConfigurationRecoveryRunner, type ConfigurationRecoveryScheduler } from './configuration-recovery';
 import { exactExitProof, isExactServingTarget } from './runtime-evidence';
 import { classifyControlError, classifyRecoveryError } from '../config-publication/recovery-disposition';
@@ -128,6 +135,7 @@ export interface MasterPluginCatalog {
   readonly hash: Sha256Digest;
   toCompileOptions(): NonNullable<ConfigRepositoryOptions['compileOptions']>;
   records?(): readonly import('../plugin-manifest-catalog/types').PluginManifestRecord[];
+  configUpdatePolicies?(): ReadonlyMap<string, PluginConfigUpdatePolicy>;
 }
 
 export type MasterProcessRepository = Pick<AsyncConfigRepository,
@@ -151,7 +159,9 @@ export type MasterProcessRepository = Pick<AsyncConfigRepository,
   | 'getWorkerLaunchInventory' | 'getUnsettledWorkerLaunches'
   | 'freezePublicationRetirementDrainStart'
   | 'consumeRuntimeRecoveryRestartTicket' | 'observeRuntimeRecoveryHealth'>
-  & Partial<Pick<AsyncConfigRepository, 'getMenuLayout' | 'putMenuLayout' | 'applyPendingRequestLogsDefault' | 'getRuntimeEpoch'>>;
+  & Partial<Pick<AsyncConfigRepository, 'getMenuLayout' | 'putMenuLayout' | 'applyPendingRequestLogsDefault' | 'getRuntimeEpoch'
+    | 'getInPlacePublication' | 'getActiveInPlacePublication' | 'markInPlacePublicationCutoverConfirmed'
+    | 'markInPlacePublicationSealed' | 'markInPlacePublicationReleased' | 'markInPlacePublicationAborted'>>;
 export type MasterProcessAdmission = WorkerAdmissionController
   & MasterRuntimeAdmission
   & AdmittedWorkerSelector;
@@ -167,7 +177,7 @@ export type MasterProcessWorkerFactory = ConfigPublicationWorkerFactory & Master
   readonly subscribeEligibilityChange?: (listener: () => void) => () => void;
   setRateLimitSession(session: import('../config-worker/process-environment').SupervisedWorkerRateLimitSession): void;
   retireForIngressBootChange(request: IngressBootWorkerCleanupRequest): Promise<IngressBootWorkerCleanupResult>;
-  discoverAndAdopt(admission: import('../ingress').AdmissionSet): Promise<SupervisedAdoptionResult>;
+  discoverAndAdopt(admission: import('../ingress').AdmissionSet, options?: { readonly allowPreparedInPlaceCandidate?: boolean }): Promise<SupervisedAdoptionResult>;
   cleanupAuthenticatedOrphans?(registry: import('../ingress').AdmissionRegistryStatus): Promise<AuthenticatedOrphanCleanupResult>;
   /** Debt-only pass in the serialized queue: settle launch facts, never fork or terminate. */
   settleWorkerLaunchDebt?(registry: import('../ingress').AdmissionRegistryStatus): Promise<import('./supervised-worker-factory').WorkerLaunchDebtSettlement>;
@@ -184,7 +194,7 @@ export interface MasterProcessRuntime extends MasterSignalRuntime {
 
 export interface MasterProcessCoordinator extends MasterRuntimeCoordinator {
   publishPrepared?: MasterConfigPublicationCoordinator['publishPrepared'];
-  recoverAndPublish(signal?: PublicationCancellationSignal): Promise<MasterPublicationOutcome | null>;
+  recoverAndPublish: MasterConfigPublicationCoordinator['recoverAndPublish'];
   startCurrent(
     snapshot: RepositorySnapshot,
     existingWorkers?: readonly ServingConfigWorker[],
@@ -317,6 +327,26 @@ function activeControlNames(
   return snapshot.aggregate.plugin_activations
     .map(({ plugin_name }) => plugin_name)
     .filter((name) => declared.has(name));
+}
+
+/**
+ * The in-place ledger surface of a repository, or `null` when the storage cannot record one.
+ * Without it no in-place publication can exist and every candidate is published by replacement.
+ * The original instance is returned so its methods keep their receiver.
+ */
+type MasterInPlaceRepository = MasterProcessRepository & Required<Pick<MasterProcessRepository,
+  'getInPlacePublication' | 'getActiveInPlacePublication' | 'markInPlacePublicationCutoverConfirmed'
+  | 'markInPlacePublicationSealed' | 'markInPlacePublicationReleased' | 'markInPlacePublicationAborted'>>;
+
+function inPlaceLedgerRepository(repository: MasterProcessRepository): MasterInPlaceRepository | null {
+  return typeof repository.getInPlacePublication === 'function'
+    && typeof repository.getActiveInPlacePublication === 'function'
+    && typeof repository.markInPlacePublicationCutoverConfirmed === 'function'
+    && typeof repository.markInPlacePublicationSealed === 'function'
+    && typeof repository.markInPlacePublicationReleased === 'function'
+    && typeof repository.markInPlacePublicationAborted === 'function'
+    ? repository as MasterInPlaceRepository
+    : null;
 }
 
 async function controlReadinessFailure(
@@ -524,7 +554,7 @@ export class DurableRouteProtections {
   async refresh(names: readonly string[], host: Pick<PluginControlHost,'readAdmissionRequirements'>): Promise<void> {
     for (const [name, routeIds] of await this.read(names, host)) {
       const previous = await this.state?.get(name), value = {plugin:name,routeIds:[...routeIds]};
-      if (this.state && JSON.stringify(previous?.value) !== JSON.stringify(value)) await this.state.transact([{key:name,expectedVersion:previous?.version ?? 0,value}]);
+      if (this.state && !canonicalJsonEquals(previous?.value, value)) await this.state.transact([{key:name,expectedVersion:previous?.version ?? 0,value}]);
       if (routeIds.length) this.routes.set(name,[...routeIds]); else this.routes.delete(name);
     }
   }
@@ -537,6 +567,7 @@ export async function startMasterComposition(
   dependencies: MasterProcessDependencies,
   daemonBootstrap: DaemonBootstrap | null = null,
 ): Promise<MasterProcessHandle> {
+  const controlState = new MasterPublicationControlState();
   const resources: ConstructionResources = {
     locks: [], repository: null, pluginState: null, admission: null, workerFactory: null, listener: null, controlListener: null,
     pluginControl: null, pluginControlBridge: null, pluginControlSubscriptions: null, pluginPeer: null, pluginPeerJournal: null, stopBackgroundTasks: null, stats: null,
@@ -1017,7 +1048,7 @@ export async function startMasterComposition(
       },
       publishPolicy: async (name) => {
         if (['prepare', 'settle', 'cancel'].includes(stateCall.getStore() ?? '') || prospectiveOnly(name)) return;
-        if (!runtimeReady) await refreshRouteProtections();
+        if (!controlState.isReady) await refreshRouteProtections();
         else if (!await publishPolicy()) throw new Error('policy_publication_pending');
       },
       validateRouteReferences: (_name, routeIds) => {
@@ -1328,11 +1359,11 @@ export async function startMasterComposition(
           && admitted.every(worker => resources.workerFactory?.owns(worker.process) === true
             && registry.workers.some(peer => peer.worker_instance_id === worker.process.identity.worker_instance_id
               && peer.boot_nonce === worker.boot_nonce && peer.master_generation === worker.process.identity.master_generation));
-        const management = !runtimeStopping && dependencies.runtimeRecovery?.state !== 'stopped' && configurationStorageHealthy && pluginStorageHealthy
+        const management = !controlState.isStopping && dependencies.runtimeRecovery?.state !== 'stopped' && configurationStorageHealthy && pluginStorageHealthy
           && resources.stats?.healthy?.() !== false
           && managementAuth.available();
         const snapshot = resources.repository!.getSnapshot();
-        return {live:true,management,data,degraded:!management || !data || admissionRecovering
+        return {live:true,management,data,degraded:!management || !data || controlState.admissionRecovering
           || registry?.revision !== snapshot.revision || registry?.content_hash !== snapshot.content_hash};
       },
       trustedProxyAddresses,
@@ -1408,15 +1439,12 @@ export async function startMasterComposition(
       if (!ingressBootRecoveryGate.isCurrent(generation)) return;
       recoveryGateTokens.clear();
       recoveryGateTokens.set(event.token, generation);
-      admissionRecovering = true;
+      controlState.setAdmissionRecovering(true);
       const session = resources.ingressController?.authenticatedRateLimitSession(event.token) ?? null;
       if (session !== null) resources.workerFactory?.setRateLimitSession(session);
     };
     let recoveredCallback: (event: MasterIngressRecoveryEvent) => Promise<MasterIngressRecoveryResult | void> = async (event) =>
       event.kind === 'new_boot' ? 'retryable' : undefined;
-    let admissionRecovering = false;
-    let candidateOccupancyUnconfirmed = false;
-    let orphanCleanupExitUnknown = false;
     if (dependencies.createIngressController !== undefined) {
       resources.ingressController = dependencies.createIngressController({
         rootKey: material!.key,
@@ -1439,12 +1467,12 @@ export async function startMasterComposition(
         onAdmissionResolved: async ({ target, outcome, previousActive }) => {
           resolveCandidateRouteProtections(target, outcome);
           if (ingressBootRecoveryGate.isActive()) {
-            admissionRecovering = true;
+            controlState.setAdmissionRecovering(true);
             resources.pluginControlBridge?.syncActiveAdmission();
             return;
           }
           if (outcome === 'not_committed') {
-            admissionRecovering = true;
+            controlState.setAdmissionRecovering(true);
             // A failed repair may have included workers still serving in the old set.
             const workers = target.workers.filter(worker => !previousActive?.workers.some(active =>
               active.master_generation === worker.master_generation && active.worker_instance_id === worker.worker_instance_id
@@ -1465,15 +1493,15 @@ export async function startMasterComposition(
             await resources.workerFactory!.markCommitted(startupServing.map(({ process }) => process));
             await refreshCandidateOccupancy();
             const current = resources.repository!.getSnapshot();
-            admissionRecovering = !snapshotsReady || target.revision !== current.revision
-              || target.content_hash !== current.content_hash || target.plugin_catalog_hash !== catalog.hash;
+            controlState.setAdmissionRecovering(!snapshotsReady || target.revision !== current.revision
+              || target.content_hash !== current.content_hash || target.plugin_catalog_hash !== catalog.hash);
             scheduleControlReconciliation();
           }
           resources.pluginControlBridge?.syncActiveAdmission();
         },
       });
       await resources.ingressController.connect();
-      admissionRecovering = resources.ingressController.hasTrustedActiveAdmission() === true;
+      controlState.setAdmissionRecovering(resources.ingressController.hasTrustedActiveAdmission() === true);
       const registry = resources.ingressController.trustedAdmissionRegistryIfFresh();
       for (const serving of [registry?.active, registry?.prepared, ...(registry?.retired ?? [])]) if (serving) await loadSnapshot(serving);
     }
@@ -1532,18 +1560,14 @@ export async function startMasterComposition(
       resources.pluginControlBridge?.syncActiveAdmission();
       scheduleControlReconciliation();
     };
-    let runtimeReady = false;
-    let runtimeStarted = false;
-    let runtimeStopping = false;
-    let startupRecoveryFailure: Error | null = null;
     let logCleanupReady = false;
     let logCleanupStarted = false;
     const logCleanupStartFailed = (error: unknown): void => {
       logCleanupStarted = false;
-      if (!runtimeStopping) logger.warn({ error: serializeErrorChain(error) }, 'Log cleanup startup failed');
+      if (!controlState.isStopping) logger.warn({ error: serializeErrorChain(error) }, 'Log cleanup startup failed');
     };
     const startLogCleanupIfReady = (): void => {
-      if (logCleanupStarted || !runtimeReady || runtimeStopping || !resources.stats?.startCleanup) return;
+      if (logCleanupStarted || !controlState.isReady || !resources.stats?.startCleanup) return;
       try {
         const { management, data } = updateReadiness();
         if (!management || !data) return;
@@ -1557,9 +1581,9 @@ export async function startMasterComposition(
     const evidenceKey = (worker: Pick<ServingConfigWorker, 'revision' | 'content_hash' | 'plugin_catalog_hash'>): string =>
       `${worker.revision}:${worker.content_hash}:${worker.plugin_catalog_hash}`;
     const claimPublication = async (): Promise<ActiveConfigurationPublication | null> => {
-      if (runtimeStopping) return null;
+      if (controlState.isStopping) return null;
       await resources.repository!.applyPendingRequestLogsDefault?.(Array.from({ length: options.workerCount }, (_, slot) => slot));
-      if (runtimeStopping) return null;
+      if (controlState.isStopping) return null;
       return resources.repository!.claimPublicationTarget(catalog.hash, dependencies.clock.now());
     };
     const trackServing = (
@@ -1615,7 +1639,7 @@ export async function startMasterComposition(
       if (ingressBootRecoveryGate.isActive()) throw new Error('ingress boot recovery gate is active');
     };
     const assertIngressBootRecoveryGeneration = (generation: number): void => {
-      if (runtimeStopping) return;
+      if (controlState.isStopping) return;
       if (ingressBootRecoveryGate.generation !== generation || ingressBootRecoveryGate.isCurrent(generation)) {
         throw new Error('ingress boot recovery generation is stale');
       }
@@ -1675,7 +1699,7 @@ export async function startMasterComposition(
         };
         const checkPrepare = (commitMayHaveBeenSent = false): void => {
           assertIngressBootRecoveryGateOpen();
-          if (!runtimeStopping && ingressBootRecoveryGate.generation !== gateGeneration) {
+          if (!controlState.isStopping && ingressBootRecoveryGate.generation !== gateGeneration) {
             throw new Error('ingress boot recovery generation is stale');
           }
           throwIfPublicationCancelled(admissionSignal, commitMayHaveBeenSent);
@@ -1751,7 +1775,7 @@ export async function startMasterComposition(
                 throw admissionSignal.reason ?? new Error('worker admission was aborted');
               }
             } else if (resources.ingressController !== null) {
-              admissionRecovering = true;
+              controlState.setAdmissionRecovering(true);
             }
             let commitPromise: Promise<void> | null = null;
             const runCommit = async (): Promise<void> => {
@@ -1824,9 +1848,9 @@ export async function startMasterComposition(
                 }
                 await trackRememberedServing(workers, admissionSignal);
                 throwIfPublicationCancelled(admissionSignal);
-                if (runtimeReady) await resources.workerFactory!.markCommitted(workers.map(({ process }) => process));
+                if (controlState.isReady) await resources.workerFactory!.markCommitted(workers.map(({ process }) => process));
                 committedAdmission = workers;
-                if (workers.length === options.workerCount && !ingressBootRecoveryGate.isActive()) admissionRecovering = false;
+                if (workers.length === options.workerCount && !ingressBootRecoveryGate.isActive()) controlState.setAdmissionRecovering(false);
                 syncPluginControlAdmission();
                 finishHandle();
               } catch (error) {
@@ -1871,10 +1895,9 @@ export async function startMasterComposition(
                     const cleanup = await resources.workerFactory.cleanupAuthenticatedOrphans(status.registry);
                     // The cleanup pass and the durable ledger both have to be clean;
                     // a successful descriptor pass alone never clears the gate.
-                    orphanCleanupExitUnknown = cleanup.exitUnknown.length > 0;
+                    controlState.recordOrphanCleanup(cleanup.exitUnknown.length > 0);
                     await refreshCandidateOccupancy();
-                    if (candidateOccupancyUnconfirmed) admissionRecovering = true;
-                    else { publicationBlocked = false; publicationTasks.wake(); }
+                    if (!controlState.candidateOccupancyUnconfirmed && controlState.clearPublicationBlock()) publicationTasks.wake();
                   }
                 }
               },
@@ -2014,12 +2037,11 @@ export async function startMasterComposition(
       try {
         const facts = await reclaimExitedCapacity(await readCreationFacts());
         const denied = (resources.ingressController !== null && !facts.trusted) || facts.debt.length > 0;
-        candidateOccupancyUnconfirmed = orphanCleanupExitUnknown || denied;
+        controlState.recordCandidateOccupancy(controlState.orphanCleanupExitUnknown || denied);
       } catch {
-        candidateOccupancyUnconfirmed = true;
+        controlState.recordCandidateOccupancy(true);
       }
-      if (candidateOccupancyUnconfirmed) admissionRecovering = true;
-      return candidateOccupancyUnconfirmed;
+      return controlState.candidateOccupancyUnconfirmed;
     };
     const pruneServing = (): void => {
       for (const process of servingSnapshots.keys()) {
@@ -2120,7 +2142,7 @@ export async function startMasterComposition(
       const unsubscribeUnavailable = resources.workerFactory.subscribeUnavailable((process) => {
         // A retired worker losing control must not revoke the replacement admission.
         if (!trackedAdmission.snapshot().some((worker) => worker.process === process)) return;
-        admissionRecovering = true;
+        controlState.setAdmissionRecovering(true);
         syncPluginControlAdmission();
         recoveryRunner?.wake();
       });
@@ -2141,25 +2163,23 @@ export async function startMasterComposition(
         const cleanup = await resources.workerFactory.cleanupAuthenticatedOrphans(registry);
         // Settle before the first publication claim, which itself rejects launch debt.
         // Descriptor discovery alone is not inventory proof; re-read the durable ledger.
-        orphanCleanupExitUnknown = cleanup.exitUnknown.length > 0;
+        controlState.recordOrphanCleanup(cleanup.exitUnknown.length > 0);
         await settleCreationDebt();
         await refreshCandidateOccupancy();
-        if (candidateOccupancyUnconfirmed) admissionRecovering = true;
       } catch (error) {
         logger.warn({ error: serializeErrorChain(error) }, 'Authenticated orphan cleanup is retryable');
-        orphanCleanupExitUnknown = true;
-        candidateOccupancyUnconfirmed = true;
-        admissionRecovering = true;
+        controlState.recordOrphanCleanup(true);
+        controlState.recordCandidateOccupancy(true);
       }
     } else {
-      orphanCleanupExitUnknown = false;
+      controlState.recordOrphanCleanup(false);
+      // With no ingress cleanup authority, durable candidate attempts cannot be proven exited.
       await refreshCandidateOccupancy();
-      if (candidateOccupancyUnconfirmed) {
-        // With no ingress cleanup authority, durable candidate attempts cannot be proven exited.
-        admissionRecovering = true;
-      }
     }
     const remoteAdmission = resources.ingressController?.trustedActiveAdmission() ?? null;
+    // An unfinished in-place ledger defers adoption to the publication recovery inside
+    // runtime.start(): the workers may still hold a candidate slot instead of the target facts.
+    const startupInPlace = await resources.repository!.getActiveInPlacePublication?.() ?? null;
     // The control peer identity is pinned BEFORE any control plugin reconcile,
     // so no context can ever snapshot a placeholder instance. An adopted
     // admission's real published generation is authoritative and is never
@@ -2181,7 +2201,7 @@ export async function startMasterComposition(
       await journalRecovery.register(controlIdentityFacts(), dependencies.context.pid, executorMarker, dependencies.executorLifetimeGuard ?? null);
     } else logger.warn('Durable plugin commands unavailable: exact executor identity marker is missing');
     await synchronizeControl();
-    if (remoteAdmission !== null) {
+    if (remoteAdmission !== null && startupInPlace === null) {
       const current = resources.repository.getSnapshot();
       const adoption = await resources.workerFactory.discoverAndAdopt(remoteAdmission);
       if (adoption.kind === 'adopted') {
@@ -2212,13 +2232,13 @@ export async function startMasterComposition(
           await synchronizeControl();
         }
         syncPluginControlAdmission();
-        admissionRecovering = !snapshotsReady || !(remoteAdmission.revision === current.revision
+        controlState.setAdmissionRecovering(!snapshotsReady || !(remoteAdmission.revision === current.revision
           && remoteAdmission.content_hash === current.content_hash
-          && remoteAdmission.plugin_catalog_hash === catalog.hash);
+          && remoteAdmission.plugin_catalog_hash === catalog.hash));
         } else if (adoption.kind === 'rejected') {
           throw new MasterRuntimeError('startup_incomplete', 'adopted worker master control port is missing or mismatched', adoption.issues);
       } else {
-        admissionRecovering = true;
+        controlState.setAdmissionRecovering(true);
       }
     }
     // Peer stop stays scoped to the authenticated peer's process subscription
@@ -2247,8 +2267,8 @@ export async function startMasterComposition(
         if (adoption.kind !== 'adopted') return null;
         const after = await ingress.status();
         assertIngressBootRecoveryGeneration(generation);
-        if (JSON.stringify({active:before.registry.active,prepared:before.registry.prepared,retired:before.registry.retired})
-          !== JSON.stringify({active:after.registry.active,prepared:after.registry.prepared,retired:after.registry.retired})) return null;
+        const membership = ({ active, prepared, retired }: typeof before.registry) => ({ active, prepared, retired });
+        if (!canonicalJsonEquals(membership(before.registry), membership(after.registry))) return null;
         const retirement = await resources.repository!.getPublicationRetirement(active.operation.mutation_id);
         if (retirement === null) return null;
         const admission = await ingress.recoverActiveAdmission(serving, retirement.members.map(member => member.identity.worker_instance_id));
@@ -2271,7 +2291,7 @@ export async function startMasterComposition(
         const adoption = await resources.workerFactory!.discoverAndAdopt(serving);
         if (adoption.kind !== 'adopted') throw new Error('previous serving admission could not be authenticated');
         const after = await ingress.status();
-        if (JSON.stringify(after.registry.active) !== JSON.stringify(serving)) throw new Error('previous serving admission changed');
+        if (!canonicalJsonEquals(after.registry.active, serving)) throw new Error('previous serving admission changed');
         trackedAdmission.adoptCommitted(adoption.serving, serving);
         await trackRememberedServing(adoption.serving);
         return adoption.serving;
@@ -2301,41 +2321,28 @@ export async function startMasterComposition(
         if (!await factory.confirmPreviousWorkersExited(status.registry, replacements)) return false;
         const fresh = await ingress.status();
         assertIngressBootRecoveryGeneration(generation);
-        const membership = (registry: typeof status.registry) => JSON.stringify({
-          active: registry.active, prepared: registry.prepared, retired: registry.retired,
-        });
-        return membership(fresh.registry) === membership(status.registry);
+        const membership = ({ active, prepared, retired }: typeof status.registry) => ({ active, prepared, retired });
+        return canonicalJsonEquals(membership(fresh.registry), membership(status.registry));
       },
     });
     let recoveryRunner: ConfigurationRecoveryRunner | null = null;
-    let publicationFatalReported = false;
-    let publicationBlocked = false;
     let activeUpdate: AbortController | null = null;
-    /**
-     * A held owner's nonfatal control_recovering is evidence debt, not a terminal stop.
-     * Re-enter the existing serialized recovery queue to re-prove it without forking.
-     */
-    const requestHeldOwnerObservation = (
-      outcome: MasterPublicationOutcome | null, active: ActiveConfigurationPublication | null,
-    ): void => {
-      if (active === null || outcome === null || outcome.kind !== 'outcome_unknown'
-        || outcome.fatal || outcome.code !== 'control_recovering') return;
-      void recoveryRunner?.wake(true);
+    const observeHeldOwner = (): void => {
+      if (controlState.requestHeldOwnerObservation() === 'wake_now') void recoveryRunner?.wake(true);
     };
-    const consumePublicationRecovery = (outcome: MasterPublicationOutcome): void => {
-      if (outcome.kind === 'outcome_unknown' && !outcome.fatal) {
-        return;
-      }
-      if (outcome.kind !== 'degraded') return;
-      if (outcome.recovery_disposition === 'retryable') {
-        if (!ingressBootRecoveryGate.isActive()) recoveryRunner?.wake();
-        return;
-      }
-      if (outcome.recovery_disposition !== 'fatal' || publicationFatalReported) return;
-      publicationFatalReported = true;
-      const failure = new MasterRuntimeError('publication_failed', 'configuration recovery finalization was fatal', outcome);
-      startupRecoveryFailure ??= failure;
-      if (runtimeStarted) runtime?.reportAsynchronousFailure(failure);
+    const applyPublicationOutcome = (
+      source: Parameters<MasterPublicationControlState['applyPublicationOutcome']>[1]['source'],
+      outcome: MasterPublicationOutcome | null,
+      hasActiveOwner: boolean,
+    ): void => {
+      const actions = controlState.applyPublicationOutcome(outcome, {
+        source, hasActiveOwner, ingressBootRecovering: ingressBootRecoveryGate.isActive(),
+        allowQueueWake: source === 'recovery' && typeof resources.repository!.claimPublicationTarget === 'function',
+      });
+      if (actions.observeHeldOwner) void recoveryRunner?.wake(true);
+      if (actions.wakeRecovery) void recoveryRunner?.wake();
+      if (actions.wakePublicationQueue) publicationTasks.wake();
+      if (actions.fatalError !== null && controlState.hasStarted) runtime?.reportAsynchronousFailure(actions.fatalError);
     };
     const coordinator: MasterProcessCoordinator = {
       async recoverAndPublish(signal?: PublicationCancellationSignal) {
@@ -2346,6 +2353,72 @@ export async function startMasterComposition(
           // signed serving before the gate is re-read.
           const gateGeneration = ingressBootRecoveryGate.generation;
           throwIfPublicationCancelled(signal);
+          // An in-place ledger that never reached `released` or `aborted` owns the recovery:
+          // the worker processes are the serving batch, so recovery adopts and resumes them
+          // instead of claiming a replacement publication.
+          const inPlaceRepository = inPlaceLedgerRepository(resources.repository!);
+          const inPlaceLedger = await inPlaceRepository?.getActiveInPlacePublication() ?? null;
+          if (inPlaceLedger !== null) {
+            const inPlaceActive = await resources.repository!.getActivePublication();
+            const ingress = resources.ingressController;
+            if (ingress === null || resources.workerFactory === null) {
+              return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
+                error: new Error('in-place recovery requires an ingress controller and a worker factory'), serving: [], pending: [] };
+            }
+            if (inPlaceActive !== null) {
+              pin(inPlaceActive.snapshot);
+              await rememberSnapshot(inPlaceActive.snapshot, signal);
+            }
+            if (inPlaceLedger.state !== 'cutover_pending') {
+              try { await requireDataControlReady(inPlaceActive?.snapshot ?? resources.repository!.getSnapshot()); }
+              catch (error) {
+                if (isPublicationCancelled(error)) throw error;
+                return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering', error,
+                  serving: trackedAdmission.snapshot(), pending: [] };
+              }
+            }
+            const guardedSignal = signal === undefined ? ingressBootRecoveryGate.signal
+              : AbortSignal.any([signal, ingressBootRecoveryGate.signal]);
+            const outcome = await recoverInPlacePublication({
+              record: inPlaceLedger, active: inPlaceActive, repository: inPlaceRepository!,
+              ingress: {
+                status: () => ingress.status(),
+                identity: () => ingress.attachedIngressIdentity(),
+                recoverInPlaceAdmission: (expected, retiredLogical) => ingress.recoverInPlaceAdmission(expected, retiredLogical),
+                abortPreparedAdmission: set => ingress.abortPreparedAdmission(set),
+                releaseLogicalRetired: set => ingress.releaseLogicalRetired(set),
+              },
+              adoptWorkers: async (admission, allowPreparedCandidate) => {
+                const adoption = await resources.workerFactory!.discoverAndAdopt(admission, { allowPreparedInPlaceCandidate: allowPreparedCandidate });
+                return adoption.kind === 'adopted' ? adoption.serving : null;
+              },
+              onServingAdopted: async (workers, admission) => {
+                trackedAdmission.adoptCommitted(workers, admission);
+                startupServing = workers;
+                await trackRememberedServing(workers, guardedSignal);
+                await resources.workerFactory!.markCommitted(workers.map(({ process }) => process));
+                syncPluginControlAdmission();
+              },
+              markDraining: async () => { await resources.repository!.markDraining(inPlaceLedger.mutation_id, dependencies.clock.now()); },
+              clock: dependencies.clock, scheduler: publicationScheduler,
+              drainTimeoutMs: resolvePublicationPolicy((inPlaceActive?.snapshot ?? resources.repository!.getSnapshot())
+                .aggregate.logical_configuration.publication).drain_timeout_ms,
+              signal: guardedSignal,
+            });
+            assertIngressBootRecoveryGeneration(gateGeneration);
+            if (outcome.kind === 'converged' && outcome.operation === null && inPlaceActive === null) {
+              throw new Error('in-place recovery converged without a durable operation');
+            }
+            const mapped: MasterPublicationOutcome = outcome.kind === 'converged'
+              ? { kind: 'converged', http_status: 200, operation: outcome.operation ?? inPlaceActive!.operation, serving: outcome.serving }
+              : outcome.kind === 'degraded'
+                ? { kind: 'degraded', http_status: 202, error_code: 'replacement_convergence_failed', recovery_disposition: 'retryable',
+                    failures: [], operation: outcome.operation, serving: outcome.serving }
+                : { kind: 'outcome_unknown', fatal: false, code: 'control_recovering', error: outcome.error,
+                    serving: 'serving' in outcome ? outcome.serving : [], pending: [] };
+            applyPublicationOutcome('recovery', mapped, inPlaceActive !== null);
+            return mapped;
+          }
           let active: ActiveConfigurationPublication | null;
           try {
             active = await claimPublication();
@@ -2358,7 +2431,7 @@ export async function startMasterComposition(
             }
             return { kind: 'outcome_unknown', fatal: false, code: 'recovery_replacements_failed', error, serving: [], pending: [] };
           }
-          if (runtimeStopping) return null;
+          if (controlState.isStopping) return null;
           if (active === null) {
             const current = await resources.repository!.getCurrentOperationState();
             const failed = currentControlReadinessFailure(current);
@@ -2381,9 +2454,9 @@ export async function startMasterComposition(
               throwIfPublicationCancelled(signal);
             } catch (error) {
               if (isPublicationCancelled(error)) throw error;
-              admissionRecovering = true;
+              controlState.setAdmissionRecovering(true);
               const failure = await controlReadinessFailure(resources.repository!, active, [], error, dependencies.clock.now(), 'recover');
-              consumePublicationRecovery(failure);
+              applyPublicationOutcome('readiness', failure, true);
               return failure;
             }
           } else {
@@ -2396,13 +2469,10 @@ export async function startMasterComposition(
           const guardedSignal = signal === undefined
             ? ingressBootRecoveryGate.signal
             : AbortSignal.any([signal, ingressBootRecoveryGate.signal]);
-          const outcome = await baseCoordinator.recoverAndPublish(guardedSignal);
-          requestHeldOwnerObservation(outcome, active);
+          const outcome = await baseCoordinator.recoverAndPublish(guardedSignal, { deferLiveDrain: !controlState.hasStarted });
+          if (outcome?.kind === 'outcome_unknown') applyPublicationOutcome('recovery', outcome, active !== null);
           await refreshCandidateOccupancy();
-          if (outcome !== null && outcome.kind !== 'outcome_unknown') {
-            publicationBlocked = false;
-            if (typeof resources.repository!.claimPublicationTarget === 'function') publicationTasks.wake();
-          }
+          if (outcome?.kind !== 'outcome_unknown') applyPublicationOutcome('recovery', outcome, active !== null);
           assertIngressBootRecoveryGeneration(gateGeneration);
           throwIfPublicationCancelled(signal);
           if (outcome !== null && active !== null) trackServing(outcome.serving, active.snapshot);
@@ -2421,7 +2491,7 @@ export async function startMasterComposition(
           if (barrier !== null) {
             const serving = trackedAdmission.snapshot();
             startupServing = serving;
-            admissionRecovering = true;
+            controlState.setAdmissionRecovering(true);
             if (serving.length === options.workerCount) {
               return { kind: 'startup_degraded' as const, http_status: 202 as const,
                 error_code: 'old_worker_drain_failed' as const, recovery_disposition: 'retryable' as const,
@@ -2439,7 +2509,7 @@ export async function startMasterComposition(
             throwIfPublicationCancelled(signal);
           } catch (error) {
             if (isPublicationCancelled(error)) throw error;
-            admissionRecovering = true;
+            controlState.setAdmissionRecovering(true);
             logger.error({ error: serializeErrorChain(error), phase: 'start', revision: snapshot.revision },
               'Plugin control readiness failed before startup publication');
             const failure = {
@@ -2457,10 +2527,10 @@ export async function startMasterComposition(
           throwIfPublicationCancelled(signal);
           if (outcome.kind === 'startup_ready' || outcome.kind === 'startup_degraded') startupServing = outcome.serving;
           trackServing(outcome.serving, snapshot);
-          if (outcome.kind === 'startup_ready') admissionRecovering = false;
+          if (outcome.kind === 'startup_ready') controlState.setAdmissionRecovering(false);
           else if (outcome.kind === 'startup_degraded' && outcome.error_code === 'old_worker_drain_failed'
-            && completeCurrentServing(outcome.serving, snapshot, catalog, options.workerCount)) admissionRecovering = false;
-          else admissionRecovering = true;
+            && completeCurrentServing(outcome.serving, snapshot, catalog, options.workerCount)) controlState.setAdmissionRecovering(false);
+          else controlState.setAdmissionRecovering(true);
           return outcome;
         }, snapshot);
       },
@@ -2470,14 +2540,14 @@ export async function startMasterComposition(
           try {
             await requireDataControlReady(active.snapshot);
           } catch (error) {
-            admissionRecovering = true;
+            controlState.setAdmissionRecovering(true);
             const failure = await controlReadinessFailure(resources.repository!, active, oldWorkers, error, dependencies.clock.now(), 'publish');
-            consumePublicationRecovery(failure);
+            applyPublicationOutcome('readiness', failure, true);
             return failure;
           }
           const outcome = await baseCoordinator.publish(active, oldWorkers, signal, updateSignal);
           trackServing(outcome.serving, active.snapshot);
-          consumePublicationRecovery(outcome);
+          applyPublicationOutcome('publication', outcome, true);
           return outcome;
         }, active.snapshot);
       },
@@ -2485,7 +2555,7 @@ export async function startMasterComposition(
     const publicationTasks = new PublicationTaskManager({
       onWake: () => { activeUpdate?.abort('newer configuration target'); },
       publish: async (signal) => {
-        if (publicationBlocked) return null;
+        if (controlState.isPublicationBlocked) return null;
         if (ingressBootRecoveryGate.isActive()) return null;
         let active: ActiveConfigurationPublication | null;
         try {
@@ -2496,14 +2566,11 @@ export async function startMasterComposition(
           return { kind: 'outcome_unknown', fatal: false, code: 'recovery_replacements_failed',
             error, serving: trackedAdmission.snapshot(), pending: [] };
         }
-        if (active === null || runtimeStopping || ingressBootRecoveryGate.isActive()) return null;
+        if (active === null || controlState.isStopping || ingressBootRecoveryGate.isActive()) return null;
         const update = new AbortController();
         activeUpdate = update;
         try {
-          const outcome = await coordinator.publish(active, trackedAdmission.snapshot(), signal, update.signal);
-          if (outcome.kind === 'outcome_unknown') publicationBlocked = true;
-          requestHeldOwnerObservation(outcome, active);
-          return outcome;
+          return await coordinator.publish(active, trackedAdmission.snapshot(), signal, update.signal);
         } finally {
           if (activeUpdate === update) activeUpdate = null;
         }
@@ -2519,12 +2586,11 @@ export async function startMasterComposition(
       now: dependencies.clock.now,
       scheduler: dependencies.configurationRecoveryScheduler,
       onRecovered: () => {
-        publicationBlocked = false;
-        startLogCleanupIfReady();
+        if (controlState.clearPublicationBlock()) startLogCleanupIfReady();
       },
       onFatal: (error) => {
-        if (!runtimeReady) startupRecoveryFailure = error;
-        if (runtimeStarted) runtime?.reportAsynchronousFailure(new MasterRuntimeError('startup_incomplete', 'master recovery failed', error));
+        if (!controlState.hasReachedReady) controlState.recordStartupRecoveryFailure(error);
+        if (controlState.hasStarted) runtime?.reportAsynchronousFailure(new MasterRuntimeError('startup_incomplete', 'master recovery failed', error));
       },
     });
     let communicationStopped = false;
@@ -2550,7 +2616,7 @@ export async function startMasterComposition(
       if (communicationStopped || !configurationStorageHealthy) return;
       startLogCleanupIfReady();
       const ingressFresh = resources.ingressController?.trustedActiveAdmissionIfFresh?.();
-      const healthy = runtimeReady && !runtimeStopping && pluginStorageHealthy && resources.stats?.healthy?.() !== false
+      const healthy = controlState.isReady && pluginStorageHealthy && resources.stats?.healthy?.() !== false
         && managementAuth.available() && !!ingressFresh
         && trackedAdmission.snapshot().length === options.workerCount;
       const now = performance.now();
@@ -2627,14 +2693,13 @@ export async function startMasterComposition(
         }
       }).then((result) => result.kind === 'complete' ? 'complete' : result.kind === 'fatal' ? 'fatal' : 'retryable');
     };
-    const mutationReadiness = (): true | { readonly ready: false; readonly reason: 'readiness_check_failed' } =>
-      !runtimeStopping && configurationStorageHealthy && pluginStorageHealthy ? true : { ready: false, reason: 'readiness_check_failed' };
-    let runtimePublicationEligible = false;
+    const storageHealth = () => ({ configurationStorageHealthy, pluginStorageHealthy });
+    const mutationReadiness = () => controlState.mutationReadiness(storageHealth());
     const runtimePublicationAbort = new AbortController();
     const revokeRuntimePublication = (): void => {
       beginRouteProtectionPublication();
       pendingRouteProtections = null;
-      runtimePublicationEligible = false;
+      controlState.revokePublicationEligibility();
       runtimePublicationAbort.abort('master runtime stopping');
     };
     const stopDataRecovery = (): void => {
@@ -2643,7 +2708,7 @@ export async function startMasterComposition(
       revokeRuntimePublication();
     };
     const stopAcceptingRecovery = (): void => {
-      runtimeStopping = true;
+      controlState.markStopping();
       resources.stats?.stopCleanup?.();
       controlReconciliationStopped = true;
       ingressBootRecoveryGate.cancel();
@@ -2715,6 +2780,75 @@ export async function startMasterComposition(
         plugin_catalog_hash, private_port, publication, guard, kernel_boot_id: process.kernelBootId };
     };
     const onlineConfiguration = resources.ingressController !== null && baseCoordinator.publishPrepared !== undefined;
+    const onlinePublicationBlockingReason = (): string | null => {
+      const registry = onlineConfiguration ? resources.ingressController!.trustedAdmissionRegistryIfFresh() : null;
+      return controlState.onlinePublicationBlockingReason({
+        ...storageHealth(), ingressBootRecovering: ingressBootRecoveryGate.isActive(), onlineConfiguration,
+        ingressRegistryFresh: registry !== null, admissionMatchesActive: matchAdmission(registry?.active, trackedAdmission.snapshot()),
+        hasPreparedAdmission: registry?.prepared != null,
+        hasRetiredAdmissions: (registry?.retired.length ?? 0) > 0 || (registry?.logical_retired?.length ?? 0) > 0,
+      });
+    };
+    const publicationScheduler: PublicationScheduler = {
+      schedule(delayMs, callback) {
+        const handle = setTimeout(callback, delayMs);
+        return { cancel: () => { clearTimeout(handle); } };
+      },
+    };
+    /**
+     * Decides whether the candidate may replace the serving version on the same worker
+     * processes. Pure classification: it neither prepares nor commits anything.
+     */
+    const evaluateInPlaceCandidate = async (
+      snapshot: RepositorySnapshot, oldWorkers: readonly ServingConfigWorker[],
+    ): Promise<{ readonly drainTimeoutMs: number; readonly websocketMaxConnections: number | null;
+      readonly websocketMaxMessageBytes: number; readonly requestLogCollectorEntry?: string } | null> => {
+      if (oldWorkers.length !== options.workerCount || oldWorkers.length === 0) return null;
+      const capable = oldWorkers.every(worker => worker.boot_nonce !== undefined && worker.boot_nonce.length > 0
+        && worker.process.kernelBootId !== undefined && worker.process.kernelBootId.length > 0
+        && worker.process.prepareVersion !== undefined && worker.process.promoteVersion !== undefined
+        && worker.process.sealVersion !== undefined && worker.process.abortPreparedVersion !== undefined);
+      if (!capable) return null;
+      const freshActive = resources.ingressController?.trustedAdmissionRegistryIfFresh()?.active ?? null;
+      if (freshActive === null || !matchAdmission(freshActive, oldWorkers)) return null;
+      const repoCurrent = resources.repository!.getSnapshot();
+      const currentSnapshot = cachedSnapshot(freshActive)
+        ?? (repoCurrent.revision === freshActive.revision && repoCurrent.content_hash === freshActive.content_hash
+          ? repoCurrent : null);
+      if (currentSnapshot === null) return null;
+      let currentDataPolicyHash: Sha256Digest;
+      let candidateDataPolicyHash: Sha256Digest;
+      try {
+        if (durableState !== undefined) {
+          currentDataPolicyHash = hashConfigurationContent(await buildDataPolicy(currentSnapshot));
+          candidateDataPolicyHash = hashConfigurationContent(await buildDataPolicy(snapshot));
+        } else {
+          currentDataPolicyHash = hashConfigurationContent(null);
+          candidateDataPolicyHash = hashConfigurationContent(null);
+        }
+      } catch { return null; }
+      const eligibility = classifyHotSwapEligibility(currentSnapshot, snapshot, {
+        currentCatalogHash: catalog.hash, candidateCatalogHash: catalog.hash,
+        currentDataPolicyHash, candidateDataPolicyHash, pluginUpdatePolicies: catalog.configUpdatePolicies?.()
+          ?? new Map(catalogRecords.map(record => [record.name, record.manifest.configUpdate ?? 'static'] as const)),
+      });
+      if (!eligibility.eligible) return null;
+      const source = (requestLogCollectors.length > 0 || durableState !== undefined) && oldWorkers[0] !== undefined
+        ? await servingSnapshotFor(oldWorkers[0]) : null;
+      if (requestLogCollectors.length > 0 && source === null) return null;
+      const activeCollectors = requestLogCollectors.filter(record =>
+        source?.aggregate.plugin_activations.some(activation => activation.plugin_name === record.name));
+      if (activeCollectors.length > 1) return null;
+      const collector = activeCollectors[0];
+      if (collector !== undefined && !collector.ingressPath) return null;
+      const logical = snapshot.aggregate.logical_configuration;
+      return {
+        drainTimeoutMs: resolvePublicationPolicy(logical.publication).drain_timeout_ms,
+        websocketMaxConnections: logical.websocket_max_connections === undefined ? DEFAULT_WEBSOCKET_MAX_CONNECTIONS : logical.websocket_max_connections,
+        websocketMaxMessageBytes: logical.websocket_max_message_bytes ?? DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES,
+        ...(collector?.ingressPath === undefined ? {} : { requestLogCollectorEntry: collector.ingressPath }),
+      };
+    };
     const pluginControlRoute = (request: Request) => {
       const match = /^\/api\/plugins\/([^/]+)\/control(\/.*)?$/.exec(new URL(request.url).pathname);
       const record = catalogRecords.find(value => value.name === match?.[1]);
@@ -2781,13 +2915,16 @@ export async function startMasterComposition(
       publicationTasks,
       serializeConfiguration: onlineConfiguration ? (operation) => publicationTasks.serializeConfiguration(operation) : undefined,
       prepareConfiguration: onlineConfiguration ? async (snapshot, mutationId, requestSignal, commit) => {
-        const unavailable = (error = 'control_recovering') => Response.json({ error }, { status: 503 });
-        if (runtimeStopping || publicationBlocked || ingressBootRecoveryGate.isActive() || !runtimeReady) return unavailable();
+        const unavailable = (reason: string) => Response.json({ error: 'control_recovering', reason }, { status: 503 });
+        const reason = onlinePublicationBlockingReason();
+        if (reason !== null) return unavailable(reason);
         const ingress = resources.ingressController!;
         const oldWorkers = trackedAdmission.snapshot();
-        const registry = ingress.trustedAdmissionRegistryIfFresh();
-        if (!matchAdmission(registry?.active, oldWorkers) || registry!.prepared !== null || registry!.retired.length !== 0
-          || await resources.repository!.getActivePublication() !== null) return unavailable();
+        if (await resources.repository!.getActivePublication() !== null) return unavailable('active_publication_in_progress');
+        const inPlaceRepository = inPlaceLedgerRepository(resources.repository!);
+        if (inPlaceRepository !== null && await inPlaceRepository.getActiveInPlacePublication() !== null) {
+          return unavailable('active_publication_in_progress');
+        }
         const preflightAbort = new AbortController();
         const abortPreflight = () => preflightAbort.abort(requestSignal.reason);
         requestSignal.addEventListener('abort', abortPreflight, { once: true });
@@ -2803,6 +2940,89 @@ export async function startMasterComposition(
         const work = (async (): Promise<CommitConfigurationResult | Response> => {
           let result: CommitConfigurationResult | Response | undefined;
           let commitError: unknown;
+          type InPlaceCandidate = Awaited<ReturnType<typeof evaluateInPlaceCandidate>>;
+          /** Runs the in-place state machine and maps its outcome onto the shared commit result. */
+          const runInPlaceCandidate = async (candidate: NonNullable<InPlaceCandidate>): Promise<MasterPublicationOutcome | null> => {
+            let releasePolicyQueue: (() => void) | undefined;
+            try {
+              let preparedPolicy: CandidateDataAdmission | undefined;
+              let activePolicyVersion: number | undefined;
+              if (durableState !== undefined) {
+                releasePolicyQueue = await acquireDataPublication();
+                activePolicyVersion = (await ingress.status()).dataAdmission?.version;
+                preparedPolicy = snapshotJsonGraph(await buildDataPolicy(snapshot)) as unknown as CandidateDataAdmission;
+                if (activePolicyVersion === undefined) throw new Error('active admission policy version is unavailable');
+                prospectivePolicy = { input: preparedPolicy, activeVersion: activePolicyVersion };
+              }
+              const candidateWorkers = oldWorkers.map(worker => Object.freeze({
+                ...worker, ...(worker.boot_nonce === undefined ? {} : { boot_nonce: worker.boot_nonce }),
+                revision: snapshot.revision, content_hash: snapshot.content_hash, plugin_catalog_hash: catalog.hash }));
+              const preparedIngress = await ingress.prepareInPlace({
+                workers: candidateWorkers, signal, handoffTimeoutMs: candidate.drainTimeoutMs,
+                websocketMaxConnections: candidate.websocketMaxConnections,
+                websocketMaxMessageBytes: candidate.websocketMaxMessageBytes, requestLogCollectorEntry: candidate.requestLogCollectorEntry,
+                preparedPolicy,
+              });
+              const outcome = await runInPlacePublication({
+                mutationId, snapshot, aggregate: snapshot.aggregate,
+                activatedPluginNames: snapshot.aggregate.plugin_activations.map(value => value.plugin_name),
+                workers: oldWorkers, preparedIngress,
+                repository: inPlaceRepository!, clock: dependencies.clock,
+                scheduler: publicationScheduler, drainTimeoutMs: candidate.drainTimeoutMs, signal,
+                dataAdmission: preparedPolicy,
+                markDraining: async () => { await resources.repository!.markDraining(mutationId, dependencies.clock.now()); },
+                commit: async (publication: PreparedInPlaceConfigurationPublication) => {
+                  requestSignal.removeEventListener('abort', abortPreflight);
+                  try {
+                    result = await commit(publication, signal, async () => {
+                      if (preparedPolicy !== undefined
+                        && !canonicalJsonEquals(preparedPolicy, await buildDataPolicy(snapshot))) return false;
+                      const { registry: fresh, dataAdmission } = await ingress.status();
+                      return matchAdmission(fresh.active, oldWorkers) && fresh.prepared !== null
+                        && admissionSetIdentity(fresh.prepared) === admissionSetIdentity(preparedIngress.admission)
+                        && fresh.retired.length === 0 && (fresh.logical_retired?.length ?? 0) === 0
+                        && (preparedPolicy === undefined || dataAdmission?.version === activePolicyVersion)
+                        && oldWorkers.every(worker => resources.workerFactory!.owns(worker.process));
+                    });
+                    if (result instanceof Response || (result.kind !== 'committed' && result.kind !== 'duplicate')) return false;
+                    const active = await resources.repository!.getActivePublication();
+                    if (active?.operation.mutation_id !== mutationId || active.snapshot.revision !== snapshot.revision
+                      || active.snapshot.content_hash !== snapshot.content_hash || !active.operation.prepare_started) return false;
+                    const ledger = await inPlaceRepository!.getInPlacePublication(mutationId);
+                    if (ledger === null || ledger.state !== 'cutover_pending') return false;
+                    durable = true;
+                    prospectiveCommitted = true;
+                    acknowledge(result);
+                    return true;
+                  } catch (error) {
+                    logger.error({ error: serializeErrorChain(error), mutationId, revision: snapshot.revision },
+                      'In-place configuration commit failed');
+                    commitError = error;
+                    return false;
+                  }
+                },
+                onCutoverConfirmed: (promoted, candidateAdmission) => {
+                  trackedAdmission.adoptCommitted(promoted, candidateAdmission);
+                  trackServing(promoted, snapshot);
+                  syncPluginControlAdmission();
+                },
+              });
+              if (outcome.kind === 'preflight_failed') return null;
+              if (outcome.kind === 'converged') {
+                if (outcome.operation === null) throw new Error('in-place publication converged without a durable operation');
+                return { kind: 'converged', http_status: 200, operation: outcome.operation, serving: outcome.serving };
+              }
+              if (outcome.kind === 'degraded') {
+                return { kind: 'degraded', http_status: 202, error_code: 'replacement_convergence_failed',
+                  recovery_disposition: 'retryable', failures: [], operation: outcome.operation, serving: outcome.serving };
+              }
+              return { kind: 'outcome_unknown', fatal: false, code: 'control_recovering',
+                error: outcome.error, serving: outcome.serving, pending: [] };
+            } finally {
+              prospectivePolicy = null;
+              releasePolicyQueue?.();
+            }
+          };
           prospectiveSnapshot = snapshot;
           for (const name of activeControlNames(snapshot, catalog)) if (prospectiveOnly(name)) prospectiveControls.add(name);
           try {
@@ -2812,13 +3032,15 @@ export async function startMasterComposition(
                 logger.warn({error:serializeErrorChain(error),mutationId}, 'Candidate control preflight failed');
                 return null;
               }
+              const inPlace = inPlaceRepository === null ? null : await evaluateInPlaceCandidate(snapshot, oldWorkers);
+              if (inPlace !== null) return await runInPlaceCandidate(inPlace);
               return baseCoordinator.publishPrepared!(snapshot, mutationId, oldWorkers, async workers => {
                 requestSignal.removeEventListener('abort', abortPreflight);
                 try {
                   const members = workers.map(publicationMember);
                   result = await commit({ pluginCatalogHash: catalog.hash, workers: members, retired }, signal, async () => {
                     const policy = prospectivePolicy;
-                    if (policy && JSON.stringify(policy.input) !== JSON.stringify(await buildDataPolicy(snapshot))) return false;
+                    if (policy && !canonicalJsonEquals(policy.input, await buildDataPolicy(snapshot))) return false;
                     const { registry: fresh, dataAdmission } = await ingress.status();
                     return matchAdmission(fresh.active, oldWorkers) && matchAdmission(fresh.prepared, workers)
                       && fresh.retired.length === 0 && (policy === null || dataAdmission?.version === policy.activeVersion)
@@ -2849,16 +3071,12 @@ export async function startMasterComposition(
             const committed = result !== undefined && !(result instanceof Response)
               && (result.kind === 'committed' || result.kind === 'duplicate');
             if (outcome !== null && (outcome.kind === 'outcome_unknown' || 'operation' in outcome)) {
-              if (outcome.kind === 'outcome_unknown') {
-                publicationBlocked = true;
-                if (outcome.fatal) runtime?.reportAsynchronousFailure(new MasterRuntimeError('publication_failed', 'prepared configuration publication failed', outcome));
-                else recoveryRunner?.wake(true);
-              } else consumePublicationRecovery(outcome);
+              applyPublicationOutcome('prepared', outcome, true);
             } else if (committed || (commitError !== undefined
               && (!(commitError instanceof ConfigRepositoryError) || commitError.code === 'result_unknown'))) {
               // A durable owner can exist even if the storage response was lost.
-              publicationBlocked = true;
-              recoveryRunner?.wake(true);
+              controlState.blockPublication();
+              observeHeldOwner();
             }
             if (commitError !== undefined && !committed) throw commitError;
             if (result !== undefined) return result;
@@ -2866,12 +3084,15 @@ export async function startMasterComposition(
               logger.warn({ mutationId, outcome: outcome.kind, ...(outcome.kind === 'startup_failed' ? { failures: outcome.failures } : {}) },
                 'Candidate configuration was not ready for publication');
             }
-            return unavailable('control_readiness_failed');
+            return Response.json({ error: 'control_readiness_failed' }, { status: 503 });
           } catch (error) {
-            if (!durable && isPublicationCancelled(error)) return unavailable();
+            if (!durable && isPublicationCancelled(error)) return unavailable('publication_cancelled');
+            if (error !== commitError) {
+              logger.error({ error: serializeErrorChain(error), mutationId, revision: snapshot.revision }, 'Prepared configuration publication failed');
+            }
             if (durable) {
-              publicationBlocked = true;
-              recoveryRunner?.wake(true);
+              controlState.blockPublication();
+              observeHeldOwner();
             }
             throw error;
           } finally {
@@ -2937,12 +3158,14 @@ export async function startMasterComposition(
         },
       },
       isMutationReady: mutationReadiness,
+      publicationBlockingReason: onlinePublicationBlockingReason,
       requestManualRecovery: (recoveryId, sourceMutationId, expectedRevision) => {
         if (recoveryRunner === null) return Promise.reject(new Error('configuration recovery runner is unavailable'));
         return recoveryRunner.requestManualRecovery(recoveryId, sourceMutationId, expectedRevision);
       },
-      isCleanupRecoveryReady: () => runtimeReady && !runtimeStopping && pluginStorageHealthy && configurationStorageHealthy
-        && !!resources.ingressController?.trustedAdmissionRegistryIfFresh(),
+      isCleanupRecoveryReady: () => controlState.isCleanupRecoveryReady({
+        ...storageHealth(), ingressRegistryFresh: !!resources.ingressController?.trustedAdmissionRegistryIfFresh(),
+      }),
       requestCleanupRecovery: async (requestId,mutationId,revision) => {
         const accepted = await resources.repository!.requestPublicationRetirementRetry(requestId,mutationId,revision,dependencies.clock.now());
         void publicationTasks.enqueueRecovery(async () => {
@@ -2952,9 +3175,9 @@ export async function startMasterComposition(
         });
         return accepted;
       },
-      isRecoveryReady: () => runtimeReady && !runtimeStopping && !publicationFatalReported
-        && pluginStorageHealthy && configurationStorageHealthy
-        && resources.ingressController?.isRecoveryReady() === true,
+      isRecoveryReady: () => controlState.isRecoveryReady({
+        ...storageHealth(), ingressRecoveryReady: resources.ingressController?.isRecoveryReady() === true,
+      }),
       runtimePublicationEvidence: () => {
         const trusted = resources.ingressController?.trustedActiveAdmissionIfFresh() ?? null;
         const tracked = trackedAdmission.snapshot();
@@ -3001,7 +3224,7 @@ export async function startMasterComposition(
         activeAdmission: () => resources.ingressController?.trustedActiveAdmissionIfFresh() ?? null,
         lookupExactSession: (identity) => resources.workerFactory?.lookupExactControlSession?.(identity) ?? null,
         now: dependencies.clock.now,
-        stopSignal: runtimePublicationEligible ? runtimePublicationAbort.signal : AbortSignal.abort('runtime unavailable'),
+        stopSignal: controlState.isPublicationEligible ? runtimePublicationAbort.signal : AbortSignal.abort('runtime unavailable'),
       }),
     });
     masterUIHandler = createMasterUIHandler({
@@ -3031,9 +3254,7 @@ export async function startMasterComposition(
       logger.error({error:serializeErrorChain(error)}, 'Master runtime failed');
       if (isDataRepairFailure(error) && configurationStorageHealthy && pluginStorageHealthy
         && resources.stats?.healthy?.() !== false) {
-        publicationFatalReported = true;
-        publicationBlocked = true;
-        admissionRecovering = true;
+        controlState.markDataPlaneFatal();
         ingressBootRecoveryGate.activate();
         stopDataRecovery();
         void publicationTasks.stop().catch(failure => logger.error({error:serializeErrorChain(failure)}, 'Data publication stop failed'));
@@ -3044,8 +3265,8 @@ export async function startMasterComposition(
         return;
       }
       stopAcceptingRecovery();
-      startupRecoveryFailure ??= error;
-      if (runtimeStarted) void publicShutdown().catch(() => undefined);
+      controlState.recordStartupRecoveryFailure(error);
+      if (controlState.hasStarted) void publicShutdown().catch(() => undefined);
     };
     const baseRuntime = dependencies.createRuntime({
       onFailure: handleRuntimeFailure,
@@ -3074,7 +3295,7 @@ export async function startMasterComposition(
       ingressBootRecoveryGate,
       onWorkerUnavailable: (process) => {
         if (!trackedAdmission.snapshot().some((worker) => worker.process === process)) return;
-        admissionRecovering = true;
+        controlState.setAdmissionRecovering(true);
         syncPluginControlAdmission();
         if (!ingressBootRecoveryGate.isActive()) recoveryRunner?.wake();
       },
@@ -3098,7 +3319,7 @@ export async function startMasterComposition(
           if (errors.length > 0) throw new AggregateError(errors, 'master ancillary shutdown failed');
         },
       },
-      allowReadOnlyRecovery: () => admissionRecovering && startupServing === null
+      allowReadOnlyRecovery: () => controlState.admissionRecovering && startupServing === null
         && resources.ingressController?.hasTrustedActiveAdmission() === true,
       pluginControlBridge: resources.pluginControlBridge ?? undefined,
       pluginControlSubscriptions: resources.pluginControlSubscriptions ?? undefined,
@@ -3122,7 +3343,7 @@ export async function startMasterComposition(
         stopAcceptingRecovery();
         resources.listener?.stopAccepting?.();
         const errors: unknown[] = [];
-        const startupCleanup = daemonBootstrap === null ? !runtimeReady : !handlerReady && !diskPublished;
+        const startupCleanup = daemonBootstrap === null ? !controlState.hasReachedReady : !handlerReady && !diskPublished;
         if (startupCleanup && baseRuntime.shutdownAfterStartupFailure === undefined && resources.ingressController !== null) {
           try { await resources.ingressController.disconnect(); } catch (error) { errors.push(error); }
         }
@@ -3260,18 +3481,18 @@ export async function startMasterComposition(
     if (dependencies.runtimeRecovery !== undefined && dependencies.runtimeRecovery.state !== 'healthy') {
       throw new ComponentRecoveryStopped(dependencies.runtimeRecovery.reason ?? 'startup_failure');
     }
-    runtimeStarted = true;
+    controlState.markStarted();
     await recoveryRunner.start();
-    if (startupRecoveryFailure !== null) throw startupRecoveryFailure;
+    if (controlState.startupRecoveryFailure !== null) throw controlState.startupRecoveryFailure;
     await publishDataState().catch(error => logger.warn({error:serializeErrorChain(error)}, 'Runtime policy publication degraded'));
     if (dependencies.runtimeRecovery !== undefined && dependencies.runtimeRecovery.state !== 'healthy') {
       throw new ComponentRecoveryStopped(dependencies.runtimeRecovery.reason ?? 'startup_failure');
     }
-    runtimePublicationEligible = true;
+    controlState.markPublicationEligible();
     publicationTasks.wake();
     await resources.workerFactory.markCommitted(trackedAdmission.snapshot().map(({ process }) => process));
     syncPluginControlAdmission();
-    runtimeReady = true;
+    if (controlState.markReady()) void recoveryRunner.wake(true);
     const signals = dependencies.installSignalHandlers({ shutdown: coordinateShutdown });
     publicShutdown = signals.shutdown;
     requestShutdown = signals.shutdown;

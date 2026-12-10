@@ -1,6 +1,6 @@
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import { parseConfigWorkerMessage } from './worker-messages';
-import { sameProcessIdentity, samePublicationIdentity } from './message-fields';
+import { sameProcessIdentity, samePublicationIdentity, samePublicationPolicy } from './message-fields';
 import {
   ConfigPublicationMessageError,
   type ConfigPublicationIdentity,
@@ -189,7 +189,7 @@ export function waitForDrainAck(options: DrainWaitOptions): DrainWaitHandle {
             && message.revision === worker.revision && message.content_hash === worker.content_hash
             && message.plugin_catalog_hash === worker.plugin_catalog_hash
             && samePublicationIdentity(message.publication, worker.publication)
-            && message.drain_id === drainId && JSON.stringify(message.policy) === JSON.stringify(policy);
+            && message.drain_id === drainId && samePublicationPolicy(message.policy, policy);
           if (exact) matchedMessage = message;
           if (phase === 'started') finish(exact ? null : { slot: process.slot, code: 'mismatched_message',
             detail: 'worker drain-start identity mismatch', recovery_disposition: 'deterministic_protocol_failure' });
@@ -200,7 +200,7 @@ export function waitForDrainAck(options: DrainWaitOptions): DrainWaitHandle {
             && message.boot_nonce === bootNonce && message.revision === worker.revision
             && message.content_hash === worker.content_hash && message.plugin_catalog_hash === worker.plugin_catalog_hash
             && samePublicationIdentity(message.publication, worker.publication)
-            && message.drain_id === drainId && JSON.stringify(message.policy) === JSON.stringify(policy);
+            && message.drain_id === drainId && samePublicationPolicy(message.policy, policy);
           if (exact) matchedMessage = message;
           if (phase === 'started' && exact) { finish(null); return; }
           finish(!exact ? { slot: process.slot, code: 'mismatched_message',
@@ -219,7 +219,7 @@ export function waitForDrainAck(options: DrainWaitOptions): DrainWaitHandle {
           && message.boot_nonce === bootNonce
           && message.revision === worker.revision && message.content_hash === worker.content_hash
           && message.plugin_catalog_hash === worker.plugin_catalog_hash
-          && message.drain_id === drainId && JSON.stringify(message.policy) === JSON.stringify(policy)
+          && message.drain_id === drainId && samePublicationPolicy(message.policy, policy)
           && samePublicationIdentity(message.publication, worker.publication);
         if (exact) matchedMessage = message;
         finish(exact ? null : { slot: process.slot, code: 'mismatched_message',

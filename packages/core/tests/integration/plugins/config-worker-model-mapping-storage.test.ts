@@ -78,12 +78,15 @@ test('production config worker uses signed isolated storage while model-mapping 
       const lifecycle = createConfigWorkerLifecycle({
         transportSecret: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
         ownerId: ${JSON.stringify(`${workerIdentity.process_instance_id}:${workerIdentity.boot_nonce}`)},
+        bootNonce: ${JSON.stringify(workerIdentity.boot_nonce)},
+        expectedIngressBootNonce: ${JSON.stringify(serverIdentity.boot_nonce)},
         services: emptyCatalogServiceHost(),
       });
       const started = await lifecycle.start(
         { config_version: 4, plugins: [{ name: 'model-mapping', enabled: true }, { name: 'models-dev', enabled: true }], routes: [] },
         {
-          command: 'start-current-config-worker', master_generation: 'master', worker_instance_id: 'worker',
+          command: 'start-current-config-worker', master_generation: ${JSON.stringify(workerIdentity.master_generation)},
+          worker_instance_id: ${JSON.stringify(workerIdentity.process_instance_id)},
           worker_slot: 1, revision: 1, content_hash: 'sha256:${'a'.repeat(64)}',
           plugin_catalog_hash: 'sha256:${'b'.repeat(64)}', aggregate: {},
           activated_plugin_names: ['model-mapping', 'models-dev'], publication: null,

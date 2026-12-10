@@ -1,5 +1,5 @@
 import { logger } from '../../src/logger';
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import {
   MasterIngressController,
   type IngressProcessIdentityControl,
@@ -7,7 +7,7 @@ import {
   type MasterIngressRecoveryResult,
 } from '../../src/ingress/master-controller';
 import { credentialFromSerialized, IngressAdmissionRegistry, IngressControllerClient, IngressSupervisionHttpServer, type IngressStatusPayload } from '../../src/ingress';
-import { deriveSupervisionProcessKey, type ProcessIdentity } from '../../src/supervision';
+import { deriveSupervisionProcessKey, SupervisionProtocolError, type ProcessIdentity } from '../../src/supervision';
 import type { CapturedProcessIdentity, ProcessIdentityProbe } from '../../src/master-runtime/process-identity';
 import type { ServingConfigWorker } from '../../src/config-publication';
 import { admissionSetIdentity, admissionSetRetiredId, type AdmissionSet } from '../../src/ingress/admission-set';
@@ -2255,3 +2255,236 @@ for (const scenario of ['unknown', 'threw'] as const) {
     await controller.disconnect();
   });
 }
+
+
+describe('in-place admission controller', () => {
+  const WORKER_ID = '40000000-0000-4000-8000-000000000001';
+  const BOOT = '50000000-0000-4000-8000-000000000001';
+  const INGRESS_ID = identity('21000000-0000-4000-8000-000000000001', '31000000-0000-4000-8000-000000000001');
+  const OTHER_HASH = `sha256:${'c'.repeat(64)}` as const;
+
+  function activeSet(sequence = 1, revision = sequence): AdmissionSet {
+    return {
+      master_generation: GENERATION, websocket_max_connections: 512, websocket_max_message_bytes: 16 * 1024 * 1024,
+      admission_sequence: sequence, revision, content_hash: HASH, plugin_catalog_hash: CATALOG,
+      workers: [{ master_generation: GENERATION, worker_instance_id: WORKER_ID, boot_nonce: BOOT, worker_slot: 0, private_port: 40_000 }],
+    };
+  }
+
+  function secondWorker(): ServingConfigWorker {
+    return { ...worker(), revision: 2, content_hash: OTHER_HASH } as ServingConfigWorker;
+  }
+
+  function logicalEntry(set: AdmissionSet, pending = 0) {
+    return { admission: set, retired_id: admissionSetRetiredId(set), pending, complete: pending === 0 };
+  }
+
+  function afterCutover(second: AdmissionSet, first: AdmissionSet, pending = 0): IngressStatusPayload['registry'] {
+    return {
+      active: second, prepared: null, retired: [], logical_retired: [logicalEntry(first, pending)],
+      handoff: { retired_id: admissionSetRetiredId(first), pending, complete: pending === 0, remaining_ms: 1_000 },
+    };
+  }
+
+  function attachedController(
+    client: Partial<IngressControllerClient>,
+    active: AdmissionSet,
+    monotonic: () => number = () => 1_000,
+  ): { readonly controller: MasterIngressController; readonly internal: Record<string, any> } {
+    const controller = new MasterIngressController({ ...options(), monotonicNow: monotonic });
+    attachFake(controller, client);
+    const internal = controller as unknown as Record<string, any>;
+    internal.trustedStatus = status({ active, prepared: null, retired: [] });
+    internal.trustedStatusAt = 1_000;
+    internal.trustedStatusAuthority = { controller_id: '30000000-0000-4000-8000-000000000001', controller_epoch: 1 };
+    internal.leaseDeadline = 10_000;
+    internal.authenticatedIngressIdentity = INGRESS_ID;
+    internal.admissionSequence = active.admission_sequence;
+    return { controller, internal };
+  }
+
+  test('rejects an incompatible candidate locally without a request and exposes the previous version', async () => {
+    const first = activeSet(1);
+    const commands: unknown[][] = [];
+    const { controller, internal } = attachedController({
+      command: async (...args: unknown[]) => { commands.push(args); return { kind: 'settled', result: { operation: 'prepared' } }; },
+      status: async () => status({ active: first, prepared: null, retired: [] }),
+    }, first);
+    try {
+      for (const candidate of [
+        { ...secondWorker(), boot_nonce: '50000000-0000-4000-8000-000000000009' },
+        { ...secondWorker(), private_port: 40_002 },
+        { ...secondWorker(), plugin_catalog_hash: `sha256:${'d'.repeat(64)}` as const },
+      ]) {
+        expect(() => controller.prepareInPlace({ workers: [candidate as ServingConfigWorker] })).toThrow(/in-place cutover/);
+      }
+      expect(commands).toHaveLength(0);
+      expect(internal.admissionSequence).toBe(1);
+
+      const handle = await controller.prepareInPlace({ workers: [secondWorker()] });
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.[2]).toBe('/prepare');
+      expect(commands[0]?.[3]).toMatchObject({ mode: 'in_place', admission: { admission_sequence: 2, revision: 2 } });
+      expect(handle.admission).toMatchObject({ admission_sequence: 2, revision: 2, content_hash: OTHER_HASH });
+      expect(handle.previousActive).toEqual(first);
+      expect(handle.ingressIdentity).toEqual(INGRESS_ID);
+    } finally { await controller.disconnect(); }
+  });
+
+  test('an unlimited connection limit is forwarded unchanged instead of the default', async () => {
+    const first = { ...activeSet(1), websocket_max_connections: null };
+    const second = { ...activeSet(2, 2), websocket_max_connections: null };
+    const commands: unknown[][] = [];
+    const { controller } = attachedController({
+      command: async (...args: unknown[]) => { commands.push(args); return { kind: 'settled', result: { operation: 'prepared' } }; },
+      status: async () => status({ active: first, prepared: null, retired: [] }),
+    }, first);
+    try {
+      const handle = await controller.prepareInPlace({ workers: [secondWorker()], websocketMaxConnections: null });
+      expect(handle.admission.websocket_max_connections).toBeNull();
+      expect(handle.admission.websocket_max_message_bytes).toBe(16 * 1024 * 1024);
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.[3]).toMatchObject({ mode: 'in_place', admission: { websocket_max_connections: null } });
+    } finally { await controller.disconnect(); }
+  });
+
+  test('a lost commit ACK is confirmed by signed status and keeps the controller attached', async () => {
+    const first = activeSet(1);
+    let second: AdmissionSet = activeSet(2, 2);
+    const commands: string[] = [];
+    let registry: IngressStatusPayload['registry'] = { active: first, prepared: null, retired: [] };
+    const { controller } = attachedController({
+      command: async (...args: unknown[]) => {
+        const path = args[2] as string;
+        commands.push(path);
+        if (path === '/prepare') {
+          second = (args[3] as { admission: AdmissionSet }).admission;
+          registry = { active: first, prepared: second, retired: [] };
+          return { kind: 'settled' };
+        }
+        if (path === '/commit') {
+          // The ingress applied the cutover, but the ACK was lost on the wire.
+          registry = afterCutover(second, first);
+          throw new Error('commit ACK lost');
+        }
+        throw new Error(`unexpected command ${path}`);
+      },
+      status: async () => status(registry),
+      lease: async () => status(registry),
+      fence: async () => status(registry),
+    }, first);
+    try {
+      const handle = await controller.prepareInPlace({ workers: [secondWorker()] });
+      await handle.commit();
+      // The lost ACK pauses mutations, but the commit is never resent: signed status
+      // alone proves the cutover, and readiness remains gated until recovery renews.
+      expect(commands).toEqual(['/prepare', '/commit']);
+      expect(controller.currentState).toBe('control_recovering');
+      expect(controller.trustedActiveAdmission()).toEqual(second);
+      expect(controller.mutationReadiness()).toEqual({ ready: false, reason: 'not_attached' });
+    } finally { await controller.disconnect(); }
+  });
+
+  test('a busy logical release keeps the trusted state and leaves the old version pending', async () => {
+    const first = activeSet(1);
+    const second = activeSet(2, 2);
+    const registry = afterCutover(second, first, 1);
+    const paths: string[] = [];
+    const { controller } = attachedController({
+      command: async (...args: unknown[]) => {
+        paths.push(args[2] as string);
+        throw new SupervisionProtocolError('admission_busy' as never, 'logically retired admission still has pending requests');
+      },
+      status: async () => status(registry),
+    }, second);
+    try {
+      const handle = await controller.recoverInPlaceAdmission(second, first);
+      await expect(handle.releaseLogicalRetired()).rejects.toMatchObject({ code: 'admission_busy' });
+      expect(paths).toEqual(['/release-logical-retired']);
+      expect(controller.currentState).toBe('attached');
+      expect(controller.trustedActiveAdmissionIfFresh()).toEqual(second);
+      expect(controller.mutationReadiness()).toEqual({ ready: false, reason: 'retired_pending' });
+    } finally { await controller.disconnect(); }
+  });
+
+  test('a lost release ACK is confirmed by signed status and restores mutation readiness', async () => {
+    const first = activeSet(1);
+    const second = activeSet(2, 2);
+    const paths: string[] = [];
+    let registry: IngressStatusPayload['registry'] = afterCutover(second, first);
+    const { controller } = attachedController({
+      command: async (...args: unknown[]) => {
+        const path = args[2] as string;
+        paths.push(path);
+        if (path === '/release-logical-retired') {
+          // The ingress released the version, but the ACK was lost on the wire.
+          registry = { active: second, prepared: null, retired: [], logical_retired: [], handoff: null };
+          throw new Error('release ACK lost');
+        }
+        throw new Error(`unexpected command ${path}`);
+      },
+      status: async () => status(registry),
+      lease: async () => status(registry),
+    }, second);
+    try {
+      const handle = await controller.recoverInPlaceAdmission(second, first);
+      await handle.releaseLogicalRetired();
+      expect(paths).toEqual(['/release-logical-retired']);
+      expect(controller.currentState).toBe('attached');
+      // The failed command dropped freshness evidence, so the next mutation waits for
+      // the renewal cadence even though the release itself is confirmed.
+      expect(controller.mutationReadiness()).toEqual({ ready: false, reason: 'lease_margin' });
+    } finally { await controller.disconnect(); }
+  });
+
+  test('a new ingress boot fences every method of an in-place handle', async () => {
+    const first = activeSet(1);
+    const paths: string[] = [];
+    const { controller, internal } = attachedController({
+      command: async (...args: unknown[]) => { paths.push(args[2] as string); return { kind: 'settled' }; },
+      status: async () => status({ active: first, prepared: activeSet(2, 2), retired: [] }),
+    }, first);
+    try {
+      const handle = await controller.prepareInPlace({ workers: [secondWorker()] });
+      internal.acceptNewBoot(INGRESS_ID, identity('21000000-0000-4000-8000-000000000002', '31000000-0000-4000-8000-000000000002'), undefined, status(), 'adopted');
+      await expect(handle.commit()).rejects.toMatchObject({ code: 'stale_boot' });
+      await expect(handle.abort()).rejects.toMatchObject({ code: 'stale_boot' });
+      await expect(handle.handoffStatus()).rejects.toMatchObject({ code: 'stale_boot' });
+      await expect(handle.releaseLogicalRetired()).rejects.toMatchObject({ code: 'stale_boot' });
+      expect(paths).toEqual(['/prepare']);
+    } finally { await controller.disconnect(); }
+  });
+
+  test('a recovered in-place handle only observes and releases', async () => {
+    const first = activeSet(1);
+    const second = activeSet(2, 2);
+    const paths: string[] = [];
+    let registry: IngressStatusPayload['registry'] = afterCutover(second, first);
+    const { controller } = attachedController({
+      command: async (...args: unknown[]) => {
+        const path = args[2] as string;
+        paths.push(path);
+        if (path === '/release-logical-retired') {
+          expect(args[3]).toEqual(first);
+          registry = { active: second, prepared: null, retired: [], logical_retired: [], handoff: null };
+          return { kind: 'settled', result: { operation: 'logical-retired-released' } };
+        }
+        throw new Error(`unexpected command ${path}`);
+      },
+      status: async () => status(registry),
+    }, second);
+    try {
+      const handle = await controller.recoverInPlaceAdmission(second, first);
+      expect(handle.admission).toEqual(second);
+      expect(handle.previousActive).toEqual(first);
+      await expect(handle.commit()).rejects.toMatchObject({ code: 'invalid_options' });
+      await expect(handle.abort()).rejects.toMatchObject({ code: 'invalid_options' });
+      expect(await handle.handoffStatus()).toMatchObject({ retired_id: admissionSetRetiredId(first), pending: 0, complete: true });
+      await handle.releaseLogicalRetired();
+      expect(paths).toEqual(['/release-logical-retired']);
+      expect(controller.currentState).toBe('attached');
+      await expect(handle.handoffStatus()).rejects.toMatchObject({ code: 'control_recovering' });
+      expect(controller.mutationReadiness()).toEqual({ ready: true });
+    } finally { await controller.disconnect(); }
+  });
+});

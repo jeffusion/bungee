@@ -29,6 +29,7 @@ type CurrentStartupOptions = {
   readonly workerFactory: ConfigPublicationWorkerFactory;
   readonly workerCount: number;
   readonly scheduler: PublicationScheduler;
+  readonly monotonicNowMs?: () => number;
   readonly applyTimeoutMs: number;
   readonly drainTimeoutMs: number;
   readonly identities: ProcessIdentityAllocator;
@@ -216,7 +217,7 @@ export async function runCurrentStartup(
         throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
         if (options.retireWorkers.length > 0) {
           const drainEvidence = await drainWorkersUntilKnown(options.retireWorkers, options.scheduler,
-            publicationPolicy, () => throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent));
+            publicationPolicy, () => throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent), options.monotonicNowMs);
           throwIfPublicationCancelled(options.signal, admissionCommitMayHaveBeenSent);
           const drainErrors = drainFailures(drainEvidence);
           if (!allDrainExitsConfirmed(drainEvidence)) {

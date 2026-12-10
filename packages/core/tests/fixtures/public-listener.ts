@@ -6,6 +6,7 @@ import type {
   ServingConfigWorker,
 } from '../../src/config-publication';
 import type { AdmittedWorkerSelector } from '../../src/public-listener';
+import { servingTargetForWorker } from '../../src/public-listener';
 
 const MASTER_GENERATION = '90000000-0000-4000-8000-000000000001';
 const CONTENT_HASH: Sha256Digest = `sha256:${'a'.repeat(64)}`;
@@ -47,6 +48,9 @@ export function localAdmissionSelector(
   select: () => ServingConfigWorker | null,
 ): AdmittedWorkerSelector {
   return {
-    acquire: () => ({ worker: select(), release() {} }),
+    acquire: () => {
+      const worker = select();
+      return { worker, servingTarget: worker === null ? undefined : servingTargetForWorker(worker), release() {} };
+    },
   };
 }

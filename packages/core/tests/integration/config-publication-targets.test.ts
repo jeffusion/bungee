@@ -11,6 +11,7 @@ import {
   hashConfigurationContent,
 } from '../../src/config-storage';
 import { migrateConfigurationDatabase } from '../../src/config-storage/migrations';
+import { prepareCommitCommand } from '../../src/config-storage/prepared-command';
 import { prepareConfigurationRuntimeCutover } from '../../src/config-storage/config-repository';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
@@ -1039,5 +1040,278 @@ describe('publication safety barriers', () => {
     const owner = claim(repository, CREATED_AT + 3);
     expect(owner.operation).toMatchObject({ mutation_id: 'new-r3', committed_revision: 3 });
     expect(repository.getOperation('old-r2')).toMatchObject({ state: 'superseded' });
+  });
+});
+
+describe('in-place publication ledger and commit binding', () => {
+  const CANDIDATE = { ...VALUE, logical_configuration: { ...VALUE.logical_configuration, log_level: 'debug' } };
+  const MASTER_GENERATION = uuid('1');
+  const INGRESS_INSTANCE = uuid('3');
+  const INGRESS_BOOT = uuid('4');
+  const PREVIOUS_HASH = hashConfigurationContent(VALUE) as Sha256Digest;
+  const CANDIDATE_HASH = hashConfigurationContent(CANDIDATE) as Sha256Digest;
+
+  function admission(revision: number, contentHash: Sha256Digest, slot: number, sequence: number) {
+    return {
+      websocket_max_connections: 128,
+      websocket_max_message_bytes: 1_048_576,
+      master_generation: MASTER_GENERATION,
+      admission_sequence: sequence,
+      revision,
+      content_hash: contentHash,
+      plugin_catalog_hash: CATALOG,
+      workers: [{
+        master_generation: MASTER_GENERATION,
+        worker_instance_id: uuid(String(20 + slot)),
+        boot_nonce: uuid(String(30 + slot)),
+        worker_slot: slot,
+        private_port: 4_100 + slot,
+      }],
+    };
+  }
+
+  function publication(revision: number, contentHash: Sha256Digest, slot = 0) {
+    const previous = admission(revision - 1, PREVIOUS_HASH, slot, Number(revision) * 10 - 1);
+    const candidate = admission(revision, contentHash, slot, Number(revision) * 10);
+    return {
+      mode: 'in_place' as const,
+      pluginCatalogHash: CATALOG,
+      previousRevision: revision - 1,
+      previousContentHash: PREVIOUS_HASH,
+      ingressInstanceId: INGRESS_INSTANCE,
+      ingressBootNonce: INGRESS_BOOT,
+      previousAdmission: previous,
+      candidateAdmission: candidate,
+      workerProofs: candidate.workers.map(worker => ({
+        identity: { master_generation: worker.master_generation, worker_instance_id: worker.worker_instance_id,
+          worker_slot: worker.worker_slot },
+        boot_nonce: worker.boot_nonce, pid: 500 + worker.worker_slot, private_port: worker.private_port,
+        kernel_boot_id: 'linux:22222222-2222-4222-8222-222222222222',
+        prepared_revision: revision, prepared_content_hash: contentHash, prepared_plugin_catalog_hash: CATALOG,
+      })),
+    };
+  }
+
+  function inPlaceCommit(repository: ConfigRepository, mutationId: string, expectedRevision: number,
+    aggregate = CANDIDATE, slots: readonly number[] = [0]) {
+    return repository.commitPrepared(prepareCommitCommand({
+      mutation_id: mutationId, expected_revision: expectedRevision, aggregate,
+      kind: 'config', created_at: CREATED_AT, target_worker_slots: slots,
+    }), publication(expectedRevision + 1, hashConfigurationContent(aggregate) as Sha256Digest, slots[0]!));
+  }
+
+  test('upgrades from v12 and keeps the ledger row immutable once terminal', () => {
+    const db = new Database(':memory:');
+    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, -1));
+    expect(db.query<{ v: number }, []>('SELECT max(version) AS v FROM schema_migrations').get()!.v).toBe(12);
+    migrateConfigurationDatabase(db);
+    expect(verifySchemaFingerprint(db, CONFIG_MIGRATIONS.at(-1)!.version, CONFIG_MIGRATIONS)).toBeUndefined();
+    db.close();
+
+    const { repository } = open();
+    inPlaceCommit(repository, 'ledger-r2', 1);
+    expect(repository.getInPlacePublication('ledger-r2')).toMatchObject({ state: 'cutover_pending' });
+    const sql = repository.getDatabase();
+
+    expect(() => sql.run('DELETE FROM configuration_in_place_publications')).toThrow('history is immutable');
+    expect(() => sql.run("UPDATE configuration_in_place_publications SET previous_revision=previous_revision+1")).toThrow('identity is immutable');
+    expect(() => sql.run("UPDATE configuration_in_place_publications SET worker_proofs_json='[]'")).toThrow('identity is immutable');
+    repository.markInPlacePublicationCutoverConfirmed('ledger-r2', CREATED_AT + 1);
+    repository.markInPlacePublicationSealed('ledger-r2', CREATED_AT + 2);
+    repository.markInPlacePublicationReleased('ledger-r2', CREATED_AT + 3);
+    expect(() => sql.run("UPDATE configuration_in_place_publications SET updated_at=updated_at+1")).toThrow('terminal in-place publication is immutable');
+    // The owner must be released before another publication may bind.
+    repository.markDraining('ledger-r2', CREATED_AT + 3);
+    repository.finalizePublication('ledger-r2', { outcome: 'converged', in_place_released: true }, CREATED_AT + 4);
+
+    inPlaceCommit(repository, 'ledger-r3', 2, CANDIDATE, [0]);
+    repository.markInPlacePublicationAborted('ledger-r3', CREATED_AT + 5);
+    expect(repository.getInPlacePublication('ledger-r3')).toMatchObject({ state: 'aborted' });
+    expect(() => repository.getDatabase().run("UPDATE configuration_in_place_publications SET state='sealed' WHERE mutation_id='ledger-r3'"))
+      .toThrow('terminal in-place publication is immutable');
+  });
+
+  test('binds operation, worker attempts and the ledger in one transaction without retirement or launch records', () => {
+    const { repository } = open();
+    expect(inPlaceCommit(repository, 'bind-r2', 1).kind).toBe('committed');
+
+    expect(repository.getSnapshot().revision).toBe(2);
+    expect(repository.getOperationState('bind-r2')).toMatchObject({
+      operation: { state: 'publishing', prepare_started: true, committed_revision: 2 },
+      workers: [{ worker_slot: 0, state: 'converged', attempt_no: 1, applied_revision: 2 }],
+    });
+    expect(repository.getInPlacePublication('bind-r2')).toMatchObject({
+      state: 'cutover_pending', previous_revision: 1, previous_content_hash: PREVIOUS_HASH,
+      plugin_catalog_hash: CATALOG, ingress_instance_id: INGRESS_INSTANCE, ingress_boot_nonce: INGRESS_BOOT,
+    });
+    expect(repository.getActiveInPlacePublication()?.mutation_id).toBe('bind-r2');
+    expect(repository.getPublicationRetirement('bind-r2')).toBeNull();
+    expect(repository.getPublicationServingSet('bind-r2', 0)).toBeNull();
+    expect(repository.getUnsettledWorkerLaunches()).toEqual([]);
+    expect(repository.getWorkerLaunchInventory()).toEqual([]);
+  });
+
+  test('rolls the whole commit back when the in-place evidence does not match', () => {
+    const { repository } = open();
+    const base = {
+      mutation_id: 'rollback-r2', expected_revision: 1, aggregate: CANDIDATE,
+      kind: 'config' as const, created_at: CREATED_AT, target_worker_slots: [0],
+    };
+    const valid = publication(2, CANDIDATE_HASH);
+    const prepared = prepareCommitCommand(base);
+
+    expect(() => repository.commitPrepared(prepared, { ...valid, previousRevision: 5 })).toThrow('does not match configuration commit');
+    expect(() => repository.commitPrepared(prepared, { ...valid,
+      candidateAdmission: { ...valid.candidateAdmission, content_hash: OTHER_CATALOG } })).toThrow('does not match configuration commit');
+    expect(() => repository.commitPrepared(prepared, { ...valid,
+      candidateAdmission: { ...valid.candidateAdmission, admission_sequence: valid.previousAdmission.admission_sequence } }))
+      .toThrow('admission sequence must advance');
+    expect(() => repository.commitPrepared(prepared, { ...valid,
+      workerProofs: [{ ...valid.workerProofs[0]!, prepared_revision: 9 }] })).toThrow('does not match configuration commit');
+    expect(() => repository.commitPrepared(prepared, { ...valid,
+      workerProofs: [{ ...valid.workerProofs[0]!, identity: { ...valid.workerProofs[0]!.identity, worker_slot: 3 } }] }))
+      .toThrow('does not match configuration commit');
+
+    expect(repository.getSnapshot().revision).toBe(1);
+    expect(repository.getOperation('rollback-r2')).toBeNull();
+    expect(repository.getInPlacePublication('rollback-r2')).toBeNull();
+    expect(repository.getActiveInPlacePublication()).toBeNull();
+  });
+
+  test('blocks a newer target until the in-place ledger is terminal', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'block-r2', 1);
+    commit(repository, 'block-r3', 2);
+
+    // While the owner is live, claim answers with the owner and never reaches the newer target.
+    expect(claim(repository, CREATED_AT + 1).operation.mutation_id).toBe('block-r2');
+    repository.markInPlacePublicationCutoverConfirmed('block-r2', CREATED_AT + 1);
+    expect(claim(repository, CREATED_AT + 2).operation.mutation_id).toBe('block-r2');
+    repository.markInPlacePublicationSealed('block-r2', CREATED_AT + 2);
+    expect(claim(repository, CREATED_AT + 3).operation.mutation_id).toBe('block-r2');
+
+    repository.markDraining('block-r2', CREATED_AT + 3);
+    repository.markInPlacePublicationReleased('block-r2', CREATED_AT + 4);
+    repository.finalizePublication('block-r2', { outcome: 'converged', in_place_released: true }, CREATED_AT + 5);
+    expect(claim(repository, CREATED_AT + 6).operation.mutation_id).toBe('block-r3');
+  });
+
+  test('blocks a claim while an in-place ledger stays open without a publication owner', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'block-barrier-r2', 1);
+    commit(repository, 'block-barrier-r3', 2);
+    // Simulate a master that lost its owner (e.g. after a restart) while the ledger was never closed.
+    repository.getDatabase().run("UPDATE configuration_operations SET state='degraded',result_status=202,error_code='control_readiness_failed',error_detail='simulated' WHERE mutation_id='block-barrier-r2'");
+
+    expect(() => claim(repository, CREATED_AT + 1)).toThrow('blocked by an active in-place publication');
+    repository.markInPlacePublicationCutoverConfirmed('block-barrier-r2', CREATED_AT + 1);
+    expect(() => claim(repository, CREATED_AT + 2)).toThrow('blocked by an active in-place publication');
+    repository.markInPlacePublicationSealed('block-barrier-r2', CREATED_AT + 2);
+    expect(() => claim(repository, CREATED_AT + 3)).toThrow('blocked by an active in-place publication');
+    expect(repository.getActivePublication()).toBeNull();
+
+    repository.markInPlacePublicationReleased('block-barrier-r2', CREATED_AT + 3);
+    expect(claim(repository, CREATED_AT + 4).operation.mutation_id).toBe('block-barrier-r3');
+  });
+
+  test('enforces strict transitions and keeps terminal ledgers idempotent', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'chain-r2', 1);
+
+    expect(() => repository.markInPlacePublicationSealed('chain-r2', CREATED_AT + 1)).toThrow('cannot move from cutover_pending to sealed');
+    expect(() => repository.markInPlacePublicationReleased('chain-r2', CREATED_AT + 1)).toThrow('cannot move from cutover_pending to released');
+    const confirmed = repository.markInPlacePublicationCutoverConfirmed('chain-r2', CREATED_AT + 1);
+    expect(repository.markInPlacePublicationCutoverConfirmed('chain-r2', CREATED_AT + 2)).toEqual(confirmed);
+    expect(() => repository.markInPlacePublicationReleased('chain-r2', CREATED_AT + 2)).toThrow('cannot move from cutover_confirmed to released');
+    expect(() => repository.markInPlacePublicationAborted('chain-r2', CREATED_AT + 2)).toThrow('cannot be aborted');
+    expect(() => repository.markInPlacePublicationCutoverConfirmed('chain-r2', CREATED_AT)).toThrow('timestamp regressed');
+
+    repository.markInPlacePublicationSealed('chain-r2', CREATED_AT + 3);
+    repository.markInPlacePublicationReleased('chain-r2', CREATED_AT + 4);
+    expect(repository.markInPlacePublicationReleased('chain-r2', CREATED_AT + 5)).toMatchObject({ state: 'released' });
+    expect(repository.markInPlacePublicationSealed('chain-r2', CREATED_AT + 5)).toMatchObject({ state: 'released' });
+    expect(() => repository.markInPlacePublicationAborted('chain-r2', CREATED_AT + 5)).toThrow(ConfigRepositoryError);
+  });
+
+  test('aborted ledgers never confirm and only a pending ledger may abort', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'abort-r2', 1);
+    expect(repository.markInPlacePublicationAborted('abort-r2', CREATED_AT + 1)).toMatchObject({ state: 'aborted' });
+    expect(repository.markInPlacePublicationAborted('abort-r2', CREATED_AT + 2)).toMatchObject({ state: 'aborted' });
+    expect(() => repository.markInPlacePublicationCutoverConfirmed('abort-r2', CREATED_AT + 2)).toThrow(ConfigRepositoryError);
+    expect(() => repository.markInPlacePublicationSealed('abort-r2', CREATED_AT + 2)).toThrow(ConfigRepositoryError);
+    expect(() => repository.markInPlacePublicationReleased('abort-r2', CREATED_AT + 2)).toThrow(ConfigRepositoryError);
+    expect(() => repository.getDatabase().run("UPDATE configuration_in_place_publications SET state='cutover_pending' WHERE mutation_id='abort-r2'"))
+      .toThrow('terminal in-place publication is immutable');
+  });
+
+  test('requires a released ledger for convergence and an aborted ledger for failure', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'guard-r2', 1);
+    const released = { outcome: 'converged', in_place_released: true } as const;
+    const replacementFailed = { outcome: 'degraded', error_code: 'replacement_convergence_failed',
+      error_detail: 'replacement failed', recovery_disposition: 'retryable' } as const;
+
+    expect(() => repository.finalizePublication('guard-r2', released, CREATED_AT + 1)).toThrow('ledger is not released');
+    expect(() => repository.finalizePublication('guard-r2', { outcome: 'converged', old_workers_exited: true }, CREATED_AT + 1))
+      .toThrow('convergence requires a released ledger');
+    expect(() => repository.finalizePublication('guard-r2', replacementFailed, CREATED_AT + 1))
+      .toThrow('in-place failure prerequisites are not met');
+    expect(() => repository.finalizePublication('guard-r2', { outcome: 'degraded', error_code: 'control_readiness_failed',
+      error_detail: 'control failed', recovery_disposition: 'retryable' }, CREATED_AT + 1))
+      .toThrow('in-place publication control failure requires an aborted ledger');
+
+    repository.markInPlacePublicationAborted('guard-r2', CREATED_AT + 2);
+    expect(repository.finalizePublication('guard-r2', replacementFailed, CREATED_AT + 3))
+      .toMatchObject({ state: 'degraded', error_code: 'replacement_convergence_failed' });
+    expect(repository.finalizePublication('guard-r2', replacementFailed, CREATED_AT + 4))
+      .toMatchObject({ state: 'degraded' });
+  });
+
+  test('finalizes an aborted in-place publication as a control readiness failure', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'guard-control-r2', 1);
+    const controlFailed = { outcome: 'degraded', error_code: 'control_readiness_failed',
+      error_detail: 'control failed', recovery_disposition: 'retryable' } as const;
+
+    repository.markInPlacePublicationAborted('guard-control-r2', CREATED_AT + 1);
+    expect(repository.finalizePublication('guard-control-r2', controlFailed, CREATED_AT + 2))
+      .toMatchObject({ state: 'degraded', error_code: 'control_readiness_failed' });
+    // The ledger stays reachable for an idempotent replay after the operation is terminal.
+    expect(repository.markInPlacePublicationAborted('guard-control-r2', CREATED_AT + 3)).toMatchObject({ state: 'aborted' });
+  });
+
+  test('converges an in-place publication only after seal and release', () => {
+    const { repository } = open();
+    inPlaceCommit(repository, 'drain-r2', 1);
+    const released = { outcome: 'converged', in_place_released: true } as const;
+
+    repository.markInPlacePublicationCutoverConfirmed('drain-r2', CREATED_AT + 1);
+    repository.markDraining('drain-r2', CREATED_AT + 2);
+    expect(() => repository.finalizePublication('drain-r2', released, CREATED_AT + 3)).toThrow('ledger is not released');
+    repository.markInPlacePublicationSealed('drain-r2', CREATED_AT + 3);
+    expect(() => repository.finalizePublication('drain-r2', released, CREATED_AT + 4)).toThrow('ledger is not released');
+
+    repository.markInPlacePublicationReleased('drain-r2', CREATED_AT + 4);
+    expect(repository.finalizePublication('drain-r2', released, CREATED_AT + 5))
+      .toMatchObject({ state: 'converged', result_status: 200 });
+    expect(repository.finalizePublication('drain-r2', released, CREATED_AT + 6)).toMatchObject({ state: 'converged' });
+    expect(repository.markInPlacePublicationReleased('drain-r2', CREATED_AT + 7)).toMatchObject({ state: 'released' });
+    expect(repository.getInPlacePublication('drain-r2')).toMatchObject({ state: 'released' });
+    expect(repository.getActiveInPlacePublication()).toBeNull();
+  });
+
+  test('refuses an in-place release proof for a blue-green publication', () => {
+    const { repository } = open();
+    commit(repository, 'bluegreen-r2', 1);
+    claim(repository);
+    repository.beginPublication('bluegreen-r2', CREATED_AT + 1);
+    repository.beginWorkerAttempt('bluegreen-r2', 0, 0, 'initial', CREATED_AT + 2);
+    repository.recordWorkerResult('bluegreen-r2', 0, { kind: 'converged', attempt_no: 1, applied_revision: 2 }, CREATED_AT + 3);
+    repository.enterPublicationPrepare('bluegreen-r2', 2, CREATED_AT + 4);
+    repository.markDraining('bluegreen-r2', CREATED_AT + 5);
+
+    expect(() => repository.finalizePublication('bluegreen-r2', { outcome: 'converged', in_place_released: true,
+      recovery_disposition: 'retryable' } as any, CREATED_AT + 6)).toThrow('requires an in-place publication');
   });
 });

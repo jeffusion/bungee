@@ -39,7 +39,7 @@ Keys, administrator sessions and plugin ledgers are durable runtime state outsid
 
 Configuration reads require `config.read`; configuration POST and PUT requests require `config.write` and the management write checks. `PUT /api/config` and import use optimistic concurrency with `expected_revision`. For a configuration change the master waits for the candidate workers and ingress policy to prepare, then returns `202` and an operation ID after durable storage confirms the write. The same operation tracks ingress cutover and old-worker drain. A stale revision returns `409`. Read the current revision before updating your changes.
 
-If candidate preparation fails, the API returns `503 control_readiness_failed` and the current revision and active ingress stay in place. If the publication queue is blocked by recovery or missing admission evidence, it returns `503 control_recovering` before saving. The editor keeps unsaved changes after either response.
+If candidate preparation fails, the API returns `503 control_readiness_failed` and the current revision and active ingress stay in place. If recovery or missing admission evidence blocks a write, the API returns `503 control_recovering` before saving. When available, the response includes a machine-readable `reason`, such as `retired_workers_draining`, `active_publication_in_progress`, `ingress_registry_stale`, `publication_blocked`, `runtime_not_ready`, `config_storage_unhealthy`, `plugin_storage_unhealthy`, or `prepared_verification_failed`. The editor keeps unsaved changes after either response.
 
 The master applies one target at a time. The previous retirement must release worker capacity before another online candidate starts. Startup, offline and recovery targets that were already saved can still use the publication queue.
 
@@ -51,7 +51,7 @@ For a retry, send exactly `{"request_id":"<lowercase UUID>","expected_revision":
 
 For stopped cleanup of an active `draining` operation, the same endpoint returns `202` with `request_id`, `source_mutation_id`, `target_revision` and `status: "accepted"`. Acceptance is durable and idempotent; it retries the frozen retirement proof without starting another worker attempt or resetting deadlines. Poll runtime facts to observe the resulting cleanup state.
 
-`GET /api/config/runtime` includes authoritative `publication` state: the current operation and recovery records, `retryable`, `serving_complete`, `serving_revision`, and `target_revision`.
+`GET /api/config/runtime` includes authoritative `publication` state: the current operation and recovery records, `retryable`, `serving_complete`, `serving_revision`, and `target_revision`. Its `blocking_reason` field reports the current publication blocker, or `null` when none is observed.
 
 The response also includes typed dependency freshness, component recovery budget and retirement cleanup facts. Current serving health is independent of historical terminal publication errors; stale observations are not treated as current health. Physical exit and cleanup success are separate member fields.
 

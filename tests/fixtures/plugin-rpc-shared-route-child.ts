@@ -8,7 +8,8 @@ import {deriveWorkerSupervisionCredential, importWorkerSupervisionSeed} from '..
 import {setBoundControlClientProvider} from '../../packages/core/src/config-worker/runtime-dependencies';
 import {createWorkerPluginControlPeerProvider} from '../../packages/core/src/config-worker/http-provider';
 import {setPluginRegistry} from '../../packages/core/src/worker/state/plugin-manager';
-import {initializeRuntimeState, runtimeState} from '../../packages/core/src/worker/state/runtime-state';
+import { createRuntimeStateStore } from '../../packages/core/src/worker/state/runtime-state';
+const runtimeState = createRuntimeStateStore();
 
 const {handleRequest} = await import('../../packages/core/src/worker/request/handler');
 const {accessLogWriter} = await import('../../packages/core/src/logger/access-log-writer');
@@ -46,7 +47,7 @@ try {
   setScopedPluginRegistry(registry);
   setPluginRegistry({getPluginStateSnapshot:()=>({pluginName:binding.plugin,discovery:'discovered',validation:'validated',persistedEnabled:'enabled',manifest})} as any);
   setBoundControlClientProvider(provider.provider);
-  initializeRuntimeState(config);
+  runtimeState.initialize(config);
   const owners = routes.map(route=>registry.getBoundControlOwners(route,facts.endpointId)[0]!);
   const leases = owners.map(owner=>{
     const release=host.acquireLease(owner.pluginName,owner.scopeKey);releases.push(release);
@@ -79,7 +80,7 @@ try {
     return originalFetch(input,init);
   }) as typeof fetch;
   const logging = {accessLogWriter:{write:()=>{},updateResponseBodyId:()=>{},updateProtocolOutcome:()=>{}},fileLogWriter:{write:async()=>{}}} as any;
-  ingress = Bun.serve({hostname:'127.0.0.1',port:0,fetch:request=>handleRequest(request,config,{logging,servingRevision:1})});
+  ingress = Bun.serve({hostname:'127.0.0.1',port:0,fetch:request=>handleRequest(request,config,{runtimeState,logging,servingRevision:1})});
   const statuses: number[] = [];
   for(const route of routes) {
     const response=await originalFetch(new URL(route,ingress.url),{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer forged-client'},body:JSON.stringify({model:'codex',input:'test'})});
@@ -94,7 +95,7 @@ try {
   global.fetch=originalFetch;
   await ingress?.stop(true);await upstream?.stop(true);
   for(const release of releases) release();
-  provider.dispose();setBoundControlClientProvider(null);setScopedPluginRegistry(null);setPluginRegistry(null);runtimeState.clear();
+  provider.dispose();setBoundControlClientProvider(null);setScopedPluginRegistry(null);setPluginRegistry(null);runtimeState.cleanup();
   await registry.destroy();broker.dispose();await host.rpc?.dispose();
   await accessLogWriter.close();await fileLogWriter.close();
 }

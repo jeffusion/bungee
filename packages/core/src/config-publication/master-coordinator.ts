@@ -37,6 +37,7 @@ export type MasterConfigPublicationCoordinatorOptions = {
   readonly workerCount: number;
   readonly clock: PublicationClock;
   readonly scheduler?: PublicationScheduler;
+  readonly monotonicNowMs?: () => number;
   readonly startupApplyTimeoutMs: number;
   readonly drainTimeoutMs: number;
   readonly pluginCatalogHash: Sha256Digest;
@@ -146,7 +147,8 @@ export class MasterConfigPublicationCoordinator {
       this.identities.register(retireWorkers);
       return await runCurrentStartup({ workerFactory: this.options.workerFactory,
         workerCount: this.options.workerCount,
-        scheduler: this.scheduler, applyTimeoutMs: this.options.startupApplyTimeoutMs,
+        scheduler: this.scheduler, monotonicNowMs: this.options.monotonicNowMs,
+        applyTimeoutMs: this.options.startupApplyTimeoutMs,
         drainTimeoutMs: this.options.drainTimeoutMs, identities: this.identities,
         pluginCatalogHash: this.options.pluginCatalogHash, admission: this.options.admission, retireWorkers, signal,
         ensureCreationPermitted: this.options.ensureCreationPermitted },
@@ -183,6 +185,7 @@ export class MasterConfigPublicationCoordinator {
       let outcome: MasterPublicationOutcome | null = null;
       const startup = await runCurrentStartup({
         workerFactory: this.options.workerFactory, workerCount: this.options.workerCount, scheduler: this.scheduler,
+        monotonicNowMs: this.options.monotonicNowMs,
         applyTimeoutMs: this.options.startupApplyTimeoutMs, drainTimeoutMs: this.options.drainTimeoutMs,
         identities: this.identities, pluginCatalogHash: this.options.pluginCatalogHash, admission: this.options.admission,
         retireWorkers: oldWorkers, signal, ensureCreationPermitted: this.options.ensureCreationPermitted,
@@ -224,6 +227,7 @@ export class MasterConfigPublicationCoordinator {
     this.identities.register(oldWorkers);
     return runPublication({ repository: this.options.repository, workerFactory: this.options.workerFactory,
       clock: this.options.clock, scheduler: this.scheduler,
+      monotonicNowMs: this.options.monotonicNowMs,
       applyTimeoutMs: this.options.startupApplyTimeoutMs, drainTimeoutMs: this.options.drainTimeoutMs,
       identities: this.identities, oldWorkers, owned: new OwnedProcessCollection(),
       pluginCatalogHash: this.options.pluginCatalogHash, admission: this.options.admission,
@@ -232,7 +236,10 @@ export class MasterConfigPublicationCoordinator {
       ensureCreationPermitted: this.options.ensureCreationPermitted }, active, oldWorkers);
   }
 
-  async recoverAndPublish(signal?: PublicationCancellationSignal): Promise<MasterPublicationOutcome | null> {
+  async recoverAndPublish(
+    signal?: PublicationCancellationSignal,
+    recovery?: { readonly deferLiveDrain: boolean },
+  ): Promise<MasterPublicationOutcome | null> {
     this.acquire();
     try {
       let active: ActiveConfigurationPublication | null;
@@ -310,11 +317,13 @@ export class MasterConfigPublicationCoordinator {
       }
       return await runPublication({ repository: this.options.repository,
         workerFactory: this.options.workerFactory, clock: this.options.clock, scheduler: this.scheduler,
+        monotonicNowMs: this.options.monotonicNowMs,
         applyTimeoutMs: this.options.startupApplyTimeoutMs, drainTimeoutMs: this.options.drainTimeoutMs,
         identities: this.identities, oldWorkers, owned: new OwnedProcessCollection(),
         pluginCatalogHash: this.options.pluginCatalogHash, admission: this.options.admission,
         latestRevision: () => this.options.repository.getSnapshot().revision,
-        recoveringMaster: true, recoveredActive, priorAttemptExited, confirmPreviousWorkersExited: this.options.confirmPreviousWorkersExited, signal,
+        recoveringMaster: true, recoveredActive, priorAttemptExited, deferLiveDrain: recovery?.deferLiveDrain,
+        confirmPreviousWorkersExited: this.options.confirmPreviousWorkersExited, signal,
         ensureCreationPermitted: this.options.ensureCreationPermitted }, active, oldWorkers);
     } finally {
       this.release();

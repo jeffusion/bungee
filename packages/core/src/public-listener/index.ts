@@ -1,4 +1,4 @@
-export { WorkerAdmissionRegistry } from './admission-registry';
+export { WorkerAdmissionRegistry, servingTargetForWorker } from './admission-registry';
 export {
   createPublicRequestForwarder,
   type AdmittedWorkerSelector,

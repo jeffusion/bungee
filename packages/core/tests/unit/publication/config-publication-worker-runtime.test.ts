@@ -3,7 +3,7 @@ import { DEFAULT_PUBLICATION_POLICY } from '@jeffusion/bungee-types';
 import { createConfigWorkerRuntimeController as createRuntimeController, type ConfigWorkerLifecycle } from '../../../src/config-publication';
 import { ConfigWorkerLifecycleCleanupError } from '../../../src/config-publication/worker-runtime-contract';
 import { parseConfigWorkerMessage } from '../../../src/config-publication/messages';
-import { compileRuntimeConfigSnapshot } from '../../../src/config-storage';
+import { compileRuntimeConfigSnapshot, hashConfigurationContent, parseNormalizeCompileAggregate } from '../../../src/config-storage';
 import { IDS, PLUGIN_CATALOG_HASH, PRIVATE_PORT, PROCESS_IDENTITY, aggregate, drainMessage, expectMessage, fakeLifecycle, type Handle, startCurrentMessage, startMessage, statusReport } from '../../helpers/config-publication-worker-runtime';
 
 const TEST_BOOT_ID = 'linux:11111111-1111-4111-8111-111111111111';
@@ -836,5 +836,144 @@ describe('config publication worker runtime', () => {
     expect(unsafe.ok).toBe(false);
     expect(getterCalls).toBe(0);
     expect(fake.calls).toEqual([]);
+  });
+});
+
+describe('in-place version slot control', () => {
+  const CANDIDATE_REVISION = 8;
+
+  function snapshot(revision: number, state: 'prepared' | 'active', admissionSequence: number | null = null) {
+    return Object.freeze({
+      revision, content_hash: hashConfigurationContent(aggregate()), plugin_catalog_hash: PLUGIN_CATALOG_HASH,
+      state, admission_sequence: admissionSequence, active_requests: 0, active_websockets: 0,
+      active_auxiliaries: 0, reclaim_blocked: false, health_checks_active: 0,
+    });
+  }
+
+  function slotLifecycle() {
+    const calls: string[] = [];
+    let slots: readonly ReturnType<typeof snapshot>[] = [];
+    const lifecycle: ConfigWorkerLifecycle<Handle> = {
+      async start(_config, command) {
+        slots = [snapshot(command.revision, 'active')];
+        return { handle: { id: 1 }, private_port: PRIVATE_PORT,
+          plugin_runtime_generation: 11, plugin_status: statusReport(['alpha', 'service-plugin', 'upstream-plugin', 'zeta']) };
+      },
+      async stop() {}, async stopAccepting() {}, async drain() {},
+    };
+    const handle = { id: 1 } as Handle & Record<string, unknown>;
+    handle.prepareVersion = (target: { revision: number }) => {
+      calls.push(`prepare:${target.revision}`);
+      slots = [...slots, snapshot(target.revision, 'prepared')];
+    };
+    handle.promoteVersion = (target: { revision: number }) => {
+      calls.push(`promote:${target.revision}`);
+      slots = slots.map(item => item.revision === target.revision ? snapshot(item.revision, 'active', item.admission_sequence) : item);
+    };
+    handle.sealVersion = (target: { revision: number }) => {
+      calls.push(`seal:${target.revision}`);
+      slots = slots.filter(item => item.revision !== target.revision);
+      return 'reclaimed' as const;
+    };
+    handle.abortPreparedVersion = (target: { revision: number }) => {
+      calls.push(`abort:${target.revision}`);
+      slots = slots.filter(item => item.revision !== target.revision);
+    };
+    handle.versionSlotSnapshots = () => slots;
+    const opened: ConfigWorkerLifecycle<Handle> = {
+      ...lifecycle,
+      async start(config, command) {
+        const started = await lifecycle.start(config, command);
+        return { ...started, handle };
+      },
+    };
+    return { calls, lifecycle: opened };
+  }
+
+  function prepareCommand() {
+    return {
+      ...PROCESS_IDENTITY, revision: CANDIDATE_REVISION, content_hash: hashConfigurationContent(aggregate()),
+      plugin_catalog_hash: PLUGIN_CATALOG_HASH, activated_plugin_names: startMessage().activated_plugin_names,
+      aggregate: aggregate(),
+    };
+  }
+
+  function targetCommand(revision = CANDIDATE_REVISION) {
+    return { ...PROCESS_IDENTITY, revision, content_hash: hashConfigurationContent(aggregate()),
+      plugin_catalog_hash: PLUGIN_CATALOG_HASH };
+  }
+
+  test('runs prepare, promote and seal through the shared control queue and reports slot snapshots', async () => {
+    const fake = slotLifecycle();
+    const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY, lifecycle: fake.lifecycle });
+    expect(controller.versionSlots?.()).toBeUndefined();
+    expectMessage(await controller.apply(startMessage()));
+
+    const prepared = await controller.prepareVersion!(prepareCommand());
+    expect(prepared.map(slot => [slot.revision, slot.state])).toEqual([[7, 'active'], [8, 'prepared']]);
+    const promoted = await controller.promoteVersion!(targetCommand());
+    expect(promoted.filter(slot => slot.state === 'active').map(slot => slot.revision)).toEqual([7, 8]);
+    const sealed = await controller.sealVersion!(targetCommand(7));
+    expect(sealed.outcome).toBe('reclaimed');
+    expect(fake.calls).toEqual(['prepare:8', 'promote:8', 'seal:7']);
+  });
+
+  test('serializes queued version commands behind an in-flight prepare', async () => {
+    const fake = slotLifecycle();
+    const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY, lifecycle: fake.lifecycle });
+    expectMessage(await controller.apply(startMessage()));
+
+    const preparing = controller.prepareVersion!(prepareCommand());
+    const promoting = controller.promoteVersion!(targetCommand());
+    await Promise.all([preparing, promoting]);
+
+    expect(fake.calls).toEqual(['prepare:8', 'promote:8']);
+  });
+
+  test('abandons a prepared version without promoting it', async () => {
+    const fake = slotLifecycle();
+    const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY, lifecycle: fake.lifecycle });
+    expectMessage(await controller.apply(startMessage()));
+    await controller.prepareVersion!(prepareCommand());
+
+    const aborted = await controller.abortPreparedVersion!(targetCommand());
+
+    expect(aborted.map(slot => slot.revision)).toEqual([7]);
+    expect(fake.calls).toEqual(['prepare:8', 'abort:8']);
+  });
+
+  test('rejects a candidate catalog, activated plugin list or process identity that drifted', async () => {
+    const fake = slotLifecycle();
+    const controller = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY, lifecycle: fake.lifecycle });
+    expectMessage(await controller.apply(startMessage()));
+
+    await expect(controller.prepareVersion!({ ...prepareCommand(),
+      plugin_catalog_hash: `sha256:${'d'.repeat(64)}` })).rejects.toMatchObject({ code: 'invalid_state' });
+    await expect(controller.prepareVersion!({ ...prepareCommand(),
+      activated_plugin_names: [startMessage().activated_plugin_names[0]!] })).rejects.toMatchObject({ code: 'invalid_state' });
+    await expect(controller.promoteVersion!({ ...targetCommand(), worker_slot: 4 })).rejects.toMatchObject({ code: 'invalid_message' });
+    await expect(controller.promoteVersion!({ ...targetCommand(),
+      worker_instance_id: '60000000-0000-4000-8000-000000000002' })).rejects.toMatchObject({ code: 'invalid_message' });
+    expect(fake.calls).toEqual([]);
+  });
+
+  test('refuses version commands once the worker drains or shuts down', async () => {
+    const draining = slotLifecycle();
+    const drainingController = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY,
+      bootNonce: 'c0000000-0000-4000-8000-000000000001', lifecycle: draining.lifecycle });
+    expectMessage(await drainingController.apply(startMessage()));
+    expectMessage(await drainingController.apply(drainMessage()));
+
+    await expect(drainingController.prepareVersion!(prepareCommand())).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(drainingController.versionSlots?.()).toBeUndefined();
+
+    const shutdown = slotLifecycle();
+    const shutdownController = createConfigWorkerRuntimeController({ pid: 4321, identity: PROCESS_IDENTITY, lifecycle: shutdown.lifecycle });
+    expectMessage(await shutdownController.apply(startMessage()));
+    await shutdownController.failClosed();
+
+    await expect(shutdownController.promoteVersion!(targetCommand())).rejects.toMatchObject({ code: 'invalid_state' });
+    expect(draining.calls).toEqual([]);
+    expect(shutdown.calls).toEqual([]);
   });
 });

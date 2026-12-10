@@ -13,8 +13,9 @@ const { createWorkerRateLimitHttpProvider, setWorkerRateLimitClient, setWorkerRa
 const { INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER, INTERNAL_TRANSPORT_TOKEN_HEADER, INTERNAL_TRUSTED_PEER_HEADER, INTERNAL_TRUSTED_PEER_MAC_HEADER, getTrustedWorkerPeer, restoreWorkerTransportRequest, signWorkerTransportPeer } = await import('../../../src/config-worker/private-transport');
 const { handleRequest } = await import('../../../src/worker/request/handler');
 const { createIngressPublicListener } = await import('../../../src/public-listener');
-const { cleanupRuntimeState, initializeRuntimeState } = await import('../../../src/worker/state/runtime-state');
-import { localAdmissionSelector } from '../../fixtures/public-listener';
+const { createRuntimeStateStore } = await import('../../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
+import { localAdmissionSelector, servingWorker } from '../../fixtures/public-listener';
 
 const secret = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const ingress = {
@@ -69,7 +70,7 @@ describe('worker rate-limit provider', () => {
       config_version: 4,
       routes: [{ id: routeId, path: '/missing-provider', endpoints: [], rate_limit: { enabled: true } }],
     };
-    const missing = await handleRequest(new Request('http://127.0.0.1/missing-provider'), config, { servingRevision: 1 });
+    const missing = await handleRequest(new Request('http://127.0.0.1/missing-provider'), config, { runtimeState, servingRevision: 1 });
     expect(missing.status).toBe(503);
     expect(profile.snapshot().counters.unavailable.precondition).toBe(1);
 
@@ -82,7 +83,7 @@ describe('worker rate-limit provider', () => {
     const invalid = await handleRequest(new Request('http://127.0.0.1/missing-provider'), {
       ...config,
       routes: [{ ...config.routes[0]!, rate_limit: { enabled: true, burst: 0 } }],
-    }, { servingRevision: 1 });
+    }, { runtimeState, servingRevision: 1 });
     expect(invalid.status).toBe(503);
     expect(debits).toBe(0);
     expect(profile.snapshot().counters.configuration_invalid.precondition).toBe(1);
@@ -157,7 +158,7 @@ describe('worker rate-limit provider', () => {
     });
     if (worker.port === undefined) throw new Error('worker did not bind a port');
     const listener = createIngressPublicListener({
-      admission: localAdmissionSelector(() => ({ private_port: worker.port! })),
+      admission: localAdmissionSelector(() => servingWorker(0, worker.port!)),
       transportSecret: secret,
       hostname: '127.0.0.1',
       port: 0,
@@ -212,14 +213,14 @@ describe('worker rate-limit provider', () => {
     });
     const restored = restoreWorkerTransportRequest(new Request('http://127.0.0.1/internal', { headers }), secret);
     if (!restored.ok) throw new Error('expected authenticated worker transport');
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     try {
-      expect((await handleRequest(restored.request, config, { servingRevision: 1 })).status).toBe(200);
+      expect((await handleRequest(restored.request, config, { runtimeState, servingRevision: 1 })).status).toBe(200);
       expect(debits).toBe(1);
       expect(failedCalls).toBe(1);
       expect(successfulCalls).toBe(1);
     } finally {
-      cleanupRuntimeState();
+      runtimeState.cleanup();
       failed.stop(true);
       successful.stop(true);
     }
@@ -254,7 +255,7 @@ describe('worker rate-limit provider', () => {
       return restored.request;
     };
     try {
-      expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.1'), config, { servingRevision: 1 })).status).toBe(503);
+      expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.1'), config, { runtimeState, servingRevision: 1 })).status).toBe(503);
       const store = new IngressTokenBucketStore({
         credential: createRateLimitCredential(secret, ingress),
         authorizeWorker: () => 'active',
@@ -269,10 +270,10 @@ describe('worker rate-limit provider', () => {
         debit: async (input, signal) => { debits += 1; return actual.debit(input, signal); },
       });
       try {
-        expect((await handleRequest(request(undefined, '198.51.100.2'), config, { servingRevision: 1 })).status).toBe(200);
+        expect((await handleRequest(request(undefined, '198.51.100.2'), config, { runtimeState, servingRevision: 1 })).status).toBe(200);
         expect(debits).toBe(1);
-        expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.3'), config, { servingRevision: 1 })).status).toBe(429);
-        expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.4'), config, { servingRevision: 1 })).status).toBe(429);
+        expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.3'), config, { runtimeState, servingRevision: 1 })).status).toBe(429);
+        expect((await handleRequest(request(`Bearer ${data.key.token}`, '198.51.100.4'), config, { runtimeState, servingRevision: 1 })).status).toBe(429);
         expect(debits).toBe(3);
         expect(upstreamCalls).toBe(1);
       } finally {
@@ -320,12 +321,12 @@ describe('worker rate-limit provider', () => {
       return restored.request;
     };
     try {
-      expect((await handleRequest(request({}), config, { servingRevision: 1 })).status).toBe(503);
-      expect((await handleRequest(request({ account: null }), config, { servingRevision: 1 })).status).toBe(503);
+      expect((await handleRequest(request({}), config, { runtimeState, servingRevision: 1 })).status).toBe(503);
+      expect((await handleRequest(request({ account: null }), config, { runtimeState, servingRevision: 1 })).status).toBe(503);
       expect(upstreamCalls).toBe(0);
       expect(debits).toBe(0);
-      expect((await handleRequest(request({ account: 'tenant-a' }), config, { servingRevision: 1 })).status).toBe(200);
-      const limited = await handleRequest(request({ account: 'tenant-a' }), config, { servingRevision: 1 });
+      expect((await handleRequest(request({ account: 'tenant-a' }), config, { runtimeState, servingRevision: 1 })).status).toBe(200);
+      const limited = await handleRequest(request({ account: 'tenant-a' }), config, { runtimeState, servingRevision: 1 });
       expect(limited.status).toBe(429);
       expect(limited.headers.get('retry-after')).toBe('2');
       expect(debits).toBe(2);

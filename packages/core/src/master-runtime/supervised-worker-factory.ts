@@ -12,7 +12,8 @@ import type { ConfigPublicationWorkerFactory, ConfigPublicationWorkerProcess, Se
 import type { ProcessCleanupResult } from '../config-publication/process-cleanup';
 import { admissionSetIdentity, parseAdmissionSet, type AdmissionRegistryStatus, type AdmissionSet } from '../ingress';
 import type { WorkerLaunch } from './process-options';
-import { canonicalJson } from '../config-storage/content-hash';
+import { samePublicationIdentity } from '../config-publication/message-fields';
+import { canonicalJson, canonicalJsonEquals } from '../config-storage/content-hash';
 import { isLowercaseUuid } from '../config-storage/validation';
 import { CONFIG_WORKER_ENV_NAMES, type SupervisedWorkerRateLimitSession } from '../config-worker/process-environment';
 import { deriveWorkerSupervisionCredential, deriveWorkerSupervisionSeed, parseWorkerDescriptor, removeWorkerDescriptor, serializeWorkerSupervisionSeed, type SupervisionRootKeyMaterial } from '../supervision';
@@ -402,7 +403,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
     };
   }
 
-  async discoverAndAdopt(expectedAdmissionSet: AdmissionSet): Promise<SupervisedAdoptionResult> {
+  async discoverAndAdopt(expectedAdmissionSet: AdmissionSet, options?: { readonly allowPreparedInPlaceCandidate?: boolean }): Promise<SupervisedAdoptionResult> {
     const admission = parseAdmissionSet(expectedAdmissionSet);
     for (const identity of await this.options.retirementRepository?.getRetiredWorkerInstanceIds() ?? []) this.retiredInstanceIds.add(identity);
     let blocked = admission.workers.some(worker => this.retiredInstanceIds.has(worker.worker_instance_id));
@@ -429,6 +430,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
       runtimeWorkersDirectory: this.options.runtimeWorkersDirectory, rootKey: this.options.rootKey, authority: this.options.authority,
       masterControlPort: this.options.masterControlPort,
       client: { ...(this.options.client ?? {}) }, mode: 'exact-admission', expectedAdmission: admission,
+      allowPreparedInPlaceCandidate: options?.allowPreparedInPlaceCandidate,
       clientFor: (identity, authority, clientOptions) => this.clientFor(identity, authority, clientOptions),
     });
     const actual = new Map(discovered.workers.map((worker) => [identityKey({ master_generation: worker.status.master_generation, worker_instance_id: worker.status.worker_instance_id, worker_slot: worker.status.worker_slot }), worker]));
@@ -436,8 +438,13 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
       const worker = actual.get(identityKey({ master_generation: item.master_generation, worker_instance_id: item.worker_instance_id, worker_slot: item.worker_slot }));
       if (worker === undefined) return false;
       const status = worker.status;
-      return status.boot_nonce === item.boot_nonce && status.private_port === item.private_port && status.revision === admission.revision
+      const serving = status.boot_nonce === item.boot_nonce && status.private_port === item.private_port && status.revision === admission.revision
         && status.content_hash === admission.content_hash && status.plugin_catalog_hash === admission.plugin_catalog_hash;
+      if (serving || options?.allowPreparedInPlaceCandidate !== true) return serving;
+      return status.boot_nonce === item.boot_nonce && status.private_port === item.private_port
+        && (status.version_slots ?? []).some(slot => slot.revision === admission.revision && slot.content_hash === admission.content_hash
+          && slot.plugin_catalog_hash === admission.plugin_catalog_hash && (slot.state === 'prepared' || slot.state === 'active')
+          && (slot.admission_sequence === null || slot.admission_sequence === admission.admission_sequence));
     });
     if (!complete) {
       if (discovered.issues.some(({ kind }) => kind === 'master_control_mismatch')) {
@@ -929,7 +936,7 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
         const terminal = descriptor.evidence.message;
         if ((terminal?.status === 'worker-drained' || terminal?.status === 'worker-drain-failed')
           && terminal.drain_id === member.drain_id && terminal.boot_id === member.deadline_boot_id
-          && JSON.stringify(terminal.publication) === JSON.stringify(member.publication)) {
+          && samePublicationIdentity(terminal.publication, member.publication)) {
           exitDeadline = terminal;
           cleanup = terminal.cleanup_state === 'success' || terminal.cleanup_state === 'failed' ? terminal.cleanup_state : 'unknown';
         }
@@ -1387,8 +1394,8 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           latestHint.worker_instance_id, latestHint.worker_slot);
         const latest = parseWorkerDescriptor(latestRaw, deriveWorkerSupervisionCredential(latestSeed, latestHint.boot_nonce));
         if (latest.pid !== descriptor.pid || latest.evidence.kind !== descriptor.evidence.kind
-          || JSON.stringify(latest.lifetime_guard) !== JSON.stringify(descriptor.lifetime_guard)
-          || JSON.stringify(latest.evidence.message) !== JSON.stringify(terminal)) continue;
+          || !canonicalJsonEquals(latest.lifetime_guard, descriptor.lifetime_guard)
+          || !canonicalJsonEquals(latest.evidence.message, terminal)) continue;
         const launch = await this.options.launchRepository?.getWorkerLaunch(identity.worker_instance_id);
         if (launch != null) {
           if (!this.descriptorMatchesWorkerLaunch(launch, latest, terminal.publication)

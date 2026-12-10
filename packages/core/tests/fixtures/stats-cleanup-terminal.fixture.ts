@@ -39,7 +39,8 @@ async function main(): Promise<void> {
   const { createGatewayHooks, runWithGatewayHooks } = await import('../../src/gateway/runtime');
   const gatewayHooks = createGatewayHooks();
   registerRequestLogs(gatewayHooks);
-  const { initializeRuntimeState, runtimeState } = await import('../../src/worker/state/runtime-state');
+  const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+  const runtimeState = createRuntimeStateStore();
 
   if (typeof RequestLogger !== 'function') throw new Error('real RequestLogger was not loaded');
   const config = {
@@ -54,15 +55,15 @@ async function main(): Promise<void> {
     routes: [{ path: '/stats-cleanup-terminal', service_references:[{id:'ref-'+('cleanup-terminal'),service_id:'cleanup-terminal',position:0,weight:100,priority:1,is_disabled:false}] }],
   } as any;
 
-  const gateway=await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks,()=>handleRequest(request,config,{logging:{accessLogWriter,fileLogWriter,ownerId}})));
+  const gateway=await createLogGateway(accessLogWriter,(request,ownerId)=>runWithGatewayHooks(gatewayHooks,()=>handleRequest(request,config,{runtimeState,logging:{accessLogWriter,fileLogWriter,ownerId}})));
   try {
-    initializeRuntimeState(config);
+    runtimeState.initialize(config);
     const response=await fetch(`http://127.0.0.1:${gateway.port}/stats-cleanup-terminal`);await response.text();
     await accessLogWriter.flush();
     const stats = await new LogQueryService(accessLogWriter.getDatabase()).getStats();
     console.log(`RESULT:${JSON.stringify({ status: response.status, proxyTargets, stats })}`);
   } finally {
-    runtimeState.clear();
+    runtimeState.cleanup();
     await gateway.stop();
     await Promise.all([accessLogWriter.close(), fileLogWriter.close()]);
   }

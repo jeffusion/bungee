@@ -83,6 +83,7 @@ function pluginResponse(record: PluginManifestRecord, enabled: boolean, options:
     version: manifest.version,
     runtimeScope: manifest.runtimeScope ?? 'scoped',
     ...pluginBindingCapabilities(manifest),
+    configUpdate: manifest.configUpdate ?? 'static',
     description: isTranslationKey(manifest.description ?? manifest.metadata?.description)
       ? `plugins.${record.name}.${manifest.description ?? manifest.metadata?.description}`
       : manifest.description ?? manifest.metadata?.description ?? '',
@@ -104,6 +105,7 @@ function schemaResponse(record: PluginManifestRecord): object {
     version: manifest.version,
     runtimeScope: manifest.runtimeScope ?? 'scoped',
     ...pluginBindingCapabilities(manifest),
+    configUpdate: manifest.configUpdate ?? 'static',
     description: isTranslationKey(manifest.description)
       ? `plugins.${record.name}.${manifest.description}` : manifest.description,
     metadata: metadata(record),

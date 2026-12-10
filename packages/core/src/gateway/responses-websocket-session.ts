@@ -11,6 +11,7 @@ import type {BodyHandle} from './body-contracts';
 import {DataAdmissionError, type DataAdmissionErrorDetails} from '../data-admission/errors';
 import type {DispatchRequestPreparationInput} from './contracts';
 import type { RequestLogExecutionMetadata } from './request-log';
+import type { BodySettlementOutcome } from './body-observation-stream';
 import type { LogExecutionCause } from './request-log-contracts';
 import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeResponsesTurn } from '../websocket/transport';
 
@@ -95,12 +96,22 @@ function generationError(payload: unknown): {code: string; type: string; details
 export class ResponsesWebSocketSession {
   private active:AbortController|undefined;
   private readonly connectionId=randomUUID();
+  private readonly activeTurns=new Set<Promise<void>>();
+  private uncleanFailure:unknown;
   private readonly history=new Map<string,History>();
   private readonly historyLease=new BodyBufferLease();
   private historyBytes=0;
   private native:NativeResponsesConnection|undefined;
   constructor(private readonly input:GatewayWebSocketInput,private readonly hooks:PluginHooks){}
-  async dispose():Promise<void> {this.active?.abort();this.history.clear();this.historyBytes=0;this.historyLease.dispose();await this.native?.dispose();}
+  async dispose():Promise<void> {
+    this.active?.abort();
+    // Settle every accepted turn against the real transport instead of racing
+    // it: a generation still owning an upstream body cannot be dropped silently.
+    while(this.activeTurns.size>0)await Promise.allSettled([...this.activeTurns]);
+    this.history.clear();this.historyBytes=0;this.historyLease.dispose();
+    try { await this.native?.dispose(); }
+    finally { if (this.uncleanFailure !== undefined) throw this.uncleanFailure; }
+  }
   private remember(id:string,model:string,items:unknown[]):void {
     const bytes=Buffer.byteLength(JSON.stringify(items))*2;
     if(bytes>8*1024*1024)return;
@@ -136,8 +147,11 @@ export class ResponsesWebSocketSession {
     const controller=new AbortController();this.active=controller;
     const releaseActive = () => { if (this.active === controller) this.active = undefined; };
     // Reserve the generation synchronously before starting any asynchronous work.
-    return this.generate(session,send,value,requestId,AbortSignal.any([session.signal,controller.signal]),releaseActive,operationId,connectionId,
+    const turn=this.generate(session,send,value,requestId,AbortSignal.any([session.signal,controller.signal]),releaseActive,operationId,connectionId,
        this.input.logging && this.input.config.logging?.body?.enabled && this.input.logging.captureBody !== false ? message : undefined,onExecutionMetadata).finally(releaseActive);
+    this.activeTurns.add(turn);
+    void turn.then(()=>this.activeTurns.delete(turn),()=>this.activeTurns.delete(turn));
+    return turn;
   }
   private async generate(session:ManagedWebSocketSession,send:SendResponse,value:Record<string,any>,requestId:string,signal:AbortSignal,releaseActive:()=>void,operationId?:string,connectionId?:string,message?:WebSocketMessageView,onExecutionMetadata?:(metadata:RequestLogExecutionMetadata)=>void):Promise<void> {
     let source:ReturnType<typeof createBodySource>|undefined;
@@ -153,6 +167,27 @@ export class ResponsesWebSocketSession {
     let terminalSent = false;
     let completed = false;
     let nativeFinish: Promise<void> | undefined;
+    // The gateway reports the real body settlement; an unreported settlement is
+    // never treated as clean, so a version slot cannot be reclaimed on a guess.
+    const turnBodySettled = Promise.withResolvers<BodySettlementOutcome>();
+    let gatewayRequested = false;
+    let response: Response | undefined;
+    const recordUnclean = (error: unknown) => { this.uncleanFailure ??= error ?? new Error('websocket_turn_unsettled'); };
+    // Exactly one physical owner is cancelled: the unread body source, or an
+    // untaken response body, so a released turn never leaves upstream bytes.
+    const settleSource = async (reason: string): Promise<void> => {
+      if (source !== undefined) {
+        const pending = source; source = undefined;
+        try { await pending.cancelReading(reason); }
+        catch (error) { recordUnclean(error); }
+        finally { pending.dispose(); }
+      } else if (response !== undefined && response.body !== null && !response.bodyUsed) {
+        const body = response.body;
+        try { await body.cancel(reason); }
+        catch (error) { recordUnclean(error); }
+        finally { response = undefined; }
+      }
+    };
     const commitNative = (): Promise<void> => {
       if (nativeFinish) return nativeFinish;
       nativeFinish = nativeTurn
@@ -236,8 +271,11 @@ export class ResponsesWebSocketSession {
       if(identity)nativeTurn={connection:this.native ??= new NativeResponsesConnection(this.input.bridge),turnId:requestId,
         sourceModel:body.model,previousId:body.previous_response_id,reference:nativeReference,inboundHeaders:new Headers(headers)};
       stage = 'gateway_request';
-      const response=await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,
+      gatewayRequested = true;
+      response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,
         nativeResponses:nativeTurn,onNativeExecutionMetadata:receiveMetadata,
+        onBodySettled:outcome=>{turnBodySettled.resolve(outcome);},
+        ...(this.input.trackAuxiliary===undefined?{}:{trackAuxiliary:settlement=>this.input.trackAuxiliary!(settlement)}),
         ...(operationId && connectionId && this.input.logging ? {operationLog:{operationId,connectionId,message,logging:this.input.logging,onExecutionMetadata:receiveMetadata}}:{}),
         onCanonicalInput(input){logicalInput=[...input];if(crossModelHistory)completeHistory=true;}}));
       stage = 'response_body';
@@ -252,7 +290,7 @@ export class ResponsesWebSocketSession {
         let error=generationError(undefined);
         try{error=generationError(await handle.json({id:'websocket.error',mandatory:true,signal}));}catch{}
         signal.throwIfAborted();
-        source.dispose(); source = undefined;
+        await settleSource('websocket rejection body settled');
         stage = 'client_send';
         await this.error(send,error.code,response.status,error.details,error.type,'failed',finishTerminal);return;
       }
@@ -298,7 +336,7 @@ export class ResponsesWebSocketSession {
       const {id, output} = terminalEvent.response ?? {};
       const terminalHistory = terminalDigest && completeHistory && typeof id === 'string' && Array.isArray(output)
         ? {id, items: [...logicalInput, ...output]} : undefined;
-      source.dispose(); source = undefined;
+      await settleSource('websocket terminal read');
       stage = 'client_send';
       await send(terminalEvent, undefined, () => {
         terminalSent = true;
@@ -320,11 +358,15 @@ export class ResponsesWebSocketSession {
           : stage === 'client_send' ? { kind: 'transport_error', code: 'websocket_send_failed' } : undefined);
       if (!executionCause) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };
       if (!signal.aborted && !(error instanceof DataAdmissionError)) recordGenerationFailure(requestId, stage, error);
-      source?.dispose(); source = undefined;
+      await settleSource('websocket turn failed');
       if(!session.signal.aborted && !terminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,signal.reason === RESPONSE_CANCELLED ? 'cancelled' : 'failed',finishTerminal);
     }finally {
       terminalLease?.dispose();
-      source?.dispose();
+      await settleSource('websocket turn settled');
+      if (gatewayRequested) {
+        const outcome = await turnBodySettled.promise;
+        if (!outcome.clean) recordUnclean(outcome.error);
+      }
       await commitNative();
       releaseActive();
       outerFinished = true; publish();

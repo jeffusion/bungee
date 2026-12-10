@@ -11,7 +11,8 @@ const { createRuntimeEligibleConfig } = await import('../../src/plugin-runtime-c
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
 const { handleRequest } = await import('../../src/worker/request/handler');
 const { setPluginRegistry } = await import('../../src/worker/state/plugin-manager');
-const { initializeRuntimeState, runtimeState } = await import('../../src/worker/state/runtime-state');
+const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
+const runtimeState = createRuntimeStateStore();
 
 const originalFetch = global.fetch;
 const root = fileURLToPath(new URL('../../../..', import.meta.url));
@@ -30,7 +31,7 @@ afterEach(() => {
   setBoundControlClientProvider(null);
   setScopedPluginRegistry(null);
   setPluginRegistry(null);
-  runtimeState.clear();
+  runtimeState.cleanup();
 });
 
 describe('ChatGPT OAuth account routing', () => {
@@ -105,14 +106,14 @@ describe('ChatGPT OAuth account routing', () => {
           await registry?.destroy();
           registry = nextRegistry;
           expect(initialized).toEqual({ success: 2, failed: 0 });
-          initializeRuntimeState(nextConfig);
+          runtimeState.initialize(nextConfig);
           for (const [model, accountRef] of [
             ['gpt-5.6-luna', 'free'], ['gpt-6-luna', 'free'], ['gpt-6.1-sol', 'paid'],
           ]) {
             const response = await handleRequest(new Request('http://proxy.test/codex/responses', {
               method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ model, input: 'test', stream: false }),
-            }), nextConfig, { servingRevision: 1 });
+            }), nextConfig, { runtimeState, servingRevision: 1 });
             const body = await response.json();
             expect(response.status).toBe(200);
             expect(body.status).toBe('completed');

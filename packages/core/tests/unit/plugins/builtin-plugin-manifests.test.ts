@@ -30,6 +30,7 @@ describe('builtin plugin manifests', () => {
     expect(manifest.artifactKind).toBe('runtime-plugin');
     expect(manifest.main).toBe('server/index.ts');
     expect(manifest.engines.bungee).toBe('^6.0.0');
+    expect(manifest.configUpdate ?? 'static').toBe('static');
     expect(manifest.metadata?.name).toBeDefined();
     expect(manifest.translations?.en).toBeDefined();
     expect(manifest.translations?.['zh-CN']).toBeDefined();

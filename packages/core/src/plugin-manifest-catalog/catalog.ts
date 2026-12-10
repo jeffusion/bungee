@@ -1,7 +1,7 @@
 import { PluginDependencyGraph } from '../plugin-dependencies';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { Sha256Digest } from '@jeffusion/bungee-types';
+import type { PluginConfigUpdatePolicy, Sha256Digest } from '@jeffusion/bungee-types';
 import type { PluginScanRoot } from '../plugin-path-resolver';
 import { hashConfigurationContent } from '../config-storage/content-hash';
 import type { ConfigurationCompileOptions } from '../config-storage/plugin-schema';
@@ -124,6 +124,10 @@ export class PluginManifestCatalog {
   records(): readonly PluginManifestRecord[] { return Object.freeze([...this.#records.values()]); }
   schemaEntries(): ReadonlyMap<string, readonly ReadonlyPluginConfigField[]> {
     return new Map([...this.#records].map(([name, record]) => [name, record.configSchema]));
+  }
+  /** Declared configuration update policy per plugin; an omitted declaration is `static`. */
+  configUpdatePolicies(): ReadonlyMap<string, PluginConfigUpdatePolicy> {
+    return new Map([...this.#records].map(([name, record]) => [name, record.manifest.configUpdate ?? 'static']));
   }
   toCompileOptions(): ConfigurationCompileOptions {
     return Object.freeze({

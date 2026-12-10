@@ -1,3 +1,4 @@
+import { samePublicationIdentity, samePublicationPolicy } from '../config-publication/message-fields';
 import { canonicalJson } from '../config-storage/content-hash';
 import { parseProcessLifetimeHeldAck, probeExistingProcessLifetimeGuard, type HeldProcessLifetimeGuardFacts, type ProcessLifetimeRetirementFence, type armProcessLifetimeGuard } from '../supervision/process-lifetime-guard';
 import { kernelMonotonicNowNs, readKernelDeadlineClockId } from './kernel-monotonic-clock';
@@ -7,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import type { ConfigMasterMessage, ConfigProcessIdentity, ConfigPublicationIdentity, StartWorkerCommand, WorkerDrainedMessage, WorkerDrainFailedMessage, WorkerDrainStartedMessage, WorkerExitDeadlineEvidence } from '../config-publication/types';
 import { parseConfigMasterMessage } from '../config-publication/master-messages';
-import type { ConfigWorkerRuntimeMessage } from '../config-publication/worker-runtime-contract';
+import type { ConfigWorkerRuntimeMessage, WorkerPrepareVersionCommand, WorkerVersionTargetCommand } from '../config-publication/worker-runtime-contract';
 import type { ConfigPublicationWorkerProcess, WorkerExitEvidence } from '../config-publication/coordinator-types';
 import {
   deriveWorkerSupervisionCredential,
@@ -306,10 +307,10 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
       && message.boot_nonce === descriptor.boot_nonce && message.boot_id === this.kernelBootId) {
       const task = this.drainCommand;
       if (task === null || (message.drain_id === task.drain_id
-        && JSON.stringify(message.policy) === JSON.stringify(task.policy)
+        && samePublicationPolicy(message.policy, task.policy)
         && message.revision === task.revision && message.content_hash === task.content_hash
         && message.plugin_catalog_hash === task.plugin_catalog_hash
-        && JSON.stringify(message.publication) === JSON.stringify(task.publication))) {
+        && samePublicationIdentity(message.publication, task.publication))) {
         record.terminalDrain = message;
       }
     }
@@ -419,6 +420,37 @@ export class SupervisedConfigWorkerProcessAdapter implements ConfigPublicationWo
     await this.initialization;
     if (this.client === null) throw new Error('supervised worker client is unavailable');
     return this.client;
+  }
+
+  private async versionCommand(
+    run: (client: WorkerControllerClient) => Promise<WorkerStatusPayload>,
+  ): Promise<WorkerStatusPayload> {
+    const client = await this.readyClient();
+    const status = await run(client);
+    this.lastStatus = status;
+    return status;
+  }
+
+  prepareVersion(command: WorkerPrepareVersionCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand(client => client.prepareVersion(command, deadline));
+  }
+
+  async promoteVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    const status = await this.versionCommand(client => client.promoteVersion(command, deadline));
+    // The physical instance now serves this version; its signed cleanup evidence will name it.
+    if (this.configurationTargetFact !== null) {
+      this.configurationTargetFact = Object.freeze({ revision: command.revision, content_hash: command.content_hash,
+        plugin_catalog_hash: command.plugin_catalog_hash });
+    }
+    return status;
+  }
+
+  sealVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand(client => client.sealVersion(command, deadline));
+  }
+
+  abortPreparedVersion(command: WorkerVersionTargetCommand, deadline?: number): Promise<WorkerStatusPayload> {
+    return this.versionCommand(client => client.abortPreparedVersion(command, deadline));
   }
 
   get controlState(): WorkerControllerClient['state'] { return this.client?.state ?? 'detached'; }
