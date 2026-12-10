@@ -162,8 +162,6 @@
   },
   "editor": {
     "saved": "保存成功",
-    "unknownPending": "暂时无法确认上次保存是否成功。请先在全局设置中确认结果，再保存；你仍可继续编辑。",
-    "reconcile": "打开全局设置",
     "leaveTitle": "离开当前编辑器？", "leaveWarning": "编辑器中有未保存的更改，离开会丢弃它们；已经保存的内容不会被撤销。",
     "leaveDiscard": "放弃并离开", "stay": "留在当前页面"
   },
@@ -613,6 +611,7 @@
     "deleteFailed": "删除失败: {error}",
     "duplicated": "路由 \"{path}\" 已复制",
     "duplicateFailed": "复制失败: {error}",
+    "duplicateStale": "配置已被修改，副本未创建。列表已刷新，请确认后重试。",
     "noRoutesToExport": "没有可导出的路由",
     "exported": "路由已导出",
     "importMustBeArray": "导入文件必须是路由数组",
@@ -681,8 +680,8 @@
     "storageTrackingFailed": "本次保存已完成，但无法在本浏览器中记录保存状态。当前页面可以继续查看，刷新或离页后将无法恢复。",
     "storageUnpersisted": "浏览器未能记住本次操作。刷新或离开页面前，请先确认保存结果。",
     "storageCleanupFailed": "无法清除本地保存记录。这不会改变保存结果，也不会阻止编辑；下次进入会再次确认。",
-    "queryNotFound": "暂时无法确认本次保存的结果。请稍后再次确认，不要重复保存。", "queryUnauthorized": "当前凭据无法确认本次保存。请使用有效凭据重新登录；不会重复保存。", "queryNetwork": "暂时无法确认保存结果。请恢复连接后再次确认，不会自动重复保存。",
-    "queryNotFoundAccepted": "保存成功，但暂时无法读取最新配置。可以继续编辑；不要重复保存同一次更改。",
+    "queryNotFound": "暂时无法确认本次保存的结果。可以稍后再次查询，或重新保存当前配置。", "queryUnauthorized": "当前凭据无法确认本次保存。请使用有效凭据重新登录；不会重复保存。", "queryNetwork": "暂时无法确认保存结果。请恢复连接后再次确认，不会自动重复保存。",
+    "queryNotFoundAccepted": "保存成功，但暂时无法读取最新配置。可以继续编辑或稍后刷新配置。",
     "authRelogin": "保存成功。请使用新凭据重新登录后再保存其他更改。",
     "cleanupOutcome": { "executed": "处理完成。", "refreshFailed": "已处理，但状态刷新失败。请只刷新状态，不要重复操作。", "rejected": "服务端明确拒绝此操作，请检查访问权限。", "unknown": "处理结果尚未确认。已停止重复操作，请查看状态。" }, "cleanupReadFailed": "状态读取失败。",
     "diff": { "websocketMaxConnections": "最大客户端 WebSocket 连接数",
@@ -701,7 +700,6 @@
     "saved": "保存成功", "superseded": "保存成功，已有后续更改。",
     "savedBaselineUnread": "保存成功，但页面未能刷新。可以继续编辑；再次保存前请刷新配置。",
     "retryBaseline": "刷新配置",
-    "unknownSubmitBlocked": "上次保存结果未确认，确认前不能再次保存。",
     "runtimeUnverifiedHelp": "暂时无法读取配置状态，请稍后刷新。",
     "general": "一般设置", "access": "管理访问与默认代理认证", "logging": "日志采集", "sections": "设置分区",
     "authScope": "同时影响管理面登录和默认代理认证。未单独设置 route.auth 的路由会继承全局认证；更换令牌可能影响当前管理会话和调用方。",
@@ -736,7 +734,7 @@
     "redactionHelp": "以下为更改摘要，敏感信息和部分详细设置不会显示。",
     "validating": "正在校验更改", "validated": "校验通过；保存时会再次检查配置是否已变化。", "invalidCandidate": "更改未通过校验。请关闭并检查输入；没有保存配置。", "validationUnavailable": "校验结果不可用，不能保存。请关闭后重新检查。", "publish": "确认保存", "closeReview": "关闭检查",
     "conflict": "配置已被修改，未保存的更改已保留。请重新加载并检查更改后再保存。",
-    "published": "保存成功。", "degraded": "配置已保存，但系统报告了问题。请查看系统状态。",  "unknownAcceptance": "暂时无法确认是否保存成功。请先确认结果再保存，可以继续编辑；确认前不能再次保存。", "tracking": "正在确认保存结果",  "rejected": "服务端拒绝了本次保存，未保存的更改已保留。请检查配置后重新检查。", "storageError": "无法读取上次保存状态，暂时无法确认是否保存成功。请检查浏览器存储后再继续。",
+    "published": "保存成功。", "degraded": "配置已保存，但系统报告了问题。请查看系统状态。",  "unknownAcceptance": "暂时无法确认是否保存成功。你可以查询本次保存结果，或继续编辑后重新保存。", "tracking": "正在确认保存结果",  "rejected": "服务端拒绝了本次保存，未保存的更改已保留。请检查配置后重新检查。",
     "loadError": "读取配置失败，已保存的内容不会因此撤销。请重新读取。", "loading": "正在读取全局设置", "unknown": "未知",
     "checkOperation": "查询本次保存", "dashboardRecovery": "查看系统状态",
     "importPreview": "配置预览 · 尚未保存", "snapshotWarning": "配置文件不是完整备份，可能包含访问令牌及插件配置，请妥善保管。导入会覆盖完整配置，不会恢复日志或插件运行数据。",
@@ -1173,7 +1171,7 @@
     "bindingIncomplete": "需要配置",
     "bindingUnavailable": "不可用",
     "settingsUnavailable": "此绑定没有可用的设置页面。",
-    "settingsWriteBlocked": "请先处理配置写入状态或冲突，再前往设置。",
+    "settingsWriteBlocked": "请先处理配置冲突，再前往设置。",
     "settingsBusy": "请等待当前资源操作完成后再前往设置。",
     "settingsSaveFirst": "请先保存当前资源，再前往插件设置。",
     "completeBeforeSave": "请先完成标记为「需要配置」的插件，再保存。",
@@ -1987,7 +1985,6 @@
     "unknown": "未知"
   },
   "pluginActivation": {
-    "unknownWrite": "暂时无法确认上次配置保存是否成功。请先确认结果；确认前不能切换插件，你仍可继续编辑。",
     "notFound": "未找到插件：{name}",
     "detailFailed": "插件详情加载失败，请刷新重试。",
     "operationTitle": "插件操作",
@@ -2049,7 +2046,7 @@
       "unavailable": "此插件当前无法切换。请刷新状态并检查插件是否就绪。"
     },
     "errors": {
-      "unknownWrite": "暂时无法确认上次配置保存是否成功。请先在全局设置中确认结果；你仍可继续编辑，但确认前不能切换插件。",
+      "unknownWrite": "暂时无法确认上次配置保存是否成功。你可以在全局设置中查询结果，或刷新状态后重试。",
       "configurationSuperseded": "保存成功。已有后续更改。",
       "control_recovering": "系统暂时无法保存配置，本次配置未保存。请稍后重试。",
       "conflict": "配置已被修改，未保存的更改已保留。请重新加载并检查更改后再保存。",
@@ -2074,7 +2071,6 @@
       "management_provider_unavailable": "账号服务暂时不可用。请检查服务状态，恢复后重试。",
       "provider_unavailable": "账号服务暂时不可用。请检查服务状态，恢复后重试。",
       "authentication_switch_pending": "配置已保存，但登录方式尚未完成切换。请等待服务恢复后重新检查。",
-      "configuration_write_unconfirmed": "暂时无法确认上次配置保存是否成功。请先在全局设置中确认结果；确认前不能切换插件。",
       "configuration_superseded": "保存成功。已有后续更改。请刷新插件列表。",
       "publicationFailed": "配置已保存，但系统报告了问题。请查看详情，并在需要时重试更新，无需重新保存。",
       "publicationTimeout": "配置已保存，但暂时无法确认更新结果。请稍后刷新状态，避免重复保存。",

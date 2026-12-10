@@ -6,17 +6,19 @@ import { pendingPublicationKey, readPendingPublication } from '$components/domai
 export type PendingConfigurationWrite = { readonly mutationId: string; readonly accepted: boolean };
 export type ConfigurationWriteState = {
   readonly pending: PendingConfigurationWrite | null;
-  readonly corrupt: boolean;
   /** False when the identity could not be written to sessionStorage: it only lives in this page. */
   readonly persisted: boolean;
 };
 
 function read(): ConfigurationWriteState {
-  if (typeof sessionStorage === 'undefined') return { pending: null, corrupt: false, persisted: true };
+  if (typeof sessionStorage === 'undefined') return { pending: null, persisted: true };
   try {
-    return { pending: readPendingPublication(sessionStorage), corrupt: false, persisted: true };
+    return { pending: readPendingPublication(sessionStorage), persisted: true };
   } catch {
-    return { pending: null, corrupt: true, persisted: true };
+    // An unreadable marker cannot prove anything about a save. Drop it rather than
+    // leaving the tab with an identity that no query could ever resolve.
+    forgetDispatch();
+    return { pending: null, persisted: true };
   }
 }
 
@@ -29,19 +31,19 @@ export const configurationWrite = {
   markDispatched(mutationId: string): boolean {
     try { sessionStorage.setItem(pendingPublicationKey, mutationId); persisted = true; }
     catch { persisted = false; }
-    store.set({ pending: { mutationId, accepted: false }, corrupt: false, persisted });
+    store.set({ pending: { mutationId, accepted: false }, persisted });
     return persisted;
   },
   markAccepted(mutationId: string): boolean {
     const stored = retainAccepted(mutationId);
     persisted = persisted && stored;
-    store.set({ pending: { mutationId, accepted: true }, corrupt: false, persisted });
+    store.set({ pending: { mutationId, accepted: true }, persisted });
     return stored;
   },
   clear(): boolean {
     const removed = forgetDispatch();
     persisted = true;
-    store.set({ pending: null, corrupt: false, persisted: true });
+    store.set({ pending: null, persisted: true });
     return removed;
   },
 };

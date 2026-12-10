@@ -3,7 +3,6 @@
   import { _, isLoading } from "$i18n";
   import { getConfigSnapshot, ConfigurationStaleError, type ConfigurationSnapshot } from "$api/config";
   import { saveLogicalConfiguration } from "$api/configuration-save";
-  import { configurationWrite } from "$stores/configuration-write";
   import { settingsDirty } from "$stores/navigation-guard";
   import LoggingEditor from "$components/domain/config/LoggingEditor.svelte";
   import LogMaintenance from "$components/domain/log/LogMaintenance.svelte";
@@ -23,8 +22,6 @@
   let saved = $state(false);
   let invalid = $state(false);
   const dirty = $derived(!loading && !!snapshot && JSON.stringify(draft) !== baseline);
-  const unresolvedWrite = $derived(!saving && !!$configurationWrite.pending && !$configurationWrite.pending.accepted);
-  const saveBlocked = $derived(unresolvedWrite || $configurationWrite.corrupt);
 
   $effect(() => {
     settingsDirty.set(dirty);
@@ -50,7 +47,7 @@
   }
 
   async function handleSave() {
-    if (!snapshot || !dirty || saving || saveBlocked || invalid) return;
+    if (!snapshot || !dirty || saving || invalid) return;
     saving = true;
     error = "";
     saved = false;
@@ -84,7 +81,7 @@
     {:else}
       <form class="flex min-w-0 flex-col gap-4 p-5" onsubmit={(e) => { e.preventDefault(); void handleSave(); }}>
         {#if !$isLoading}
-          <LoggingEditor bind:value={draft} bind:invalid disabled={!snapshot || saving || saveBlocked} />
+          <LoggingEditor bind:value={draft} bind:invalid disabled={!snapshot || saving} />
         {/if}
         {#if error}
           <p role="alert" class="border-l-2 border-red-500 pl-3 text-sm text-red-400">{error}</p>
@@ -96,7 +93,7 @@
             </span>
           {/if}
           <Button class="ml-auto" type="submit" data-testid="request-logs-save"
-            disabled={!snapshot || !dirty || saving || saveBlocked || invalid} aria-busy={saving}>
+            disabled={!snapshot || !dirty || saving || invalid} aria-busy={saving}>
             {$isLoading ? "" : saving ? $_("settings.submitting") : $_("common.save")}
           </Button>
         </div>

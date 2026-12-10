@@ -517,7 +517,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
         exported_at: Date.now(), source_revision: snapshot.revision,
         content_hash: hashConfigurationContent(unprotected), aggregate: unprotected };
       const rejectedWrites = [
-        ['/api/routes/duplicate', 'POST', { path: '/budget-rpc' }, 'route_copy_protected'],
+        ['/api/routes/duplicate', 'POST', { path: '/budget-rpc', expected_revision: snapshot.revision }, 'route_copy_protected'],
         ['/api/plugins/key-access/disable', 'POST', { expected_revision: snapshot.revision }, 'protected_routes_require_plugin'],
         ['/api/config', 'PUT', { expected_revision: snapshot.revision, aggregate: unprotected }, 'protected_routes_require_plugin'],
         ['/api/config/import', 'POST', { expected_revision: snapshot.revision, envelope: { ...envelope, envelope_hash: hashConfigurationContent(envelope) } },

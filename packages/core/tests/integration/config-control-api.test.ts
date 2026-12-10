@@ -181,10 +181,10 @@ describe('configuration control with an explicit management provider', () => {
     }) })))?.status).toBe(202);
     await waitForNoActivePublication(repository);
     const before = repository.getSnapshot();
-    const send = (mutation_id: string) => api.handle(authorized('/api/routes/duplicate', {
-      method: 'POST', body: JSON.stringify({ path: source.path, mutation_id }),
+    const send = (mutation_id: string, expected_revision: number) => api.handle(authorized('/api/routes/duplicate', {
+      method: 'POST', body: JSON.stringify({ path: source.path, mutation_id, expected_revision }),
     }));
-    const response = await send('copy-first');
+    const response = await send('copy-first', before.revision);
     expect(response?.status).toBe(202);
     expect(await response!.json()).toMatchObject({ operation_id: 'copy-first', revision: 3 });
     await waitForNoActivePublication(repository);
@@ -210,9 +210,14 @@ describe('configuration control with an explicit management provider', () => {
     expect(after.aggregate.logical_configuration.services).toEqual(before.aggregate.logical_configuration.services);
     expect(after.aggregate.plugin_activations).toEqual(before.aggregate.plugin_activations);
     expect(parseNormalizeCompileAggregate(after.aggregate).ok).toBe(true);
-    expect((await send('copy-first'))?.status).toBe(409);
+    expect((await send('copy-first', after.revision))?.status).toBe(409);
     expect(repository.getSnapshot()).toEqual(after);
-    expect((await send('copy-second'))?.status).toBe(202);
+    // A copy is not idempotent on its own: a revision the caller no longer holds must be refused.
+    const stale = await send('copy-stale', before.revision);
+    expect(stale?.status).toBe(409);
+    expect(await stale!.json()).toMatchObject({ error: 'stale_revision', active: { revision: after.revision } });
+    expect(repository.getSnapshot()).toEqual(after);
+    expect((await send('copy-second', after.revision))?.status).toBe(202);
     await waitForNoActivePublication(repository);
     expect(repository.getSnapshot().aggregate.logical_configuration.routes.at(-1)!.path).toBe('/source/-copy-4');
     expect(publishCalls).toEqual(['copy-seed', 'copy-first', 'copy-second']);
@@ -231,18 +236,22 @@ describe('configuration control with an explicit management provider', () => {
     const path = '/api/routes/duplicate';
     expect((await api.handle(request(path, { method: 'POST', body: '{}' })))?.status).toBe(401);
     expect((await api.handle(authorized(path)))?.status).toBe(405);
-    for (const body of [{}, { path: '/plain' }, { path: 1, mutation_id: 'invalid' },
-      { path: '/plain', mutation_id: 'bad key' }, { path: '/plain', mutation_id: 'extra', aggregate: {} }]) {
+    for (const body of [{}, { path: '/plain' }, { path: 1, mutation_id: 'invalid', expected_revision: before.revision },
+      { path: '/plain', mutation_id: 'bad key', expected_revision: before.revision },
+      { path: '/plain', mutation_id: 'extra', expected_revision: before.revision, aggregate: {} },
+      { path: '/plain', mutation_id: 'no-revision' }, { path: '/plain', mutation_id: 'zero-revision', expected_revision: 0 },
+      { path: '/plain', mutation_id: 'fraction-revision', expected_revision: 1.5 },
+      { path: '/plain', mutation_id: 'string-revision', expected_revision: '2' }]) {
       expect((await api.handle(authorized(path, { method: 'POST', body: JSON.stringify(body) })))?.status).toBe(400);
     }
-    const missing = await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/missing', mutation_id: 'missing' }) }));
+    const missing = await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/missing', mutation_id: 'missing', expected_revision: before.revision }) }));
     expect(missing?.status).toBe(404);
     expect(await missing!.json()).toEqual({ error: 'route_not_found' });
     ready = false;
-    expect((await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/plain', mutation_id: 'not-ready' }) })))?.status).toBe(503);
+    expect((await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/plain', mutation_id: 'not-ready', expected_revision: before.revision }) })))?.status).toBe(503);
     expect(repository.getSnapshot()).toEqual(before);
     ready = true;
-    expect((await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/plain', mutation_id: 'plain-copy' }) })))?.status).toBe(202);
+    expect((await api.handle(authorized(path, { method: 'POST', body: JSON.stringify({ path: '/plain', mutation_id: 'plain-copy', expected_revision: before.revision }) })))?.status).toBe(202);
     expect(repository.getSnapshot().aggregate.logical_configuration.routes.at(-1)).toMatchObject({ path: '/plain-copy', endpoints: [], plugins: [] });
   });
 

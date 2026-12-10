@@ -60,7 +60,6 @@ export function retainAccepted(id: string, storage?: Pick<Storage, 'setItem'>): 
 export function forgetDispatch(storage?: Pick<Storage, 'removeItem'>): boolean {
   try { (storage ?? sessionStorage).removeItem(pendingPublicationKey); return true; } catch { return false; }
 }
-export const submissionLocked = (phase: SubmissionPhase) => phase === 'unknown';
 export const isTerminal = (state: unknown) => state === 'converged' || state === 'degraded' || state === 'superseded';
 
 export function queryFailure(status?: number): 'queryNotFound' | 'queryUnauthorized' | 'queryNetwork' {

@@ -6,7 +6,7 @@
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
   import Save from 'lucide-svelte/icons/save';
   import { _, isLoading } from 'svelte-i18n';
-  import { LoadingIndicator, PanelCard, StatusBadge, SystemAlertBar } from '$components/industrial';
+  import { LoadingIndicator, PanelCard, StatusBadge } from '$components/industrial';
   import PluginScopeWorkspace from '$components/domain/plugin/PluginScopeWorkspace.svelte';
   import { parseRequestedScopeId, type PluginScopeItem } from '$components/domain/plugin/scope-workspace';
   import { Button } from '$components/ui/button';
@@ -18,7 +18,7 @@
   import RedactionRulesEditor from './RedactionRulesEditor.svelte';
   import RequestBodyRedactionStats from './RequestBodyRedactionStats.svelte';
   import {
-    loadRedactionTargets, redactionConfigurationWrite, redactionTargetBindingStatus, redactionTargetKey,
+    loadRedactionTargets, redactionTargetBindingStatus, redactionTargetKey,
     redactionTargetRulesDraft, RedactionTargetConflictError, saveRedactionTargetBinding,
     type RedactionTargetBinding,
   } from './bindings';
@@ -52,8 +52,6 @@
   const canCommit = $derived(!loadFailed && !invalid
     && (clearsRules || ((dirty || status === 'disabled') && Array.isArray(draft) && draftRules > 0)));
   const canRemove = $derived(!loadFailed && !!target?.binding);
-  const writeBlocked = $derived($redactionConfigurationWrite.corrupt
-    || !!($redactionConfigurationWrite.pending && !$redactionConfigurationWrite.pending.accepted));
   const busy = $derived(loading || saving !== null);
 
   function isConfigured(item: RedactionTargetBinding): boolean {
@@ -177,14 +175,14 @@
 
   async function commit(removing: boolean) {
     const baseline = target;
-    if (!baseline || problem === 'conflict' || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
+    if (!baseline || problem === 'conflict' || busy || !(removing ? canRemove : canCommit)) return;
     if (removing && !await confirmAction({
       title: t('ui.removeTitle'),
       message: t('ui.removeMessage', { path: baseline.label }),
       confirmText: t('ui.removeConfirm'),
       cancelText: t('ui.cancel'),
     })) return;
-    if (!mounted || target !== baseline || problem === 'conflict' || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
+    if (!mounted || target !== baseline || problem === 'conflict' || busy || !(removing ? canRemove : canCommit)) return;
 
     saving = removing ? 'removal' : 'rules';
     problem = null;
@@ -216,12 +214,6 @@
       </Button>
     {/snippet}
   </RequestBodyRedactionStats>
-
-  {#if writeBlocked}
-    <SystemAlertBar tone="warn" title={t('ui.writeBlockedTitle')} subtitle={t('ui.writeBlocked')}>
-      <span slot="action"><Button href="/#/config" variant="ghost" size="sm">{t('ui.openSettings')}</Button></span>
-    </SystemAlertBar>
-  {/if}
 
   {#if loadFailed && !targets.length}
     <PanelCard title={t('ui.targets')} stripe="red">
@@ -333,9 +325,9 @@
               {:else}
                 {#if dirty}<Button variant="ghost" disabled={busy} onclick={() => openTarget(selected)}>{t('ui.discard')}</Button>{/if}
                 {#if target.binding}
-                  <Button variant="destructive" disabled={!canRemove || busy || writeBlocked} onclick={() => commit(true)}>{t('ui.removeBinding')}</Button>
+                  <Button variant="destructive" disabled={!canRemove || busy} onclick={() => commit(true)}>{t('ui.removeBinding')}</Button>
                 {/if}
-                <Button variant="default" disabled={!canCommit || loading || saving === 'removal' || writeBlocked}
+                <Button variant="default" disabled={!canCommit || loading || saving === 'removal'}
                   pending={saving === 'rules'} pendingLabel={t('ui.saving')} onclick={() => commit(false)}>
                   {#snippet icon()}<Save class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}
                   {t(!dirty && status === 'disabled' ? 'ui.enableAndSave' : 'ui.save')}

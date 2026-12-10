@@ -394,11 +394,11 @@ export async function commitConfiguration(
   }, { headers }), options, pollHeaders, snapshot.revision);
 }
 
-export function duplicateConfigurationRoute(path: string, options: ConfigurationCommitOptions = {}): Promise<ConfigurationOperationState> {
+export function duplicateConfigurationRoute(path: string, expectedRevision: number, options: ConfigurationCommitOptions = {}): Promise<ConfigurationOperationState> {
   const mutationId = uuidv4();
   return submitConfigurationOperation(mutationId, () => api.post<AcceptedConfigurationOperation>('/routes/duplicate', {
-    path, mutation_id: mutationId,
-  }), options);
+    path, mutation_id: mutationId, expected_revision: expectedRevision,
+  }), options, undefined, expectedRevision);
 }
 
 async function submitConfigurationOperation(

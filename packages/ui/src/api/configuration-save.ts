@@ -11,8 +11,8 @@ export async function saveLogicalConfiguration(snapshot: ConfigurationSnapshot, 
   return saveConfigurationOperation(options => commitLogicalConfiguration(snapshot, logical, options));
 }
 
-export async function saveRouteCopy(path: string): Promise<ConfigurationOperationState> {
-  return saveConfigurationOperation(options => duplicateConfigurationRoute(path, options));
+export async function saveRouteCopy(path: string, expectedRevision: number): Promise<ConfigurationOperationState> {
+  return saveConfigurationOperation(options => duplicateConfigurationRoute(path, expectedRevision, options));
 }
 
 async function saveConfigurationOperation(

@@ -5,7 +5,7 @@
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import { _, isLoading } from '$i18n';
   import { ConfigurationValidationError } from '$api/config';
-  import { LoadingIndicator, PanelCard, StatusBadge, SystemAlertBar } from '$components/industrial';
+  import { LoadingIndicator, PanelCard, StatusBadge } from '$components/industrial';
   import { Button } from '$components/ui/button';
   import PluginScopeWorkspace from '$components/domain/plugin/PluginScopeWorkspace.svelte';
   import { parseRequestedScopeId, scopeItemKey, type PluginScopeItem } from '$components/domain/plugin/scope-workspace';
@@ -15,7 +15,7 @@
   import AgyModelsEditor from './AgyModelsEditor.svelte';
   import type { AgyModelBinding } from './model-bindings';
   import { AGY_ROUTER_PLUGIN, AgyRouteConflictError, agyRouteBindingStatus, selectInitialAgyRouteId, type AgyRouteBinding } from './route-binding-model';
-  import { agyConfigurationWrite, loadAgyRoutes, saveAgyRouteBinding } from './route-bindings';
+  import { loadAgyRoutes, saveAgyRouteBinding } from './route-bindings';
 
   const t = (key: string, values?: Record<string, string | number>) => $isLoading ? '' :
     getPluginText(`settings.${key}`, AGY_ROUTER_PLUGIN, (id, options) => $_(id, { ...options, values }));
@@ -40,7 +40,6 @@
   const dirty = $derived(!!route && !isEqual(draft, route.binding?.models ?? []));
   const canCommit = $derived(!loadFailed && !validationError && (dirty || status === 'disabled') && draft.length > 0);
   const canRemove = $derived(!loadFailed && !!route?.binding);
-  const writeBlocked = $derived($agyConfigurationWrite.corrupt || !!($agyConfigurationWrite.pending && !$agyConfigurationWrite.pending.accepted));
   const busy = $derived(loading || saving);
   const configured = $derived(routes.filter(isConfigured).length);
   const routeCount = $derived(t('configuredTotal', { configured, total: routes.length }));
@@ -128,12 +127,12 @@
 
   async function commit(removing: boolean) {
     const baseline = route;
-    if (!baseline || conflict || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
+    if (!baseline || conflict || busy || !(removing ? canRemove : canCommit)) return;
     if (removing && !await confirmAction({
       title: t('removeTitle'), message: t('removeMessage', { path: baseline.path }),
       confirmText: t('removeConfirm'), cancelText: t('cancel'),
     })) return;
-    if (!mounted || route !== baseline || conflict || busy || writeBlocked || !(removing ? canRemove : canCommit)) return;
+    if (!mounted || route !== baseline || conflict || busy || !(removing ? canRemove : canCommit)) return;
 
     saving = true;
     saveFailed = false;
@@ -161,13 +160,6 @@
     <p class="text-sm text-zinc-400">{t('intro')}</p>
     <Button variant="ghost" size="sm" disabled={busy} onclick={reload}>{t('refresh')}</Button>
   </div>
-
-  {#if writeBlocked}
-    <SystemAlertBar tone="warn" title={t('writeBlockedTitle')} class="flex-wrap gap-3">
-      <p class="text-sm text-zinc-400">{t('writeBlocked')}</p>
-      <span slot="action"><Button href="/#/config" variant="ghost" size="sm">{t('openConfiguration')}</Button></span>
-    </SystemAlertBar>
-  {/if}
 
   {#if loadFailed}
     <PanelCard title={t('routes')} stripe="red">
@@ -249,9 +241,9 @@
             {:else}
               {#if dirty}<Button variant="ghost" disabled={busy} onclick={() => openRoute(selected)}>{t('discard')}</Button>{/if}
               {#if route.binding}
-                <Button variant="destructive" disabled={!canRemove || busy || writeBlocked} onclick={() => commit(true)}>{t('removeBinding')}</Button>
+                <Button variant="destructive" disabled={!canRemove || busy} onclick={() => commit(true)}>{t('removeBinding')}</Button>
               {/if}
-              <Button variant="default" disabled={!canCommit || busy || writeBlocked}
+              <Button variant="default" disabled={!canCommit || busy}
                 aria-busy={saving} onclick={() => commit(false)}>
                 {#if saving}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}{t(saving ? 'saving' : (!dirty && status === 'disabled' ? 'enableAndSave' : 'save'))}</Button>
             {/if}

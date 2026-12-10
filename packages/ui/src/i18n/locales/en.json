@@ -162,8 +162,6 @@
   },
   "editor": {
     "saved": "Saved successfully",
-    "unknownPending": "Unable to confirm whether the last save succeeded. Check the result in Global Settings before saving again; you can keep editing.",
-    "reconcile": "Open Global Settings",
     "leaveTitle": "Leave this editor?", "leaveWarning": "This editor has unsaved changes. Leaving discards them; already saved content is not undone.",
     "leaveDiscard": "Discard and leave", "stay": "Stay on this page"
   },
@@ -613,6 +611,7 @@
     "deleteFailed": "Delete failed: {error}",
     "duplicated": "Route \"{path}\" has been duplicated",
     "duplicateFailed": "Duplicate failed: {error}",
+    "duplicateStale": "The configuration changed and the copy was not created. The list has been refreshed; review it before retrying.",
     "noRoutesToExport": "No routes to export",
     "exported": "Routes exported",
     "importMustBeArray": "Import file must be an array of routes",
@@ -681,8 +680,8 @@
     "storageTrackingFailed": "This save completed, but its status could not be recorded in this browser. Viewing continues on this page; it cannot be restored after refreshing or leaving.",
     "storageUnpersisted": "This browser could not remember this action. Confirm the save result before reloading or leaving the page.",
     "storageCleanupFailed": "The local save record could not be cleared. This does not change the save result or block editing; it will be checked again on your next visit.",
-    "queryNotFound": "Unable to confirm this save result yet. Check again later; do not resend.", "queryUnauthorized": "This credential cannot confirm the save. Sign in with a valid credential. Nothing will be sent again.", "queryNetwork": "Unable to confirm the save result. Check again when connected; no automatic resubmission.",
-    "queryNotFoundAccepted": "Saved successfully, but the latest configuration cannot be read yet. You may continue editing; do not repeat the same save.",
+    "queryNotFound": "Unable to confirm this save result yet. You can check again later or save the configuration again.", "queryUnauthorized": "This credential cannot confirm the save. Sign in with a valid credential. Nothing will be sent again.", "queryNetwork": "Unable to confirm the save result. Check again when connected; no automatic resubmission.",
+    "queryNotFoundAccepted": "Saved successfully, but the latest configuration cannot be read yet. You may continue editing or refresh later.",
     "authRelogin": "Saved successfully. Sign in with the new credential before saving other changes.",
     "cleanupOutcome": { "executed": "Completed.", "refreshFailed": "Completed, but status refresh failed. Refresh status only; do not repeat the operation.", "rejected": "The server rejected this operation. Check access permissions.", "unknown": "Outcome is unconfirmed. Repeat execution is blocked; check status." }, "cleanupReadFailed": "Status could not be read.",
     "diff": { "websocketMaxConnections": "Maximum client WebSocket connections",
@@ -701,7 +700,6 @@
     "saved": "Saved successfully", "superseded": "Saved successfully; updated by later changes.",
     "savedBaselineUnread": "Saved successfully, but the page could not refresh. You may continue editing; refresh the configuration before saving again.",
     "retryBaseline": "Refresh configuration",
-    "unknownSubmitBlocked": "The previous save result is unconfirmed, so another save is blocked until it is checked.",
     "runtimeUnverifiedHelp": "Configuration status is unavailable. Refresh it later.",
     "general": "General", "access": "Management access and default proxy authentication", "logging": "Log capture", "sections": "Settings sections",
     "authScope": "Controls management login and default proxy authentication. Routes without their own route.auth inherit it. Rotating tokens can affect this session and API clients.",
@@ -736,7 +734,7 @@
     "redactionHelp": "This is a summary of your changes. Sensitive information and some detailed settings are not shown.",
     "validating": "Validating changes", "validated": "Validation passed. Saving checks again whether the configuration changed.", "invalidCandidate": "Validation failed. Close and check your input. No configuration was saved.", "validationUnavailable": "Validation is unavailable. Close and check again before saving.", "publish": "Confirm save", "closeReview": "Close review",
     "conflict": "The configuration was changed. Your unsaved changes are kept. Reload and check the changes before saving again.",
-    "published": "Saved successfully.", "degraded": "Configuration saved, but the system reported a problem. Check system status.",  "unknownAcceptance": "Unable to confirm whether the save succeeded. Check the result before saving again; you can keep editing, but saving is blocked until then.", "tracking": "Confirming the save result",  "rejected": "The server rejected this save. Your unsaved changes are kept; check the configuration and review again.", "storageError": "The previous save status could not be read, so the result is unconfirmed. Check browser storage before continuing.",
+    "published": "Saved successfully.", "degraded": "Configuration saved, but the system reported a problem. Check system status.",  "unknownAcceptance": "Unable to confirm whether the save succeeded. You can check the result of this save, or keep editing and save again.", "tracking": "Confirming the save result",  "rejected": "The server rejected this save. Your unsaved changes are kept; check the configuration and review again.",
     "loadError": "Configuration could not be read. Saved content is not undone. Read it again.", "loading": "Loading global settings", "unknown": "Unknown",
     "checkOperation": "Check this save", "dashboardRecovery": "View system status",
     "importPreview": "Configuration preview · not saved", "snapshotWarning": "A configuration file is not a complete backup and may contain access tokens and plugin configuration. Keep it private. Import overwrites the full configuration and does not restore logs or plugin runtime data.",
@@ -1154,7 +1152,7 @@
     "bindingIncomplete": "Configuration required",
     "bindingUnavailable": "Unavailable",
     "settingsUnavailable": "No settings page is available for this binding.",
-    "settingsWriteBlocked": "Resolve the configuration write or conflict before opening settings.",
+    "settingsWriteBlocked": "Resolve the configuration conflict before opening settings.",
     "settingsBusy": "Wait for the resource operation to finish before opening settings.",
     "settingsSaveFirst": "Save this resource before opening plugin settings.",
     "completeBeforeSave": "Configure the plugins marked as required before saving.",
@@ -1958,7 +1956,6 @@
     "unknown": "Unknown"
   },
   "pluginActivation": {
-    "unknownWrite": "Unable to confirm whether the last configuration save succeeded. Check the result before changing plugins; you can still edit.",
     "notFound": "Plugin not found: {name}",
     "detailFailed": "Unable to load plugin details. Refresh and try again.",
     "operationTitle": "Plugin operation",
@@ -2020,7 +2017,7 @@
       "unavailable": "This plugin cannot currently be toggled. Refresh its status and check whether it is ready."
     },
     "errors": {
-      "unknownWrite": "Unable to confirm whether the last configuration save succeeded. Check the result in Global Settings; you can still edit, but changing plugins is blocked until then.",
+      "unknownWrite": "Unable to confirm whether the last configuration save succeeded. You can check the result in Global Settings or refresh and try again.",
       "configurationSuperseded": "Saved successfully. Updated by later changes.",
       "control_recovering": "The system cannot save configuration right now. This configuration was not saved. Try again later.",
       "conflict": "The configuration was changed. Your unsaved changes are kept. Reload and check the changes before saving again.",
@@ -2045,7 +2042,6 @@
       "management_provider_unavailable": "The account service is temporarily unavailable. Check the service status and try again after recovery.",
       "provider_unavailable": "The account service is temporarily unavailable. Check the service status and try again after recovery.",
       "authentication_switch_pending": "Configuration saved, but the sign-in method has not finished switching. Check again after the service recovers.",
-      "configuration_write_unconfirmed": "Unable to confirm whether the last configuration save succeeded. Check the result in Global Settings before changing plugins.",
       "configuration_superseded": "Saved successfully. Updated by later changes. Refresh the plugin list.",
       "publicationFailed": "Configuration saved, but the system reported a problem. Check details and retry the update if needed; there is no need to save again.",
       "publicationTimeout": "Configuration saved, but the update result is temporarily unconfirmed. Refresh status later and avoid saving again.",
