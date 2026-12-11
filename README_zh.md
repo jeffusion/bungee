@@ -43,7 +43,7 @@
 
 ### CLI
 
-准备 Node.js 18 或更高版本。npm 安装的是 `bungee` 命令，不是代理服务本身。首次运行 `bungee init` 时，它会从 GitHub Releases 下载适合本机的最新稳定版运行时和随附插件，再初始化本地存储。已有可用运行时时，`init` 会离线复用，不会升级。首次安装运行时及执行 `bungee upgrade` 需要 `tar`；`bungee logs --follow` 需要 `tail`。
+准备 Node.js 22 或更高版本。npm 安装的是 `bungee` 命令，不是代理服务本身。首次运行 `bungee init` 时，它会从 GitHub Releases 下载适合本机的最新稳定版运行时和随附插件，再初始化本地存储。已有可用运行时时，`init` 会离线复用，不会升级。首次安装运行时及执行 `bungee upgrade` 需要 `tar`；`bungee logs --follow` 需要 `tail`。
 
 首次部署按顺序执行；上一步报错时先排查，不要继续：
 

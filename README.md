@@ -43,7 +43,7 @@ Choose one: use the CLI on Linux or macOS, deploy a container with Docker Compos
 
 ### CLI
 
-Use Node.js 18 or newer. The npm package installs the `bungee` command, not the proxy server. On first use, `bungee init` downloads the latest stable runtime and bundled plugins for your platform from GitHub Releases, then initializes local storage. If a working runtime is already installed, `init` reuses it offline without upgrading. The first runtime installation and `bungee upgrade` require `tar`; `bungee logs --follow` requires `tail`.
+Use Node.js 22 or newer. The npm package installs the `bungee` command, not the proxy server. On first use, `bungee init` downloads the latest stable runtime and bundled plugins for your platform from GitHub Releases, then initializes local storage. If a working runtime is already installed, `init` reuses it offline without upgrading. The first runtime installation and `bungee upgrade` require `tar`; `bungee logs --follow` requires `tail`.
 
 For a new instance, run these in order. If a step fails, resolve it before continuing:
 
