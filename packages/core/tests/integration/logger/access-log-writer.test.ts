@@ -173,6 +173,41 @@ describe('AccessLogWriter persistent fact reducer', () => {
       expect(await query.getById('server-closed')).toMatchObject({result:{state:'unconfirmed',reason:'terminal_missing'}});
     }finally{errors.mockRestore();}
   });
+  test('an interrupted WS operation is cancelled by the client close even after its last frame reached the wire',async()=>{
+    const {writer,query}=await fixture();
+    // Mirrors production: a streamed generation has no terminal candidate, yet every frame it produced was delivered.
+    const interrupted=(id:string,requiredOutputSequence:number,connectionId='stream')=>{
+      writer.beginRequest(logInit(id,{accessId:connectionId,transportType:'websocket',connectionId}));
+      writer.writeSemantic({...closedObservation(id),revision:2,
+        claim:{protocol:'responses',operation:'response.create',requireTerminal:true},requiredOutputSequence,
+        executionCause:{kind:'interrupted' as const,source:'gateway' as const,code:'websocket_peer_closed'}});
+    };
+    writer.beginRequest(logInit('stream',{scope:'connection',transportType:'websocket',connectionId:'stream'}));
+    writer.patchTransport({requestId:'stream',ownerId:logOwner(1),revision:2,transport:{transportType:'websocket',httpStatus:null,
+      delivery:'cancelled',deliveredThrough:6,observedAt:60020,code:'websocket_client_disconnected',closeCode:1006,closedBy:'client'}});
+    interrupted('mid-stream-1006',5);
+    await writer.flush();
+    expect(await query.getById('mid-stream-1006')).toMatchObject({result:{state:'cancelled',basis:'transport',code:'websocket_client_disconnected'}});
+
+    writer.beginRequest(logInit('clean',{scope:'connection',transportType:'websocket',connectionId:'clean'}));
+    writer.patchTransport({requestId:'clean',ownerId:logOwner(1),revision:2,transport:{transportType:'websocket',httpStatus:null,
+      delivery:'accepted',deliveredThrough:17,observedAt:60020,closeCode:1000,closedBy:'client'}});
+    interrupted('mid-stream-1000',3,'clean');
+    await writer.flush();
+    expect(await query.getById('mid-stream-1000')).toMatchObject({result:{state:'cancelled',basis:'transport',code:'websocket_client_closed'}});
+
+    // The operation closes first and waits; the connection close must still reproject it in a later flush.
+    writer.beginRequest(logInit('late',{scope:'connection',transportType:'websocket',connectionId:'late'}));
+    writer.patchTransport({requestId:'late',ownerId:logOwner(1),revision:2,transport:{transportType:'websocket',httpStatus:null,
+      delivery:'accepted',deliveredThrough:5,observedAt:60020}});
+    interrupted('late-operation',5,'late');
+    await writer.flush();
+    expect(await query.getById('late-operation')).toMatchObject({result:{state:'unconfirmed'}});
+    writer.patchTransport({requestId:'late',ownerId:logOwner(1),revision:3,transport:{transportType:'websocket',httpStatus:null,
+      delivery:'cancelled',deliveredThrough:6,observedAt:60030,code:'websocket_client_disconnected',closeCode:1006,closedBy:'client'}});
+    await writer.flush();
+    expect(await query.getById('late-operation')).toMatchObject({result:{state:'cancelled',basis:'transport',code:'websocket_client_disconnected'}});
+  });
   test('a delivered candidate survives lost observation while a missing candidate stays unconfirmed',async()=>{
     const {writer,query}=await fixture();
     for(const [id,candidate] of [['delivered-lost',{state:'succeeded' as const,basis:'protocol' as const,observedAt:60010}],
