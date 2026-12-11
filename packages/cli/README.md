@@ -6,7 +6,7 @@ Local runtime targets are Linux x64 and arm64 (glibc or musl) and macOS x64 and 
 
 ## Install and start
 
-Use Node.js 18 or newer. The npm package installs the `bungee` command, not the proxy server. On first use, `bungee init` downloads the latest stable runtime and bundled plugins for your platform from GitHub Releases, then initializes local storage. If a working runtime is already installed, `init` reuses it offline without upgrading.
+Use Node.js 22 or newer. The npm package installs the `bungee` command, not the proxy server. On first use, `bungee init` downloads the latest stable runtime and bundled plugins for your platform from GitHub Releases, then initializes local storage. If a working runtime is already installed, `init` reuses it offline without upgrading.
 
 For a new instance, run these steps in order. Resolve any error before moving to the next step.
 

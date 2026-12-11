@@ -91,7 +91,7 @@ docker compose down
 
 ## CLI 部署
 
-准备 Node.js 18 或更高版本。首次安装运行时和显式更新都需要 `tar`。本机守护进程支持 Linux x64/arm64（glibc 或 musl）和 macOS x64/arm64；Linux x64 使用 Bun `baseline` 构建，仍需满足运行时的 CPU、系统和 libc 要求。`logs --follow` 另需 `tail`。
+准备 Node.js 22 或更高版本。首次安装运行时和显式更新都需要 `tar`。本机守护进程支持 Linux x64/arm64（glibc 或 musl）和 macOS x64/arm64；Linux x64 使用 Bun `baseline` 构建，仍需满足运行时的 CPU、系统和 libc 要求。`logs --follow` 另需 `tail`。
 
 1. **安装 CLI。** npm 包只提供 `bungee` 命令，不包含运行代理服务的原生程序。
 

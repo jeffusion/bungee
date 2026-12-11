@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from 'bun:test';
-import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installationRoot } from '../../../core/src/updates/installation';
+import { getAssetName, getBinaryName } from '../../../core/src/updates/names';
+import { RELEASE_API } from '../../../core/src/updates/release';
 import { makeCanonicalTempDir } from '../../../../tests/helpers/canonical-temp';
 
 const node = Bun.which('node');
@@ -17,10 +20,11 @@ function scratch() {
   return cwd;
 }
 
-async function run(cwd: string, args: readonly string[], mode: 'direct' | 'umask' = 'direct') {
+async function run(cwd: string, args: readonly string[], mode: 'direct' | 'umask' = 'direct', options: { preload?: string; systemPath?: boolean } = {}) {
   if (!node) throw new Error('The CLI integration requires Node.js on PATH');
-  const env = { HOME: cwd, PATH: cwd, BUNGEE_INSTALL_ROOT: join(cwd, 'install') };
-  const command = mode === 'umask' ? ['/bin/sh', '-c', 'umask 0002; exec "$@"', 'sh', node, cli, ...args] : [node, cli, ...args];
+  const env = { HOME: cwd, PATH: options.systemPath ? process.env.PATH ?? '' : cwd, BUNGEE_INSTALL_ROOT: join(cwd, 'install') };
+  const command = mode === 'umask' ? ['/bin/sh', '-c', 'umask 0002; exec "$@"', 'sh', node, cli, ...args]
+    : [node, ...(options.preload ? ['--import', options.preload] : []), cli, ...args];
   const child = Bun.spawn(command, { cwd, env, stdout: 'pipe', stderr: 'pipe' });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { code, stdout, stderr };
@@ -85,6 +89,50 @@ test('the packed Node init rejects a missing selected binary without creating a 
   expect(init.code).toBe(1);
   expect(init.stderr).toContain('Run bungee upgrade --force to reinstall.');
   await expect(lstat(join(root, 'data', 'plugin-secrets.key'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('the packed Node init installs a release and reuses it offline', async () => {
+  const cwd = scratch();
+  const version = '6.30.2';
+  const asset = getAssetName();
+  const assetUrl = `https://github.com/jeffusion/bungee/releases/download/v${version}/${asset}`;
+  const source = join(cwd, 'payload');
+  await mkdir(join(source, 'plugins'), { recursive: true });
+  await writeFile(join(source, getBinaryName()), `#!/bin/sh\nset -eu\ncase "$1" in\n  --version) echo '${version}' ;;\n  --initialize-config)\n    test -n "$BUNGEE_PLUGIN_SECRETS_KEY"\n    touch "$2" "$(dirname "$2")/plugin-state.db" ;;\n  *) exit 1 ;;\nesac\n`, { mode: 0o700 });
+  const archive = join(cwd, 'release.tar.gz');
+  execFileSync('tar', ['-czf', archive, '-C', source, getBinaryName(), 'plugins']);
+  const bytes = await readFile(archive);
+  const release = { tag_name: `v${version}`, draft: false, prerelease: false, published_at: '2026-12-01T00:00:00Z',
+    html_url: `https://github.com/jeffusion/bungee/releases/tag/v${version}`,
+    assets: [{ name: asset, state: 'uploaded', size: bytes.length, digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      browser_download_url: assetUrl }] };
+  const preload = join(cwd, 'release-stub.mjs');
+  await writeFile(preload, `import { readFileSync } from 'node:fs';
+globalThis.fetch = async input => {
+  const url = String(input);
+  process.stderr.write('request ' + url + '\\n');
+  if (url === ${JSON.stringify(RELEASE_API)}) return Response.json(${JSON.stringify(release)});
+  if (url === ${JSON.stringify(assetUrl)}) return new Response(readFileSync(${JSON.stringify(archive)}));
+  throw new Error('Unexpected request: ' + url);
+};
+`);
+  const offline = join(cwd, 'offline.mjs');
+  await writeFile(offline, `globalThis.fetch = async () => { throw new Error('unexpected-network-request'); };\n`);
+  const first = await run(cwd, ['init'], 'direct', { preload, systemPath: true });
+  expect(first.code, first.stderr).toBe(0);
+  expect(first.stderr.split('\n').filter(line => line.startsWith('request ')))
+    .toEqual([`request ${RELEASE_API}`, `request ${assetUrl}`]);
+  const root = join(cwd, 'install');
+  expect((await readFile(join(root, 'version.txt'), 'utf8')).trim()).toBe(version);
+  await lstat(join(root, 'bin', version, getBinaryName()));
+  const key = await readFile(join(root, 'data', 'plugin-secrets.key'), 'utf8');
+  await lstat(join(root, 'data', 'bungee.db'));
+  await lstat(join(root, 'data', 'plugin-state.db'));
+
+  const second = await run(cwd, ['init'], 'direct', { preload: offline, systemPath: true });
+  expect(second.code, second.stderr).toBe(0);
+  expect(second.stdout + second.stderr).not.toContain('unexpected-network-request');
+  expect(await readFile(join(root, 'data', 'plugin-secrets.key'), 'utf8')).toBe(key);
 });
 
 test('ui gives a manual URL when the system opener cannot launch', async () => {

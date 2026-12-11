@@ -2,7 +2,7 @@
 
 ## 平台与前提
 
-npm 包为 `@jeffusion/bungee`，可执行命令为 `bungee`，需要 Node.js 18 或更高版本，没有 npm 运行时依赖。可以用 `npx @jeffusion/bungee@latest <command>` 直接调用，或用 `npm install -g @jeffusion/bungee@latest` 安装后调用 `bungee`。`bungee --version` 显示 npm CLI 版本，不是本机选中的运行时版本。
+npm 包为 `@jeffusion/bungee`，可执行命令为 `bungee`，需要 Node.js 22 或更高版本，没有 npm 运行时依赖。可以用 `npx @jeffusion/bungee@latest <command>` 直接调用，或用 `npm install -g @jeffusion/bungee@latest` 安装后调用 `bungee`。`bungee --version` 显示 npm CLI 版本，不是本机选中的运行时版本。
 
 本地运行时支持 Linux x64 和 arm64（glibc 或 musl），以及 macOS x64 和 arm64。Linux x64 发行包采用 Bun 的 baseline 构建以降低 CPU 指令集要求，仍需兼容的 CPU、内核和 libc。`init` 首次安装运行时和 `upgrade` 显式更新都需要 `tar`，`logs --follow` 需要 `tail`。
 
