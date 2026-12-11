@@ -414,6 +414,7 @@ test('Responses logs distinguish client HTTP POST from a WebSocket operation on 
     expect(bodies.has(`response-${main!.requestId}`)).toBe(false);
     expect(calls).toEqual([{method:'POST',upgrade:null},{method:'POST',upgrade:null}]);
     const start=env.events.length;
+    const diagnostic=spyOn(console,'error').mockImplementation(()=>{});
     env.client.send(JSON.stringify({type:'unknown'}));
     expect((await env.terminal(start)).at(-1)).toMatchObject({type:'error',status:422,error:{code:'codex_router_unsupported_websocket_event'}});
     await waitUntil(()=>content.size===4 && semantic.some(fact=>fact.kind==='closed' && fact.executionCause?.kind==='rejected'));
@@ -425,6 +426,17 @@ test('Responses logs distinguish client HTTP POST from a WebSocket operation on 
         contentRef:{state:'unavailable',reason:'not_captured'},nativeRef:{state:'unavailable',reason:'not_captured'},
       });
     }
+    const unsupported=diagnostic.mock.calls.map(([line])=>String(line)).filter(line=>line.startsWith('{"event":"codex_router_unsupported_websocket_event"'))
+      .map(line=>JSON.parse(line));
+    expect(unsupported).toEqual([expect.objectContaining({event:'codex_router_unsupported_websocket_event',requestId:rejected.requestId,
+      connectionId:main!.connectionId,eventType:'unknown',hasActiveTurn:false})]);
+    diagnostic.mockClear();
+    env.client.send(JSON.stringify({type:'secret payload'}));
+    expect((await env.terminal(env.events.length)).at(-1)).toMatchObject({type:'error',status:422});
+    const redacted=diagnostic.mock.calls.map(([line])=>String(line)).join('\n');
+    expect(redacted).toContain('"eventType":"[INVALID:string]"');
+    expect(redacted).not.toContain('secret payload');
+    diagnostic.mockRestore();
   }finally{await env.close();upstream.stop(true);}
 });
 test('captured full WS requests preserve tools, canonical continuation and actionable errors',async()=>{

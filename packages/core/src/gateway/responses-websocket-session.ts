@@ -142,7 +142,16 @@ export class ResponsesWebSocketSession {
       if(!this.active)return reject('codex_router_no_active_response');
       this.active.abort(RESPONSE_CANCELLED);return;
     }
-    if(value.type!=='response.create')return reject('codex_router_unsupported_websocket_event');
+    if(value.type!=='response.create'){
+      // Client event types are diagnostic identifiers; free-form payloads can carry prompts or credentials.
+      try {
+        const rawType=value.type;
+        const eventType=typeof rawType==='string' && /^[a-zA-Z0-9_.-]{1,128}$/.test(rawType)?rawType:rawType===undefined?'[MISSING]':`[INVALID:${typeof rawType}]`;
+        console.error(JSON.stringify({event:'codex_router_unsupported_websocket_event',requestId,...(connectionId?{connectionId}:{}),eventType,
+          hasActiveTurn:this.active!==undefined}));
+      } catch { /* Diagnostics must not alter rejection. */ }
+      return reject('codex_router_unsupported_websocket_event');
+    }
     if(this.active)return reject('codex_router_response_busy',409);
     const controller=new AbortController();this.active=controller;
     const releaseActive = () => { if (this.active === controller) this.active = undefined; };

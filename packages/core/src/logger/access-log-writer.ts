@@ -312,7 +312,8 @@ export class AccessLogWriter {
   private publicTransport(facts:Facts):RequestLogTransportFacts|undefined{
     const init=facts.init;
     if(init?.transportType!=='websocket'||init.scope==='connection')return facts.transport?.transport;
-    const required=facts.semantic?.kind==='closed'?facts.semantic.requiredOutputSequence:undefined;
+    const closed=facts.semantic?.kind==='closed'?facts.semantic:undefined;
+    const required=closed?.requiredOutputSequence;
     if(facts.deliveryClosed && facts.deliverySequence===required)return facts.transport?.transport;
     delete facts.deliveryClosed;delete facts.deliverySequence;delete facts.transport;
     if(!init.connectionId)return;
@@ -322,7 +323,8 @@ export class AccessLogWriter {
       ||connection.init.ownerId!==init.ownerId||connection.init.accessId!==init.accessId
       ||connection.transport?.ownerId!==init.ownerId||connection.transport.transport.transportType!=='websocket')return;
     const transport=connection.transport.transport;
-    if((required!==undefined && transport.deliveredThrough!==undefined && transport.deliveredThrough>=required)
+    // Intermediate frames reaching the wire do not deliver an operation that has no terminal yet.
+    if((closed?.candidate!==undefined && required!==undefined && transport.deliveredThrough!==undefined && transport.deliveredThrough>=required)
       ||transport.closeCode!==undefined||transport.delivery==='failed'||transport.delivery==='cancelled'){
       facts.transport={...connection.transport,requestId:init.requestId};
       facts.deliveryClosed=true;
@@ -357,6 +359,8 @@ export class AccessLogWriter {
       const delivered=transport?.transportType==='http' ? transport.outcome==='completed'
         : transport?.transportType==='websocket' && closed.requiredOutputSequence!==undefined
           && transport.deliveredThrough!==undefined && transport.deliveredThrough>=closed.requiredOutputSequence;
+      // Only a delivered terminal survives a later transport failure or client close.
+      const terminalDelivered=candidate!==undefined && delivered;
       if(candidate?.state==='failed')result={state:'failed',basis:candidate.basis,code:candidate.code};
       else if(init.transportType==='websocket' && closed.finalUpstreamResponse && closed.finalUpstreamResponse.httpStatus>=400)result={state:'failed',basis:'http',code:String(closed.finalUpstreamResponse.httpStatus)};
       else if (cause && cause.kind!=='interrupted' && cause.kind!=='cancelled') result={state:'failed',basis:'gateway',code:cause.code};
@@ -370,8 +374,8 @@ export class AccessLogWriter {
         && closed.requiredHttpBodyBytes!==undefined && facts.transport.committedBodyBytes!==undefined
         && facts.transport.committedBodyBytes>=closed.requiredHttpBodyBytes) result={state:'succeeded',basis:'protocol',code:candidate.code};
       else if (cause?.kind==='cancelled') result={state:'cancelled',basis:'gateway',code:cause.code};
-      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='failed' : transport?.delivery==='failed')) result={state:'failed',basis:'transport',code:transport?.code};
-      else if (!delivered && (transport?.transportType==='http' ? transport.outcome==='cancelled'
+      else if (!terminalDelivered && (transport?.transportType==='http' ? transport.outcome==='failed' : transport?.delivery==='failed')) result={state:'failed',basis:'transport',code:transport?.code};
+      else if (!terminalDelivered && (transport?.transportType==='http' ? transport.outcome==='cancelled'
         : transport?.delivery==='cancelled' || transport?.closedBy==='client'))
         result={state:'cancelled',basis:'transport',code:transport?.code ?? (transport?.transportType==='websocket' && transport.closedBy==='client' ? 'websocket_client_closed' : undefined)};
       else if (transport?.transportType==='http' && transport.httpStatus!==null && transport.httpStatus>=400) result={state:'failed',basis:'http',code:String(transport.httpStatus)};
