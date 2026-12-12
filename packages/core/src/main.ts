@@ -7,7 +7,7 @@ export type * from './gateway/plugin';
 import { recoverOffline, recoverOfflineAction, readRecoveryInput } from './master-runtime/offline-recovery';
 export { recoverOffline };
 import { serializeErrorChain } from './master-runtime/error-chain';
-import { clearDaemonBootstrapEnvironment } from './daemon-control/bootstrap';
+import { clearDaemonBootstrapEnvironment, DaemonBootstrapError } from './daemon-control/bootstrap';
 import { parseDaemonBootMarker } from './daemon-control/launch-identity';
 import { CORE_HOST_VERSION } from './core-version';
 import { assertNoUpdate, recordUpdateStartupFailure } from './updates/installation';
@@ -130,7 +130,9 @@ export async function runMain(): Promise<void> {
     clearDaemonBootstrapEnvironment();
     const { logger } = await import('./logger');
     logger.error({ error: serializeErrorChain(error) }, 'Process startup failed');
-    if (role === 'master' && !process.argv.includes('--initialize-config')) {
+    // A daemon master that fails to start exits nonzero: its launcher polls for the exited
+    // child and removes the launch record itself, instead of waiting for an armed record.
+    if (role === 'master' && bootNonce === null && !(error instanceof DaemonBootstrapError) && !process.argv.includes('--initialize-config')) {
       const {keepStoppedProcessAlive} = await import('./master-runtime/stopped-process');
       keepStoppedProcessAlive();
     } else process.exitCode = 1;
