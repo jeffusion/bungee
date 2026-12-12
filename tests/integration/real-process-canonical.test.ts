@@ -270,11 +270,12 @@ async function createUnownedCoreSetup(
   let upstream: ReturnType<typeof Bun.serve> | undefined;
   let managedUpstream: ReturnType<typeof Bun.serve> | undefined;
   try {
-    lease = await reserve();
+    // The ephemeral upstreams bind first so the reserved block can never overlap them.
     upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(marker()) });
     if (upstream.port === undefined) throw new Error('upstream did not bind');
     managedUpstream = await createTlsUpstream(root, marker);
     if (managedUpstream.port === undefined) throw new Error('managed upstream did not bind');
+    lease = await reserve();
     const fixture = await makeFixture(root, 'core', managedUpstream.port);
     const daemon = await createDaemonHarness(fixture.root, lease, fixture, 1, {
       home: fixture.root, dataDirectory: join(fixture.root, 'data'), logsDirectory: join(fixture.root, 'custom'), pluginsPath: fixture.pluginsPath,
@@ -605,6 +606,28 @@ async function awaitInitialIngressAdmission(lease: PortLease, child: ChildProces
   finally { child.removeListener('exit', onExit); }
 }
 
+// Failure evidence must be read before cleanup removes the temporary home directory.
+// Metadata is reduced to non-secret fields: the shutdown secret never reaches test output.
+async function reportDaemonFailureDiagnostics(daemon: DaemonHarness, label: string): Promise<void> {
+  const tail = async (file: string): Promise<string> => {
+    const content = await readFile(file, 'utf8').catch(() => '');
+    return content.length > 4096 ? content.slice(-4096) : content;
+  };
+  const metadata = await readFile(daemon.metadataPath, 'utf8').then(
+    value => JSON.parse(value) as { state?: unknown; pid?: unknown; boot_nonce?: unknown; management_host?: unknown; management_port?: unknown },
+    () => null,
+  );
+  console.error(JSON.stringify({
+    daemonFailureDiagnostics: label,
+    spawned: daemon.spawned.map(({ child }) => ({ pid: child.pid, exitCode: child.exitCode, signalCode: child.signalCode })),
+    metadata: metadata === null ? null : {
+      state: metadata.state, pid: metadata.pid, boot_nonce: metadata.boot_nonce,
+      management_host: metadata.management_host, management_port: metadata.management_port,
+    },
+    logs: await Promise.all(daemon.logFiles.map(tail)),
+  }));
+}
+
 async function cleanupDirect(children: readonly ChildProcess[], upstream: ReturnType<typeof Bun.serve> | undefined, root: string, lease: PortLease, managedUpstream?: ReturnType<typeof Bun.serve>): Promise<void> {
   const errors: unknown[] = [];
   for (const child of children) {
@@ -742,6 +765,7 @@ test('authenticated sessions survive restart and management stays usable without
   } finally {
     const errors:unknown[]=failure?[failure]:[];
     try {await daemon.manager.stop();}catch(error){errors.push(error);}
+    if(errors.length)await reportDaemonFailureDiagnostics(daemon,'control-independence');
     try {await cleanupDirect(daemon.spawned.map(record=>record.child),upstream,root,lease,managedUpstream);}catch(error){errors.push(error);}
     if(errors.length)throw new AggregateError(errors, 'control independence acceptance failed');
   }
@@ -756,6 +780,7 @@ describe.serial('A core lifecycle', () => {
     failedState.polling.abort();
     const errors: unknown[] = [];
     try { await failedState.daemon.manager.stop(); } catch (error) { errors.push(error); }
+    await reportDaemonFailureDiagnostics(failedState.daemon, 'core-lifecycle');
     try { await cleanupDirect([failedState.competitor].filter((child): child is ChildProcess => child !== undefined), failedState.upstream, failedState.root, failedState.lease, failedState.managedUpstream); } catch (error) { errors.push(error); }
     if (errors.length > 0) throw new AggregateError(errors, 'canonical core cleanup failed');
   }, { timeout: 90_000 });

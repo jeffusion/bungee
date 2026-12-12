@@ -3513,7 +3513,9 @@ export async function startMasterComposition(
       ingressControlPort: resources.ingressController.controlPort,
     };
   } catch (error) {
-    if (dependencies.runtimeRecovery !== undefined) {
+    // A daemon launcher polls for the armed record and cleans up after an exited child,
+    // so a failed daemon start must reject and exit instead of keeping a stopped master alive.
+    if (dependencies.runtimeRecovery !== undefined && daemonBootstrap === null) {
       if (!(error instanceof ComponentRecoveryStopped)) {
         logger.error({error:serializeErrorChain(error)},'Master startup fault entered controlled recovery');
         try { await requestComponentRecovery('startup_failure'); }
@@ -3541,6 +3543,7 @@ export async function startMasterComposition(
       return {runtime:stoppedRuntime,managementPort:resources.listener.port,shutdown:signals.shutdown,removeSignalHandlers:signals.remove};
     }
     resources.ingressController?.stopRecovery?.();
+    dependencies.runtimeRecovery?.dispose();
     const cleanupErrors = runtime === null
       ? await cleanupConstruction(resources)
       : await runtime.shutdown().then(() => [], (cleanupError) => [cleanupError]);

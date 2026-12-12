@@ -109,9 +109,14 @@ export async function startMasterProcess(
     const owner = process.argv.find(argument => argument.startsWith('--bungee-process-identity='))?.slice('--bungee-process-identity='.length) ?? randomUUID();
     const options = readMasterProcessOptions();
     const recovery = await ComponentRecovery.create(owner);
-    const executorLifetimeGuard = process.platform === 'win32' ? null
-      : holdCurrentProcessLifetimeGuard(resolve(options.configDbPath,'..','runtime','masters'),owner);
-    dependencies = {...dependencies,runtimeRecovery:recovery,executorLifetimeGuard};
+    try {
+      const executorLifetimeGuard = process.platform === 'win32' ? null
+        : holdCurrentProcessLifetimeGuard(resolve(options.configDbPath,'..','runtime','masters'),owner);
+      dependencies = {...dependencies,runtimeRecovery:recovery,executorLifetimeGuard};
+    } catch (error) {
+      recovery.dispose();
+      throw error;
+    }
   }
   if (bootNonce !== null && dependencies.runtimeRecovery !== undefined) {
     const identity = currentLaunchIdentity();
@@ -132,7 +137,13 @@ export async function startMasterProcess(
     } });
   const cancel = () => updates.cancel();
   process.prependListener('SIGTERM', cancel); process.prependListener('SIGINT', cancel);
-  handle = await startMasterComposition({ ...dependencies, updates }, daemonBootstrap);
+  try {
+    handle = await startMasterComposition({ ...dependencies, updates }, daemonBootstrap);
+  } catch (error) {
+    process.removeListener('SIGTERM', cancel); process.removeListener('SIGINT', cancel);
+    updates.stopChecking();
+    throw error;
+  }
   await updates.completeStartup(process.env.BUNGEE_UPDATE_TOKEN, () => {
     const health = handle?.updateReadiness?.(); return health?.management === true && health.data === true;
   });

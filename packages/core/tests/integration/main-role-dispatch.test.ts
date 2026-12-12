@@ -104,6 +104,27 @@ describe('main role dispatch', () => {
     await confirmStopped(child);
   });
 
+  test('a daemon bootstrap failure exits nonzero instead of remaining stopped', async () => {
+    // A daemon boot marker without matching bootstrap metadata fails the takeover before
+    // the master composes; the launcher must observe an exit, not a live stopped process.
+    const child = Bun.spawn([bunExecutable, 'src/main.ts', '--bungee-daemon-boot=90000000-0000-4000-8000-000000000002'], {
+      cwd: coreRoot,
+      env: { ...process.env, BUNGEE_ROLE: 'master', WORKER_COUNT: '0' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    processes.registerChild(child);
+
+    const [output, errors] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+    const diagnostic = output + errors;
+    expect(await child.exited).toBe(1);
+    expect(diagnostic).toContain('Process startup failed');
+    expect(diagnostic).toContain('daemon bootstrap marker and environment do not match');
+    expect(diagnostic).not.toContain('Stopped master requires local offline recovery');
+  });
+
   test('defaults an unset role to master startup', async () => {
     const env: NodeJS.ProcessEnv = { ...process.env, WORKER_COUNT: '0' };
     delete env.BUNGEE_ROLE;

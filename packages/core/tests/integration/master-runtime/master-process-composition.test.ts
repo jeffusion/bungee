@@ -13,6 +13,7 @@ import type { DaemonBootstrap } from '../../../src/daemon-control/bootstrap';
 import type { DaemonMetadataV1 } from '@jeffusion/bungee-types';
 import { DAEMON_AUTHORIZATION_HEADER, DAEMON_BOOT_HEADER, DAEMON_INSTANCE_HEADER, DAEMON_PID_HEADER, DAEMON_SHUTDOWN_PATH } from '../../../src/daemon-control';
 import { installMasterSignalHandlers } from '../../../src/master-runtime/signal-handlers';
+import { ComponentRecovery } from '../../../src/master-runtime/component-recovery';
 import { WorkerAdmissionRegistry } from '../../../src/public-listener/admission-registry';
 import { runtimePluginState } from '../../helpers/runtime-plugin-state';
 import type { ControlProjection, RepositorySnapshot } from '../../../src/config-storage';
@@ -801,6 +802,67 @@ describe('master process composition', () => {
       expect(events).not.toContain('lock.retained');
       expect(evidence.transitions).toEqual(['armed']);
       expect(removeCalls).toBe(2);
+    } finally {
+      if (original === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      else process.env.BUNGEE_PLUGIN_SECRETS_KEY = original;
+    }
+  });
+
+  test('a daemon startup failure rejects and releases resources instead of staying stopped', async () => {
+    const original = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 7).toString('base64');
+    try {
+      for (const failsBeforeArming of [false, true]) {
+        const { dependencies, events, workerDisconnects } = fixture(undefined, false, true, true, undefined, true);
+        const exits: number[] = [];
+        const runtimeRecovery = new ComponentRecovery('daemon-startup-recovery', 'fixture-boot', {
+          nowNs: () => 1n, supervisor: true, timer: { arm: () => {}, dispose: () => {} },
+          exit: (code) => { exits.push(code); }, sleep: async () => {},
+        });
+        let removeCalls = 0;
+        const source = { on() {}, off() { removeCalls += 1; } };
+        // Before arming: the startup gate itself reports a stopped budget. Nothing may be
+        // consumed or exited for it, and its keeper must not outlive the failed start.
+        // After arming: the armed metadata transition cannot be persisted.
+        const gate = failsBeforeArming
+          ? { kind: 'stopped' as const, reason: 'restart_budget_exhausted', budget: null }
+          : { kind: 'ready' as const, budget: null };
+        const armError = new Error('armed transition failed');
+        const evidence = daemonBootstrapForTest(failsBeforeArming ? {} : { armError, timeline: events });
+        const openRepository = dependencies.openRepository as (path: string, options: never) => Promise<Record<string, unknown>>;
+        const handleDependencies = {
+          ...dependencies,
+          runtimeRecovery,
+          openRepository: async (path: string, options: never) => ({
+            ...await openRepository(path, options), getRuntimeRecoveryStartupGate: async () => gate,
+          }),
+          installSignalHandlers: (runtime: { shutdown(): Promise<void> }) => installMasterSignalHandlers({
+            runtime,
+            source,
+            onError: () => undefined,
+          }),
+        } as unknown as MasterProcessDependencies;
+        const failure = await startMasterComposition(handleDependencies, evidence.bootstrap).catch((error: unknown) => error);
+        // The launcher polls for an exited child, so the start must reject rather than
+        // return a stopped handle that keeps the process alive.
+        expect(failure).toBeInstanceOf(Error);
+        expect(String(failure)).toContain(failsBeforeArming ? 'restart_budget_exhausted' : 'armed transition failed');
+        // No whole-instance exit is requested for a daemon start: the launcher owns the
+        // failed launch once it observes the exit, and no stopped keepalive survives it.
+        expect(exits).toEqual([]);
+        expect(runtimeRecovery.canRestart()).toBe(false);
+        expect(evidence.transitions).toEqual(failsBeforeArming ? [] : ['armed']);
+        // Instance locks are released by the failing start itself.
+        expect(events).toContain('config-lock.release');
+        expect(events).toContain('access-lock.release');
+        expect(events).not.toContain('lock.retained');
+        if (!failsBeforeArming) {
+          expect(events).toContain('management.close');
+          expect(events).toContain('repository.close');
+          expect(workerDisconnects()).toBe(1);
+          expect(removeCalls).toBe(2);
+        }
+      }
     } finally {
       if (original === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
       else process.env.BUNGEE_PLUGIN_SECRETS_KEY = original;
