@@ -85,6 +85,10 @@ export interface WebSocketResponsesRequestOptions {
   readonly onExecution?: () => void;
   readonly onDispatch?: () => void;
   readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status']) => void;
+  /** Receives the control-frame sender while a generation is running, and undefined once it ends. */
+  readonly onControl?: (send: ((payload: Record<string, unknown>) => boolean) | undefined) => void;
+  /** A control acknowledgement that arrives after the turn's terminal event. */
+  readonly onLateControl?: (event: Record<string, unknown>) => void;
 }
 
 export interface WebSocketBridgeStats {
@@ -480,6 +484,11 @@ export class NativeResponsesConnection {
   hostCompleted(turnId: string): boolean {
     return this.ownsTurn(turnId) && !this.#disposed && this.#unchanged && this.#hostCompleted;
   }
+  /** Forwards a turn-scoped client control frame over the live upstream socket. */
+  interrupt(turnId: string, payload: Record<string, unknown>): boolean {
+    if (this.#disposed || this.#turn !== turnId || !this.#session) return false;
+    return this.#session.sendControl(payload);
+  }
 
   reference(id: string, model: string): object | undefined {
     const reference = this.#references.get(id);
@@ -542,13 +551,17 @@ export class NativeResponsesConnection {
     this.#turn = undefined;
     const session = this.#session;
     const proof = session?.proof;
-    if (successful && this.#hostCompleted && this.#unchanged && delivered && proof?.digest === delivered && session?.finish(delivered)) {
-      const model = this.#sourceModel;
-      if (typeof model === 'string' && !this.#references.has(proof.id)) {
-        while (this.#references.size >= 32) this.#references.delete(this.#references.keys().next().value!);
-        this.#references.set(proof.id, { token: Object.freeze({}), model, session });
-        return;
+    // Retaining the socket and registering a continuation reference are separate decisions:
+    // an interrupted turn keeps the connection and its earlier references without becoming one.
+    if (successful && this.#hostCompleted && this.#unchanged && delivered && session?.finish(delivered)) {
+      if (proof && proof.digest === delivered) {
+        const model = this.#sourceModel;
+        if (typeof model === 'string' && !this.#references.has(proof.id)) {
+          while (this.#references.size >= 32) this.#references.delete(this.#references.keys().next().value!);
+          this.#references.set(proof.id, { token: Object.freeze({}), model, session });
+        }
       }
+      return;
     }
     // A delivered completion releases the turn, not the still-tracked closing socket.
     const closed = this.reset();
@@ -575,7 +588,7 @@ class ResponsesSession implements TransportSession {
   response: Promise<Response>;
   readonly #bridge: WebSocketBridge;
   readonly #limits: Readonly<Limits>;
-  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage'>;
+  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage' | 'onControl' | 'onLateControl'>;
   readonly #url: URL;
   #message: string | undefined;
   #pendingBytes: number;
@@ -600,6 +613,10 @@ class ResponsesSession implements TransportSession {
   #consumed = false;
   #reused = false;
   #proof: { id: string; digest: string } | undefined;
+  #reusableDigest: string | undefined;
+  #interruptSent = false;
+  #lastInterruptedResponseId: string | undefined;
+  #onLateControl: ((event: Record<string, unknown>) => void) | undefined;
   #resolveClosed!: () => void;
   readonly closed = new Promise<void>(resolve => { this.#resolveClosed = resolve; });
   #handshakeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -608,7 +625,8 @@ class ResponsesSession implements TransportSession {
 
   constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string, private readonly persistent = false) {
     this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal,
-      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage };
+      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onControl: options.onControl };
+    this.#onLateControl = options.onLateControl;
     this.#url = url; this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.response = new Promise((resolve) => { this.#resolve = resolve; });
     this.#abort = () => {
@@ -625,27 +643,49 @@ class ResponsesSession implements TransportSession {
   get maxMessageBytes(): number { return this.#limits.maxMessageBytes; }
   get live(): boolean { return !this.#closing && !this.#gone && this.#socket?.readyState === WebSocket.OPEN; }
   get proof(): { id: string; digest: string } | undefined { return this.live && this.#consumed ? this.#proof : undefined; }
+  get reusableDigest(): string | undefined { return this.live && this.#consumed ? this.#reusableDigest : undefined; }
 
   /** Detach the completed turn's cancellation before retaining an idle socket. */
-  finish(proof: string): boolean {
-    if (!this.persistent || this.proof?.digest !== proof) return false;
+  finish(digest: string): boolean {
+    if (!this.persistent || this.reusableDigest !== digest) return false;
     this.#options.signal.removeEventListener('abort', this.#abort);
+    const control = this.#options.onControl;
     this.#options = { headers: new Headers(), signal: this.#options.signal };
+    try { control?.(undefined); } catch { /* control registration never owns transport */ }
     this.#controller = undefined;
     this.#resolve = () => {};
     this.#socket?.resume();
     return true;
   }
 
+  /** Sends a client control frame for the running turn; it never starts a generation. */
+  sendControl(payload: Record<string, unknown>): boolean {
+    if (!this.live || !this.#handshakeFinished || this.#terminal || this.#streamDone || !this.#socket) return false;
+    const message = JSON.stringify(payload);
+    const bytes = Buffer.byteLength(message);
+    if (bytes > this.#limits.maxMessageBytes || !this.#canBuffer(bytes + 14)) return false;
+    this.#interruptSent = true;
+    this.#lastInterruptedResponseId = typeof payload.response_id === 'string' ? payload.response_id : this.#responseId;
+    observe(this.#options.onMessage && (() => this.#options.onMessage!('client', createWebSocketMessageView(message))));
+    this.#socket.send(message, { binary: false, compress: false }, (error) => {
+      this.refreshBuffered();
+      if (error) this.#fail('WebSocket Responses request send failed');
+    });
+    this.refreshBuffered();
+    return true;
+  }
+
   next(options: WebSocketResponsesRequestOptions): Promise<Response> {
-    if (!this.live || !this.#consumed || !this.#proof || options.signal.aborted) throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+    if (!this.live || !this.#consumed || !this.#reusableDigest || options.signal.aborted) throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
     const message = JSON.stringify({ ...options.body, type: 'response.create' });
     if (Buffer.byteLength(message) > this.#limits.maxMessageBytes) throw new DataAdmissionError(413, 'request_body_too_large');
     this.#options = options;
     this.#reused = true;
+    this.#onLateControl = options.onLateControl ?? this.#onLateControl;
     this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.#terminal = false; this.#terminalError = false; this.#responseId = undefined;
-    this.#proof = undefined; this.#consumed = false; this.#demand = false;
+    this.#proof = undefined; this.#reusableDigest = undefined; this.#interruptSent = false;
+    this.#consumed = false; this.#demand = false;
     this.#controller = undefined;
     this.response = new Promise(resolve => { this.#resolve = resolve; });
     this.#options.signal.addEventListener('abort', this.#abort, { once: true });
@@ -733,6 +773,7 @@ class ResponsesSession implements TransportSession {
     const response = new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } });
     if (this.#handshakeFinished) this.#resolve(response);
     else this.#finishHandshake(response);
+    try { this.#options.onControl?.((payload) => this.sendControl(payload)); } catch { /* control registration never owns transport */ }
   }
 
   #messageReceived(buffer: Buffer): void {
@@ -762,10 +803,14 @@ class ResponsesSession implements TransportSession {
     const associated = this.#responseId !== undefined && responseId === this.#responseId;
     const initialTerminal = !this.#reused && this.#responseId === undefined;
     const metadata = type === 'codex.response.metadata' || type === 'codex.rate_limits';
+    const interruptControl = type === 'response.interrupt.accepted' || type === 'response.interrupt.failed';
     const notification = !type.startsWith('response.') && type !== 'error' && response === undefined
       && declaredResponseId === undefined && event.item === undefined && event.delta === undefined
       && event.output_index === undefined && event.content_index === undefined && event.error === undefined && event.status === undefined
       && !/(?:^|\.)(?:created|in_progress|completed|failed|incomplete|cancelled|delta|done|error)$/.test(type);
+    // An acknowledgement left over from an earlier interrupted turn belongs to no running generation.
+    if (!this.#terminal && interruptControl && responseId !== undefined
+      && responseId === this.#lastInterruptedResponseId && responseId !== this.#responseId) return;
     if (this.persistent) {
       if ((declaredResponseId !== undefined && responseId === undefined)
         || (responseId !== undefined && this.#responseId !== undefined && !associated)
@@ -774,8 +819,15 @@ class ResponsesSession implements TransportSession {
       }
       // There is no idle SSE consumer: connection metadata must not spill into the next turn.
       if (this.#terminal && metadata) return;
+      // The client may keep the turn open until the interruption is acknowledged, even after its terminal event.
+      if (this.#terminal && interruptControl && this.#interruptSent
+        && (!responseId || responseId === this.#responseId || responseId === this.#lastInterruptedResponseId)) {
+        this.#interruptSent = false;
+        observe(this.#onLateControl && (() => this.#onLateControl!(event)));
+        return;
+      }
       if (this.#terminal) {
-        this.#proof = undefined;
+        this.#proof = undefined; this.#reusableDigest = undefined;
         this.#beginClose(1011, 'Responses event after terminal');
         return;
       }
@@ -809,7 +861,7 @@ class ResponsesSession implements TransportSession {
           this.#responseId ??= responseId;
           if (terminal) protocolOutcome = status;
         }
-      } else observed = Boolean(this.#responseId);
+      } else observed = Boolean(this.#responseId) || interruptControl;
     }
     if (observed) {
       observe(this.#options.onMessage && (() => this.#options.onMessage!('upstream', createWebSocketMessageView(buffer.toString('utf8')), protocolOutcome)));
@@ -819,8 +871,15 @@ class ResponsesSession implements TransportSession {
       && (response?.status === status || (initialTerminal && response?.status === undefined)))) {
       this.#fail('WebSocket Responses upstream failed'); return;
     }
-    if (this.persistent && type === 'response.completed' && observed && associated && response?.status === 'completed') {
-      this.#proof = { id: responseId!, digest: createHash('sha256').update(JSON.stringify(event)).digest('hex') };
+    // An interrupted response is committed like a completed one: clients continue the conversation from its ID.
+    const interruptedIncomplete = type === 'response.incomplete'
+      && Boolean(response?.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+        && (response.incomplete_details as Record<string, unknown>).reason === 'interrupted');
+    if (this.persistent && observed && associated && response?.status === status
+      && (type === 'response.completed' || type === 'response.incomplete' || type === 'response.cancelled')) {
+      const digest = createHash('sha256').update(JSON.stringify(event)).digest('hex');
+      this.#reusableDigest = digest;
+      if (type === 'response.completed' || interruptedIncomplete) this.#proof = { id: responseId!, digest };
     }
     const chunk = new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     // Account for SSE expansion, not just the incoming JSON payload. pause()
@@ -839,9 +898,9 @@ class ResponsesSession implements TransportSession {
     this.#socket?.pause();
     this.#terminalError = event.type === 'error';
     this.#terminal = this.#terminalError || ['response.completed', 'response.incomplete', 'response.failed'].includes(event.type as string)
-      || (this.persistent && type === 'response.cancelled');
+      || ((this.persistent || this.#interruptSent) && type === 'response.cancelled');
     if (this.#demand) this.#pull();
-    if (this.#terminal && (!this.persistent || !this.#proof)) this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
+    if (this.#terminal && (!this.persistent || !this.#reusableDigest)) this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
   }
 
   #pull(): void {
@@ -854,7 +913,7 @@ class ResponsesSession implements TransportSession {
         this.#streamDone = true;
         this.#consumed = true;
         // Normal attempt cleanup aborts its signal; it no longer owns this socket.
-        if (this.persistent && this.#proof) {
+        if (this.persistent && this.#reusableDigest) {
           this.#options.signal.removeEventListener('abort', this.#abort);
           this.#socket?.resume();
         }
@@ -960,6 +1019,7 @@ class ResponsesSession implements TransportSession {
     this.#finished = true;
     if (this.#closeTimer) clearTimeout(this.#closeTimer);
     this.#options.signal.removeEventListener('abort', this.#abort);
+    try { this.#options.onControl?.(undefined); } catch { /* control registration never owns transport */ }
     this.#responseIds.clear(); this.#responseIdBytes = 0;
     this.#discard(); this.#bridge.confirmGone(this);
     this.#resolveClosed();

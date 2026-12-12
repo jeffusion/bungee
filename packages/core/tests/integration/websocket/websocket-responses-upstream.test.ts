@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { createWebSocketBridge, type WebSocketBridge, type WebSocketBridgeOptions } from '../../../src/websocket';
+import { createWebSocketBridge, type WebSocketBridge, type WebSocketBridgeOptions, type WebSocketResponsesRequestOptions } from '../../../src/websocket';
+import { NativeResponsesConnection, type NativeResponsesTurn } from '../../../src/websocket/transport';
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -301,4 +302,149 @@ test('default Responses transport sends a large request and receives a large eve
   expect(up.received).toEqual([{ type: 'response.create', model: 'fixture', input }]);
   await until(() => gate.stats.connections === 0);
   expect(gate.stats.processBufferedBytes).toBe(0);
+});
+
+const openingOf = (id: string) => ({ type: 'response.created', response_id: id, response: { object: 'response', id, status: 'in_progress', output: [] } });
+const completed = (id: string) => ({ type: 'response.completed', response_id: id,
+  response: { object: 'response', id, status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: id }] }] } });
+const incomplete = (id: string, reason: string) => ({ type: 'response.incomplete', response_id: id,
+  response: { object: 'response', id, status: 'incomplete', incomplete_details: { reason }, output: [] } });
+const digestOf = (event: unknown) => createHash('sha256').update(JSON.stringify(event)).digest('hex');
+const INTERRUPT = { type: 'response.interrupt', response_id: 'resp_2', mode: 'discard_partial_items' };
+
+/** Drives the persistent connection through scripted turns on one real upstream socket. */
+test('a persistent Responses connection forwards interrupts and keeps references across unfinished terminals', async () => {
+  let peer: Bun.ServerWebSocket<unknown> | undefined;
+  // The upstream answers each create with an opening and otherwise only emits what the test asks for.
+  const up = upstream((socket, data) => {
+    peer = socket;
+    const body = JSON.parse(String(data)) as { type: string; response_id?: string };
+    if (body.type === 'response.create') {
+      const creates = up.received.filter(event => (event as { type: string }).type === 'response.create').length;
+      const id = `resp_${creates}`;
+      send(socket, openingOf(id));
+    }
+  });
+  const gate = bridge();
+  const connection = new NativeResponsesConnection(gate);
+  const headers = new Headers({ Authorization: 'Bearer fixture' });
+  const signal = new AbortController().signal;
+  const create = async (turnId: string, previousId?: string) => {
+    // The hosted session resolves a continuation reference before dispatching a follow-up turn.
+    const reference = previousId ? connection.reference(previousId, 'fixture') : undefined;
+    expect(reference === undefined).toBe(previousId === undefined);
+    const current: NativeResponsesTurn = { connection, turnId, sourceModel: 'fixture', previousId, reference, inboundHeaders: headers };
+    const body = { model: 'fixture', input: turnId, ...(previousId ? { previous_response_id: previousId } : {}) };
+    const response = await connection.request({ url: up.url, headers, signal, body }, 'scope', current);
+    expect(response.status).toBe(200);
+    return { current, response };
+  };
+  const settle = async (current: NativeResponsesTurn, response: Response, ...events: unknown[]) => {
+    // The helper records a frame before the handler runs, so the peer may still be unassigned here.
+    await until(() => peer !== undefined);
+    for (const event of events) send(peer!, event as Record<string, unknown>);
+    const text = await response.text();
+    // The gateway marks a turn host-completed once its upstream stream ends cleanly.
+    connection.markHostCompleted(current.turnId);
+    return text;
+  };
+  try {
+    // Turn 1 completes normally and registers a continuation reference.
+    const first = await create('turn-1');
+    const done = completed('resp_1');
+    expect(await settle(first.current, first.response, done)).toBe(sse(openingOf('resp_1')) + sse(done));
+    await connection.finish('turn-1', true, digestOf(done));
+    expect(connection.hasReference('resp_1')).toBe(true);
+    expect(gate.stats.connections).toBe(1);
+
+    // Turn 2 is interrupted mid-stream: the frame reaches the provider, which ends it itself.
+    const second = await create('turn-2');
+    await until(() => up.received.length === 2);
+    expect(connection.interrupt('turn-2', INTERRUPT)).toBe(true);
+    await until(() => up.received.length === 3);
+    expect(up.received[2]).toEqual(INTERRUPT);
+    const accepted = { type: 'response.interrupt.accepted', response_id: 'resp_2' };
+    const interrupted = incomplete('resp_2', 'interrupted');
+    expect(await settle(second.current, second.response, accepted, interrupted)).toBe(sse(openingOf('resp_2')) + sse(accepted) + sse(interrupted));
+    await connection.finish('turn-2', true, digestOf(interrupted));
+    // An interrupted response is a valid continuation point, and earlier references survive it.
+    expect(gate.stats.connections).toBe(1);
+    expect(connection.hasReference('resp_2')).toBe(true);
+    expect(connection.hasReference('resp_1')).toBe(true);
+
+    // Turn 3 continues from the interrupted response on the same socket and stops for its own reason.
+    const third = await create('turn-3', 'resp_2');
+    await until(() => up.received.length === 4);
+    expect(up.received[3]).toMatchObject({ type: 'response.create', previous_response_id: 'resp_2' });
+    const unfinished = incomplete('resp_3', 'max_output_tokens');
+    expect(await settle(third.current, third.response, unfinished)).toBe(sse(openingOf('resp_3')) + sse(unfinished));
+    await connection.finish('turn-3', true, digestOf(unfinished));
+    // The socket stays reusable, but an unrelated unfinished response is not continued from.
+    expect(gate.stats.connections).toBe(1);
+    expect(connection.hasReference('resp_3')).toBe(false);
+    expect(connection.hasReference('resp_2')).toBe(true);
+
+    // Turn 4 races the interrupt: its terminal event wins, so the acknowledgement arrives late.
+    const late: Record<string, unknown>[] = [];
+    const fourthTurn: NativeResponsesTurn = { connection, turnId: 'turn-4', sourceModel: 'fixture', previousId: 'resp_2',
+      reference: connection.reference('resp_2', 'fixture'), inboundHeaders: headers };
+    const fourth = await connection.request({ url: up.url, headers, signal, body: { model: 'fixture', input: 'turn-4', previous_response_id: 'resp_2' },
+      onLateControl: event => late.push(event) }, 'scope', fourthTurn);
+    await until(() => up.received.length === 5);
+    expect(connection.interrupt('turn-4', { type: 'response.interrupt', response_id: 'resp_4', mode: 'discard_partial_items' })).toBe(true);
+    await until(() => up.received.length === 6);
+    const fourthDone = completed('resp_4');
+    const lateFailed = { type: 'response.interrupt.failed', response_id: 'resp_4' };
+    expect(await settle(fourthTurn, fourth, fourthDone, lateFailed)).toBe(sse(openingOf('resp_4')) + sse(fourthDone));
+    expect(late).toEqual([lateFailed]);
+    await connection.finish('turn-4', true, digestOf(fourthDone));
+    // The late acknowledgement neither closed the socket nor revoked the completed reference.
+    expect(gate.stats.connections).toBe(1);
+    expect(connection.hasReference('resp_4')).toBe(true);
+
+    // Turn 5 runs on the same socket; an acknowledgement left over from turn 4 cannot disturb it.
+    const fifth = await create('turn-5', 'resp_4');
+    await until(() => up.received.length === 7);
+    send(peer!, lateFailed);
+    const fifthDone = completed('resp_5');
+    expect(await settle(fifth.current, fifth.response, fifthDone)).toBe(sse(openingOf('resp_5')) + sse(fifthDone));
+    expect(late).toEqual([lateFailed]);
+    await connection.finish('turn-5', true, digestOf(fifthDone));
+    expect(gate.stats.connections).toBe(1);
+  } finally { await connection.dispose(); }
+  await until(() => gate.stats.connections === 0);
+  expect(gate.stats.processBufferedBytes).toBe(0);
+});
+
+test('a one-shot Responses session forwards control frames registered for its generation', async () => {
+  const up = upstream((socket, data) => {
+    const body = JSON.parse(String(data)) as { type: string; response_id?: string };
+    if (body.type === 'response.create') send(socket, openingOf('resp_one'));
+    else {
+      send(socket, { type: 'response.interrupt.accepted', response_id: body.response_id });
+      send(socket, { type: 'response.cancelled', response_id: body.response_id,
+        response: { object: 'response', id: body.response_id, status: 'cancelled', output: [] } });
+    }
+  });
+  const gate = bridge();
+  let control: ((payload: Record<string, unknown>) => boolean) | undefined;
+  const releases: (boolean | undefined)[] = [];
+  const wire: string[] = [];
+  const response = await gate.requestResponses({ url: up.url, headers: new Headers({ Authorization: 'Bearer fixture' }),
+    body: { model: 'fixture', input: 'hello' }, signal: new AbortController().signal,
+    onControl: send => { if (send) control = send; else releases.push(send); },
+    onMessage: (direction, message) => { if (direction === 'client') wire.push(JSON.stringify(message.json())); } });
+  expect(response.status).toBe(200);
+  await until(() => up.received.length === 1 && control !== undefined);
+  expect(control!({ type: 'response.interrupt', response_id: 'resp_one', mode: 'discard_partial_items' })).toBe(true);
+  await until(() => up.received.length === 2);
+  expect(up.received[1]).toEqual({ type: 'response.interrupt', response_id: 'resp_one', mode: 'discard_partial_items' });
+  expect(wire.map(value => JSON.parse(value))).toEqual([{ type: 'response.create', model: 'fixture', input: 'hello' },
+    { type: 'response.interrupt', response_id: 'resp_one', mode: 'discard_partial_items' }]);
+  const accepted = { type: 'response.interrupt.accepted', response_id: 'resp_one' };
+  const cancelled = { type: 'response.cancelled', response_id: 'resp_one',
+    response: { object: 'response', id: 'resp_one', status: 'cancelled', output: [] } };
+  expect(await response.text()).toBe(sse(openingOf('resp_one')) + sse(accepted) + sse(cancelled));
+  await until(() => releases.includes(undefined));
+  expect(gate.stats.connections).toBe(0);
 });
