@@ -1,6 +1,6 @@
 {
   "name": "bungee",
-  "version": "6.32.0",
+  "version": "6.32.1",
   "private": true,
   "description": "High-performance Bun and TypeScript reverse proxy with a bundled, plugin-based AI and LLM gateway.",
   "workspaces": [

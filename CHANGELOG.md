@@ -1,3 +1,10 @@
+## [6.32.1](https://github.com/jeffusion/bungee/compare/v6.32.0...v6.32.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **core:** 守护模式启动失败时清理退出并消除规范测试端口碰撞 ([e2971c4](https://github.com/jeffusion/bungee/commit/e2971c4bee89fa8e7125fad414e33f497dcdb82c))
+
 # [6.32.0](https://github.com/jeffusion/bungee/compare/v6.31.0...v6.32.0) (2026-12-12)
 
 
