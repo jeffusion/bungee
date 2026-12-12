@@ -1,11 +1,12 @@
 import { afterAll as afterDataPlaneTests } from 'bun:test';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import type { AppConfig } from '@jeffusion/bungee-types';
+import { ManualClock } from '../helpers/manual-clock';
 import { parseLogSse, registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
 const { compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate } = await import('../../src/config-storage');
@@ -13,6 +14,7 @@ const { createPluginHooks } = await import('../../src/hooks');
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
 import type { PhaseAwareHooks, PrecompiledHooks } from '../../src/scoped-plugin-registry';
 const { AttemptCleanupError, isManagedUpstreamAccessError, proxyRequest, UpstreamTimeoutError } = await import('../../src/worker/request/proxy');
+import type { GatewayClock } from '../../src/worker/request/proxy';
 import type { EffectiveRouteConfig, RequestSnapshot, RuntimeUpstream } from '../../src/worker/types';
 const { setPluginRegistry } = await import('../../src/worker/state/plugin-manager');
 const { setBoundControlClientProvider } = await import('../../src/config-worker/runtime-dependencies');
@@ -120,7 +122,6 @@ function createSnapshot(stream?: boolean): RequestSnapshot {
 const route = {
   path: '/proxy',
   endpoints: [],
-  timeouts: { request_ms: 20 },
 } as unknown as EffectiveRouteConfig;
 const config = { routes: [] } as AppConfig;
 
@@ -164,7 +165,7 @@ describe('proxy credential regressions', () => {
     });
   }
 
-  async function run(options: { hooks?: PhaseAwareHooks; stream?: boolean; route?: EffectiveRouteConfig; signal?: AbortSignal } = {}) {
+  async function run(options: { hooks?: PhaseAwareHooks; stream?: boolean; route?: EffectiveRouteConfig; signal?: AbortSignal; clock?: GatewayClock } = {}) {
     return proxyRequest(
       createSnapshot(options.stream),
       options.route ?? route,
@@ -176,9 +177,15 @@ describe('proxy credential regressions', () => {
       options.hooks,
       undefined,
       options.signal,
-      { servingRevision: 7, attemptId: 'attempt-1' },
+      { servingRevision: 7, attemptId: 'attempt-1', ...(options.clock ? { clock: options.clock } : {}) },
     );
   }
+
+  const deferred = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>(res => { resolve = res; });
+    return { promise, resolve };
+  };
 
   test('real proxy injects only the trusted authorization lease', async () => {
     installProvider();
@@ -222,7 +229,7 @@ describe('proxy credential regressions', () => {
       headerStorage: { async save(_id, headers, direction) { savedHeaders[direction] = structuredClone(headers); return direction; } },
       bodyStorage: { async save(_id, body, direction) { savedBodies[direction] = body; return direction; } },
     });
-    const result = await proxyRequest(createSnapshot(), { ...route, timeouts: { request_ms: 500 } }, createUpstream(),
+    const result = await proxyRequest(createSnapshot(), route, createUpstream(),
       { requestId: logger.getRequestInfo().requestId }, { ...config, logging: { body: { enabled: true, max_size: 4096 } } } as AppConfig,
       'route-1', logger, undefined, undefined, undefined, { servingRevision: 7, attemptId: 'attempt-1' });
     try {
@@ -242,21 +249,16 @@ describe('proxy credential regressions', () => {
     installProvider();
     let onResponseCalls = 0;
     let streamCalls = 0;
-    let upstreamClosedAt = 0;
+    let upstreamClosed = false;
     const encoder = new TextEncoder();
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
     global.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) {
-        setTimeout(() => controller.enqueue(encoder.encode('data: {"value":"first"}\n\n')), 10);
-        setTimeout(() => {
-          controller.enqueue(encoder.encode('data: {"value":"last"}\n\n'));
-          controller.close();
-          upstreamClosedAt = performance.now();
-        }, 80);
+        upstream = controller;
       },
     }), { headers: { 'content-type': 'Text/Event-Stream; Charset=UTF-8' } })) as unknown as typeof fetch;
 
     const result = await run({
-      route: { ...route, timeouts: { request_ms: 500 } },
       hooks: phaseHooks({
         onResponse: async (response) => {
           onResponseCalls++;
@@ -269,11 +271,13 @@ describe('proxy credential regressions', () => {
       }),
     });
     const reader = result.response.body!.getReader();
-    const firstAt = performance.now();
+    upstream.enqueue(encoder.encode('data: {"value":"first"}\n\n'));
     const first = await reader.read();
-    const firstReceivedAt = performance.now();
+    expect(upstreamClosed).toBe(false);
+    upstream.enqueue(encoder.encode('data: {"value":"last"}\n\n'));
+    upstream.close();
+    upstreamClosed = true;
     const last = await reader.read();
-    const lastReceivedAt = performance.now();
     const completed = await reader.read();
     await result.cleanup?.();
 
@@ -283,8 +287,6 @@ describe('proxy credential regressions', () => {
     expect((await result.completion).status).toBe('completed');
     expect(onResponseCalls).toBe(0);
     expect(streamCalls).toBeGreaterThan(0);
-    expect(firstReceivedAt).toBeLessThan(upstreamClosedAt);
-    expect(lastReceivedAt - firstAt).toBeGreaterThanOrEqual(60);
   });
 
   test('silent upstream SSE outlives Bun idle timeout within the route request deadline', async () => {
@@ -381,14 +383,21 @@ describe('proxy credential regressions', () => {
   });
 
   test('credential acquisition is deadline-bound and aborts a non-cooperative provider', async () => {
+    const clock = new ManualClock();
     let aborted = false;
+    let credentialStarted!: () => void;
+    const started = new Promise<void>((resolve) => { credentialStarted = resolve; });
     installProvider({ credential: (signal) => new Promise((_, reject) => {
+      credentialStarted();
       signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true });
     }) });
-    const started = Date.now();
-    await expect(run()).rejects.toThrow();
+    const pending = run({ clock, route: { ...route, timeouts: { request_ms: 100 } } as EffectiveRouteConfig });
+    await started;
+    await clock.advanceAsync(99);
+    expect(aborted).toBe(false);
+    await clock.advanceAsync(1);
+    await expect(pending).rejects.toThrow('Upstream request deadline exceeded');
     expect(aborted).toBe(true);
-    expect(Date.now() - started).toBeLessThan(500);
   });
 
   test('client cancellation wins while managed credential acquisition is pending', async () => {
@@ -401,6 +410,7 @@ describe('proxy credential regressions', () => {
       signal.addEventListener('abort', () => reject('private provider reason'), { once: true });
     }) });
     const pending = run({
+      clock: new ManualClock(),
       signal: controller.signal,
       route: { ...route, timeouts: { request_ms: 100, first_response_ms: 50 } } as EffectiveRouteConfig,
       hooks: phaseHooks({ onError: async () => {
@@ -418,28 +428,39 @@ describe('proxy credential regressions', () => {
 
   test('the first deadline source stays authoritative if client abort follows during credential rejection', async () => {
     const controller = new AbortController();
+    const clock = new ManualClock();
+    let credentialStarted!: () => void;
+    const started = new Promise<void>((resolve) => { credentialStarted = resolve; });
     installProvider({ credential: (signal) => new Promise((_, reject) => {
+      credentialStarted();
       signal.addEventListener('abort', () => {
         controller.abort('later client cancellation');
         reject('private provider rejection');
       }, { once: true });
     }) });
 
-    const error = await run({
+    const pending = run({
+      clock,
       signal: controller.signal,
       route: { ...route, timeouts: { request_ms: 100, first_response_ms: 10 } } as EffectiveRouteConfig,
-    }).catch((caught: unknown) => caught);
+    });
+    await started;
+    await clock.advanceAsync(9);
+    expect(controller.signal.aborted).toBe(false);
+    await clock.advanceAsync(1);
+    const error = await pending.catch((caught: unknown) => caught);
     expect((error as Error).message).toBe('Upstream first response deadline exceeded');
   });
 
   test('handler records deadline outcome when client aborts during onError and credentials return late', async () => {
     const controller = new AbortController();
+    const clock = new ManualClock();
     let onErrorCalls = 0;
     let observedProxyError = '';
-    let signalOnError!: () => void;
-    const onErrorStarted = new Promise<void>((resolve) => { signalOnError = resolve; });
-    let credentialLate!: () => void;
-    const lateCredential = new Promise<void>((resolve) => { credentialLate = resolve; });
+    const credentialStarted = deferred();
+    const releaseCredential = deferred();
+    const onErrorStarted = deferred();
+    const releaseOnError = deferred();
     const managedEndpoint = {
       ...createUpstream(),
       target: 'https://api.example.test',
@@ -452,16 +473,12 @@ describe('proxy credential regressions', () => {
     setBoundControlClientProvider(() => ({
       call: async <T>(method: string): Promise<T> => {
         if (method === 'getCredential') {
-          return new Promise<T>((resolve) => {
-            setTimeout(() => {
-              credentialLate();
-              resolve({
-                version: 3,
-                expiresAt: Date.now() + 10_000,
-                headers: { authorization: 'Bearer TEST_SECRET' },
-              } as T);
-            }, 50);
-          });
+          credentialStarted.resolve();
+          return releaseCredential.promise.then(() => ({
+            version: 3,
+            expiresAt: Date.now() + 10_000,
+            headers: { authorization: 'Bearer TEST_SECRET' },
+          }) as T);
         }
         return true as T;
       },
@@ -477,8 +494,8 @@ describe('proxy credential regressions', () => {
         onError: async (context) => {
           onErrorCalls++;
           observedProxyError = context.error.message;
-          signalOnError();
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          onErrorStarted.resolve();
+          await releaseOnError.promise;
         },
       }),
     } as unknown as InstanceType<typeof ScopedPluginRegistry>);
@@ -501,14 +518,20 @@ describe('proxy credential regressions', () => {
       body: JSON.stringify({ input: 'hello' }),
       headers: { 'content-type': 'application/json' },
       signal: controller.signal,
-    }), handlerConfig, { runtimeState, logging: logging as unknown as RequestLoggerDependencies, servingRevision: 7 });
-    await onErrorStarted;
+    }), handlerConfig, { runtimeState, logging: logging as unknown as RequestLoggerDependencies, servingRevision: 7, clock });
+    await credentialStarted.promise;
+    await clock.advanceAsync(9);
+    expect(onErrorCalls).toBe(0);
+    await clock.advanceAsync(1);
+    await onErrorStarted.promise;
     controller.abort('client cancelled after deadline');
+    releaseOnError.resolve();
     const response = await responsePromise;
     const responseBody = await response.text();
     expect({ status: response.status, responseBody, onErrorCalls, observedProxyError, entries: entries.map(({ status, protocolOutcome }) => ({ status, protocolOutcome })) })
       .toEqual({ status: 504, responseBody: expect.any(String), onErrorCalls: 1, observedProxyError: 'Upstream first response deadline exceeded', entries: expect.any(Array) });
-    await lateCredential;
+    releaseCredential.resolve();
+    await clock.flush();
     expect(onErrorCalls).toBe(1);
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
@@ -525,23 +548,35 @@ describe('proxy credential regressions', () => {
 
   test('first-response deadline safely classifies pending fetch aborts and sends one POST', async () => {
     installProvider();
+    const clock = new ManualClock();
     let fetchCalls = 0;
     let onErrorCalls = 0;
+    const fetchStarted = deferred();
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
       expect(init?.method).toBe('POST');
+      fetchStarted.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject('opaque abort reason'), { once: true });
       });
     }) as unknown as typeof fetch;
 
-    const result = await run({
+    const pending = run({
+      clock,
       route: { ...route, timeouts: { request_ms: 1000, first_response_ms: 10 } } as EffectiveRouteConfig,
       hooks: phaseHooks({ onError: async () => {
         onErrorCalls++;
         throw new Error('private onError failure');
       } }),
-    }).catch((error: unknown) => error);
+    });
+    await fetchStarted.promise;
+    await clock.advanceAsync(9);
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await clock.flush();
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    const result = await pending.catch((error: unknown) => error);
     expect(result).toBeInstanceOf(Error);
     expect((result as Error).message).toBe('Upstream first response deadline exceeded');
     expect(fetchCalls).toBe(1);
@@ -550,22 +585,29 @@ describe('proxy credential regressions', () => {
 
   test('late fetch Response after timeout has its body cancelled', async () => {
     installProvider();
+    const clock = new ManualClock();
     let fetchCalls = 0;
     let bodyCancelled = false;
-    global.fetch = ((_input: Parameters<typeof fetch>[0], _init: Parameters<typeof fetch>[1]) => {
+    const fetchStarted = deferred();
+    const resolveFetch = deferred<Response>();
+    global.fetch = (() => {
       fetchCalls++;
-      return new Promise<Response>((resolve) => {
-        setTimeout(() => resolve(new Response(new ReadableStream<Uint8Array>({
-          cancel() { bodyCancelled = true; },
-        }))), 25);
-      });
+      fetchStarted.resolve();
+      return resolveFetch.promise;
     }) as unknown as typeof fetch;
 
-    const error = await run({
+    const pending = run({
+      clock,
       route: { ...route, timeouts: { request_ms: 100, first_response_ms: 10 } } as EffectiveRouteConfig,
-    }).catch((caught: unknown) => caught);
+    });
+    await fetchStarted.promise;
+    await clock.advanceAsync(10);
+    const error = await pending.catch((caught: unknown) => caught);
     expect((error as Error).message).toBe('Upstream first response deadline exceeded');
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    resolveFetch.resolve(new Response(new ReadableStream<Uint8Array>({
+      cancel() { bodyCancelled = true; },
+    })));
+    await clock.flush();
     expect(fetchCalls).toBe(1);
     expect(bodyCancelled).toBe(true);
   });
@@ -581,9 +623,28 @@ describe('proxy credential regressions', () => {
     }) as unknown as typeof fetch;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const error = await run({
+      const clock = new ManualClock();
+      const fetchStarted = deferred();
+      global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
+        fetchCalls++;
+        fetchStarted.resolve();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject('deadline rejection'), { once: true });
+        });
+      }) as unknown as typeof fetch;
+
+      const pending = run({
+        clock,
         route: { ...route, timeouts: { request_ms: 10, first_response_ms: 10 } } as EffectiveRouteConfig,
-      }).catch((caught: unknown) => caught);
+      });
+      await fetchStarted.promise;
+      await clock.advanceAsync(9);
+      let settled = false;
+      void pending.then(() => { settled = true; }, () => { settled = true; });
+      await clock.flush();
+      expect(settled).toBe(false);
+      await clock.advanceAsync(1);
+      const error = await pending.catch((caught: unknown) => caught);
       expect((error as Error).message).toBe('Upstream first response deadline exceeded');
     }
     expect(fetchCalls).toBe(3);
@@ -599,7 +660,7 @@ describe('proxy credential regressions', () => {
         return Promise.reject(rejection);
       }) as unknown as typeof fetch;
 
-      const result = await run().catch((error: unknown) => error);
+      const result = await run({ clock: new ManualClock() }).catch((error: unknown) => error);
       expect(result).toBeInstanceOf(Error);
       expect((result as Error).message).not.toContain('network detail');
       expect(fetchCalls).toBe(1);
@@ -610,18 +671,17 @@ describe('proxy credential regressions', () => {
     installProvider();
     const controller = new AbortController();
     let fetchCalls = 0;
-    let fetchStarted!: () => void;
-    const started = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    const fetchStarted = deferred();
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
+      fetchStarted.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject('private client reason'), { once: true });
-        fetchStarted();
       });
     }) as unknown as typeof fetch;
 
-    const pending = run({ route: { ...route, timeouts: { request_ms: 60_000 } }, signal: controller.signal });
-    await started;
+    const pending = run({ clock: new ManualClock(), route: { ...route, timeouts: { request_ms: 60_000 } }, signal: controller.signal });
+    await fetchStarted.promise;
     controller.abort('private client reason');
     const error = await pending.catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
@@ -641,8 +701,10 @@ describe('proxy credential regressions', () => {
 
   test('request deadline during raw completion becomes a typed timeout', async () => {
     installProvider();
+    const clock = new ManualClock();
     global.fetch = (async () => new Response('buffered body')) as unknown as typeof fetch;
     const result = await run({
+      clock,
       route: { ...route, timeouts: { request_ms: 15 } } as EffectiveRouteConfig,
       hooks: phaseHooks({
         raw: async (raw) => ({ response: raw.response, completion: new Promise(() => {}) }),
@@ -650,12 +712,18 @@ describe('proxy credential regressions', () => {
     });
     // Generic responses return at headers; the attempt deadline belongs to completion.
     expect(result.response.status).toBe(200);
+    let completionSettled = false;
+    void result.completion.then(() => { completionSettled = true; }, () => { completionSettled = true; });
+    await clock.advanceAsync(14);
+    expect(completionSettled).toBe(false);
+    await clock.advanceAsync(1);
     expect(await result.completion).toEqual({ status: 'failed', code: 'request_timeout' });
     await result.cleanup?.();
   });
 
   test('cleanup failure blocks timeout failover and retains the deadline as cause', async () => {
     installProvider();
+    const clock = new ManualClock();
     let bodyCancelCalls = 0;
     global.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
       cancel() {
@@ -663,10 +731,20 @@ describe('proxy credential regressions', () => {
         return Promise.reject(new Error('cancel failed'));
       },
     }))) as unknown as typeof fetch;
-    const error = await run({
+    const rawStarted = deferred();
+    const pending = run({
+      clock,
       route: { ...route, timeouts: { request_ms: 15 } } as EffectiveRouteConfig,
-      hooks: phaseHooks({ raw: async () => new Promise(() => {}) }),
-    }).catch((caught: unknown) => caught);
+      hooks: phaseHooks({ raw: async () => { rawStarted.resolve(); return new Promise(() => {}); } }),
+    });
+    await rawStarted.promise;
+    await clock.advanceAsync(14);
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await clock.flush();
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    const error = await pending.catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(AttemptCleanupError);
     const cause = (error as Error).cause as { cleanupError?: unknown; deadlineError?: unknown };
@@ -677,101 +755,120 @@ describe('proxy credential regressions', () => {
 
   test('request deadline after SSE headers keeps HTTP status and records timeout outcome', async () => {
     installProvider();
+    const clock = new ManualClock();
     global.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
       start() {},
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
-    const result = await run({ route: { ...route, timeouts: { request_ms: 20 } } as EffectiveRouteConfig });
+    const result = await run({ clock, route: { ...route, timeouts: { request_ms: 20 } } as EffectiveRouteConfig });
     expect(result.response.status).toBe(200);
-    const outcome = await result.completion;
-    expect(outcome).toEqual({ status: 'failed', code: 'request_timeout' });
+    let completionSettled = false;
+    void result.completion.then(() => { completionSettled = true; }, () => { completionSettled = true; });
+    await clock.advanceAsync(19);
+    expect(completionSettled).toBe(false);
+    await clock.advanceAsync(1);
+    expect(await result.completion).toEqual({ status: 'failed', code: 'request_timeout' });
     await result.cleanup?.();
   });
 
   test('first-response timer is cleared at SSE headers and absent configuration adds no deadline', async () => {
     installProvider();
+    const clock = new ManualClock();
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
     global.fetch = (async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) {
-        setTimeout(() => {
-          controller.enqueue(new TextEncoder().encode('data: ready\n\n'));
-          controller.close();
-        }, 35);
+        upstream = controller;
       },
     }), { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
     const sse = await run({
+      clock,
       route: { ...route, timeouts: { request_ms: 1000, first_response_ms: 10 } } as EffectiveRouteConfig,
     });
+    // Headers already arrived, so the cleared first-response timer must not cut this off.
+    await clock.advanceAsync(15);
+    upstream.enqueue(new TextEncoder().encode('data: ready\n\n'));
+    upstream.close();
     expect(await sse.response.text()).toContain('ready');
     await sse.cleanup?.();
 
     let fetchCalls = 0;
+    const deadlineClock = new ManualClock();
+    const fetchStarted = deferred();
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
+      fetchStarted.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject('request deadline reason'), { once: true });
       });
     }) as unknown as typeof fetch;
-    const requestTimeout = await run({
+    const pending = run({
+      clock: deadlineClock,
       route: { ...route, timeouts: { request_ms: 15 } } as EffectiveRouteConfig,
-    }).catch((error: unknown) => error);
+    });
+    await fetchStarted.promise;
+    await deadlineClock.advanceAsync(14);
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await deadlineClock.flush();
+    expect(settled).toBe(false);
+    await deadlineClock.advanceAsync(1);
+    const requestTimeout = await pending.catch((error: unknown) => error);
     expect((requestTimeout as Error).message).toBe('Upstream request deadline exceeded');
     expect(fetchCalls).toBe(1);
   });
 
   test('pending rejectAccess is bounded and 401 notification is single-shot', async () => {
-    // Fire the real deadline callback only after rejectAccess is pending. A 20ms
-    // wall-clock deadline can expire during credential acquisition on busy CI.
-    const originalSetTimeout = globalThis.setTimeout;
-    let expireRequest!: () => void;
-    // Proxy preserves the real Bun/Node timer overloads and decorated namespace.
-    const timerImplementation = new Proxy(originalSetTimeout, {
-      apply(target, thisArg, args) {
-        const [callback, delay, ...callbackArgs] = args;
-        expect(delay).toBe(60_000);
-        if (typeof callback === 'function') expireRequest = () => callback(...callbackArgs);
-        return Reflect.apply(target, thisArg, args);
-      },
-    });
-    const timer = spyOn(globalThis, 'setTimeout').mockImplementationOnce(timerImplementation);
-    let rejectStarted!: () => void;
-    const started = new Promise<void>((resolve) => { rejectStarted = resolve; });
+    const clock = new ManualClock();
+    const rejectStarted = deferred();
     let rejectAborted = false;
     installProvider({ reject: (signal) => new Promise((_, reject) => {
       signal.addEventListener('abort', () => { rejectAborted = true; reject(new Error('aborted')); }, { once: true });
-      rejectStarted();
+      rejectStarted.resolve();
     }) });
     global.fetch = (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch;
-    try {
-      const pending = run({ route: { ...route, timeouts: { request_ms: 60_000 } } });
-      await started;
-      expireRequest();
-      await expect(pending).rejects.toBeInstanceOf(UpstreamTimeoutError);
-      expect(calls.filter(({ method }) => method === 'rejectAccess')).toHaveLength(1);
-      expect(rejectAborted).toBe(true);
-    } finally {
-      timer.mockRestore();
-    }
+    const pending = run({ clock, route: { ...route, timeouts: { request_ms: 60_000 } } });
+    await rejectStarted.promise;
+    await clock.advanceAsync(59_999);
+    expect(rejectAborted).toBe(false);
+    await clock.advanceAsync(1);
+    await expect(pending).rejects.toBeInstanceOf(UpstreamTimeoutError);
+    expect(calls.filter(({ method }) => method === 'rejectAccess')).toHaveLength(1);
+    expect(rejectAborted).toBe(true);
   });
 
   test('raw hook gets the full deadline signal and onError cannot block cleanup or see secrets', async () => {
     installProvider();
+    const clock = new ManualClock();
     let rawSignal: AbortSignal | undefined;
     let onErrorHeaders: Record<string, string> | undefined;
+    const rawStarted = deferred();
+    const onErrorStarted = deferred();
     global.fetch = (async () => new Response('ok')) as unknown as typeof fetch;
     const hooks = phaseHooks({
       raw: async (_result, context) => {
         rawSignal = context.signal;
+        rawStarted.resolve();
         return new Promise(() => {});
       },
       onError: async (context) => {
         onErrorHeaders = context.headers;
+        onErrorStarted.resolve();
         return new Promise(() => {});
       },
     });
-    const started = Date.now();
-    await expect(run({ hooks })).rejects.toThrow();
+    const pending = run({ hooks, clock, route: { ...route, timeouts: { request_ms: 20 } } });
+    await rawStarted.promise;
+    await clock.advanceAsync(19);
+    expect(rawSignal?.aborted).toBe(false);
+    await clock.advanceAsync(1);
+    await onErrorStarted.promise;
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await clock.advanceAsync(99);
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    await expect(pending).rejects.toThrow();
     expect(rawSignal?.aborted).toBe(true);
     expect(onErrorHeaders?.authorization).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(500);
   });
 
   test('onError receives pre-injection headers and redacted diagnostics', async () => {

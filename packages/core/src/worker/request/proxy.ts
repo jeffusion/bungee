@@ -6,6 +6,6 @@ export {
   UpstreamTimeoutError, UpstreamNetworkError, isUpstreamTimeoutError,
   isUpstreamNetworkError, isManagedUpstreamAccessError, isUpstreamPhaseFailoverSignal,
 } from '../../gateway/forward-plugin';
-export type { ProxyRequestResult, ProxyAttemptOptions } from '../../gateway/forward-plugin';
+export type { ProxyRequestResult, ProxyAttemptOptions, GatewayClock } from '../../gateway/forward-plugin';
 export const proxyRequest: typeof executeForward = async (...args) =>
   requireGatewayResult(await gatewayHooks().onGatewayForward.promise(...args), 'onGatewayForward');

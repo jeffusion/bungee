@@ -12,6 +12,7 @@ import type { RawResponseResult } from '../../src/plugin-control/contracts';
 const { logger } = await import('../../src/logger');
 import type { AccessLogEntry } from '../../src/logger/access-log-writer';
 import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
+import { ManualClock } from '../helpers/manual-clock';
 import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
 import type { PhaseAwareHooks, PrecompiledHooks, ScopedPluginRegistry } from '../../src/scoped-plugin-registry';
 const { setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
@@ -282,9 +283,16 @@ describe('phase-aware request pipeline', () => {
     installPhaseHooks(()=>({routePhase:createPrecompiledHooks({onRawResponse:raw}),servicePhase:null,upstreamPhase:createPrecompiledHooks(),inbound:createInboundChain(undefined,raw)}));
     setFetchMock(async()=>new Response('finite'));
     const {entries,logging}=createTestLogging();
-    const response=await handleRequest(new Request('http://proxy.test/api'),config,{runtimeState,logging});
-    const body=await Promise.race([response.text(),Bun.sleep(500).then(()=>{throw new Error('strict proof exceeded attempt deadline');})]);
-    expect(body).toBe('finite');
+    const clock=new ManualClock();
+    const response=await handleRequest(new Request('http://proxy.test/api'),config,{runtimeState,logging,clock});
+    let settled=false;
+    const bodyPromise=response.text().then(body=>{settled=true;return body;});
+    await clock.flush();
+    expect(settled).toBe(false);
+    await clock.advanceAsync(29);
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    expect(await bodyPromise).toBe('finite');
     const entry=[...entries.values()].find(entry=>entry.isFailoverAttempt);
     expect(entry?.protocolOutcome).toBeUndefined();expect(entry?.protocolCode).toBeUndefined();
     expect(entry?.errorMessage).toBe('Response stream failed (request_timeout)');
@@ -303,8 +311,22 @@ describe('phase-aware request pipeline', () => {
     let coding:'gzip'|'zstd'='gzip';
     setFetchMock(async()=>new Response(new Uint8Array(coding==='gzip'?gzipSync(Buffer.from('data: {"x":1}\n\n')):zstdCompressSync(Buffer.from('data: {"x":1}\n\n'))),{headers:{'content-type':'text/event-stream','content-encoding':coding}}));
     for(let i=0;i<2;i++){
-      const pending=handleRequest(new Request('http://proxy.test/api'),config, { runtimeState });
-      if(mode==='deadline'){const response=await pending;expect(response.status).toBeGreaterThanOrEqual(400);await response.text();}
+      const clock=new ManualClock();
+      const rawEntered=Promise.withResolvers<void>();
+      const rawWithSync=async(result:RawResponseResult,context:RawResponseContext):Promise<RawResponseResult>=>{
+        if(abandon&&mode==='deadline')rawEntered.resolve();
+        return raw(result,context);
+      };
+      installPhaseHooks(()=>({routePhase:createPrecompiledHooks({onRawResponse:rawWithSync,responseDemand:true}),servicePhase:null,upstreamPhase:createPrecompiledHooks(),inbound:createInboundChain(undefined,rawWithSync)}));
+      const pending=handleRequest(new Request('http://proxy.test/api'),config, { runtimeState, clock });
+      if(mode==='deadline'){
+        let settled=false;void pending.then(()=>{settled=true;},()=>{settled=true;});
+        await rawEntered.promise;
+        await clock.advanceAsync(29);
+        expect(settled).toBe(false);
+        await clock.advanceAsync(1);
+        const response=await pending;expect(response.status).toBeGreaterThanOrEqual(400);await response.text();
+      }
       else await expect(pending).rejects.toThrow('raw decoder abandoned');
     }
     expect(runtimeState.getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
@@ -314,7 +336,7 @@ describe('phase-aware request pipeline', () => {
       ...config,
       routes: config.routes.map(route => ({ ...route, timeouts: { request_ms: 1_000 } })),
     };
-    for(coding of ['gzip','zstd'] as const){const response=await handleRequest(new Request('http://proxy.test/api'),recoveryConfig, { runtimeState });expect(response.status).toBe(200);expect(await response.text()).toBe('data: {"x":1}\n\n');}
+    for(coding of ['gzip','zstd'] as const){const response=await handleRequest(new Request('http://proxy.test/api'),recoveryConfig, { runtimeState, clock:new ManualClock() });expect(response.status).toBe(200);expect(await response.text()).toBe('data: {"x":1}\n\n');}
     expect(runtimeState.getActiveRequestCount(config.services![0]!.name,'primary')).toBe(0);
   });
 
@@ -327,24 +349,43 @@ describe('phase-aware request pipeline', () => {
     runtimeState.initialize(config);
     let fetchCalls = 0;
     let cancelCalls = 0;
+    const clock = new ManualClock();
+    const rawEntered = Promise.withResolvers<void>();
+    const cancelEntered = Promise.withResolvers<void>();
+    const hangRaw = async (): Promise<RawResponseResult> => {
+      rawEntered.resolve();
+      return new Promise(() => {});
+    };
     installPhaseHooks(() => ({
-      routePhase: createPrecompiledHooks({ onRawResponse: async () => new Promise(() => {}) }),
+      routePhase: createPrecompiledHooks({ onRawResponse: hangRaw }),
       servicePhase: null,
       upstreamPhase: createPrecompiledHooks(),
-      inbound: createInboundChain(undefined, async () => new Promise(() => {})),
+      inbound: createInboundChain(undefined, hangRaw),
     }));
     setFetchMock(async () => {
       fetchCalls++;
       return new Response(new ReadableStream<Uint8Array>({
         cancel() {
           cancelCalls++;
+          cancelEntered.resolve();
           return mode === 'reject' ? Promise.reject(new Error('cancel failed')) : new Promise(() => {});
         },
       }));
     });
     const { entries, logging } = createTestLogging();
 
-    const response = await handleRequest(new Request('http://proxy.test/api'), config, { runtimeState, logging });
+    let settled = false;
+    const pending = handleRequest(new Request('http://proxy.test/api'), config, { runtimeState, logging, clock });
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await rawEntered.promise;
+    await clock.advanceAsync(15);
+    await cancelEntered.promise;
+    if (mode === 'hang') {
+      await clock.advanceAsync(249);
+      expect(settled).toBe(false);
+      await clock.advanceAsync(1);
+    }
+    const response = await pending;
     expect(response.status).toBe(503);
     expect(fetchCalls).toBe(1);
     expect(cancelCalls).toBe(1);

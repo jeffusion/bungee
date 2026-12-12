@@ -3,6 +3,7 @@ import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import type { AppConfig } from '@jeffusion/bungee-types';
+import { ManualClock } from '../helpers/manual-clock';
 
 // NOW import the server logic after mocks are in place.
 const { handleRequest } = await import('../../src/worker/request/handler');
@@ -126,6 +127,11 @@ const originalFetch = global.fetch;
 
 
 describe('Server Request Handler', () => {
+  const deferred = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>(res => { resolve = res; });
+    return { promise, resolve };
+  };
 
   beforeEach(async () => {
     global.fetch = mockedFetch as any;
@@ -170,13 +176,23 @@ describe('Server Request Handler', () => {
       ...mockConfig,
       routes: [{ ...mockConfig.routes[0]!, path: '/deadline', timeouts: { request_ms: 1000, first_response_ms: 10 } }],
     };
+    const clock = new ManualClock();
+    const fetchStarted = deferred();
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
+      fetchStarted.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject('opaque abort reason'), { once: true });
       });
     }) as unknown as typeof fetch;
 
-    const response = await handleRequest(new Request('http://localhost/deadline'), config, { runtimeState });
+    let settled = false;
+    const pending = handleRequest(new Request('http://localhost/deadline'), config, { runtimeState, clock });
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await fetchStarted.promise;
+    await clock.advanceAsync(9);
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    const response = await pending;
     expect(response.status).toBe(504);
     expect(await response.text()).toContain('Gateway Timeout');
   });
@@ -366,17 +382,27 @@ describe('Server Request Handler', () => {
       }],
     } as unknown as AppConfig;
     runtimeState.initialize(config);
+    const clock = new ManualClock();
+    const fetchStarted = deferred();
     let fetchCalls = 0;
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
+      fetchStarted.resolve();
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject('private timeout reason'), { once: true });
       });
     }) as unknown as typeof fetch;
 
-    const response = await handleRequest(new Request('http://localhost/post-timeout', {
+    let settled = false;
+    const pending = handleRequest(new Request('http://localhost/post-timeout', {
       method: 'POST', body: JSON.stringify({ message: 'payload' }), headers: { 'content-type': 'application/json' },
-    }), config, { runtimeState });
+    }), config, { runtimeState, clock });
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    await fetchStarted.promise;
+    await clock.advanceAsync(9);
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
+    const response = await pending;
     expect(response.status).toBe(504);
     expect(fetchCalls).toBe(1);
   });
@@ -399,10 +425,13 @@ describe('Server Request Handler', () => {
       }],
     } as unknown as AppConfig;
     runtimeState.initialize(config);
+    const clock = new ManualClock();
+    const firstFetchStarted = deferred();
     let fetchCalls = 0;
     global.fetch = ((_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       fetchCalls++;
       if (fetchCalls === 1) {
+        firstFetchStarted.resolve();
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => reject('private timeout reason'), { once: true });
         });
@@ -410,7 +439,12 @@ describe('Server Request Handler', () => {
       return Promise.resolve(new Response('upstream unavailable', { status: 503 }));
     }) as unknown as typeof fetch;
 
-    const response = await handleRequest(new Request('http://localhost/get-timeout'), config, { runtimeState });
+    const pending = handleRequest(new Request('http://localhost/get-timeout'), config, { runtimeState, clock });
+    await firstFetchStarted.promise;
+    await clock.advanceAsync(9);
+    expect(fetchCalls).toBe(1);
+    await clock.advanceAsync(1);
+    const response = await pending;
     expect(response.status).toBe(503);
     expect(fetchCalls).toBe(2);
   });
