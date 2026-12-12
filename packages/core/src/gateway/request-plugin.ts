@@ -30,6 +30,7 @@ import {
   isUpstreamPhaseFailoverSignal,
   isManagedUpstreamAccessError,
   proxyRequest,
+  type GatewayClock,
   type ProxyRequestResult,
 } from '../worker/request/proxy';
 import { activateSlowStart, deactivateSlowStart } from '../worker/utils/slow-start';
@@ -105,6 +106,8 @@ export interface HandleRequestRuntimeContext {
       finalUpstreamResponse?: { attemptId: string; httpStatus: number };
     }): void;
   };
+  /** Optional deadline driver for tests. Production leaves it undefined and uses the host clock. */
+  readonly clock?: GatewayClock;
 }
 
 type UpstreamSelector = (
@@ -137,7 +140,7 @@ type RequestTransportContext = {
 };
 
 async function cleanupAttempt(result: ProxyRequestResult, signal: AbortSignal, cancelResponse = true,
-  trackBackground?: TrackSettlement): Promise<void> {
+  trackBackground?: TrackSettlement, clock?: GatewayClock): Promise<void> {
   const cleanupPromise = result.cleanup
     ? result.cleanup()
     : cancelResponse ? result.response.body?.cancel(signal.reason) : undefined;
@@ -149,13 +152,14 @@ async function cleanupAttempt(result: ProxyRequestResult, signal: AbortSignal, c
     await Promise.race([
       cleanupPromise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('attempt cleanup deadline exceeded')), 1_000);
+        timer = clock ? clock.setTimeout(() => reject(new Error('attempt cleanup deadline exceeded')), 1_000)
+          : setTimeout(() => reject(new Error('attempt cleanup deadline exceeded')), 1_000);
       }),
     ]);
   } catch (error) {
     throw new AttemptCleanupError('upstream attempt cleanup failed; retry stopped', { cause: error });
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer) clock ? clock.clearTimeout(timer) : clearTimeout(timer);
   }
 }
 
@@ -509,6 +513,7 @@ async function executeHttpRequestInternal(
   transport: RequestTransportContext,
 ): Promise<Response> {
   const runtimeContext = typeof runtimeContextOrSelector === 'function' ? undefined : runtimeContextOrSelector;
+  const clock = runtimeContext?.clock;
   const trackBackgroundSettlement: TrackSettlement = work => {
     if (!work || !runtimeContext?.onBodySettled || transport.backgroundSettlements.has(work)) return;
     void work.catch(() => undefined); // Preserve the rejection for the settlement barrier.
@@ -620,6 +625,7 @@ async function executeHttpRequestInternal(
   let rootFailure:unknown;
   let rootProtocolCode: string | undefined;
   let requestProcessingSignal = req.signal;
+  let processingDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
   const observeApplicationResponse = (response: Response, outboundRequestJson?: unknown): Response => {
     const session = transport.requestLogApplication;
     if (!session) return response;
@@ -660,12 +666,13 @@ async function executeHttpRequestInternal(
           (error) => ({ failed: true, timedOut: false, error }),
         ),
         new Promise<{ failed: true; timedOut: true }>((resolve) => {
-          timer = setTimeout(() => resolve({ failed: true, timedOut: true }), observationTimeoutMs);
+          timer = clock ? clock.setTimeout(() => resolve({ failed: true, timedOut: true }), observationTimeoutMs)
+            : setTimeout(() => resolve({ failed: true, timedOut: true }), observationTimeoutMs);
         }),
       ]);
     } finally {
       active = false;
-      if (timer) clearTimeout(timer);
+      if (timer) clock ? clock.clearTimeout(timer) : clearTimeout(timer);
     }
   };
 
@@ -882,7 +889,7 @@ async function executeHttpRequestInternal(
         try { release(); } catch (error) { releaseFailure ??= { error }; }
       };
       if (unstreamedResultToCleanup) {
-        await cleanupAttempt(unstreamedResultToCleanup, req.signal, false, trackBackgroundSettlement).catch(() => undefined);
+        await cleanupAttempt(unstreamedResultToCleanup, req.signal, false, trackBackgroundSettlement, clock).catch(() => undefined);
       }
       for (const requestLogger of requestLoggers) releaseSafely(() => requestLogger.stopBodyLogging());
       for (const release of fileLogReleases.splice(0)) releaseSafely(release);
@@ -893,6 +900,8 @@ async function executeHttpRequestInternal(
       releaseSafely(() => requestBodySource?.dispose());
       try { await dataAdmission?.release({ strict: Boolean(runtimeContext?.onBodySettled) }); } catch (error) { releaseFailure ??= { error }; }
       for (const release of leaseReleases.splice(0)) releaseSafely(release);
+      if (processingDeadlineTimer) clock?.clearTimeout(processingDeadlineTimer);
+      processingDeadlineTimer = undefined;
       if (releaseFailure) transport.finalizationFailure ??= releaseFailure;
       reqLogger.endPhase(finalizationPhase);
       transport.executionSettled = !releaseFailure;
@@ -931,9 +940,11 @@ async function executeHttpRequestInternal(
       trackBackgroundSettlement(cancellation);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([cancellation, new Promise<void>(resolve => { timer = setTimeout(resolve, 250); })]);
+        await Promise.race([cancellation, new Promise<void>(resolve => {
+          timer = clock ? clock.setTimeout(resolve, 250) : setTimeout(resolve, 250);
+        })]);
       } catch { /* The foreground remains bounded; settlement retains the failure. */ }
-      finally { if (timer !== undefined) clearTimeout(timer); }
+      finally { if (timer !== undefined) clock ? clock.clearTimeout(timer) : clearTimeout(timer); }
     };
     return { run, release, cancelReader, started: () => terminalWork !== undefined };
   };
@@ -1015,7 +1026,7 @@ async function executeHttpRequestInternal(
       })();
       return settledOutcome;
     };
-    const cleanup = () => cleanupAttempt(result, req.signal, false, trackBackgroundSettlement);
+    const cleanup = () => cleanupAttempt(result, req.signal, false, trackBackgroundSettlement, clock);
     const readFailed = async (controller: ReadableStreamDefaultController<Uint8Array>, error: unknown) => {
       try {
         const aborted = req.signal.aborted;
@@ -1221,8 +1232,15 @@ async function executeHttpRequestInternal(
     // This ensures each upstream retry gets a clean copy of the original request
     const snapshotStart = requestLogNow();
     const processingTimeoutMs = route.timeouts?.request_ms ?? 30_000;
-    const requestDeadlineMonotonicMs = performance.now() + processingTimeoutMs;
-    const processingDeadline = AbortSignal.timeout(processingTimeoutMs);
+    const requestDeadlineMonotonicMs = (clock ? clock.now() : performance.now()) + processingTimeoutMs;
+    let processingDeadline: AbortSignal;
+    if (clock) {
+      const deadlineController = new AbortController();
+      processingDeadlineTimer = clock.setTimeout(() => deadlineController.abort(new DOMException('The operation timed out.', 'TimeoutError')), processingTimeoutMs);
+      processingDeadline = deadlineController.signal;
+    } else {
+      processingDeadline = AbortSignal.timeout(processingTimeoutMs);
+    }
     const processingSignal = AbortSignal.any([req.signal,processingDeadline]);
     requestProcessingSignal = processingSignal;
     const originalBody = runtimeContext?.operationLog ? req.body : reqLogger.observeBody(req.body, 'original-request', req.headers, config.logging?.body, req.signal, undefined,
@@ -1610,6 +1628,7 @@ async function executeHttpRequestInternal(
                 serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,
               ]) : undefined,
               attemptId,requestOverride,requestDeadlineMonotonicMs,
+              clock,
               requestLogApplicationFactory: attemptApplicationFactory,
               beforeReuse: runtimeContext?.auxiliary ? async (identity,target) => {
                 await dataAdmission?.inspect({...target,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},processingSignal);
@@ -1683,7 +1702,7 @@ async function executeHttpRequestInternal(
           trackBodyLogTask((async()=>{const outcome=await result.completion;await completeAttempt(currentLogger,result.response.status,{routePath,upstream:selectedUpstream.target,
             protocolOutcome:outcome.status,protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,
             success:outcome.status==='completed'&&result.response.ok});})().catch(error=>logger.warn({error,requestId},'Attempt diagnostic logging failed')));},
-        cleanup:(result, signal)=>cleanupAttempt(result, signal, true, trackBackgroundSettlement),end:(result,cancelled)=>finishAttemptObservation(result,cancelled ? 'cancelled':'failed'),
+        cleanup:(result, signal)=>cleanupAttempt(result, signal, true, trackBackgroundSettlement, clock),end:(result,cancelled)=>finishAttemptObservation(result,cancelled ? 'cancelled':'failed'),
       }), 'onGatewayRetry');
     };
 
@@ -1698,7 +1717,7 @@ async function executeHttpRequestInternal(
     const discardBranch=async(branch:Branch,error?:unknown)=>{
       try {
         if(branch.result.drainRetryObservation)await branch.result.drainRetryObservation();
-        await cleanupAttempt(branch.result,processingSignal,true,trackBackgroundSettlement);
+        await cleanupAttempt(branch.result,processingSignal,true,trackBackgroundSettlement,clock);
         await finishAttemptObservation(branch.result,'failed');
         const outcome=await branch.result.completion;
         if(branch.endpoint.status!=='HALF_OPEN')branch.logger.setRequestType('retry');

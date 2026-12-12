@@ -100,6 +100,18 @@ export interface ProxyAttemptOptions {
   readonly shouldObserveResponse?: (protocol: 'json'|'sse') => boolean;
   readonly observeResponse?: (event: AttemptObservationEvent) => Promise<void>;
   readonly observeIncomplete?: (reason: 'raw-response-incomplete', detail?: Pick<AttemptObservationEvent,'direction'|'representation'|'view'>) => Promise<void>;
+  /** Optional deadline driver. Production leaves it undefined and uses the host clock. */
+  readonly clock?: GatewayClock;
+}
+
+/**
+ * Deadline driver of one upstream attempt. `now()` is a monotonic millisecond
+ * source; `setTimeout`/`clearTimeout` schedule attempt deadlines.
+ */
+export interface GatewayClock {
+  now(): number;
+  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void;
 }
 
 export class AttemptCleanupError extends Error {
@@ -278,13 +290,13 @@ function abortable<T>(
   });
 }
 
-function bounded<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+function bounded<T>(promise: Promise<T>, timeoutMs: number, message: string, clock?: GatewayClock): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    timer = clock ? clock.setTimeout(() => reject(new Error(message)), timeoutMs) : setTimeout(() => reject(new Error(message)), timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
+    if (timer) clock ? clock.clearTimeout(timer) : clearTimeout(timer);
   });
 }
 
@@ -954,9 +966,15 @@ export async function executeForward(
   }).catch(() => undefined);
   let responseHeadersReceived = false;
   let deadlineStartedAt = 0;
+  const clock = attemptOptions?.clock;
+  const monotonicNow = (): number => clock ? clock.now() : performance.now();
+  const scheduleTimeout = (callback: () => void, delayMs: number): ReturnType<typeof setTimeout> =>
+    clock ? clock.setTimeout(callback, delayMs) : setTimeout(callback, delayMs);
+  const cancelTimeout = (handle: ReturnType<typeof setTimeout>): void =>
+    clock ? clock.clearTimeout(handle) : clearTimeout(handle);
   const elapsedDeadlineReason = (): TimeoutReason | undefined => {
     if (deadlineStartedAt === 0) return undefined;
-    const elapsed = performance.now() - deadlineStartedAt;
+    const elapsed = monotonicNow() - deadlineStartedAt;
     if (!responseHeadersReceived && firstResponseTimeoutMs !== undefined && firstResponseTimeoutMs > 0
       && firstResponseTimeoutMs <= timeoutMs && elapsed >= firstResponseTimeoutMs) {
       return 'first_response_timeout';
@@ -994,13 +1012,13 @@ export async function executeForward(
   let cleanupSettlementPromise: Promise<void> | undefined;
   const clearRequestTimeout = () => {
     if (requestTimeoutId) {
-      clearTimeout(requestTimeoutId);
+      cancelTimeout(requestTimeoutId);
       requestTimeoutId = null;
     }
   };
   const clearFirstResponseTimeout = () => {
     if (firstResponseTimeoutId) {
-      clearTimeout(firstResponseTimeoutId);
+      cancelTimeout(firstResponseTimeoutId);
       firstResponseTimeoutId = null;
     }
   };
@@ -1038,7 +1056,7 @@ export async function executeForward(
       });
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
+        timer = scheduleTimeout(() => {
           if (waitsForStreamTeardown) attemptController.abort('attempt cleanup timeout');
           reject(new AttemptCleanupError('upstream attempt cleanup timed out'));
         }, 250);
@@ -1068,19 +1086,19 @@ export async function executeForward(
       } finally {
         acceptsUpstreamProtocol = false;
         releaseProtocolFileLog?.();
-        if (timer) clearTimeout(timer);
+        if (timer) cancelTimeout(timer);
       }
     })().finally(() => { if (cleanupPhase) reqLogger?.endPhase(cleanupPhase); });
     return cleanupPromise;
   };
 
-  deadlineStartedAt = performance.now();
+  deadlineStartedAt = monotonicNow();
   if (requestSignal?.aborted) captureClientAbort();
   else requestSignal?.addEventListener('abort', captureClientAbort, { once: true });
   if (firstResponseTimeoutMs !== undefined && firstResponseTimeoutMs > 0) {
-    firstResponseTimeoutId = setTimeout(() => abortWithReason('first_response_timeout'), firstResponseTimeoutMs);
+    firstResponseTimeoutId = scheduleTimeout(() => abortWithReason('first_response_timeout'), firstResponseTimeoutMs);
   }
-  requestTimeoutId = setTimeout(() => abortWithReason('request_timeout'), timeoutMs);
+  requestTimeoutId = scheduleTimeout(() => abortWithReason('request_timeout'), timeoutMs);
   const attemptSignal = AbortSignal.any([requestSignal, attemptController.signal, deadlineController.signal]
     .filter(Boolean) as AbortSignal[]);
   const throwIfAttemptCannotDispatch = (): void => {
@@ -1217,7 +1235,7 @@ export async function executeForward(
           attemptId: attemptOptions.attemptId,
           upstreamId: upstream_id,
           phase: 'request' as const,
-          observedAtMonotonicMs:performance.now(),
+          observedAtMonotonicMs: monotonicNow(),
           direction:'request' as const,representation:'json' as const,
           view:{requestId,attemptId:attemptOptions.attemptId,direction:'request' as const,stage:'outbound-request' as const,version:requestWrite ? 1:0,contentType:fetchHeaders.get('content-type') ?? '',contentEncoding:fetchHeaders.get('content-encoding') ?? ''},
           isActive: () => true,
@@ -1574,12 +1592,12 @@ export async function executeForward(
         try {
           await Promise.race([
             bodyToCancel.cancel('raw response replacement left the observed source incomplete').catch(() => undefined),
-            new Promise<void>((resolve) => { cancelTimer = setTimeout(resolve, 100); }),
+            new Promise<void>((resolve) => { cancelTimer = scheduleTimeout(resolve, 100); }),
           ]);
         } catch {
           // A downstream adapter may still own the reader; its completion path handles cancellation.
         } finally {
-          if (cancelTimer) clearTimeout(cancelTimer);
+          if (cancelTimer) cancelTimeout(cancelTimer);
         }
       })
       : Promise.resolve();
@@ -1888,6 +1906,7 @@ export async function executeForward(
           Promise.resolve().then(() => attemptOptions?.managesRequestLifecycle ? phaseAwareHooks.upstreamPhase.hooks.onError.promise(ctx) : phaseAwareHooks.inbound.onError(ctx)),
           100,
           'plugin onError timed out',
+          clock,
         );
       } catch (hookThrown) {
         if (!(hookThrown instanceof Error && hookThrown.message === 'plugin onError timed out')) {

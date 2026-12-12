@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 
 const { setPluginRegistry } = await import('../../src/worker/state/plugin-manager');
 const { setBoundControlClientProvider } = await import('../../src/config-worker/runtime-dependencies');
 import { registerRequestLogs } from '../helpers/request-log';
+import { ManualClock } from '../helpers/manual-clock';
 import type { PluginRegistry } from '../../src/plugin-registry';
 
 
@@ -339,7 +340,14 @@ describe('data-plane final regressions', () => {
       id: 'raw', upstream_id: 'raw', target: 'https://raw.example.test', status: 'HEALTHY',
       consecutive_failures: 0, consecutive_successes: 0, recovery_attempt_count: 0,
     } as any;
-    const result = await proxyRequest(snapshot, route, upstream, { requestId: 'raw-deadline' }, { routes: [] } as any, 'route');
+    const clock = new ManualClock();
+    const result = await proxyRequest(snapshot, route, upstream, { requestId: 'raw-deadline' }, { routes: [] } as any, 'route',
+      undefined, undefined, undefined, undefined, { attemptId: 'raw-deadline', clock });
+    let settled = false;
+    void result.completion.then(() => { settled = true; }, () => { settled = true; });
+    await clock.advanceAsync(29);
+    expect(settled).toBe(false);
+    await clock.advanceAsync(1);
     const outcome = await result.completion;
 
     expect(outcome).toEqual({ status: 'failed', code: 'request_timeout' });

@@ -8,6 +8,7 @@ import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import type { AppConfig } from '@jeffusion/bungee-types';
 import { parseLogSse, parseLogText, registerRequestLogs, requestLogWriter } from '../../helpers/request-log';
+import { ManualClock } from '../../helpers/manual-clock';
 import { createLogGateway } from '../../helpers/request-log-facts';
 
 const { makeCanonicalTempDir } = await import('../../../../../tests/helpers/canonical-temp');
@@ -575,63 +576,35 @@ test('locally generated upstream timeouts capture bodies before immutable file l
         if(patch.requestId===mainId && patch.transport.transportType==='http' && patch.transport.outcome!=='pending')completed.resolve();
       });
       let gateway: Awaited<ReturnType<typeof createLogGateway>> | undefined;
-      const originalSetTimeout = globalThis.setTimeout;
-      const originalSignalTimeout = AbortSignal.timeout;
-      const processingController = new AbortController();
+      const clock = new ManualClock();
       const clientController = new AbortController();
-      const deadline = Promise.withResolvers<()=>void>();
-      let requestEntered = false, processingCaptured = false, firstCaptured = false, requestCaptured = false;
-      let expireFirst!: ()=>void;
-      let now = 1000;
-      const clock = spyOn(performance,'now').mockImplementation(()=>now);
-      const signalTimeout = spyOn(AbortSignal,'timeout').mockImplementation(delay=>{
-        if(requestEntered && !processingCaptured && delay===500){
-          processingCaptured=true;return processingController.signal;
-        }
-        return originalSignalTimeout.call(AbortSignal,delay);
-      });
-      const timer = spyOn(globalThis,'setTimeout').mockImplementation(new Proxy(originalSetTimeout,{
-        apply(target,thisArg,args){
-          const [callback,delay,...callbackArgs]=args;
-          if(processingCaptured && !firstCaptured && delay===10 && typeof callback==='function'){
-            firstCaptured=true;expireFirst=()=>callback(...callbackArgs);
-          }else if(firstCaptured && !requestCaptured && delay===500 && typeof callback==='function'){
-            requestCaptured=true;deadline.resolve(expireFirst);
-          }else return Reflect.apply(target,thisArg,args);
-          const handle=Reflect.apply(target,thisArg,[()=>{},0]);
-          clearTimeout(handle);return handle;
-        },
-      }));
       let guard: ReturnType<typeof setTimeout> | undefined;
       let pending: Promise<Response> | undefined;
       try {
-      gateway = await createLogGateway(writer,(request,ownerId)=>{
-        requestEntered=true;
-        return handleRequest(request,cfg,{runtimeState,logging:{...dependencies,ownerId}});
-      });
+      gateway = await createLogGateway(writer, (request, ownerId) =>
+        handleRequest(request, cfg, { runtimeState, logging: { ...dependencies, ownerId }, clock }));
       const hitsBefore = upstreamHits;
       let clientSettled = false;
-      pending = fetch(`http://127.0.0.1:${gateway.port}/test`,{signal:clientController.signal});
-      void pending.then(()=>{clientSettled=true;},()=>{clientSettled=true;});
-      const guarded = new Promise<never>((_,reject)=>{
-        guard=originalSetTimeout(()=>reject(new Error('controlled timeout request did not reach its deadline boundary')),2000);
+      pending = fetch(`http://127.0.0.1:${gateway.port}/test`, { signal: clientController.signal });
+      void pending.then(() => { clientSettled = true; }, () => { clientSettled = true; });
+      const guarded = new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(new Error('controlled timeout request did not reach its deadline boundary')), 2000);
       });
-      const [,expire] = await Promise.race([Promise.all([received.promise,deadline.promise]),guarded]);
-      expect(upstreamHits-hitsBefore).toBe(1);
+      await Promise.race([received.promise, guarded]);
+      expect(upstreamHits - hitsBefore).toBe(1);
       expect(clientSettled).toBe(false);
-      now=1009;
-      await Promise.resolve();
+      await clock.advanceAsync(9);
       expect(clientSettled).toBe(false);
-      now=1010;expire();
-      const response = await Promise.race([pending,guarded]);
+      await clock.advanceAsync(1);
+      const response = await Promise.race([pending, guarded]);
       expect(response.status).toBe(504);
-      expect(upstreamHits-hitsBefore).toBe(1);
-      const responseBody = await Promise.race([response.json(),guarded]);
+      expect(upstreamHits - hitsBefore).toBe(1);
+      const responseBody = await Promise.race([response.json(), guarded]);
       expect(responseBody).toEqual({ error: 'Gateway Timeout' });
       let completionTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([Promise.all([completed.promise,streamStarted.promise]),new Promise<never>((_,reject)=>{
-          completionTimer=originalSetTimeout(()=>reject(new Error('timeout request transport or stream capture did not finish')),2000);
+        await Promise.race([Promise.all([completed.promise, streamStarted.promise]), new Promise<never>((_, reject) => {
+          completionTimer = setTimeout(() => reject(new Error('timeout request transport or stream capture did not finish')), 2000);
         })]);
       } finally { clearTimeout(completionTimer); }
       expect(streamSaves).toBeGreaterThan(0);
@@ -654,7 +627,6 @@ test('locally generated upstream timeouts capture bodies before immutable file l
         clearTimeout(guard);
         try { await pending?.catch(()=>{});await gateway?.stop(); }
         finally {
-          timer.mockRestore();clock.mockRestore();signalTimeout.mockRestore();
           begin.mockRestore();transport.mockRestore();
         }
       }
