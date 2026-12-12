@@ -1,3 +1,18 @@
+# [6.32.0](https://github.com/jeffusion/bungee/compare/v6.31.0...v6.32.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **core,request-logs:** 透传持久 WS 创建前上游错误帧并保持连接级历史在存活期内有效 ([d477d80](https://github.com/jeffusion/bungee/commit/d477d80d15d8f6f00ffdf1e839aa683be3683e67))
+* **core:** 修复 WS 未终态中断归约误报并记录不支持事件类型诊断 ([5b6e8db](https://github.com/jeffusion/bungee/commit/5b6e8dbe8dc9c473ee9e2c71c8cf8500d80dd60b))
+* **core:** 修复请求日志 WebSocket 客户端关闭归约与 HTTP 观察收尾误判 ([b47a90f](https://github.com/jeffusion/bungee/commit/b47a90fb873ee948d64f499f6780fb8df39489e1))
+* **core:** 放宽托管 WS 日志准入与观察超时并修正拒绝归约语义 ([e1cf655](https://github.com/jeffusion/bungee/commit/e1cf65501027ba30c290b5949e66e4356b7509bc))
+
+
+### Features
+
+* **core:** 支持 Codex Responses WebSocket 的 response.interrupt 控制帧 ([1c32404](https://github.com/jeffusion/bungee/commit/1c32404b0893c1798f734577d8df8dded8104df4))
+
 # [6.31.0](https://github.com/jeffusion/bungee/compare/v6.30.0...v6.31.0) (2026-12-10)
 
 
