@@ -1054,7 +1054,7 @@ fires, i18n has resolved. But if you do something synchronous in
 
 ### 8.1 Automated regression scope
 
-CI builds the UI and runs unit and integration tests for business rules, service contracts and process behavior. Use the manual checklist for rendered pages and component interactions. See the [development testing guide](../../../docs/guides/development.md#6-testing-strategy).
+CI builds the UI and runs unit and integration tests for business rules, service contracts and process behavior. Use the manual checklist for rendered pages and component interactions. See the [development testing guide](../../../docs/guides/development.md#测试策略).
 
 ---
 

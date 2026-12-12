@@ -1,99 +1,107 @@
-# Architecture
+# 运行时架构
 
-## Process Model
+## 进程模型
 
-Bungee runs one master, one stable ingress process, and one or more workers.
+Bungee 运行一个主进程（master）、一个稳定的入口进程（ingress）和一个或多个工作进程（worker）。
 
-- The master coordinates configuration storage, plugin control, publication, admission control, worker supervision, and shutdown. Separate storage Workers execute configuration, plugin-state and observation database operations.
-- The ingress process owns the stable public listener and forwards requests only to the active admission set.
-- Workers are inert until they receive a validated start command. Each worker validates the configuration hash, plugin catalog hash, revision, attempt number, and activation set before listening on a private loopback port.
-- Detached workers and ingress use authenticated loopback HTTP. Signed leases and fencing allow a higher-epoch master to adopt the existing data plane without interrupting active traffic.
+- 主进程协调配置存储、插件控制、配置发布、准入控制、工作进程监督和关闭。配置、插件状态和观测数据库的操作由独立的存储线程（Worker）执行。
+- 入口进程持有稳定的公开监听端口，只向当前准入集合内的工作进程转发请求。
+- 工作进程收到有效的启动命令前不会提供服务。它先核验配置哈希、插件目录哈希、修订号、发布尝试编号和激活集合，再监听内部回环端口。
+- 独立运行的入口进程和工作进程通过经过认证的回环 HTTP 通信。签名租约和代际隔离机制允许主进程以更高的任期接管现有数据面，而不中断正在处理的流量。
 
-## Request Flow
+## 请求流转
 
 ```text
-client -> stable public listener -> admitted worker -> route -> service -> upstream
+客户端 → 稳定公开监听 → 已准入的工作进程 → 路由 → 服务 → 上游
 ```
 
-The listener selects one admitted worker per request and streams the request and response without retrying. Internal transport uses a master-generation secret and restores the original URL and host before routing.
+入口监听为每个请求选择一个已准入的工作进程，流式传输请求和响应，不重试。内部传输使用绑定到主进程代际的密钥，并在路由匹配前恢复原始 URL 和主机名。
 
-HTTP bodies are opaque streams by default. Worker rules, explicit plugin requirements, and effective admission policies request content views only when needed; read-only views preserve original wire bytes. All HTTP response bodies share completion, cancellation, and drain handling. See [HTTP body architecture](./http-body.md) for directional rules, decoding and replay limits, SSE envelopes, and bounded observers.
+HTTP 正文默认作为不透明的字节流处理。工作进程规则、插件显式声明的需求和生效的准入策略仅在需要时请求正文视图；只读视图保留线上原始字节。所有 HTTP 响应正文共用完成、取消和排空处理。各方向的规则、解码与重放限制、SSE 封装和有界观察机制见 [HTTP 正文架构](http-body.md)。
 
-## Revision Publication
+## 配置修订发布
 
-1. An online configuration write enters the publication queue. The master starts replacement workers with the prospective revision, content hash, plugin catalog hash and activation set. Each worker compiles the snapshot and acknowledges its private port and validated hashes.
-2. Ingress prepares the exact candidate cohort and its policy while the previous admission continues serving. The master rechecks the write authorization and signed ingress membership before saving.
-3. The configuration storage Worker compares `expected_revision` and commits the aggregate, the exact candidate's publication ownership, and its retirement authority in one transaction. The master acknowledges the durable save.
-4. The master instructs ingress to activate the prepared workers and policy together. Old workers drain within the publication policy. Exact exit evidence and retirement release free capacity for the next candidate.
+### 正常发布流程与容量上限
 
-If preparation fails or storage rejects the write, the master aborts the candidate admission and shuts down the candidate workers. An unknown storage result requires authoritative evidence for the original operation and candidate before the master can authorize cutover. Durable storage and verified ingress admission remain separate facts.
+1. 在线配置写入进入串行发布队列。主进程用待发布的修订号、内容哈希、插件目录哈希和激活集合启动候选工作进程。每个工作进程编译配置快照并回报内部端口及已校验的哈希。
+2. 入口进程为这批确切的候选成员和策略准备准入，同时原准入集合继续服务。保存前，主进程再次检查写入授权和入口进程签名确认的成员关系。
+3. 配置存储线程比较 `expected_revision`，并在同一个事务中提交聚合配置、该批候选的发布归属和退役授权。主进程随后确认配置已持久保存。
+4. 主进程通知入口进程同时启用已准备的候选成员和策略。原工作进程按发布策略排空；确认对应进程已退出且入口进程已释放退役集合后，才为下一批候选腾出容量。
 
-### In-place hot swap
+### 原地热切换
 
-A change that leaves the serving processes' contract untouched is published on the serving workers themselves instead of by replacement. The master only considers this path when the plugin catalog hash, data admission policy, global configuration, plugin activations, plugin bindings and scopes, route topology and cold route policies, and managed upstreams are all unchanged, the serving batch is the complete exact admission, and every activated plugin declares `configUpdate: 'dynamic'` in its validated manifest. Every other change, and any change whose safety cannot be proven, uses replacement.
+不改变服务进程契约的纯配置变更直接在现有服务工作进程上原地发布，不再通过替换进程发布。主进程只在以下条件全部满足时才考虑此路径：插件目录哈希、数据准入策略、全局配置、插件激活集合、插件绑定与作用域、路由拓扑与冷路由策略以及受管上游均未变化，当前服务批次是完整且确切的准入集合，且每个已激活插件都在经校验的清单中声明了 `configUpdate: 'dynamic'`。其他所有变更，以及无法证明安全的变更，都走替换发布。
 
-1. Each serving worker compiles the candidate revision into a second version slot and reports the prepared slot. Nothing durable has happened yet, so a refusal here only discards the candidate.
-2. The ingress prepares the candidate admission for the same physical worker batch while the previous admission keeps serving.
-3. The configuration transaction commits the aggregate, the publication ownership, and an immutable in-place ledger in one step (see [storage and lifecycle](storage.md)).
-4. A single ingress commit is the atomic cutover point: every new request is admitted on the candidate revision, while HTTP streams, SSE responses and WebSocket connections the previous revision already accepted keep their serving target. Worker processes are neither forked nor exited, so the serving revision advances while worker PIDs and instance IDs stay the same.
-5. The workers switch their new-request routing, the master waits for the ingress handoff, then seals the previous version slot on every worker. A worker reclaims the slot only after the previous revision has no active request, WebSocket connection or auxiliary; until then the operation stays `draining` with the ledger `sealed`. The previous admission is released, the ledger becomes `released` and the operation converges.
+1. 每个服务工作进程将候选修订编译到第二个版本槽并上报准备结果。此时尚未发生持久化写入，准备阶段被拒绝只会丢弃候选版本。
+2. 入口进程为同一批物理工作进程准备候选准入，同时原准入集合继续服务。
+3. 配置事务在一步内同时提交聚合配置、发布归属和不可变的原地发布账本（见[存储与生命周期](storage.md)）。
+4. 入口进程的单次提交是原子切换点：所有新请求按候选修订准入，原修订已接受的 HTTP 流、SSE 响应和 WebSocket 连接继续使用原服务目标。不会派生或退出工作进程，因此服务修订号推进而工作进程 PID 和实例 ID 保持不变。
+5. 工作进程切换新请求路由，主进程等待入口进程完成交接后，在每个工作进程上封存旧版本槽。工作进程只在旧修订不再有任何活动请求、WebSocket 连接或辅助任务后才回收该槽；在此之前，操作保持 `draining` 且账本保持 `sealed`。随后释放旧准入集合，账本变为 `released`，操作收敛。
 
-A proven refusal from the ingress before the cutover discards the candidate slot and the prepared admission, marks the ledger `aborted` and ends the operation as a retryable `degraded` result; the publication queue then converges it by replacement. An unknown cutover result, a drain deadline that passes before every slot is reclaimed, or a master restart leaves the ledger pending (`cutover_pending`, `cutover_confirmed` or `sealed`), and recovery resumes from the ledger state together with the signed ingress status instead of cutting over again.
+如果入口进程在切换前明确拒绝，主进程丢弃候选槽和已准备的准入，将账本标记为 `aborted`，并将本次操作结束为可重试的 `degraded` 结果；随后由发布队列通过替换发布完成收敛。如果切换结果未知、在所有槽回收前排空截止时间已过或主进程重启，账本保持未决状态（`cutover_pending`、`cutover_confirmed` 或 `sealed`），恢复流程结合账本状态与签名入口状态继续推进，而不是再次切流。
 
-The master serializes ingress preparation, the durable write and cutover with admission-policy publication and settlement. Ingress reconciles live keyed state before acknowledging prepare. During preparation, old ingress requests continue to update their active state and mirror compatible updates into the prepared state. A request whose keyed update the candidate cannot represent receives a temporary admission failure before either state is debited. Cutover activates the already reconciled state. Rate-limit policy changes begin accruing credit when ingress switches.
+主进程将准入准备、持久写入和切换与准入策略的发布及结算串行处理。入口进程在确认准备完成前对齐按策略键维护的实时状态；准备期间，原请求仍更新当前状态，并将兼容的更新同步到候选状态。如果候选状态无法表示某个键的更新，请求会在两份状态都尚未扣减前收到临时准入失败。切换时直接启用已对齐的状态，变更后的限流策略从切换时起开始累积额度。
 
-The same publication queue handles revisions already saved by startup maintenance, offline tools and recovery. Unclaimed saved targets may be superseded without application. Once a claimed operation starts admission preparation, recovery follows its frozen identity and retirement authority.
+启动维护、离线工具和恢复流程已保存的修订也经由同一发布队列。尚未领取的保存目标可被后续目标取代而不应用；已领取的操作一旦开始准入准备，恢复就必须沿用其冻结的身份和退役授权。
 
-Normal updates allow at most the serving batch plus one candidate or draining batch: `2N` workers for a configured count of `N`, excluding the master and ingress. There is no third prewarming batch during drain. Unconfirmed exits continue to occupy capacity, including after master recovery. An in-place hot swap starts no worker process and occupies no candidate capacity.
+配置工作进程数为 `N` 时，正常发布最多容纳一批服务进程加一批候选或排空中的进程，共 `2N` 个，不包括主进程和入口进程。排空期间不会预热第三批；未证实退出的进程仍占容量，主进程恢复后也一样。原地热切换不启动新工作进程，也不占用候选容量。
 
-Before admission changes, the configuration database freezes the complete retired membership and replacement serving authority for the exact attempt. Drain-command deadlines are frozen after ingress handoff and before the first command; recovery reuses those deadlines. A recovering master validates and adopts active admission before starting another attempt. The subset it successfully adopts cannot substitute for the complete retirement set.
+### 故障恢复、进程寿命锁与容量债务
 
-On Linux and macOS, process-lifetime locks bind authenticated descriptors to an inherited file identity. Confirmed exit is persisted before ingress releases retired admission. Cleanup success, failure or unknown is recorded separately from physical exit. Missing or uncertain evidence stops cleanup while committed active workers can continue serving. Explicit cleanup retry uses the same membership, attempt and deadlines; historical terminal failures remain audit facts.
+准备失败或存储拒绝写入时，主进程撤销候选准入并停止候选工作进程。如果存储结果未知，必须取得对应原操作和原候选批次的权威证据，才能授权切换。确认配置已持久保存和验证入口准入已生效是两件事。
 
-For worker creation, a previously admitted worker with a durable exit record no longer occupies capacity once the master confirms it is absent from the fresh signed ingress registry, authenticates its stopped descriptor with failed cleanup for the same launch, and verifies its original lifetime lock is free. The master records that capacity decision before creating workers and reuses it after restarts, including after a host reboot. The master still requires a fresh signed ingress registry and counts every protected member. Failed cleanup remains recorded and does not satisfy publication attempt or retirement cleanup requirements.
+准入变更前，配置数据库为该次发布尝试冻结完整的退役成员名单和替代集合的服务授权。入口进程交接后、首次发送排空命令前，主进程冻结排空命令截止时间；恢复沿用这些截止时间。恢复中的主进程在发起下一次尝试前验证并接管活跃准入集合；成功接管的成员子集不能代替完整的退役集合。
 
-Startup performs debt-only settlement after authenticated orphan cleanup and before the first publication claim, then re-reads the signed ingress registry and durable inventory. Publication claims and serialized creation permits continue to reject unproven launch debt.
+在 Linux 和 macOS 上，进程寿命锁把已认证的进程描述记录绑定到继承而来的锁文件身份。系统先持久记录已证实的退出，再由入口进程释放退役集合。清理成功、失败或结果未知与进程实际退出分别记录。证据缺失或不确定时暂停清理，但已提交的活跃工作进程可以继续服务。显式重试清理使用相同的成员、发布尝试和截止时间；历史上的终态失败仍保留为审计事实。
 
-For previously admitted startup launches without a publication allocation, recovery can establish missing exit and capacity facts directly from the original lifetime lock after signed cleanup proof is unavailable. The launch must be absent from the signed active, prepared and retired ingress sets. Recovery verifies the same host boot, file identity and free lock, retires the guard while holding it, then persists exit with unknown cleanup before reclaiming capacity. Missing, replaced, foreign-boot or held guards remain blocking. This proof preserves cleanup debt; it does not settle the launch or release publication cleanup requirements. An interruption between the two writes can resume from the durable exit fact and the retired original guard.
+对于曾经准入且已有持久退出记录的工作进程，只有主进程确认它不在新取得的签名入口注册表中、认证同一次启动的已停止描述记录并确认其中标记清理失败，以及验证原进程寿命锁已不再被持有之后，才能在创建工作进程时不再计入该进程占用的容量。主进程在创建工作进程前持久记录容量回收决定，重启后（包括宿主机重启后）沿用该决定，但仍须取得最新的签名入口注册表，并计入其中所有受保护的成员。失败的清理仍有记录，不满足发布尝试或退役的清理要求。
 
-For a cancelled owner that has not begun admission preparation, the existing serial recovery scheduler rechecks late exit and cleanup evidence with capped backoff, including after master restart. These observations do not initialize workers or consume initialization-recovery attempts. Stopped safety-unknown barriers remain closed.
+启动时，主进程先清理通过身份认证的孤立进程，再在首次领取发布任务前单独处理容量债务，并重新读取签名入口注册表和持久化清单。发布任务领取和串行化的工作进程创建许可仍会拒绝未得到证实的启动债务。
 
-Publication advances through explicit execution stages: replacement readiness, ingress preparation, recording the drain boundary, cutover, ingress handoff, worker drain and exit proof, retirement release, and finalization. A run resumes at a later stage only with the corresponding evidence. The control gate evaluates storage health, durable publication and recovery records, signed ingress membership, and exit and cleanup evidence independently. A fatal publication or master shutdown cannot be reopened by a late nonfatal recovery callback.
+对于曾经准入但未分配到发布尝试的启动进程，无法取得签名清理证明时，恢复可以直接从原进程寿命锁补足退出和容量证据。该进程必须不在签名确认的活跃、已准备和退役集合中。恢复核验宿主机仍处于同一次启动、锁文件身份一致且锁未被持有，然后在持锁期间将锁退役，持久记录进程已退出且清理结果未知，最后回收容量。锁缺失、被替换、来自其他宿主机启动周期或仍被持有时，继续阻塞。此证明保留清理债务，不结清该启动记录，也不解除发布清理要求。若写入退出记录后、写入容量回收记录前中断，可依据已持久化的退出记录和已退役的原锁继续恢复。
 
-Failure before the admission switch keeps the previous admitted set. If a restarted master authenticates the target cohort already serving, it completes ingress handoff and probes the frozen retired members. If exit is unconfirmed, management can become ready while further saves remain blocked; the serialized recovery queue resumes drain and proof after readiness. Unconfirmed exit or release never frees capacity. If an admitted worker later exits, supervision republishes using validated survivors and spawns only missing slots.
+发布按明确的执行阶段推进：候选替换就绪、入口准备、记录排空边界、切流、入口交接、工作进程排空与退出证明、退役释放和收尾。只有具备对应阶段的证据，恢复才会从后续阶段继续。控制门禁分别评估存储健康、持久化的发布与恢复记录、签名入口成员关系以及退出和清理证据。致命发布失败或主进程关闭，不会被迟到的非致命恢复回调重新打开。
 
-## Configuration Truth
+若故障发生在切换前，原准入集合继续服务。如果重启后的主进程认证目标批次已在提供服务，它会完成入口交接并探测冻结的退役成员；若退出尚未证实，管理面仍可就绪但后续保存保持阻塞，串行恢复队列在就绪后继续排空和取证。未证实的退出或释放绝不释放容量。已准入的工作进程随后退出时，监督流程使用经验证的存活成员重新发布，仅补齐缺失的工作进程槽位。
 
-`data/bungee.db` is the only configuration truth. Plugin global activation lives in revisioned `plugin_activations`; binding enabled is a separate revisioned field. The telemetry database never controls runtime activation.
+如果发布归属已取消且尚未开始准入准备，串行恢复调度器会按有上限的退避间隔重新检查迟到的退出和清理证据，主进程重启后也会继续检查。这些检查不初始化工作进程，也不消耗初始化恢复的尝试次数。安全性尚未证实而已关闭的门禁继续保持关闭。
 
-## Shutdown
+## 配置的权威来源
 
-Shutdown stops background supervision, drains or kills owned workers with exact exit evidence, shuts down the ingress process after admission is safe, waits for storage Worker database-close acknowledgements, and only then releases instance locks.
+`data/bungee.db` 是配置的唯一权威来源。插件的全局激活状态保存在纳入修订管理的 `plugin_activations` 中；绑定是否启用是另一个独立纳入修订管理的字段。观测数据库不控制运行时激活。
 
-## Control and data readiness
+## 关闭顺序
 
-The master starts control components in local dependency order before its first publication claim or worker fork. Their desired set follows the committed configuration together with unreleased publication, owned serving, ingress admission and state-lease references. Dependency closure retains providers until their consumers release the last reference. A temporarily stale ingress registry retains the last authenticated admission references.
+关闭时，主进程先停止后台监督，然后排空或终止它管理的工作进程并取得与各进程身份对应的确切退出证据。在准入状态安全后关闭入口进程，并等待各存储线程确认数据库已关闭，最后才释放实例锁。
 
-Configuration commits advance control lifecycle independently of data-plane publication. Control reconciliation shares the management mutation queue with authentication preflight and settles an uncertain commit before stopping instances. A failed control component remains degraded, while durable save acknowledgements and unrelated control capabilities remain available. Data publication requires the control services actually consumed by its worker or ingress components and the control producers for declared ingress policies. The selected authentication provider continues to fail closed when unavailable.
+## 控制面与数据面就绪
 
-A worker repair failure closes the data-plane recovery gate and stops further publication. Healthy configuration, plugin-state and observation components continue serving management and control APIs. Fatal configuration storage errors in the repair evidence or cause chain retain whole-instance failure handling.
+在首次领取发布任务或创建工作进程前，主进程按本地依赖顺序启动控制组件。所需组件集合由已提交配置与尚未释放的发布引用、受主进程管理的服务引用、入口准入引用和状态租约引用共同决定。依赖关系会保留服务提供者，直到最后一个使用方释放引用。入口注册表暂时过期时，保留最近一次经过认证的准入引用。
 
-Reference-release callbacks schedule reconciliation after returning, so a control invocation can finish before its own instance drains. Shutdown stops queued control reconciliation before disposing the host.
+配置提交独立于数据面发布推进控制组件的生命周期。控制组件状态协调与认证预检共用管理变更队列；停止组件实例前先查明结果不确定的提交。控制组件失败后保持降级，但持久保存确认和不依赖该组件的其他控制能力仍可用。数据面发布要求工作进程或入口组件实际使用的控制服务、以及为声明的入口策略提供控制数据的组件均已就绪。选中的认证提供者不可用时，系统继续拒绝需要该提供者认证的请求。
 
-`/health` distinguishes process liveness, management readiness, data readiness and degradation. `/health/management` and `/health/data` check the corresponding capability. A live master without confirmed serving workers is not a ready data plane. See [storage and lifecycle](storage.md) for state ownership and failure handling.
+工作进程修复失败会关闭数据面恢复门禁并停止后续发布。健康的配置、插件状态和观测组件仍可提供管理及控制 API。修复证据或异常原因链中出现致命配置存储故障时，仍按整实例故障处理。
 
-## Component failure recovery
+释放引用的回调返回后才安排控制组件状态协调，因此一次控制调用可以在它所属的实例开始排空前结束。关闭时，先停止排队的控制组件状态协调，再销毁控制组件宿主。
 
-A failed storage component freezes publication and mutation admission. In the Linux Docker deployment, verified tini supervision permits a whole-instance restart only after a durable restart ticket is recorded. The budget allows two tickets with 5-second and 30-second startup backoff. A native kernel monotonic timer bounds master exit even if its event loop stalls; sending a termination request is never an exit proof.
+管理监听上的 `/health` 汇总存活、管理就绪、数据就绪和降级状态。其 HTTP 状态码仅由存活和管理就绪共同决定，`200` 不代表数据面就绪。`/health/live`、`/health/management` 和 `/health/data` 分别检查存活、管理就绪和数据就绪。主进程仍存活但没有确认可服务的工作进程时，数据面未就绪。状态归属和故障处理见[存储与生命周期](storage.md)。
 
-Unknown or exhausted budget, or unavailable whole-instance supervision, leaves a live master in stopped state instead of an exit loop. Manual shutdown releases its keepalive resources. Tickets reset only after the same physical master reports continuously healthy management and data capabilities for 30 minutes, with no sample gap exceeding 60 seconds. Ordinary restarts and wall-clock changes do not reset the budget.
+## 组件故障恢复
 
-## Binary updates
+存储组件故障后，系统暂停发布并停止接纳变更。Linux Docker 部署只有在验证 tini 确实监督主进程、且已持久记录重启票据后，才能自动重启整个实例。预算允许两张票据，对应启动退避 5 秒和 30 秒。即使主进程的事件循环卡住，原生内核的单调计时器仍能为退出限定时限；发出终止请求不等于进程已退出。
 
-The master checks GitHub release metadata every six hours and exposes update information beside the dashboard version. Background checks do not download release archives, install files or restart processes. Installation requires explicit confirmation in the dashboard or `bungee upgrade`; an incomplete release asset set is not installable. Windows and source deployments provide reminders only for online updates.
+如果预算未知或已耗尽，或者无法确认整实例监督，主进程保持存活并进入停止状态，避免循环退出。手动关闭会释放用于保持进程存活的资源。只有同一个实际主进程连续 30 分钟报告管理和数据能力均健康，且相邻采样间隔均不超过 60 秒，才重置重启票据。普通重启和系统时钟变化不会重置预算。
 
-On supported Linux/macOS binary deployments, an update installs the executable and its adjacent plugins, stops the current instance and uses `execve` to replace the master in the same PID. The operation interrupts traffic. Dashboard downloads stop at `awaiting_confirmation` after verification while the current service continues running. `POST /api/system/updates/confirm` accepts the same operation ID, source version and target version under the existing write permission and same-origin checks, then authorizes installation and restart. Cancelling the second confirmation or closing the page leaves the operation waiting. The confirming page starts a fixed 10-second countdown and reloads once it expires, independently of service readiness or operation status; the confirmation warns users to save drafts first. This delay does not prove that the upgraded service is ready. Refresh and reauthentication query status without resubmitting either action. Other pages refresh manually. The CLI performs the complete upgrade without this second page confirmation and waits for the result; with a stopped instance it only installs and selects the release. See the [CLI reference](../reference/cli.md#bungee-upgrade).
+## 二进制更新
 
-The official Docker image starts a release executable under tini. `BUNGEE_INSTALL_ROOT=/usr/app/runtime` contains `version.txt` with a stable `x.y.z` version and `bin/<version>/<binary-name>` with adjacent `plugins/`. The entrypoint validates the selection and executes that binary; a missing or damaged selection stops startup. It never downloads files or falls back to the image version. Same-PID replacement preserves tini as PID 1 and the master's parent; manual updates do not alter the component-failure recovery budget.
+主进程启动后检查 GitHub 发行版元数据，此后每六小时检查一次，更新信息显示在管理界面的版本入口。后台检查不下载发行包、不安装文件，也不重启进程。缺少必需发行资产的版本不能安装。
 
-Docker updates change only the executable and bundled plugins in the current container's writable layer. They do not pull an image or access the host. Restarting that container retains the selection; recreating it restores the image's release while the data and log volumes remain. Before recreating, ensure the image release supports the persisted databases. Failed updates do not automatically roll back because a newer release may already have migrated those databases. See [Docker deployment](../guides/deployment.md#docker-compose).
+在线安装和重启只适用于符合条件的 Linux/macOS 已安装二进制实例：运行时必须是编译后的可执行文件，实际运行的文件必须与安装根目录当前选中的可执行文件一致，且安装根目录必须有效、可写。从源码启动或运行于不支持在线更新的平台时，仍可查看版本和检查更新，但不能在线安装。
+
+管理界面采用两阶段确认。首次确认后下载并校验发行包，操作在 `awaiting_confirmation` 等待，此时当前实例继续服务。关闭页面或取消第二次确认对话框会让操作保持等待；刷新或重新登录只查询原操作，不会重新提交。第二次确认通过 `POST /api/system/updates/confirm` 提交同一个操作 ID、源版本和目标版本，并受管理写权限和同源检查约束。
+
+确认后，主进程先安全停止当前实例，再安装和选择新版本的可执行文件及随附插件，通过 `execve` 在同一 PID 内替换自身；这一过程会中断流量。新运行时启动后，只有管理面和数据面均就绪，才会将在线更新记录为成功。确认页面的固定 10 秒倒计时只控制刷新，不是升级成功或服务就绪的证明。CLI 在线更新无需第二次页面确认，会等待操作结果；实例停止时仅安装并选择版本。命令用法见 [`bungee upgrade`](../reference/cli.md#bungee-upgrade)。
+
+官方 Docker 镜像在 tini 下启动发行版可执行文件。默认安装根 `BUNGEE_INSTALL_ROOT=/usr/app/runtime` 下的 `version.txt` 选择稳定的 `x.y.z` 版本，入口脚本执行 `bin/<version>/<binary-name>`，其同目录包含 `plugins/`。选择缺失或损坏时启动失败；入口脚本不会下载文件或回退到镜像自带版本。同 PID 替换不改变 tini 作为 PID 1 和主进程父进程的身份，手动更新不改变组件故障恢复预算。
+
+容器内在线更新只改动当前容器可写层中的运行时和随附插件，不拉取镜像、不访问宿主机。重启同一个容器保留所选版本；重建容器使用所选镜像自带的版本，仍可挂载原有数据卷和日志卷。更新失败不会自动回滚，因为新版本可能已迁移数据库。镜像切换和数据库兼容性要求见 [Docker Compose 部署](../guides/deployment.md#docker-compose)。

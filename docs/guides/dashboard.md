@@ -1,278 +1,106 @@
-# Web Dashboard
+# 使用管理界面
 
-The dashboard is served by the management listener. The public data listener
-is proxy-only and does not serve management routes.
+## 打开管理界面
 
-Default URL:
+默认在浏览器打开 `http://localhost:8089/`。管理监听在 `/` 提供界面；`/#/routes`、`/#/plugins` 等带 `#` 的地址由浏览器中的应用解析。旧入口 `/__ui` 和 `/__ui/*` 在管理监听上均返回 `404`，不会重定向。
 
-```text
-http://localhost:8089/
-```
+- `/api/*` 由管理 API 处理，接口见[配置参考](../reference/configuration.md#控制面-api)。`/plugins/*` 仅为已启用、声明 `sandbox-iframe` 模式和 `sandboxUiExtension` 能力的插件提供资源。服务端检查资源路径和文件类型，并为插件 HTML 添加内容安全策略等响应头。原生插件页面在管理界面内打开，不使用这类资源地址。
+- 管理监听的 `/health` 提供汇总状态；`/health/live` 检查运行时存活，`/health/management` 和 `/health/data` 分别检查管理面和数据面就绪。不要用 `/health` 的 `200` 判断代理是否就绪。检查方式见[健康检查](deployment.md#健康检查)。
+- 数据监听默认在 `0.0.0.0:8088`，只处理代理流量，不提供管理界面或管理接口。首次启用管理认证或恢复登录时，按[管理认证](authentication.md#管理认证)操作。
 
----
+## 配置路由与服务
 
-## 1) Routing Model
+在**网关管理 → 路由管理**（`/#/routes`）查看路由与上游，在**网关管理 → 服务管理**（`/#/services`）维护可复用的服务。使用**系统管理 → 全局设置**（`/#/config`）管理实例配置。保存配置后，查看发布状态，确认目标版本已生效再使用。
 
-Management surface:
+### 复制路由
 
-- `/` serves the dashboard shell; hash routes such as `/#/design` and
-  `/#/plugins` are handled by the SPA.
-- `/api/*` is forwarded to the management API router.
-- `/plugins/*` serves assets only for active plugins that declare `sandbox-iframe`
-  mode and the `sandboxUiExtension` capability. Native plugin pages are part of
-  the dashboard, not served from this path.
-- `/health` separates live, management, data and degraded; use `/health/management` or `/health/data` for readiness.
-- The data listener at `0.0.0.0:8088` is proxy-only; it has no management
-  paths.
-- The removed `/__ui` paths return 404. There is no redirect or compatibility
-  route.
+在路由列表对目标路由选择**复制**。副本的路径以 `-copy` 结尾；若路径已存在，则使用 `-copy-2`、`-copy-3` 等。路由、直接端点、服务引用和插件绑定使用新的 ID，引用的服务本身不复制。Bungee 拒绝复制受保护的路由，不会生成公开副本。使用副本之前，确认实际提供服务的配置版本包含该路由。
 
----
+### 添加和复用目标
 
-## 2) Dashboard Functional Areas
+编辑路由，在**目标配置**中点击**添加目标**，选择直接端点（EP）或已有服务（SVC）。两类目标可在同一列表混用；切换要添加的类型不会替换已有目标。确认后目标进入草稿，取消则不添加。完成后点击**保存路由**。
 
-- Route and upstream inspection
-- Runtime statistics and history views
-- Config fetch/update/validation
-- Optional management account authentication and plugin-owned Key/route access control
-- Plugin management and plugin API integration
-- Log query/stream/export and cleanup operations
+两类目标共用当前目标池的优先级分组、顺序和调度策略。若选中一个服务，则按该服务自己的目标池和策略继续选择，不会把它的端点展开到路由列表。编辑服务时也可混用直接端点和服务引用。
 
-### Copy a route
+要将整组目标提取为可复用服务，在**目标配置**中填写**服务名称**，然后点击**保存为服务**。系统用完整目标池（两类目标及负载均衡、故障转移策略）创建服务。如果创建完成时仍在编辑同一路由且目标池未变，草稿会改为引用该服务，需再次保存路由才会生效。若路由或目标池已变，草稿保留当前目标，可用**添加目标**重新选取已创建的服务。仅添加直接端点不会创建服务。
 
-Use **Duplicate** in **Gateway → Routes** to create a route with a `-copy`
-suffix (or `-copy-2`, `-copy-3`, and so on when needed). The copy gets new
-route, endpoint and binding IDs. It still references the same Services, if
-any. Bungee refuses to duplicate a protected route rather than creating a
-public copy. Check the serving revision before using the new route.
+## 启用插件并配置绑定
 
-### Route and Service targets
+在**系统管理 → 插件管理**（`/#/plugins`）管理已安装的插件。依赖或保护条件阻止启停时，开关不可用，页面会说明原因。插件的独立页面和仪表板卡片仅在插件启用且相应界面可用时显示。停用不会删除已保留的策略；相关资源扩展中仍可查看这些只读策略。配置页面的待发布提示不代表策略已生效。
 
-Open **Gateway → Routes** and edit **Target configuration**. Use **Add target** to
-choose an endpoint (EP) or an existing Service (SVC). Both kinds can coexist in
-the same list; choosing a kind for the next addition does not replace existing
-targets. Confirm the dialog to add the target to the draft, or cancel without
-adding it. Save the Route to publish the draft.
+管理登录和代理访问控制相互独立。启用访问控制后，在**访问管理 → 访问控制**（`/#/extensions/key-access/settings`）管理 API Key 授权及路由是否公开，不在路由或服务编辑器中配置认证。操作及插件依赖见[访问控制与 Key](authentication.md#访问控制与-key)和[插件组合与开关](authentication.md#插件组合与开关)。
 
-Targets share priority groups, ordering and the current layer's selection
-policy. A selected Service then uses its own pool and policies; its endpoints
-are not flattened into the Route's list. Service editors use the same target
-list and support the same combinations.
+- [Antigravity 模型路由](../../plugins/agy-router/README.md)和[请求脱敏](../../plugins/request-body-redaction/README.md)没有默认顶栏导航项；在**插件管理**中分别打开它们的设置页（`/#/plugins/agy-router/settings` 和 `/#/plugins/request-body-redaction/settings`）。
+- 若要从路由或服务直接配置上述插件，在对应路由或服务的插件区域添加绑定并保存，再点击该绑定的**前往设置**。链接带 `?route=<ID>` 或 `?service=<ID>`，预选该路由或服务。专用设置尚未保存有效配置时，新绑定不参与请求处理。
+- [Codex Router](../../plugins/codex-router/README.md)没有单独的设置页；在 Responses 入口路由的**路由插件**区域配置并保存绑定。
 
-**Save as Service** explicitly creates a named Service from the complete target
-pool, including both target kinds and its load-balancing and failover policies.
-If the Route identity and its target pool are unchanged when creation finishes,
-the draft targets are replaced with a reference to that Service; save the Route
-to persist that reference. If either changed during creation, the current
-targets are preserved and the created Service remains available to add
-explicitly. Adding a direct endpoint does not create a Service.
+## 调整实例导航
 
----
+打开**系统管理 → 菜单管理**（`/#/menus`），可调整内置和插件菜单的排序、分组、可见性及图标。未保存自定义布局时，以及对草稿执行**恢复默认**后，以此顺序排列：
 
-## Management And Access Plugins
-
-- Plugin switches are disabled when dependencies or guards prevent the change. The plugin center shows the reason.
-- 用户认证 (`user-auth`) is initialized in its activation dialog with a username, password and password confirmation, then establishes a Cookie session. Existing accounts use password verification. The independent `/#/setup` page accepts the account and confirmed password when the selected provider is uninitialized, then returns to login. Cookie-only verification gates the existing Dashboard, navigation and plugin APIs. All logins have full management access. User administration is available, but there is no role-based authorization or local self-registration. Online disabling cannot release protection; use the offline `release-auth` action. See [authentication](authentication.md).
-- With `key-access` active, open **Access → Access Control** (`/#/extensions/key-access/settings`) for the API Key and route-protection tabs. Creating, editing, or applying a Key saves its allowed routes without changing public access. The route switch controls public access independently, including routes with Key grants; revoking the final Key keeps routes protected.
-- Route and Service editors contain proxy configuration only. Public requests remain anonymous even when carrying a Key, and do not consume Key rate or token budgets.
-- Key rate limits depend on access control; token budgets depend on access control, metering and statistics pricing; statistics depend on metering and models-dev. Metering is a global service and cannot bind to routes or services.
-- Plugin resource extensions show retained policies read-only when disabled. Publication-pending messages distinguish persisted state from confirmed enforcement.
-
----
-
-## 3) Customizable Layout
-
-### Navigation menus
-
-Open **System → Menu management** (`/#/menus`) in the default layout to arrange navigation for
-the entire instance. Built-in pages, plugin pages and administration pages can
-be reordered, hidden, or moved into one-level groups. All default groups
-are editable. Each compact row provides a drag handle, a clickable icon and a
-visibility switch. Rows reorder immediately while dragging, with no added gaps. Move over a row
-edge to insert before or after it, or over a group center to move inside.
-Release inside the list to keep the draft; Escape or release outside cancels
-the drag. Groups remain one level deep. **Menu actions** contains move/up/down and move-to-group
-controls, plus icon reset and group rename/dissolve. Dissolving a group preserves its pages.
-
-The default order groups pages by task:
-
-| Entry | Pages in order |
+| 顶层入口 | 页面顺序 |
 | --- | --- |
-| Dashboard | Direct link |
-| Gateway | Routes, Services |
-| Usage & Budget | Token Statistics, Token Budget, ChatGPT accounts |
-| Access | Access Control, Users |
-| Request Logs | Direct link |
-| System | Global Settings, Plugins, Menu Management, User profile |
+| 仪表板 | 直接打开 |
+| 网关管理 | 路由管理、服务管理 |
+| 用量与预算 | Token统计、Token预算、ChatGPT 账号管理 |
+| 访问管理 | 访问控制、用户管理 |
+| 请求日志 | 直接打开 |
+| 系统管理 | 全局设置、插件管理、菜单管理、用户信息 |
 
-Plugin pages appear only when their plugin is active. Empty groups are omitted;
-other plugin pages append after System in catalog order. This preset applies
-when no layout is saved and when resetting a draft. Saved layouts keep their
-order, names, icons and visibility; newly available pages append without
-regrouping existing entries. For example, **Request Logs** adds a
-standalone native page at `/#/extensions/request-logs/logs` when its plugin
-is active. Default group titles follow the selected language until renamed.
+仅显示可用的插件页面，空分组不出现在导航中。默认布局将其他插件页面按页面目录顺序追加在**系统管理**之后。已有布局时，新出现的页面追加到末尾，不重新分组或覆盖现有布局。未重命名的默认分组会随界面语言切换。例如启用[请求日志](../../plugins/request-logs/README.md)插件后，会以独立页面 `/#/extensions/request-logs/logs` 加入导航。
 
-[Antigravity Router](../../plugins/agy-router/README.md) and
-[Request Redaction](../../plugins/request-body-redaction/README.md) have no
-default top-bar entry. Open their native settings pages at
-`/#/plugins/agy-router/settings` and `/#/plugins/request-body-redaction/settings`
-from Plugin Management. Add and save a binding in the route's or service's
-plugin section, then use **Open settings** to open the plugin page with
-`?route=<ID>` or `?service=<ID>` preselecting that route or service.
-[Codex Router](../../plugins/codex-router/README.md) has no separate settings
-page; configure its binding in the Responses entry route's plugin section.
+- 拖动菜单项把手可实时预览顺序：拖到某行边缘可排在其前后，拖到分组中央可移入该组。松手位置在列表内才保留到草稿；按 `Esc` 或在列表外松手取消。分组只有一层，可点击分组名称展开或折叠。
+- 使用**菜单项操作**上下移动或移入分组，也可恢复默认图标、重命名或解散分组。解散分组会保留其中的页面。重命名时按 `Enter` 或移开焦点确认有效名称，按 `Esc` 取消。
+- 点击当前图标可从内置的 Lucide、Tabler 和 Carbon 图标集中选择，支持按图标集筛选、分页和按英文名称或常用中文关键词搜索。图标由 Bungee 提供，无需连接互联网，不支持上传图片或 SVG。
+- 用**草稿预览**检查顺序。**页面操作**提供**重读**、**恢复默认**和只读的**页面目录**。点击**保存**才会更新实例导航；离开时若有未保存更改，界面会要求确认。若其他编辑者已保存，或本次保存结果无法确认，先重读服务端布局再保存，不直接覆盖。其他浏览器窗口获得焦点时会刷新菜单。
 
-Click a group name to collapse or expand its children. Rename through its action
-menu; Enter or blur finishes a valid name, Escape cancels, and invalid names are
-marked next to the field. **Draft preview** opens a read-only tree. **Page
-actions** contains reload, reset and the read-only page catalog.
+桌面宽度不足时，多余入口按原顺序和分组收入**更多**；小于 768 px 时改用可展开分组的导航抽屉。隐藏菜单项不会撤销页面访问权限或停用插件，即使隐藏菜单管理入口，也可直接打开 `/#/menus`。停用插件后，其页面不出现在导航、菜单编辑器或页面目录中；已保存的位置、可见性和图标会保留，供重新启用时恢复。导航设置保存在实例数据库中，与代理配置发布和浏览器本地卡片布局分开。
 
-Edits and icon choices remain a draft until **Save changes**. Reset restores the
-default draft; leaving with unsaved changes asks whether to discard it. Another
-editor's newer revision requires reload instead of overwriting their changes.
-Other browser windows refresh when brought to the foreground.
+## 自定义仪表板卡片
 
-Desktop navigation fits entries in the configured order and collects overflow
-in **More**, preserving group headings and page order. Below 768px, a navigation
-drawer preserves the same order with collapsible groups. The direct Menu management route remains
-`/#/menus` if its entry is hidden.
-Hiding an entry does not revoke page access or disable its plugin. Disabled
-plugin pages are absent from the editor, page catalog and navigation. Their
-saved arrangement, visibility and icons are retained for re-enabling.
+打开**仪表板**（`/#/`），点击**自定义布局**。从**组件库**搜索并添加卡片，拖动标题栏可移动卡片，拖动右下角或选择尺寸预设可调整大小。桌面网格为 30 列（半宽为 15 列，三分之一宽为 10 列），基础行高为 37 px；若指标卡需要更多空间容纳内容，行高可增大。卡片保持横向位置，只向上填补空隙。
 
-Pages and groups support default or user-selected icons from the complete local
-Lucide, Tabler and Carbon sets. The chooser filters by collection and pages
-search results; English names are fully searchable, with maintained common
-Chinese keywords. Icon data is served by Bungee and works without Internet
-access. Uploading images or SVG is unsupported. Navigation settings are saved
-in the instance database, independently of browser-local dashboard card layouts
-and proxy configuration publication.
+在**手机排列**中可独立调整卡片顺序和高度。移除卡片会同时从桌面和手机布局移除。点击**布局模板**会同时替换两种布局的草稿，保存前可撤销或放弃。点击**保存布局**后只保存在当前浏览器，不会跨浏览器或账号同步。插件停用或不可用时，已保存的卡片位置会保留。
 
-### Dashboard cards
+聚焦卡片移动把手时，方向键移动卡片，`Shift` + 方向键调整尺寸；`Ctrl`/`Cmd` + `Z` 撤销，`Ctrl`/`Cmd` + `S` 保存。离开时若有未保存更改，界面会要求确认。
 
-With no saved layout, the dashboard starts with the **LLM gateway** template.
-With [LLM TPS](../../plugins/llm-tps/README.md),
-[Token Statistics](../../plugins/token-stats/README.md), and
-[ChatGPT OAuth](../../plugins/chatgpt-oauth/README.md) cards available, the
-complete template contains 16 cards on a 30-column grid:
+### 选择布局模板
 
-| Row | Cards, left to right | Column widths |
+没有保存过布局时，默认使用**大模型网关**。当 [LLM 生成速度](../../plugins/llm-tps/README.md)、[Token 统计](../../plugins/token-stats/README.md)和 [ChatGPT OAuth](../../plugins/chatgpt-oauth/README.md)的卡片都可用时，完整模板包含 16 张卡片：
+
+| 位置 | 卡片（从左到右） | 宽度（列数） |
 | --- | --- | --- |
-| 1 | RPM, success rate, LLM generation speed, Token overview | 6 / 6 / 6 / 12 |
-| 2 | ChatGPT quota, Token trend | 10 / 20 |
-| 3 | Traffic topology | 30 |
-| 4 | Endpoint generation speed, request trend, latency trend | 10 / 10 / 10 |
-| 5 | Model generation speed, success rate trend, failure rate trend | 10 / 10 / 10 |
-| 6 | Service health, upstream distribution, HTTP status codes | 10 / 10 / 10 |
+| 顶部 | 每分钟请求数、成功率、LLM 生成速度、Token 概览 | 6 / 6 / 6 / 12 |
+| 拓扑上方 | ChatGPT 额度、Token 趋势 | 10 / 20 |
+| 通栏 | 流量拓扑 | 30 |
+| 拓扑下方首行 | 端点生成速度、请求数趋势、响应时间趋势 | 10 / 10 / 10 |
+| 拓扑下方第二行 | 模型生成速度、成功率趋势、失败数趋势 | 10 / 10 / 10 |
+| 拓扑下方末行 | 服务概览、上游请求分布、上游 HTTP 状态码分布 | 10 / 10 / 10 |
 
-If the LLM generation speed card is unavailable, average latency takes its
-place. Without Token overview, the three top metrics share the row equally.
-A lone quota or Token trend card spans row 2; if neither is available, the
-topology moves up. Below the topology, the left column lists the available
-generation breakdowns and service health. If either breakdown is unavailable,
-route health is added after service health, and the cards share the column evenly.
-The template does not activate plugins. Plugin cards that load asynchronously
-update the default only while there is no saved layout and the user is not
-editing. Saved layouts, including intentionally empty ones, are preserved.
+没有 LLM 生成速度卡片时，顶部显示平均响应时间；没有 Token 概览时，顶部三张指标卡等宽。ChatGPT 额度或 Token 趋势只剩其一时占满整行；两者都不可用时，流量拓扑上移。拓扑下方左列显示可用的端点／模型生成速度和服务概览；任一生成速度卡片不可用时，在服务概览后补入路由概览，左列均分高度。
 
-**API gateway** remains available with five core metrics on top, full-width
-traffic topology on row 2, followed by request and latency trends, service and
-route health, and upstream failures.
-Other plugin cards are not added automatically; available cards remain in the
-card library.
+也可选用 **API 网关**：顶部显示总请求数、每分钟请求数、成功率、平均响应时间和集群概览，接下来是通栏流量拓扑，再往下是请求和响应时间趋势、服务与路由概览、上游失败统计。
 
-KPIs extend the existing industrial cards with
-sparklines and the change between the latest two completed time buckets, using
-the snapshot's time bounds (success-rate changes use percentage points). A zero
-request baseline followed by traffic shows an upward "New" indicator; success
-and latency trends are unavailable if either bucket has no requests. Hovering
-a trend shows the compared time windows. Trend charts retain their grid and visible data
-points, with an added gradient fill. Distribution and health bars reuse the
-industrial MetricBar, including striped warning/fault states. The minimum KPI
-height fits its content and normal padding; narrower cards reserve space for
-wrapped text. Mobile compact/standard KPIs use their natural content height.
+切换模板不会启用插件。异步加载的插件卡片仅在没有保存布局且不在编辑时补入默认模板。已保存的布局（包括主动清空的布局）保持不变；其他可用插件卡片可从**组件库**手动添加。
 
-Use **Customize layout** to add cards from the searchable library, drag their
-headers, resize them from the lower-right corner, or choose a size preset. Undo,
-cancel, and **Layout templates** work on a draft. Choosing a template replaces
-the draft's desktop geometry and mobile order, and remains undoable until
-**Save layout** persists the result
-in this browser. Layouts are not synchronized between browsers or accounts.
-The desktop board uses 30 columns: half width is 15 columns, one-third width is
-10. Its base row unit is 37px; minimum KPI content fitting can increase it when
-needed. Version 5 doubles the saved vertical coordinates and row spans from
-versions 2–4, preserving physical card sizes, positions, and mobile preferences
-while allowing finer movement and resizing steps.
-Desktop geometry and mobile ordering/heights are independent; removing a card
-removes it from both views. Disabled or unavailable plugins retain saved slots.
-Desktop cards fill gaps above them while keeping their horizontal positions;
-empty space to the left does not trigger automatic rearrangement.
+### 查看指标与刷新数据
 
-Token overview uses the existing KPI footer for input, output, and cost trends.
-It shares the time-series request with Token trend and compares the latest two
-completed server buckets (5 minutes, 1 hour, or 2 hours for the selected range).
-Unknown usage or prices show a dash; activity after a zero baseline shows New.
+顶部指标的迷你趋势图对比最近两个已完成时段，悬停可查看时间窗口。请求量从零变为非零时显示**新增**；任一时段没有请求时，不比较成功率或响应时间。成功率变化以百分点显示。**Token 概览**与**Token 趋势**使用同一时间序列，按所选范围比较最近两个已完成的 5 分钟、1 小时或 2 小时时段，显示输入、输出和费用趋势；未知用量或价格显示 `—`。
 
-Request success and failure rates share the denominator `succeeded + failed + incomplete + unconfirmed`.
-Running and cancelled requests do not affect the rates; cancelled requests still
-count toward the total and appear in `requestCounts.cancelled`. Upstream attempts
-have their own counts and rates. See [request statistics](../reference/statistics.md).
+请求成功率和失败率都使用同一组有效的已结束请求作为分母。进行中和已取消的请求不进入分母；已取消的请求仍计入总量。不要将上游尝试次数视为客户端请求数，详见[请求统计口径](../reference/statistics.md)。
 
-Statistics refresh every 30 seconds and pause during layout editing. Runtime
-health and configuration recovery continue to use the shared runtime stores.
-Failed data reads display an alert and can be retried from the refresh control.
+统计每 30 秒自动刷新，编辑卡片布局时暂停。读取失败时会显示提示，可点击**立即刷新**重试。运行状态或配置发布恢复出现警告时，按提示查看**全局设置**中的详情。
 
-Keyboard: arrow keys on a card handle move it; Shift + arrows resize it. Ctrl/Cmd
-+ Z undoes a change, and Ctrl/Cmd + S saves. Leaving with an unsaved draft asks
-whether to discard it.
+## 查看请求日志
 
-Review dashboard interactions with the [manual UI checklist](../../packages/ui/docs/INDUSTRIAL_DESIGN_SYSTEM.md#8-manual-ui-review) using an isolated local service.
+启用[请求日志](../../plugins/request-logs/README.md)插件后，打开**请求日志**（`/#/extensions/request-logs/logs`）查询或导出记录，也可开启自动刷新。列表区分请求与 WebSocket 连接。详情中的**输入**和**输出**显示可用的规范化内容；如果还安全留存了不同的原生表示，可点击**查看原生正文**单独读取。未采集正文不代表正文为空。处理时间线分别显示请求与各次上游尝试的耗时；它不等同于协议内容，也不表示失败或无法确认的请求已经完成。
 
----
+清理过期日志时，从**插件管理 → 请求日志 → 设置**（`/#/plugins/request-logs/settings`）打开**清理维护**，点击并确认**清理过期日志**。此操作按当前生效的保留期限删除过期记录及已保存的头和正文，删除后无法恢复。如果结果未确认或状态刷新失败，先检查状态，不要重复清理。
 
-## Request Logs
+## 在浏览器中更新二进制
 
-With [Request Logs](../../plugins/request-logs/README.md) active, open its
-standalone page at `/#/extensions/request-logs/logs`. The list distinguishes
-requests from WebSocket connections. In a request detail, **Input** and
-**Output** show canonical content where available. Load native evidence
-separately when a distinct, safely captured representation is available. A
-body that was not captured is not an empty body. The processing timeline
-shows timings by request and upstream attempt; it is separate from the
-protocol content and does not imply that a failed or unconfirmed request
-completed.
+点击顶栏版本控件打开**系统更新**，选择**检查更新**。当前安装支持在线更新且发现可用版本时，点击并确认**下载更新**。下载完成后，当前服务继续运行，等待安装确认；取消确认或关闭页面不会触发安装。
 
-## Binary updates
+先保存未提交的修改，再点击并单独确认**安装并重启**。重启期间服务会短暂中断。发出安装确认的页面会倒计时 10 秒后自动刷新；倒计时结束不代表新版本已就绪。未发出安装确认的其他页面不会自动刷新，请在保存各自修改后手动刷新。
 
-Open the version control in the top bar and select **Check for updates**.
-When the installation supports updates and a release is available, confirm
-**Download update**. Once the package is ready, separately confirm **Install and
-restart**. Expect a brief interruption. After the dashboard reloads, verify
-the running version and check management and data readiness. If the result
-is unconfirmed, check the existing operation before retrying. See the
-[deployment update notes](deployment.md#docker-compose) for container
-persistence and the [binary update lifecycle](../architecture/runtime.md#binary-updates).
-
-## 4) API Surface (served under `/api/*`)
-
-Major endpoint groups:
-
-- Auth: `/api/auth/*`
-- Config: `/api/config`, `/api/config/export`, `/api/config/import`, `/api/config/operations/:id`
-- Upstream state: `/api/upstreams/:uuid/enabled`
-- Stats: `/api/stats*`
-- Binary updates: `GET /api/system/updates` for status, `POST /api/system/updates`
-  to request a download, `POST /api/system/updates/check` to check for a release,
-  and `POST /api/system/updates/confirm` to install and restart.
-- Plugins: `/api/plugins*`
-- Logs: `/api/logs*`
-- Navigation and offline icons: `/api/ui/menus`, `/api/ui/icons/*`
-
----
-
-## 5) Security Notes
-
-- Management is anonymous by default. 用户认证 (`user-auth`) protects management after activation. Use offline, local-terminal `release-auth` to explicitly restore anonymous access. An installed-provider failure preserves authentication; startup clears an absent provider's selection along with its obsolete plugin records. See [authentication](./authentication.md).
-- Plugin asset serving performs path traversal checks and file-type allowlisting.
-- CSP and additional browser security headers are applied for plugin HTML assets.
+刷新后，核对运行版本，并检查 `/health/management` 与 `/health/data`。如果无法确认结果，先查看现有更新操作的状态，不要直接重试。更新机制见[二进制更新](../architecture/runtime.md#二进制更新)；容器镜像更新和持久化见 [Docker Compose](deployment.md#docker-compose)。

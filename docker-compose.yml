@@ -40,8 +40,7 @@ services:
       - data:/usr/app/data
       - logs:/usr/app/logs
 
-      # Optional: Mount .env file for secrets
-      # - ./.env:/usr/app/.env:ro
+      # Compose .env is for interpolation; runtime variables go in environment above.
 
     restart: unless-stopped
 

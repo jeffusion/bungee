@@ -11,13 +11,13 @@
 | `/api/stats` | 保留数据中的请求汇总；`requestsPerSecond` 使用上一个完整分钟的请求数除以 60。 |
 | `/api/stats/history` | 截止最近已完成时间桶的一小时累计序列；`interval` 为 `10s`（默认）、`1m` 或 `5m`。`requests`、`errors` 和平均耗时从窗口起点累计。 |
 | `/api/stats/history/v2` | 按 `range` 返回逐桶、非累计的请求数、六态与原生计数、完成率、失败率和平均耗时。 |
-| `/api/stats/dashboard` | 按 `range` 返回同窗的请求与连接汇总、请求趋势和分 scope 上游尝试。 |
+| `/api/stats/dashboard` | 按 `range` 返回同窗的请求与连接汇总、请求趋势、分 scope 上游尝试和按路由聚合的 `routeUpstreams`。 |
 | `/api/stats/upstream-stats` | 按 `range` 和 `type` 返回请求 scope 的上游尝试统计；`type` 可取 `all`（默认）、`success` 或 `failure`，按选中类型的尝试数排序。 |
 | `/api/stats/upstream-distribution` | 按 `range` 返回请求 scope 的上游尝试数与占比；`total` 是返回项的 `count` 之和，不一定是计算占比的全量分母。 |
 | `/api/stats/upstream-failures` | 按 `range` 返回请求 scope 的上游尝试诊断，按失败率降序。 |
 | `/api/stats/upstream-status-codes` | 按 `range` 返回请求 scope 的上游尝试诊断，包括真实 HTTP 状态码分组。 |
 
-接受 `range` 的接口默认为 `1h`，另可取 `12h` 或 `24h`。Dashboard 与 `/api/stats/history/v2` 的对应时间粒度为 `1h` → 1 分钟、`12h` → 30 分钟、`24h` → 1 小时。支持的枚举参数重复、为空或取值无效时返回 `400`。独立上游接口最多返回 10 个上游，不接受自定义数量参数；Dashboard 不截断。
+接受 `range` 的接口默认为 `1h`，另可取 `12h` 或 `24h`。Dashboard 与 `/api/stats/history/v2` 的对应时间粒度为 `1h` → 1 分钟、`12h` → 30 分钟、`24h` → 1 小时。支持的枚举参数重复、为空或取值无效时返回 `400`。独立上游接口最多返回 10 个上游，不接受自定义数量参数。Dashboard 的 `upstreams` 和 `connectionUpstreams` 不截断；`routeUpstreams` 默认最多返回 500 个路由与上游组合。
 
 ## 请求结果与原生事实
 
@@ -68,6 +68,8 @@ WebSocket worker 的下游是 ingress 私有连接，操作通过同连接的输
 客户端总览与趋势的 `requestCounts` 保留全部六态：`running`、`succeeded`、`failed`、`cancelled`、`incomplete`、`unconfirmed`。成功率（`successRate`）和失败率（`failureRate`）分别以 `succeeded` 和 `failed` 为分子，共用分母 `succeeded + failed + incomplete + unconfirmed`。`running` 和 `cancelled` 不参与比例计算；取消仍计入总请求数和 `requestCounts.cancelled`。部分完成和无法确认不是失败，因此两个比例不一定合计 100%。分母为零时（包括只有进行中或已取消请求的窗口或时间桶），API 返回 `null`，界面显示 `—`，趋势保留断点。
 
 Dashboard 的 `totalRequests`、`requestCounts` 和 `upstreams` 只包含请求及其尝试；`totalConnections`、`connectionCounts` 和 `connectionUpstreams` 单独提供连接及其尝试，不相加后再称为请求数。`avgResponseTime` 是所选窗口内主请求耗时的平均值（毫秒），不是 `history.responseTime` 各时间桶均值的平均。
+
+`routeUpstreams` 只聚合 `scope='request'` 内有上游的真实尝试，按 `routePath` 和 `upstream` 分组。返回 `{ rows, truncated, limit, unattributedAttempts }`：`rows` 按尝试数降序排列，超过 `limit` 时 `truncated` 为 `true`。有上游但没有路由归属的尝试计入 `unattributedAttempts`，不进入 `rows`；连接握手尝试不计入此字段。每行成功率和失败率的分母排除取消和进行中的尝试。
 
 原生诊断保留独立计数组：
 

@@ -27,7 +27,7 @@ Access `/#/design` in the browser to view the live design system showcase, inclu
 ## Testing & CI
 - **Business logic**: Unit tests cover validation, API contracts, authentication state, publication recovery and data isolation.
 - **Business workflows**: Review the affected interactions manually after building. Use isolated fixtures to verify authentication, configuration publication, account bindings and failure recovery where applicable.
-- **Visual review**: Use `/#/design` and the [design review workflow](./docs/INDUSTRIAL_DESIGN_SYSTEM.md#8-manual-ui-review) when changing presentation. See the [testing guide](../../docs/guides/development.md#6-testing-strategy) for local commands and CI scope.
+- **Visual review**: Use `/#/design` and the [design review workflow](./docs/INDUSTRIAL_DESIGN_SYSTEM.md#8-manual-ui-review) when changing presentation. See the [testing guide](../../docs/guides/development.md#测试策略) for local commands and CI scope.
 
 ## Configuration
 - **Theme**: Defined in `tailwind.theme.js`.
