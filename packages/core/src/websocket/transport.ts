@@ -845,8 +845,9 @@ class ResponsesSession implements TransportSession {
       const envelope = typeof error?.message === 'string' && (typeof error.type === 'string' || typeof error.code === 'string');
       const openAIError = typeof event.message === 'string' && Number.isInteger(event.sequence_number)
         && (event.code === null || typeof event.code === 'string') && (event.param === null || typeof event.param === 'string');
+      // A provider rejecting response.create before response.created reports it as a wrapped error envelope.
       observed = (!this.#responseId || !errorResponseId || errorResponseId === this.#responseId)
-        && (openAIError || Boolean(this.#responseId && envelope));
+        && (openAIError || envelope);
       if (observed) protocolOutcome = 'failed';
     } else if (type.startsWith('response.') && (!this.#responseId || !responseId || responseId === this.#responseId)) {
       if (opening || terminal) {

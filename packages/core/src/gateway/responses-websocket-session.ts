@@ -15,7 +15,8 @@ import type { BodySettlementOutcome } from './body-observation-stream';
 import type { LogExecutionCause } from './request-log-contracts';
 import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeResponsesTurn } from '../websocket/transport';
 
-interface History {model:string;items:unknown[];bytes:number;expires:number}
+// Connection-scoped continuation state: it lives exactly as long as the client connection.
+interface History {model:string;items:unknown[];bytes:number}
 type HostedErrorOutcome = 'failed' | 'cancelled';
 type ObserveResponse = (message: string, failure: HostedErrorOutcome | undefined, messageSequence: number) => void;
 type SendResponse = (message: unknown, failure?: HostedErrorOutcome, onQueued?: () => void) => Promise<void>;
@@ -119,7 +120,7 @@ export class ResponsesWebSocketSession {
     if(bytes>8*1024*1024)return;
     const previous=this.history.get(id);if(previous){this.historyBytes-=previous.bytes;this.historyLease.release(previous.bytes);this.history.delete(id);}
     while(this.history.size>=32 || this.historyBytes+bytes>8*1024*1024){const oldest=this.history.keys().next().value!;const item=this.history.get(oldest)!;this.history.delete(oldest);this.historyBytes-=item.bytes;this.historyLease.release(item.bytes);}
-    this.historyLease.add(bytes);this.historyBytes+=bytes;this.history.set(id,{model,items:structuredClone(items),bytes,expires:Date.now()+600_000});
+    this.historyLease.add(bytes);this.historyBytes+=bytes;this.history.set(id,{model,items:structuredClone(items),bytes});
   }
   private error(send:SendResponse,code:string,status=422,details?:DataAdmissionErrorDetails,type='invalid_request_error',outcome:HostedErrorOutcome='failed',onQueued?:()=>void):Promise<void> {
     const safe=new DataAdmissionError(status,code,undefined,details).details;
@@ -185,6 +186,8 @@ export class ResponsesWebSocketSession {
     let nativeTurn: NativeResponsesTurn | undefined;
     let delivered: string | undefined;
     let terminalSent = false;
+    // An upstream error frame is the turn's terminal event; the client then owns any retry.
+    let upstreamErrorDelivered = false;
     let completed = false;
     let nativeFinish: Promise<void> | undefined;
     // This generation stops owning the connection's control channel once its terminal frame is sent.
@@ -254,7 +257,7 @@ export class ResponsesWebSocketSession {
       let nativeReference:object|undefined;
       if(body.previous_response_id){
         const previous=this.history.get(body.previous_response_id);
-        if(previous && previous.expires>Date.now() && !previous.items.some((item:any)=>item?.encrypted_content || item?.type==='compaction')){
+        if(previous && !previous.items.some((item:any)=>item?.encrypted_content || item?.type==='compaction')){
           logicalInput=[...previous.items,...logicalInput];body.input=logicalInput;delete body.previous_response_id;
         }else {
           nativeReference=identity && typeof body.previous_response_id==='string'
@@ -263,7 +266,7 @@ export class ResponsesWebSocketSession {
             throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
           if(nativeReference) {
             completeHistory=false;
-          }else if(previous && previous.expires>Date.now()){
+          }else if(previous){
             const identity=getTrustedDataIdentity(this.input.request);
             if(!identity || identity.principal.domain==='anonymous') {
               try {
@@ -336,12 +339,21 @@ export class ResponsesWebSocketSession {
       const deliver=async(event:any)=>{
         stage = 'response_event';
         if(!event || typeof event.type!=='string')throw new Error('Invalid Responses event');
-        if(heldTerminal)throw new Error('Responses event after terminal');
+        if(heldTerminal || upstreamErrorDelivered)throw new Error('Responses event after terminal');
         if(TERMINALS.has(event.type)){
           const bytes=Buffer.byteLength(JSON.stringify(event));
           if(bytes>this.input.bridge.limits.maxMessageBytes)throw new Error('WebSocket message too large');
           terminalLease=new BodyBufferLease();terminalLease.add(bytes*2);
           heldTerminal=event;return;
+        }
+        if(event.type==='error'){
+          // Forwarding the frame as-is preserves the provider's error code, which tells the client whether to reconnect.
+          stage = 'client_send';
+          await send(event, undefined, () => {
+            upstreamErrorDelivered = true;
+            finishTerminal();
+          });
+          return;
         }
         stage = 'client_send';
         await send(event);
@@ -366,6 +378,8 @@ export class ResponsesWebSocketSession {
         await deliver({type:TERMINALS.has(eventType) ? eventType : 'response.completed',response:result});
       }
       stage = 'response_terminal';
+      // The provider closed a rejected turn with its own error frame; nothing is held back.
+      if(upstreamErrorDelivered){ await settleSource('websocket upstream error settled'); return; }
       const terminalEvent = heldTerminal;
       if (!terminalEvent) throw new Error('Responses stream ended without terminal');
       signal.throwIfAborted();
@@ -401,8 +415,9 @@ export class ResponsesWebSocketSession {
         : stoppedByCaller ? { kind: 'cancelled', source: 'caller', code: signal.reason === RESPONSE_INTERRUPTED ? 'response_interrupted' : 'response_cancelled' }
         : innerCause ?? (error instanceof DataAdmissionError ? { kind: 'rejected', code: error.code }
           : stage === 'client_send' ? { kind: 'transport_error', code: 'websocket_send_failed' } : undefined);
-      if (!executionCause) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };
-      if (!signal.aborted && !(error instanceof DataAdmissionError)) recordGenerationFailure(requestId, stage, error);
+      // An upstream error frame already reached the client: it is the turn's outcome, not a gateway failure.
+      if (!executionCause && !upstreamErrorDelivered) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };
+      if (!signal.aborted && !(error instanceof DataAdmissionError) && !upstreamErrorDelivered) recordGenerationFailure(requestId, stage, error);
       await settleSource('websocket turn failed');
       const interruptedOutcome = callerCancelled ? 'cancelled' : 'failed';
       if(!session.signal.aborted && !terminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,interruptedOutcome,finishTerminal);
