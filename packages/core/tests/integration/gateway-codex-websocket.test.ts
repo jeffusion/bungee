@@ -483,6 +483,26 @@ test('real WS binding protocol selects HTTP conversion on WS-enabled targets; pr
     ]);
   }finally{await env.close();upstream.stop(true);}
 });
+test('a prewarmed response ID stays usable however long the client connection idles',async()=>{
+  const calls:any[]=[];
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){calls.push(await request.json());return sse(chat('first'));}});
+  const env=await setup([{protocol:'chat_completions',target:`http://127.0.0.1:${upstream.port}`,ws:true}]);
+  // The clock keeps running, shifted once: the first message arrives fifty minutes after the prewarm.
+  const realNow=Date.now.bind(Date);
+  let clockOffset=0;
+  const clock=spyOn(Date,'now').mockImplementation(()=>realNow()+clockOffset);
+  try{
+    env.client.send(JSON.stringify({type:'response.create',generate:false,model:'m0',input:[{role:'developer',content:'rules'}]}));
+    const warmId=(await env.terminal()).at(-1).response.id;expect(calls).toHaveLength(0);
+    clockOffset=50*60_000;
+    const start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'m0',previous_response_id:warmId,input:'hello'}));
+    const first=await env.terminal(start);
+    expect(first.at(-1).type).toBe('response.completed');
+    expect(first.some(event=>event.type==='error')).toBe(false);
+    expect(calls).toHaveLength(1);expect(calls[0].messages).toHaveLength(2);
+  }finally{clock.mockRestore();await env.close();upstream.stop(true);}
+});
 test('authenticated WS resolves opaque cross-model history only through an opted-in Chat binding',async()=>{
   const calls:any[]=[];
   const semantic: LogSemanticFact[] = [];
@@ -984,6 +1004,59 @@ test('response.interrupt reaches a native upstream and only cancels a non-native
     expect((await env.terminal(idle)).at(-1)).toMatchObject({type:'error',status:422,error:{code:'codex_router_invalid_websocket_event'}});
     await completedTurn({model:'unbound-model',input:'still alive'});
   }finally{await env.close();upstream.stop(true);}
+});
+
+const UPSTREAM_CONNECTION_LIMIT = {type:'error',status:400,error:{type:'invalid_request_error',code:'websocket_connection_limit_reached',
+  message:'Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.'}};
+
+test('a wrapped upstream error before response.created reaches the client unchanged and settles as a protocol failure',async()=>{
+  const creates:any[]=[];let nativeConnections=0;
+  // Only the second create is rejected, so the rejection alone must end that turn.
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,fetch(request,server){if(server.upgrade(request))return;return new Response('WS required',{status:400});},
+    websocket:{
+      open(){nativeConnections++;},
+      message(socket,message){
+        const body=JSON.parse(String(message));
+        if(body.type!=='response.create')return;
+        creates.push(body);
+        if(creates.length!==2){
+          const response={id:`resp_${creates.length}`,object:'response',status:'completed',model:body.model,
+            output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'answer'}]}]};
+          socket.send(JSON.stringify({type:'response.created',response:{...response,status:'in_progress',output:[]}}));
+          socket.send(JSON.stringify({type:'response.completed',response}));return;
+        }
+        socket.send(JSON.stringify({type:'codex.rate_limits',rate_limits:{primary:{used_percent:3}}}));
+        socket.send(JSON.stringify(UPSTREAM_CONNECTION_LIMIT));
+      },
+    }});
+  const semantic:LogSemanticFact[]=[];
+  const env=await setup([{protocol:'responses',target:`http://127.0.0.1:${upstream.port}`,ws:true}],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+  });
+  const diagnostics=spyOn(console,'error').mockImplementation(()=>{});
+  try{
+    let start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'unbound-model',input:'first'}));
+    expect((await env.terminal(start)).at(-1).type).toBe('response.completed');
+    expect(nativeConnections).toBe(1);
+    // The provider rejects the next create before any response.created: its frame is the turn's outcome.
+    await Bun.sleep(20);start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'unbound-model',input:'second'}));
+    const rejected=await env.terminal(start);
+    expect(rejected.filter(event=>event.type==='error')).toEqual([UPSTREAM_CONNECTION_LIMIT]);
+    expect(rejected.some(event=>typeof event.type==='string'&&event.type.startsWith('response.'))).toBe(false);
+    expect(creates.map(call=>call.input)).toEqual(['first','second']);
+    await waitUntil(()=>semantic.some(fact=>fact.kind==='closed'&&fact.candidate?.state==='failed'
+      &&fact.candidate.basis==='protocol'&&fact.candidate.code==='upstream_protocol_error'));
+    expect(diagnostics.mock.calls.filter(args=>typeof args[0]==='string'
+      &&args[0].startsWith('{"event":"codex_router_generation_failed"'))).toEqual([]);
+    // The rejected turn is over, but the client connection is not: a fresh create completes on a new upstream socket.
+    await Bun.sleep(20);start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'unbound-model',input:'third'}));
+    expect((await env.terminal(start)).at(-1)).toMatchObject({type:'response.completed',response:{id:'resp_3'}});
+    expect(nativeConnections).toBe(2);
+  }finally{diagnostics.mockRestore();await env.close();upstream.stop(true);}
 });
 
 test('response.interrupt cancels a hosted HTTP generation as the caller stopping the response',async()=>{

@@ -188,8 +188,8 @@ function observeWebSocket(hosted: boolean): RequestLogObserver {
         if (responsesIncremental(body)) hostedOperation.capture?.discardNative('output', message);
         else hostedOperation.capture?.append('output', message);
         if (hostedOperation.capture) projectResponses(hostedOperation.capture, 'output', body);
-        // Gateway errors belong to the host; protocol candidates remain open until settled.
-        if (!event.hostedErrorOutcome && result && body.type !== 'error') {
+        // Gateway errors carry hostedErrorOutcome and belong to the host; a forwarded upstream error frame is a protocol terminal.
+        if (!event.hostedErrorOutcome && result) {
           return records => { if (!hostedOperation.abandoned && hostedOperation.id) records.finish(hostedOperation.id, result); };
         }
         return;

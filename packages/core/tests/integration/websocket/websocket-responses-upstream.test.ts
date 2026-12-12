@@ -448,3 +448,51 @@ test('a one-shot Responses session forwards control frames registered for its ge
   await until(() => releases.includes(undefined));
   expect(gate.stats.connections).toBe(0);
 });
+
+const CONNECTION_LIMIT = { type: 'error', status: 400,
+  error: { type: 'invalid_request_error', code: 'websocket_connection_limit_reached',
+    message: 'Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.' } };
+
+test('a wrapped upstream error before response.created settles the turn instead of invalidating the connection', async () => {
+  const observed: unknown[] = [];
+  const rateLimits = { type: 'codex.rate_limits', rate_limits: { primary: { used_percent: 3 } } };
+  const metadata = { type: 'codex.response.metadata', metadata: { model: 'fixture' } };
+  let creates = 0;
+  // Only the first turn opens; the provider rejects the next create before response.created.
+  const up = upstream((socket, data) => {
+    const body = JSON.parse(String(data)) as { type: string };
+    if (body.type !== 'response.create') return;
+    creates += 1;
+    if (creates === 1) { send(socket, openingOf('resp_1')); send(socket, completed('resp_1')); return; }
+    send(socket, rateLimits); send(socket, metadata); send(socket, CONNECTION_LIMIT);
+  });
+  const gate = bridge();
+  const connection = new NativeResponsesConnection(gate);
+  const headers = new Headers({ Authorization: 'Bearer fixture' });
+  const signal = new AbortController().signal;
+  const turnOf = (turnId: string): NativeResponsesTurn => ({ connection, turnId, sourceModel: 'fixture', inboundHeaders: headers });
+  try {
+    const firstTurn = turnOf('turn-1');
+    const first = await connection.request({ url: up.url, headers, signal, body: { model: 'fixture', input: 'first' } }, 'scope', firstTurn);
+    expect(await first.text()).toBe(sse(openingOf('resp_1')) + sse(completed('resp_1')));
+    connection.markHostCompleted(firstTurn.turnId);
+    await connection.finish(firstTurn.turnId, true, digestOf(completed('resp_1')));
+    expect(connection.hasReference('resp_1')).toBe(true);
+
+    const secondTurn = turnOf('turn-2');
+    const second = await connection.request({ url: up.url, headers, signal, body: { model: 'fixture', input: 'second' },
+      onMessage: (direction, message, outcome) => { if (direction === 'upstream') observed.push({ body: message.json(), outcome }); } }, 'scope', secondTurn);
+    const reader = second.body!.getReader();
+    const decoder = new TextDecoder();
+    let frames = '';
+    for (let index = 0; index < 3; index += 1) frames += decoder.decode((await reader.read()).value);
+    expect(frames).toBe(sse(rateLimits) + sse(metadata) + sse(CONNECTION_LIMIT));
+    // The provider's own frame reaches the consumer; only the following read reports the transport failure.
+    await expect(reader.read()).rejects.toThrow('error event');
+    expect(observed).toEqual([{ body: CONNECTION_LIMIT, outcome: 'failed' }]);
+    await connection.finish(secondTurn.turnId, false);
+  } finally { await connection.dispose(); }
+  expect(creates).toBe(2);
+  await until(() => gate.stats.connections === 0);
+  expect(gate.stats.processBufferedBytes).toBe(0);
+});
