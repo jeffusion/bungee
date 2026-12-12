@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import {
   createWorkerRuntimeSnapshotFromState,
   MAX_WORKER_RUNTIME_SNAPSHOT_BODY_BYTES,
@@ -6,9 +6,10 @@ import {
   parseWorkerRuntimeSnapshot,
   WorkerRuntimeSnapshotError,
 } from '../../src/supervision';
-import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
+import { createRuntimeStateStore, MAX_RUNTIME_STATE_SNAPSHOT_RECORDS, RUNTIME_EDGE_ACTIVITY_WINDOW_MS } from '../../src/worker/state/runtime-state';
 const runtimeState = createRuntimeStateStore();
 import type { RuntimeUpstream } from '../../src/worker/types';
+import type { TopologyEdgeObservation } from '../../src/logger/access-log-writer';
 
 const IDENTITY = {
   master_generation: '00000000-0000-0000-0000-000000000001',
@@ -37,6 +38,16 @@ function complete() {
   if (result.result.kind !== 'complete') throw new Error(`unexpected ${result.result.reason} overflow`);
   return result;
 }
+
+function snapshotResult() {
+  const result = complete().result;
+  if (result.kind !== 'complete') throw new Error('expected complete');
+  return result;
+}
+
+const EDGE = { fromId: 'client:10.0.0.1', toId: 'route:entry', edgeKind: 'client_route', pluginName: '' } as const;
+/** The same edge as the snapshot wire carries it. */
+const WIRE_EDGE = { from_id: EDGE.fromId, to_id: EDGE.toId, edge_kind: EDGE.edgeKind, plugin_name: EDGE.pluginName };
 
 function record(state_key = 'state', upstream_id = 'a'): Record<string, unknown> {
   return {
@@ -224,5 +235,145 @@ describe('worker runtime snapshot', () => {
     const result = complete();
     if (result.result.kind !== 'complete') throw new Error('expected complete');
     expect(result.result.records).toEqual([]);
+  });
+
+  test('reports WebSocket connections apart from request load, only while present', () => {
+    runtimeState.set('ws', { upstreams: [upstream('a')] });
+    runtimeState.incrementActiveConnections('ws', 'a');
+    runtimeState.incrementActiveRequests('ws', 'a');
+    try {
+      // Upstream selection still sees the connection as load.
+      expect(runtimeState.getActiveRequestCount('ws', 'a')).toBe(2);
+      expect(snapshotResult().records[0]).toMatchObject({ active_request_count: 1, active_connections: 1 });
+      runtimeState.decrementActiveConnections('ws', 'a');
+      expect(runtimeState.getActiveRequestCount('ws', 'a')).toBe(1);
+      const remaining = snapshotResult().records[0]!;
+      expect(remaining).toMatchObject({ active_request_count: 1 });
+      expect(remaining).not.toHaveProperty('active_connections');
+    } finally {
+      runtimeState.decrementActiveRequests('ws', 'a');
+    }
+  });
+
+  test('keeps edge traffic visible for the activity window, then reports a fresh window', () => {
+    const now = spyOn(Date, 'now');
+    try {
+      const start = 1_700_000_000_000;
+      const edgeLastSeen = start + RUNTIME_EDGE_ACTIVITY_WINDOW_MS - 1;
+      now.mockReturnValue(start);
+      runtimeState.recordEdgeActivity([EDGE], 10, 20);
+      now.mockReturnValue(edgeLastSeen);
+      runtimeState.recordEdgeActivity([EDGE], 1, 2);
+      const retained = { ...WIRE_EDGE, active_request_count: 0 };
+      expect(snapshotResult().edges).toEqual([{ ...retained, last_activity_at: edgeLastSeen, tx_bytes: 11, rx_bytes: 22 }]);
+
+      // Idle for the whole window: the edge is no longer reported.
+      now.mockReturnValue(edgeLastSeen + RUNTIME_EDGE_ACTIVITY_WINDOW_MS);
+      expect(snapshotResult().edges).toBeUndefined();
+
+      // An in-flight request keeps the edge listed without the bytes of the idle window.
+      const settled = edgeLastSeen + RUNTIME_EDGE_ACTIVITY_WINDOW_MS;
+      expect(runtimeState.incrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName)).toBe(true);
+      expect(snapshotResult().edges).toEqual([{ ...retained, active_request_count: 1 }]);
+      runtimeState.recordEdgeActivity([EDGE], 3, 4);
+      expect(snapshotResult().edges).toEqual([{ ...retained, active_request_count: 1, last_activity_at: settled, tx_bytes: 3, rx_bytes: 4 }]);
+      // Closed traffic keeps its latest window until it expires.
+      runtimeState.decrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName);
+      expect(snapshotResult().edges).toEqual([{ ...retained, last_activity_at: settled, tx_bytes: 3, rx_bytes: 4 }]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test('reports edge activity to history once per edge per minute, best effort', () => {
+    const state = createRuntimeStateStore();
+    const reported: TopologyEdgeObservation[][] = [];
+    state.setTopologyWriter(entries => { reported.push([...entries]); });
+    const now = spyOn(Date, 'now');
+    try {
+      // Zero bytes still mark activity, for example received HTTP headers.
+      now.mockReturnValue(119_999);
+      state.recordEdgeActivity([EDGE], 0, 0);
+      state.recordEdgeActivity([EDGE], 1, 1);
+      expect(state.getSnapshot().edges).toEqual([{ ...WIRE_EDGE, active_request_count: 0, last_activity_at: 119_999, tx_bytes: 1, rx_bytes: 1 }]);
+      expect(reported).toEqual([[{ timestamp: 119_999, ...EDGE, outcome: 'activity', durationMs: 0 }]]);
+
+      now.mockReturnValue(120_000);
+      state.recordEdgeActivity([EDGE], 0, 0);
+      expect(reported).toHaveLength(2);
+
+      // An entry evicted inside the same minute is reported again when its traffic returns.
+      now.mockReturnValue(127_000);
+      expect(state.getSnapshot().edges).toBeUndefined();
+      state.recordEdgeActivity([EDGE], 0, 0);
+      expect(reported).toHaveLength(3);
+      expect(reported[2]).toEqual([{ timestamp: 127_000, ...EDGE, outcome: 'activity', durationMs: 0 }]);
+
+      state.setTopologyWriter(() => { throw new Error('history unavailable'); });
+      now.mockReturnValue(180_000);
+      expect(() => state.recordEdgeActivity([EDGE], 5, 6)).not.toThrow();
+      expect(state.getSnapshot().edges).toEqual([{ ...WIRE_EDGE, active_request_count: 0, last_activity_at: 180_000, tx_bytes: 5, rx_bytes: 6 }]);
+    } finally {
+      now.mockRestore();
+      state.cleanup();
+    }
+  });
+
+  test('reclaims a full edge table after the window and ignores releases of refused traffic', () => {
+    const now = spyOn(Date, 'now');
+    try {
+      const start = 1_700_000_000_000;
+      now.mockReturnValue(start);
+      for (let index = 0; index < MAX_RUNTIME_STATE_SNAPSHOT_RECORDS; index += 1) {
+        runtimeState.recordEdgeActivity([{ ...EDGE, fromId: `client:192.168.${index >> 8}.${index & 255}` }], 1, 1);
+      }
+      now.mockReturnValue(start + 1);
+      expect(runtimeState.incrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName)).toBe(false);
+
+      // Expired entries leave the table, so old traffic never keeps it full.
+      const returned = start + RUNTIME_EDGE_ACTIVITY_WINDOW_MS;
+      now.mockReturnValue(returned);
+      runtimeState.recordEdgeActivity([EDGE], 4, 6);
+      const retained = { ...WIRE_EDGE, active_request_count: 0, last_activity_at: returned, tx_bytes: 4, rx_bytes: 6 };
+      expect(snapshotResult().edges).toEqual([retained]);
+      // Releasing the refused increment must not consume this later entry.
+      runtimeState.decrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName);
+      expect(snapshotResult().edges).toEqual([retained]);
+      expect(runtimeState.incrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName)).toBe(true);
+      runtimeState.decrementActiveEdge(EDGE.fromId, EDGE.toId, EDGE.edgeKind, EDGE.pluginName);
+      expect(snapshotResult().edges).toEqual([retained]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test('validates optional connection and edge activity fields strictly', () => {
+    const withRecord = (extra: Record<string, unknown>) => body({ result: { kind: 'complete', records: [{ ...record(), ...extra }] } });
+    expect(parseWorkerRuntimeSnapshot(withRecord({ active_connections: 2 })).result)
+      .toEqual({ kind: 'complete', records: [{ ...record(), active_connections: 2 }] });
+    expect(() => parseWorkerRuntimeSnapshot(withRecord({ active_connections: 0 }))).toThrow(WorkerRuntimeSnapshotError);
+    expect(() => parseWorkerRuntimeSnapshot(withRecord({ active_connections: 1.5 }))).toThrow(WorkerRuntimeSnapshotError);
+
+    const edge = (extra: Record<string, unknown>) => body({ result: { kind: 'complete', records: [record()],
+      edges: [{ from_id: 'a', to_id: 'b', edge_kind: 'route_route', plugin_name: '', active_request_count: 0, ...extra }] } });
+    const parsedEdges = (value: Record<string, unknown>) => {
+      const result = parseWorkerRuntimeSnapshot(value).result;
+      return result.kind === 'complete' ? result.edges : undefined;
+    };
+    const wireEdge = { from_id: 'a', to_id: 'b', edge_kind: 'route_route', plugin_name: '' };
+    expect(parsedEdges(edge({ active_request_count: 2 }))).toEqual([{ ...wireEdge, active_request_count: 2 }]);
+    expect(parsedEdges(edge({ last_activity_at: 5, tx_bytes: 1, rx_bytes: 2 })))
+      .toEqual([{ ...wireEdge, active_request_count: 0, last_activity_at: 5, tx_bytes: 1, rx_bytes: 2 }]);
+    for (const unacceptable of [
+      {},
+      { tx_bytes: 1 },
+      { last_activity_at: 5, tx_bytes: 1 },
+      { last_activity_at: -1, tx_bytes: 1, rx_bytes: 2 },
+      { last_activity_at: 5, tx_bytes: -1, rx_bytes: 2 },
+      { last_activity_at: 5, tx_bytes: 1.5, rx_bytes: 2 },
+      { last_activity_at: 5, tx_bytes: 1, rx_bytes: 2, extra: true },
+    ]) {
+      expect(() => parseWorkerRuntimeSnapshot(edge(unacceptable))).toThrow(WorkerRuntimeSnapshotError);
+    }
   });
 });

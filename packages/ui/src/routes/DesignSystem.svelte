@@ -350,6 +350,13 @@ const bSelectOptions = [
               <span class="nx-label">MONO ID</span>
               <p class="font-mono text-xs text-nexus-300 tracking-[0.14em]">REQ-7F2A-9C44</p>
             </div>
+            <div>
+              <span class="nx-label">TOPOLOGY TAG</span>
+              <p class="flex flex-wrap items-center gap-2">
+                <span class="border border-carbon-600 bg-carbon-900/85 px-0.5 font-mono text-3xs tabular-nums text-zinc-200">1.2k req</span>
+                <span class="border border-nexus-500/50 bg-carbon-900/90 px-0.5 font-mono text-3xs font-medium tabular-nums text-nexus-300">活跃 3</span>
+              </p>
+            </div>
           </div>
         </div>
       </PanelCard>

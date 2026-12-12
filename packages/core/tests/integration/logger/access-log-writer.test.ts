@@ -513,4 +513,25 @@ describe('AccessLogWriter persistent fact reducer', () => {
     expect(reopened.getDatabase().query<any,[]>('PRAGMA journal_mode').get().journal_mode).toBe('wal');
     expect(reopened.getDatabase().query<any,[]>('PRAGMA synchronous').get().synchronous).toBe(1);
   });
+  test('topology activity refreshes last_seen_at without counting a request and client edges stay distinct',async()=>{
+    const {writer,db,query}=await fixture();
+    const edge={fromId:'route:entry',toId:'service:svc',edgeKind:'route_service' as const};
+    writer.recordTopologyEdges([{...edge,timestamp:60000,outcome:'failed',durationMs:80}]);
+    await writer.flush();
+    writer.recordTopologyEdges([{...edge,timestamp:65000,outcome:'activity',durationMs:999}]);
+    // The sink stores what it is given: the collector-enabled client ranking needs distinct addresses.
+    writer.recordTopologyEdges([
+      {timestamp:65001,fromId:'client:203.0.113.7',toId:'route:entry',edgeKind:'client_route',outcome:'succeeded',durationMs:5},
+      {timestamp:65002,fromId:'client:198.51.100.4',toId:'route:entry',edgeKind:'client_route',outcome:'activity',durationMs:0},
+    ]);
+    await writer.flush();
+    expect(db.query(`SELECT from_id,to_id,edge_kind,total_count,success_count,failed_count,cancelled_count,total_duration_ms,last_seen_at
+      FROM topology_edge_stats ORDER BY from_id`).all()).toEqual([
+      {from_id:'client:198.51.100.4',to_id:'route:entry',edge_kind:'client_route',total_count:0,success_count:0,failed_count:0,cancelled_count:0,total_duration_ms:0,last_seen_at:65002},
+      {from_id:'client:203.0.113.7',to_id:'route:entry',edge_kind:'client_route',total_count:1,success_count:1,failed_count:0,cancelled_count:0,total_duration_ms:5,last_seen_at:65001},
+      {from_id:'route:entry',to_id:'service:svc',edge_kind:'route_service',total_count:1,success_count:0,failed_count:1,cancelled_count:0,total_duration_ms:80,last_seen_at:65000},
+    ]);
+    // Activity and topology history never create a request record.
+    expect((await query.query()).total).toBe(0);
+  });
 });

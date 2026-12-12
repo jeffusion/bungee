@@ -20,6 +20,7 @@ import { WebSocketObservers } from '../websocket/observation';
 import { validateWebSocketRequest } from '../websocket';
 import { websocketCredential } from './websocket-credential';
 import {ResponsesWebSocketSession} from './responses-websocket-session';
+import { buildAttemptEdges, normalizeTopologyClientId } from './topology-edges';
 import { createRequestLog, hasRequestLogCollector, type RequestLogSession } from './request-log';
 import type { RequestLogWebSocketEvent, LogExecutionCause } from './request-log-contracts';
 import type { AccessLogEntry } from '../logger/access-log-writer';
@@ -216,6 +217,7 @@ export class WebSocketGatewayPlugin implements Plugin {
           invoke:(plugin,method,payload,target)=>registry!.invokeAdmissionRpc(plugin,method,payload,target,leases.get(`${plugin}\0global`)!)}),'onGatewayAdmissionSession');
       }
       const budget=new PhysicalRequestBudget(config,effective,signal);
+      const clientId = normalizeTopologyClientId(getTrustedWorkerPeer(request));
       let attemptNumber = 0;
       let handshake:WebSocketHandshakeContext={connectionId,routeId:route.path,upstreamId:'',url:new URL(url),headers:new Headers(headers),signal};
       for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
@@ -241,15 +243,23 @@ export class WebSocketGatewayPlugin implements Plugin {
               if(ids.includes(service.id))throw new DataAdmissionError(422,'service_reference_cycle');
               const phase=registry?.getPrecompiledHooks(route.path,undefined,service.id).servicePhase ?? null;
               for(const owner of registry?.getServicePluginOwners?.(route.path,service.id) ?? [])retain(owner.pluginName,owner.scopeKey);
-              const key=layer.state_key ?? layer.path;runtimeState?.incrementActiveRequests(key,reference.id);
-              frame={phase,id:service.id,kind:'service',release:()=>runtimeState?.decrementActiveRequests(key,reference.id),closed:false};frames.push(frame);
+              const key=layer.state_key ?? layer.path;runtimeState?.incrementActiveConnections(key,reference.id);
+              frame={phase,id:service.id,kind:'service',release:()=>runtimeState?.decrementActiveConnections(key,reference.id),closed:false};frames.push(frame);
               if(phase){const run=()=>phase.hooks.onWebSocketHandshake.promise(current);current=registry?await registry.runWithRequestLeases(leases,run):await run();}
               last=await dial(serviceLayer(layer,service),current,[...ids,service.id]);
             }else{
               const upstream=selected.upstream!;
               if(selected.shouldTransitionToHalfOpen)upstream.status='HALF_OPEN';
-              const stateKey=layer.state_key ?? layer.path;runtimeState?.incrementActiveRequests(stateKey,upstream.upstream_id);
-              let released=false;release=()=>{if(released)return;released=true;runtimeState?.decrementActiveRequests(stateKey,upstream.upstream_id);runtimeState?.releaseHalfOpenSlot(stateKey,upstream.upstream_id);};
+              const stateKey=layer.state_key ?? layer.path;
+              const edges = buildAttemptEdges(clientId, route, route, undefined, undefined, ids, upstream.target);
+              runtimeState?.incrementActiveConnections(stateKey,upstream.upstream_id);
+              let released=false;
+              release=()=>{
+                if(released)return;
+                released=true;
+                runtimeState?.decrementActiveConnections(stateKey,upstream.upstream_id);
+                runtimeState?.releaseHalfOpenSlot(stateKey,upstream.upstream_id);
+              };
               const rules=deepMergeRules(route.request ?? {},upstream.request ?? {});
               if(hasBodyModification(rules.body)||analyzeExpressionDependencies(rules,'request').requestBody)throw new DataAdmissionError(422,'websocket_body_rules_unsupported');
               await gatewayHooks().onGatewayHeaderRules.promise(current.headers,rules.headers,contextFor(current));
@@ -281,6 +291,7 @@ export class WebSocketGatewayPlugin implements Plugin {
                 fact(() => logging?.accessLogWriter?.writeAttempt(snapshot));
               };
               last=await bridge.upgrade(nativeRequest,server,{url:target,headers:outbound,signal,
+                onTransfer: (tx, rx) => runtimeState?.recordEdgeActivity(edges, tx, rx),
                 onExecutionCause: cause => {
                   if (connectionClosed) return;
                   connectionCause ??= cause;

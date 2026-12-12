@@ -32,11 +32,22 @@ type Facts = {
   result?: RequestResult; settledAt?: number; deadline?: number; metadata?: LogRequestMetadata;
   deliveryClosed?: true; deliverySequence?: number;
 };
+export interface TopologyEdgeObservation {
+  readonly timestamp: number;
+  readonly fromId: string;
+  readonly toId: string;
+  readonly edgeKind: 'client_route' | 'route_route' | 'route_service' | 'service_service' | 'route_endpoint' | 'service_endpoint';
+  readonly pluginName?: string;
+  /** `activity` only refreshes last_seen_at: it never counts a request or adds latency. */
+  readonly outcome: 'succeeded' | 'failed' | 'cancelled' | 'activity';
+  readonly durationMs: number;
+}
 type Event = { kind: 'init'; value: LogRequestInit } | { kind: 'binding'; value: LogObservationBinding }
   | { kind: 'semantic'; value: LogSemanticFact } | { kind: 'transport'; value: LogTransportPatch }
   | { kind: 'content'; value: LogContentPatch } | { kind: 'owner'; value: ConfirmedLogOwnerEnd }
   | { kind: 'metadata'; value: LogMetadataPatch }
-  | { kind: 'attempt'; value: AccessLogEntry };
+  | { kind: 'attempt'; value: AccessLogEntry }
+  | { kind: 'topology_edges'; value: readonly TopologyEdgeObservation[] };
 const DEADLINE_MS = 1000;
 const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
 function validateContent(content: Partial<ContentView>, complete = false): void {
@@ -98,6 +109,10 @@ export class AccessLogWriter {
   patchMetadata(value: LogMetadataPatch): boolean { return this.enqueue({ kind: 'metadata', value }); }
   endOwner(value: ConfirmedLogOwnerEnd): boolean { return this.enqueue({ kind: 'owner', value }); }
   writeAttempt(value: AccessLogEntry): boolean { return this.enqueue({ kind: 'attempt', value }); }
+  recordTopologyEdges(value: readonly TopologyEdgeObservation[]): boolean {
+    if (!value.length) return true;
+    return this.enqueue({ kind: 'topology_edges', value });
+  }
   getDatabase(): Database { return this.db; }
   setProjectionSink(sink: (entry: LogEntry) => void): void {
     this.projectionSink = sink;this.correctionsPending=true;this.correctionCursor='';this.scheduleFlush();
@@ -211,6 +226,7 @@ export class AccessLogWriter {
   private apply(event: Event): void {
     if (event.kind === 'owner') { this.applyOwnerEnd(event.value); return; }
     if (event.kind === 'attempt') { this.saveAttempt(event.value); return; }
+    if (event.kind === 'topology_edges') { this.saveTopologyEdges(event.value); return; }
     const id = event.value.requestId;
     if (!id) throw new Error('request_log_identity_invalid');
     const facts = this.read(id);
@@ -553,6 +569,37 @@ export class AccessLogWriter {
         null,entry.routePath ?? null,entry.transformedPath ?? null,entry.isFailoverAttempt ? 1 : 0,
         entry.requestType ?? 'retry',entry.scope,entry.revision,entry.requestId);
   }
+  private saveTopologyEdges(entries: readonly TopologyEdgeObservation[]): void {
+    const stmt = this.db.query(`INSERT INTO topology_edge_stats(
+      bucket_ts, from_id, to_id, edge_kind, plugin_name,
+      total_count, success_count, failed_count, cancelled_count, total_duration_ms, last_seen_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(bucket_ts, from_id, to_id, edge_kind, plugin_name) DO UPDATE SET
+      total_count = total_count + excluded.total_count,
+      success_count = success_count + excluded.success_count,
+      failed_count = failed_count + excluded.failed_count,
+      cancelled_count = cancelled_count + excluded.cancelled_count,
+      total_duration_ms = total_duration_ms + excluded.total_duration_ms,
+      last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`);
+    // One cutoff per batch: a late observation must not resurrect history that cleanup already removed.
+    const cutoff = this.retentionWatermark();
+    for (const entry of entries) {
+      if (!entry.fromId || !entry.toId || !Number.isFinite(entry.timestamp)) continue;
+      const ts = Math.max(0, Math.floor(entry.timestamp));
+      if (ts < cutoff) continue;
+      const bucketTs = Math.floor(ts / 60_000) * 60_000;
+      const activity = entry.outcome === 'activity';
+      const durationMs = activity || !Number.isFinite(entry.durationMs) ? 0 : Math.max(0, Math.round(entry.durationMs));
+      stmt.run(
+        bucketTs, entry.fromId, entry.toId, entry.edgeKind, entry.pluginName ?? '',
+        activity ? 0 : 1,
+        entry.outcome === 'succeeded' ? 1 : 0,
+        entry.outcome === 'failed' ? 1 : 0,
+        entry.outcome === 'cancelled' ? 1 : 0,
+        durationMs, ts,
+      );
+    }
+  }
   private retentionWatermark(): number {
     return this.db.query<{cutoff:number},[]>('SELECT cutoff FROM request_log_retention WHERE id=1').get()!.cutoff;
   }
@@ -575,6 +622,7 @@ export const accessLogWriter = {
   patchMetadata: (value: LogMetadataPatch) => writer().patchMetadata(value),
   endOwner: (value: ConfirmedLogOwnerEnd) => writer().endOwner(value),
   writeAttempt: (value: AccessLogEntry) => writer().writeAttempt(value),
+  recordTopologyEdges: (value: readonly TopologyEdgeObservation[]) => writer().recordTopologyEdges(value),
   getDatabase: () => writer().getDatabase(),
   setProjectionSink: (sink: (entry: LogEntry) => void) => writer().setProjectionSink(sink),
   flush: () => defaultWriter?.flush() ?? Promise.resolve(),

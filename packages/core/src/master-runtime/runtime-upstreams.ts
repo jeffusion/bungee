@@ -1,5 +1,5 @@
 import type { AdmissionSet } from '../ingress';
-import type { WorkerRuntimeSnapshot, WorkerRuntimeSnapshotRecord } from '../supervision';
+import type { WorkerRuntimeEdgeRecord, WorkerRuntimeSnapshot, WorkerRuntimeSnapshotRecord } from '../supervision';
 import type { SupervisedWorkerAdmissionIdentity } from './supervised-worker-factory';
 
 const MAX_RECORDS = 4096;
@@ -88,6 +88,11 @@ function unknown(generatedAt: number, reason: string, admission: AdmissionSet | 
 
 function byteLength(value: string): number { return Buffer.byteLength(value, 'utf8'); }
 
+/** Keeps the running total rather than emitting an unsafe integer. */
+function addSafely(total: number, value: number): number {
+  return value <= Number.MAX_SAFE_INTEGER - total ? total + value : total;
+}
+
 function append(chunks: string[], bytes: { value: number }, value: string): boolean {
   const next = bytes.value + byteLength(value);
   if (next > MAX_BODY_BYTES) return false;
@@ -115,6 +120,7 @@ function appendUpstream(
 ): 'ok' | 'active_request_count_overflow' | 'response_too_large' {
   const complete = missingCount === 0 && entries.length === expectedCount;
   let active = 0;
+  let connections = 0;
   let activeOverflow = false;
   let lastUsed: number | null = null;
   let lastFailure: number | null = null;
@@ -122,13 +128,16 @@ function appendUpstream(
   for (const { record } of entries) {
     if (record.active_request_count > Number.MAX_SAFE_INTEGER - active) activeOverflow = true;
     else active += record.active_request_count;
+    if ((record.active_connections ?? 0) > Number.MAX_SAFE_INTEGER - connections) activeOverflow = true;
+    else connections += record.active_connections ?? 0;
     if (record.last_used_time !== null && (lastUsed === null || record.last_used_time > lastUsed)) lastUsed = record.last_used_time;
     if (record.last_failure_time !== null && (lastFailure === null || record.last_failure_time > lastFailure)) lastFailure = record.last_failure_time;
   }
   if (activeOverflow) return 'active_request_count_overflow';
   const prefix = JSON.stringify({ state_key: stateKey, upstream_id: upstreamId,
     circuit_state: !complete ? 'UNKNOWN' : circuitStates.size === 1 ? entries[0]!.record.circuit_state : 'MIXED',
-    active_request_count: complete ? active : null, last_used_time: lastUsed, last_used_complete: complete,
+    active_request_count: complete ? active : null, active_connections: complete && connections > 0 ? connections : undefined,
+    last_used_time: lastUsed, last_used_complete: complete,
     last_failure_time: lastFailure, last_failure_complete: complete }).slice(0, -1);
   if (!append(chunks, bytes, `${prefix},"workers":`)) return 'response_too_large';
   if (!append(chunks, bytes, '[')) return 'response_too_large';
@@ -143,6 +152,7 @@ function render(
   generatedAt: number, availability: 'complete' | 'partial', admissionJson: string,
   observed: readonly ObservedWorker[], missing: readonly MissingWorker[], records: ReadonlyMap<string, ReadonlyMap<string, StoredRecord>>,
   expectedCount: number,
+  activeEdges: ReadonlyMap<string, WorkerRuntimeEdgeRecord>,
 ): { readonly kind: 'ok'; readonly body: string } | { readonly kind: 'overflow'; readonly reason: string } {
   const chunks: string[] = [];
   const bytes = { value: 0 };
@@ -161,7 +171,15 @@ function render(
     if (result !== 'ok') return { kind: 'overflow', reason: result };
     index += 1;
   }
-  return append(chunks, bytes, ']}') ? { kind: 'ok', body: chunks.join('') } : { kind: 'overflow', reason: 'response_too_large' };
+  if (!append(chunks, bytes, ']')) return { kind: 'overflow', reason: 'response_too_large' };
+  if (activeEdges.size > 0) {
+    const sortedEdges = [...activeEdges.values()].sort((a, b) => a.from_id.localeCompare(b.from_id)
+      || a.to_id.localeCompare(b.to_id) || a.edge_kind.localeCompare(b.edge_kind) || a.plugin_name.localeCompare(b.plugin_name));
+    if (!append(chunks, bytes, ',"active_edges":') || !appendList(chunks, bytes, sortedEdges)) {
+      return { kind: 'overflow', reason: 'response_too_large' };
+    }
+  }
+  return append(chunks, bytes, '}') ? { kind: 'ok', body: chunks.join('') } : { kind: 'overflow', reason: 'response_too_large' };
 }
 
 async function observe(
@@ -210,6 +228,8 @@ export async function runtimeUpstreams(options: RuntimeUpstreamsOptions): Promis
   const observed: ObservedWorker[] = [];
   const missing: MissingWorker[] = [];
   const records = new Map<string, Map<string, StoredRecord>>();
+  const activeEdges = new Map<string, { from_id: string; to_id: string; edge_kind: WorkerRuntimeEdgeRecord['edge_kind']; plugin_name: string;
+    active_request_count: number; last_activity_at?: number; tx_bytes?: number; rx_bytes?: number }>();
   let overflow: string | null = null;
   let totalRecords = 0;
   try {
@@ -244,7 +264,8 @@ export async function runtimeUpstreams(options: RuntimeUpstreamsOptions): Promis
         }
         unique.add(key);
         const workerJson = JSON.stringify({ identity, circuit_state: record.circuit_state,
-          active_request_count: record.active_request_count, last_used_time: record.last_used_time,
+          active_request_count: record.active_request_count, active_connections: record.active_connections,
+          last_used_time: record.last_used_time,
           last_failure_time: record.last_failure_time, consecutive_failures: record.consecutive_failures,
           consecutive_successes: record.consecutive_successes, health_check_successes: record.health_check_successes,
           health_check_failures: record.health_check_failures, recovery_attempt_count: record.recovery_attempt_count });
@@ -261,6 +282,20 @@ export async function runtimeUpstreams(options: RuntimeUpstreamsOptions): Promis
         if (byWorker === undefined) { byWorker = new Map(); records.set(entry.key, byWorker); }
         byWorker.set(identity.worker_instance_id, { worker: identity, record: entry.record, workerJson: entry.workerJson });
       }
+      for (const edge of snapshot.result.edges ?? []) {
+        const edgeKey = JSON.stringify([edge.from_id, edge.to_id, edge.edge_kind, edge.plugin_name]);
+        const current = activeEdges.get(edgeKey);
+        if (current) {
+          current.active_request_count = addSafely(current.active_request_count, edge.active_request_count);
+          if (edge.last_activity_at !== undefined) {
+            current.last_activity_at = Math.max(current.last_activity_at ?? 0, edge.last_activity_at);
+            current.tx_bytes = addSafely(current.tx_bytes ?? 0, edge.tx_bytes ?? 0);
+            current.rx_bytes = addSafely(current.rx_bytes ?? 0, edge.rx_bytes ?? 0);
+          }
+        } else if (activeEdges.size < MAX_RECORDS) {
+          activeEdges.set(edgeKey, { ...edge });
+        }
+      }
     }));
   } finally {
     clearTimeout(timeout);
@@ -272,9 +307,125 @@ export async function runtimeUpstreams(options: RuntimeUpstreamsOptions): Promis
   observed.sort((left, right) => left.identity.worker_slot - right.identity.worker_slot);
   missing.sort((left, right) => left.identity.worker_slot - right.identity.worker_slot);
   const complete = missing.length === 0 && [...records.values()].every((workers) => workers.size === expected.length);
-  const output = render(generatedAt, complete ? 'complete' : 'partial', admissionJson, observed, missing, records, expected.length);
+  const output = render(generatedAt, complete ? 'complete' : 'partial', admissionJson, observed, missing, records, expected.length, activeEdges);
   if (options.stopSignal?.aborted) return unknown(generatedAt, 'runtime_unavailable');
   return output.kind === 'ok'
     ? new Response(output.body, { headers: { 'content-type': 'application/json' } })
     : compactOverflow(generatedAt, output.reason);
+}
+
+const STREAM_SAMPLE_INTERVAL_MS = 1000;
+const STREAM_HEADERS = {
+  'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no',
+} as const;
+
+type RuntimeUpstreamSubscriber = {
+  controller: ReadableStreamDefaultController<Uint8Array>;
+  readonly authorized: () => Promise<boolean>;
+  readonly signal: AbortSignal;
+  readonly onAbort: () => void;
+  pending: Uint8Array | null;
+  busy: boolean;
+  closed: boolean;
+};
+
+/**
+ * Streams runtime upstream snapshots as shared SSE samples. Each instance runs at most one sampler
+ * while it has subscribers and every subscriber receives the same snapshot; each subscriber keeps
+ * only its newest undelivered frame and re-checks its own authorization before every frame.
+ */
+export function createRuntimeUpstreamStream(
+  snapshot: () => Promise<Response>, stop: AbortSignal,
+): (request: Request, authorized: () => Promise<boolean>) => Response {
+  const subscribers = new Set<RuntimeUpstreamSubscriber>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let sampling = false;
+
+  const stopSampling = (): void => {
+    if (timer === null) return;
+    clearInterval(timer);
+    timer = null;
+  };
+
+  const close = (subscriber: RuntimeUpstreamSubscriber): void => {
+    if (subscriber.closed) return;
+    subscriber.closed = true;
+    subscriber.pending = null;
+    subscriber.signal.removeEventListener('abort', subscriber.onAbort);
+    subscribers.delete(subscriber);
+    try { subscriber.controller.close(); } catch { /* the consumer already cancelled the stream */ }
+    if (subscribers.size === 0) stopSampling();
+  };
+
+  // At most one frame sits in a subscriber's stream queue, so a stalled consumer holds only the newest frame.
+  const deliver = async (subscriber: RuntimeUpstreamSubscriber): Promise<void> => {
+    if (subscriber.busy) return;
+    subscriber.busy = true;
+    try {
+      while (!subscriber.closed && subscriber.pending !== null && (subscriber.controller.desiredSize ?? 0) > 0) {
+        const frame = subscriber.pending;
+        subscriber.pending = null;
+        if (!await subscriber.authorized()) {
+          close(subscriber);
+          return;
+        }
+        if (!subscriber.closed) subscriber.controller.enqueue(frame);
+      }
+    } catch {
+      close(subscriber);
+    } finally {
+      subscriber.busy = false;
+    }
+  };
+
+  const sample = async (): Promise<void> => {
+    if (sampling) return; // Single flight: a slow snapshot never overlaps the next tick.
+    sampling = true;
+    try {
+      const body = await (await snapshot()).text();
+      if (body === '' || /[\r\n]/.test(body)) throw new Error('expected compact single-line JSON');
+      const line = `data: ${body}\n\n`;
+      for (const subscriber of subscribers) {
+        subscriber.pending = Buffer.from(line, 'utf8');
+        void deliver(subscriber);
+      }
+    } catch (error) {
+      console.error('Runtime upstream stream sampling failed:', error);
+      for (const subscriber of subscribers) close(subscriber);
+    } finally {
+      sampling = false;
+    }
+  };
+
+  const ensureSampling = (): void => {
+    if (timer !== null) return;
+    void sample();
+    timer = setInterval(() => void sample(), STREAM_SAMPLE_INTERVAL_MS);
+  };
+
+  stop.addEventListener('abort', () => {
+    for (const subscriber of subscribers) close(subscriber);
+  }, { once: true });
+
+  return (request, authorized) => {
+    if (stop.aborted) return Response.json({ error: 'runtime_unavailable' }, { status: 503 });
+    const subscriber: RuntimeUpstreamSubscriber = {
+      controller: null!, authorized, signal: request.signal, onAbort: () => close(subscriber),
+      pending: null, busy: false, closed: false,
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        subscriber.controller = controller;
+        if (request.signal.aborted) {
+          close(subscriber);
+          return;
+        }
+        request.signal.addEventListener('abort', subscriber.onAbort, { once: true });
+        subscribers.add(subscriber);
+        ensureSampling();
+      },
+      cancel() { close(subscriber); },
+    }, { highWaterMark: 1 });
+    return new Response(stream, { headers: STREAM_HEADERS });
+  };
 }

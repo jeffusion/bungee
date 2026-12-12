@@ -1611,7 +1611,7 @@ export class ScopedPluginRegistry {
         }
         adapter.register(wrapped);
       }});
-      return {...result,adapter:result.adapter?wrapAdapter(result.adapter):undefined,
+      return {...result,pluginName:instance.handler.pluginName,adapter:result.adapter?wrapAdapter(result.adapter):undefined,
         prepareRequest:result.prepareRequest?async preparation=>{
           const prepared=await invoke(()=>result.prepareRequest!(preparation));
           return {...prepared,adapter:prepared.adapter?wrapAdapter(prepared.adapter):undefined};

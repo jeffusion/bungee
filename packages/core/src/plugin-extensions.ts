@@ -15,6 +15,7 @@ export interface ManagementProvider {
   setupStatus(): Promise<'uninitialized' | 'ready'>;
   initialize(request: Request): Promise<Response>;
   authenticate(request: Request): Promise<ManagementSubject | null>;
+  /** Revalidate the issued session and capability on every call, including during long-lived streams. */
   authorize(subject: ManagementSubject, capability: string): Promise<boolean>;
   login(request: Request): Promise<Response>;
   /** Public login interactions are dispatched only to the selected provider. */

@@ -1,7 +1,7 @@
 import type { MasterStatsApi, MasterLoggingConfig } from './master-stats';
 import type { ConfirmedLogOwnerEnd, RequestLogFactWriter } from '../gateway/request-log-contracts';
 import { logger } from '../logger';
-import type { AccessLogEntry } from '../logger/access-log-writer';
+import type { AccessLogEntry, TopologyEdgeObservation } from '../logger/access-log-writer';
 import { DEFAULT_CLEANUP_CONFIG } from '../logger/log-cleanup';
 import { storageMessageBytes } from '../plugin-state/message-size';
 import { handleLogCleanupRequest, logCleanupMethod, LOG_CLEANUP_WAIT_MS } from '../api/handlers/logs';
@@ -9,12 +9,14 @@ import { handleLogCleanupRequest, logCleanupMethod, LOG_CLEANUP_WAIT_MS } from '
 type FactMethod = Exclude<keyof RequestLogFactWriter, 'flush' | 'close'>;
 type QueuedFact = { [M in FactMethod]: { method: M; value: Parameters<RequestLogFactWriter[M]>[0] } }[FactMethod];
 export type AccessLogTask = QueuedFact | { method: 'writeAttempt'; value: AccessLogEntry }
-  | { method: 'writeFinalAttempt'; value: AccessLogEntry & { recordKind: 'attempt' } };
+  | { method: 'writeFinalAttempt'; value: AccessLogEntry & { recordKind: 'attempt' } }
+  | { method: 'recordTopologyEdges'; value: readonly TopologyEdgeObservation[] };
 export interface AsyncAccessLog extends RequestLogFactWriter {
   readonly databaseAvailable: boolean;
   readonly fileAvailable: boolean;
   writeAttempt(entry: AccessLogEntry): void;
   writeFinalAttempt(entry: AccessLogEntry & { recordKind: 'attempt' }): boolean;
+  recordTopologyEdges?(entries: readonly TopologyEdgeObservation[]): void;
 }
 
 function headerEntries(headers:Headers):[string,string][] {const values:[string,string][]=[];headers.forEach((value,key)=>values.push([key,value]));return values;}
@@ -343,6 +345,8 @@ export async function createAsyncAccessLog(path: string, directory: string,
   options: {
     role?: 'worker' | 'ingress';
     optionalStorage?: boolean;
+    /** `false` keeps the JSONL file sink closed; topology history needs only the database. */
+    fileStorage?: boolean;
     ingressOwner?: { lockId: string; ownerId: string };
     workerUrl?: string | URL;
     openTimeoutMs?: number;
@@ -358,7 +362,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
   let available: { database: boolean; file: boolean };
   let onAbort: (() => void) | undefined;
   try {
-    const openCall = transport.call<typeof available>('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner]);
+    const openCall = transport.call<typeof available>('openAccessLog', [path, directory, options.optionalStorage === true, label, options.ingressOwner, options.fileStorage !== false]);
     void openCall.catch(() => undefined);
     if (signal) {
       const aborted = new Promise<never>((_, reject) => {
@@ -450,7 +454,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
           try {
             const nextAvailable = await next.call<{ database: boolean; file: boolean }>(
               'openAccessLog',
-              [path, directory, options.optionalStorage === true, label],
+              [path, directory, options.optionalStorage === true, label, undefined, options.fileStorage !== false],
             );
             if (closing) {
               await next.close().catch(() => next.terminateAndWaitForExit().catch(() => undefined));
@@ -546,6 +550,7 @@ export async function createAsyncAccessLog(path: string, directory: string,
     endOwner: value => { enqueue({method:'endOwner',value}); },
     writeAttempt: value => { enqueue({method:'writeAttempt',value}); },
     writeFinalAttempt: value => enqueue({method:'writeFinalAttempt',value}),
+    recordTopologyEdges: value => { if (value.length) enqueue({method:'recordTopologyEdges',value}); },
     async flush() {
       reportLoss(true);
       if (reconnectPromise) await reconnectPromise;

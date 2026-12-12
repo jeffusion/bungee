@@ -9,7 +9,11 @@ const auxiliary={target:{type:'route' as const,id:'aux'},protocol:'responses' as
 
 test('preparation follows access checks, runs once, and both calls have independent admission and settlement',async()=>{
   let auxiliaryId='';let parentId='';let resultIdentity:any;
-  const env=gatewayPreparationFixture({credential:'Bearer fixture-upstream',prepare:async input=>{
+  const dispatchEdges:unknown[]=[];
+  const env=gatewayPreparationFixture({credential:'Bearer fixture-upstream',upstream:()=>{
+    dispatchEdges.push(env.runtimeState.getSnapshot().edges?.filter(edge=>edge.edge_kind==='route_route' && edge.active_request_count>0));
+    return Response.json({output:'auxiliary value',usage:{input_tokens:2,output_tokens:3}});
+  },prepare:async input=>{
     parentId=input.context.requestId;
     expect(env.operations.some(value=>value.operation==='inspect'&&value.target.routeId==='final')).toBe(true);
     const result=await input.executeAuxiliary(auxiliary);expect(result.kind).toBe('response');
@@ -22,6 +26,16 @@ test('preparation follows access checks, runs once, and both calls have independ
   }});
   try{const response=await env.send();expect(response.status).toBe(200);await response.text();
     expect(env.prepares).toBe(1);expect(env.dispatches).toBe(1);expect(env.calls.map(call=>call.body.model)).toEqual(['relay-model','main-model']);
+    expect(dispatchEdges).toMatchObject(['route:aux','route:final'].map(to_id=>[
+      {from_id:'route:entry',to_id,edge_kind:'route_route',plugin_name:'fixture',active_request_count:1},
+    ]));
+    // The buffered upload is accounted at response headers, after the upstream handler returns.
+    const transfers=env.runtimeState.getSnapshot().edges?.filter(edge=>edge.edge_kind==='route_route');
+    expect(transfers).toHaveLength(2);
+    for(const edge of transfers!){
+      expect(edge.tx_bytes).toBeGreaterThan(0);
+      expect(edge.rx_bytes).toBeGreaterThan(0);
+    }
     expect(env.calls[1].body.input).toBe('prepared');expect(auxiliaryId).not.toBe(parentId);expect(resultIdentity).toMatchObject({model:'relay-model',upstreamId:'aux-up'});
     expect(resultIdentity.scope).not.toContain('fixture-upstream');expect(env.budgets).toHaveLength(2);expect(new Set(env.budgets.map(value=>value.requestId)).size).toBe(2);
     expect(env.settlements).toHaveLength(2);expect(env.settlements.every(value=>value.sent&&value.outcome==='completed')).toBe(true);
@@ -57,7 +71,7 @@ test('client account metadata cannot establish a credential scope; null scope is
 });
 test('internal auxiliary recursion is rejected without executing any provider',async()=>{
   const env=gatewayPreparationFixture({prepare:async()=>({})});
-  try{await expect(executeAuxiliaryRequest(env.request(),env.config,env.config.routes[0],{auxiliary:{target:auxiliary.target,onIdentity:async()=>false}},auxiliary,new AbortController().signal,[auxiliary.target])).rejects.toMatchObject({code:'auxiliary_recursion_forbidden'});expect(env.calls).toHaveLength(0);}finally{await env.close();}
+  try{await expect(executeAuxiliaryRequest(env.request(),env.config,'fixture',{auxiliary:{target:auxiliary.target,onIdentity:async()=>false}},auxiliary,new AbortController().signal,[auxiliary.target])).rejects.toMatchObject({code:'auxiliary_recursion_forbidden'});expect(env.calls).toHaveLength(0);}finally{await env.close();}
 });
 
 test('auxiliary processing failure prevents the final upstream and releases the independent request',async()=>{

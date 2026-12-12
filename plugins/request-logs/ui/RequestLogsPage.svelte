@@ -326,6 +326,24 @@ function onExportSelect(format: string) {
       autoRefreshEnabled = savedAutoRefresh === 'true';
     }
 
+    // 支持从拓扑等视图按 URL 参数预填请求链筛选条件
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash;
+      const qIndex = hash.indexOf('?');
+      if (qIndex >= 0) {
+        const params = new URLSearchParams(hash.slice(qIndex + 1));
+        const qSearch = params.get('searchTerm')?.trim();
+        const qStatus = params.get('status')?.trim();
+        const qHours = Number(params.get('hours'));
+        if (qSearch) searchTerm = qSearch;
+        if (qStatus) statusFilter = qStatus;
+        if (Number.isFinite(qHours) && qHours > 0) {
+          timeRangeType = 'recent';
+          recentHours = qHours;
+        }
+      }
+    }
+
     mounted = true;
 
     // 监听页面可见性变化

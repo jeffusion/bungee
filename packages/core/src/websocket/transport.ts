@@ -53,6 +53,7 @@ export interface WebSocketUpgradeOptions {
   readonly onUpstreamResponse?: (httpStatus: number) => unknown;
   readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, messageSequence: number) => unknown;
   readonly onDownstreamMessage?: (message: WebSocketMessageView, messageSequence: number) => unknown;
+  readonly onTransfer?: (txBytes: number, rxBytes: number) => void;
   readonly onDownstreamTransport?: (facts: Extract<RequestLogTransportFacts, { transportType: 'websocket' }>) => unknown;
   readonly onDispatch?: (message: WebSocketMessageView, outcome: 'dispatching' | 'queued' | 'dropped' | 'failed') => unknown;
   /** Runs once after both native close callbacks, for committed sessions only. */
@@ -78,6 +79,7 @@ export interface ManagedWebSocketSessionOptions {
 }
 
 export interface WebSocketResponsesRequestOptions {
+  readonly onTransfer?: (txBytes: number, rxBytes: number) => void;
   readonly url: URL;
   readonly headers: Headers;
   readonly body: Record<string, unknown>;
@@ -588,7 +590,7 @@ class ResponsesSession implements TransportSession {
   response: Promise<Response>;
   readonly #bridge: WebSocketBridge;
   readonly #limits: Readonly<Limits>;
-  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage' | 'onControl' | 'onLateControl'>;
+  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage' | 'onControl' | 'onLateControl' | 'onTransfer'>;
   readonly #url: URL;
   #message: string | undefined;
   #pendingBytes: number;
@@ -625,7 +627,7 @@ class ResponsesSession implements TransportSession {
 
   constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string, private readonly persistent = false) {
     this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal,
-      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onControl: options.onControl };
+      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onControl: options.onControl, onTransfer: options.onTransfer };
     this.#onLateControl = options.onLateControl;
     this.#url = url; this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.response = new Promise((resolve) => { this.#resolve = resolve; });
@@ -671,6 +673,7 @@ class ResponsesSession implements TransportSession {
       this.refreshBuffered();
       if (error) this.#fail('WebSocket Responses request send failed');
     });
+    observe(() => this.#options.onTransfer?.(bytes, 0));
     this.refreshBuffered();
     return true;
   }
@@ -756,6 +759,7 @@ class ResponsesSession implements TransportSession {
         this.refreshBuffered();
         if (error) this.#fail('WebSocket Responses request send failed');
       });
+      observe(() => this.#options.onTransfer?.(Buffer.byteLength(message), 0));
       this.refreshBuffered();
       if (!this.#canBuffer(0)) { this.cancelHandshake(503, 'WebSocket send budget exceeded'); return; }
     } catch (error) {
@@ -781,6 +785,7 @@ class ResponsesSession implements TransportSession {
       transportDiagnostic('websocket_message_too_large', 'upstream', this.#limits.maxMessageBytes, buffer.byteLength);
       this.#fail('WebSocket Responses message too large'); return;
     }
+    if (buffer.byteLength) observe(() => this.#options.onTransfer?.(0, buffer.byteLength));
     let event: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(buffer.toString('utf8'));
@@ -1492,7 +1497,10 @@ class BridgeSession {
         this.refreshBuffered();
         if (error) { failed = true; this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_upstream_send_failed' }); dispatch('failed'); this.close(1011, 'WebSocket upstream send failed'); }
       });
-      if (!failed) dispatch('queued');
+      if (!failed) {
+        if (this.#options.onTransfer) observe(() => this.#options.onTransfer!(bytes, 0));
+        dispatch('queued');
+      }
       this.refreshBuffered();
     } catch { this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_upstream_send_failed' }); dispatch('failed'); this.close(1011, 'WebSocket upstream send failed'); }
   }
@@ -1523,9 +1531,10 @@ class BridgeSession {
   #sendDownstream(message: Message, view?: WebSocketMessageView): void {
     const socket = this.#downstream;
     if (!socket || socket.readyState !== 1) { this.close(1011, 'Downstream unavailable'); return; }
-    if (!this.#canBuffer(this.#messageBytes(message) + 14)) { this.close(1013, 'WebSocket send budget exceeded'); return; }
+    const bytes = this.#messageBytes(message);
+    if (!this.#canBuffer(bytes + 14)) { this.close(1013, 'WebSocket send budget exceeded'); return; }
     try {
-      const empty = this.#messageBytes(message) === 0;
+      const empty = bytes === 0;
       let emptyBufferedBefore: number | undefined;
       if (empty && !this.#closing && !this.#downstreamGone && socket.readyState === 1) {
         try { emptyBufferedBefore = socket.getBufferedAmount(); } catch { /* observation must not prevent send */ }
@@ -1542,13 +1551,14 @@ class BridgeSession {
       if (status === -1) {
         // -1 means queued, not refused: never resend this message on drain.
         this.#blocked = true; this.#bridge.backpressure(); this.#upstream?.pause();
-      } else if (status === 0 && this.#messageBytes(message) !== 0) {
+      } else if (status === 0 && !empty) {
         this.#reportExecutionCause({ kind: 'transport_error', code: 'websocket_send_failed' });
         this.#delivery = 'failed'; this.#deliveryCode = 'websocket_send_failed'; this.#publishTransport();
         this.close(1011, 'WebSocket downstream send failed');
         return;
       }
       const sequence = ++this.#outputSequence;
+      if (this.#options.onTransfer && (status !== 0 || emptyAccepted)) observe(() => this.#options.onTransfer!(0, bytes));
       this.#delivery = 'accepted';
       if (status === 0 && !emptyAccepted) this.#uncertainOutput = true;
       if (emptyAccepted && emptyBufferedAfter !== 0) this.#blocked = true;

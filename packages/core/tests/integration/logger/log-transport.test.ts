@@ -521,7 +521,7 @@ test('retention physically removes facts behind a monotonic watermark, preserves
 });
 test('retention yields its write lock and resumes after a committed batch is interrupted', async () => {
   const { db, dbPath, writer } = await fixture();
-  const now = 3 * 86400000;
+  const now = 3 * 86400000 + 500;
   const cutoff = now - 86400000;
   const clock = spyOn(Date, 'now').mockReturnValue(now);
   const cleanupDb = new Database(dbPath);
@@ -537,6 +537,10 @@ test('retention yields its write lock and resumes after a committed batch is int
   const logCount = () => db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM access_logs').get()!.count;
   const factCount = () => db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM request_log_facts WHERE request_id LIKE 'expired-%'").get()!.count;
   try {
+    const edge = { fromId:'route:a', toId:'service:b', edgeKind:'route_service', outcome:'activity', durationMs:0 } as const;
+    const expired = { ...edge, timestamp:cutoff-1, fromId:'route:expired' };
+    writer.recordTopologyEdges([expired, { ...edge, timestamp:cutoff }]);
+    await writer.flush();
     db.run(`WITH RECURSIVE requests(id) AS (VALUES (1) UNION ALL SELECT id+1 FROM requests WHERE id<300)
       INSERT INTO access_logs(request_id,timestamp,method,path,duration,created_at)
       SELECT 'expired-'||id,?,'GET','/test',1,0 FROM requests`, [cutoff - 1]);
@@ -592,6 +596,9 @@ test('retention yields its write lock and resumes after a committed batch is int
     const result = await resumed;
     expect(result.deletedSqliteRecords).toBe(remaining);
     expect(await joinedResumed).toBe(result);
+    writer.recordTopologyEdges([expired]);
+    await writer.flush();
+    expect(db.query('SELECT from_id FROM topology_edge_stats').all()).toEqual([{from_id:'route:a'}]);
     expect(logCount()).toBe(0);
     expect(db.query('SELECT COUNT(*) AS count FROM request_log_facts').get()).toEqual({ count: 0 });
     expect(fileCutoffs).toEqual([cutoff, cutoff]);

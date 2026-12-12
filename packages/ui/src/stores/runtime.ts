@@ -1,26 +1,50 @@
 import { readable, writable } from 'svelte/store';
-import { getRuntimeUpstreams, type RuntimeUpstreamsResponse } from '$api/runtime';
+import { streamRuntimeUpstreams, type RuntimeUpstreamsResponse } from '$api/runtime';
 import { getRuntimeConfig, retryConfigurationPublication, type ConfigurationPublication, type ConfigurationRecovery, type ConfigurationRuntime } from '$api/config';
 import { ApiError } from '$api/client';
 import { servingStatus } from '$components/domain/config/workspace';
 
-// One poll shared by all mounted runtime views; no stale health after a failed read.
+const RECONNECT_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+/** Only a connection that survived this long resets the backoff, so a flapping server still backs off. */
+const RECONNECT_RESET_MS = 10_000;
+/** The master emits once per second; older state is discarded rather than shown as live. */
+const STALE_MS = 5_000;
+
+// One stream shared by all mounted runtime views; a dropped or silent stream discards live state.
 export const runtimeUpstreams = readable<RuntimeUpstreamsResponse | null>(null, (set) => {
   set(null);
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout>;
-  async function refresh() {
+  let delay = RECONNECT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let controller: AbortController | undefined;
+  async function connect() {
+    const current = controller = new AbortController();
+    const openedAt = performance.now();
+    watchdog = setTimeout(() => current.abort(), STALE_MS);
+    let permissionFailure = false;
     try {
-      const response = await getRuntimeUpstreams();
-      if (!stopped) set(response);
-    } catch {
-      if (!stopped) set(null);
-    } finally {
-      if (!stopped) timer = setTimeout(refresh, 5000);
+      for await (const snapshot of streamRuntimeUpstreams(current.signal)) {
+        if (stopped) return;
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => current.abort(), STALE_MS);
+        set(snapshot);
+      }
+    } catch (error) {
+      permissionFailure = error instanceof ApiError && (error.status === 401 || error.status === 403);
     }
+    clearTimeout(watchdog);
+    current.abort();
+    if (stopped) return;
+    set(null);
+    if (permissionFailure) delay = RECONNECT_MAX_MS;
+    else if (performance.now() - openedAt >= RECONNECT_RESET_MS) delay = RECONNECT_MS;
+    timer = setTimeout(connect, delay);
+    delay = Math.min(delay * 2, RECONNECT_MAX_MS);
   }
-  void refresh();
-  return () => { stopped = true; clearTimeout(timer); };
+  void connect();
+  return () => { stopped = true; clearTimeout(timer); clearTimeout(watchdog); controller?.abort(); };
 });
 
 type ActiveRecovery = Pick<ConfigurationRecovery, 'recovery_id' | 'target_revision' | 'state'> & Partial<ConfigurationRecovery>;
@@ -49,8 +73,8 @@ export function publicationRetryKey(operationId: string, revision: number): stri
   return `bungee:publication-retry:${operationId}:${revision}`;
 }
 
-// Dashboard shares the same bounded poll lifecycle as upstream runtime, with a
-// faster interval only while a configuration recovery is active.
+// Dashboard polls configuration runtime, with a faster interval only while a
+// configuration recovery is active.
 export function createPublicationRecoveryStore({ staleAfterMs = 8000, readTimeoutMs = 8000 } = {}) {
   let state: PublicationRecoveryState = { readStatus: 'loading', runtime: null, fresh: false, updatedAt: null, publication: null, accepted: null, pending: false, notice: null };
   let stopped = true;

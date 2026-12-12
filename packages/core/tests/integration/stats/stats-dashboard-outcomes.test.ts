@@ -230,4 +230,83 @@ describe('dashboard request results and native attempt facts',()=>{
     const active=dto.history.requests.findIndex((count:number)=>count>0);expect(dto.history.successRate[active]).toBe(100);expect(dto.history.failureRate[active]).toBe(0);
     expect(dto.upstreams[0]).toMatchObject({successRate:100,failureRate:0,cancelledRequests:1,transportCounts:{cancelled:1}});
   });
+  test('aggregates topology evidence across plugin dispatch, native edges, activity-only recency and client addresses', async () => {
+    const { writer, query } = service();
+    const end = base + 120_000;
+    const clock = spyOn(Date, 'now').mockReturnValue(end);
+    try {
+      writer.recordTopologyEdges([
+        { timestamp: base + 1_000, fromId: 'route:r-agy', toId: 'route:r-openai', edgeKind: 'route_route', pluginName: 'agy-router', outcome: 'succeeded', durationMs: 120 },
+        { timestamp: base + 15_000, fromId: 'route:r-agy', toId: 'route:r-openai', edgeKind: 'route_route', pluginName: 'agy-router', outcome: 'failed', durationMs: 280 },
+        { timestamp: base + 65_000, fromId: 'route:r-agy', toId: 'route:r-openai', edgeKind: 'route_route', pluginName: 'agy-router', outcome: 'cancelled', durationMs: 50 },
+        { timestamp: base + 65_000, fromId: 'route:r-openai', toId: 'service:svc-oai', edgeKind: 'route_service', outcome: 'succeeded', durationMs: 90 },
+        // Activity proves an edge was seen: it refreshes only last_seen_at and adds no request or latency.
+        { timestamp: base + 100_000, fromId: 'route:r-agy', toId: 'route:r-openai', edgeKind: 'route_route', pluginName: 'agy-router', outcome: 'activity', durationMs: 700 },
+        { timestamp: base + 110_000, fromId: 'route:r-openai', toId: 'service:svc-activity', edgeKind: 'route_service', outcome: 'activity', durationMs: 0 },
+        { timestamp: base + 111_000, fromId: 'client:203.0.113.7', toId: 'route:r-agy', edgeKind: 'client_route', outcome: 'succeeded', durationMs: 12 },
+      ]);
+      await writer.flush();
+      const response = await new StatsHandler(query).getDashboard(new Request('http://localhost/api/stats/dashboard?range=1h'));
+      expect(response.status).toBe(200);
+      const dto = await response.json();
+      expect(dto.topologyEdges).toEqual({
+        limit: 1000,
+        truncated: false,
+        rows: [
+          {
+            fromId: 'client:203.0.113.7',
+            toId: 'route:r-agy',
+            edgeKind: 'client_route',
+            pluginName: '',
+            totalCount: 1,
+            successCount: 1,
+            failedCount: 0,
+            cancelledCount: 0,
+            avgDurationMs: 12,
+            failureRate: 0,
+            lastSeenAt: base + 111_000,
+          },
+          {
+            fromId: 'route:r-openai',
+            toId: 'service:svc-activity',
+            edgeKind: 'route_service',
+            pluginName: '',
+            totalCount: 0,
+            successCount: 0,
+            failedCount: 0,
+            cancelledCount: 0,
+            avgDurationMs: 0,
+            failureRate: null,
+            lastSeenAt: base + 110_000,
+          },
+          {
+            fromId: 'route:r-agy',
+            toId: 'route:r-openai',
+            edgeKind: 'route_route',
+            pluginName: 'agy-router',
+            totalCount: 3,
+            successCount: 1,
+            failedCount: 1,
+            cancelledCount: 1,
+            avgDurationMs: 150,
+            failureRate: 50,
+            lastSeenAt: base + 100_000,
+          },
+          {
+            fromId: 'route:r-openai',
+            toId: 'service:svc-oai',
+            edgeKind: 'route_service',
+            pluginName: '',
+            totalCount: 1,
+            successCount: 1,
+            failedCount: 0,
+            cancelledCount: 0,
+            avgDurationMs: 90,
+            failureRate: 0,
+            lastSeenAt: base + 65_000,
+          },
+        ],
+      });
+    } finally { clock.mockRestore(); }
+  });
 });

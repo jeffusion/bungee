@@ -423,7 +423,7 @@ export class BodySource {
       },
     });handles.set(handle,this);return handle;
   }
-  take(): BodyInit | null {
+  take(onChunk?: (bytes: number) => void): BodyInit | null {
     if(this.bytes)return this.bytes as BodyInit;
     if(!this.source){if(this.output && !this.output.locked)return this.output;return null;}
     if(this.consumed)throw new BodyProcessingError(503,'body_not_replayable');
@@ -435,6 +435,7 @@ export class BodySource {
         reader.releaseLock();this.wireReader=undefined;controller.close();return;}
         count+=part.value.byteLength;if((this.identity.direction==='request' || this.mandatory) && count>this.maxBytes)throw new BodyProcessingError(413,'request_body_too_large',this.maxBytes,count);
         this.append(part.value);controller.enqueue(part.value);
+        if (part.value.byteLength) onChunk?.(part.value.byteLength);
       }catch(error){if(error instanceof BodyProcessingError)this.lastError=error;this.eventSession?.end(error);this.rejectEOF(error);await this.cancelReading(error).catch(()=>undefined);try{controller.error(error);}catch{}}},
       cancel:reason=>this.cancelReading(reason),
     },{highWaterMark:0});sources.set(output,this);this.output=output;return output;

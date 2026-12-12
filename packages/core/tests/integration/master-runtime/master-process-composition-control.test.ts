@@ -479,11 +479,21 @@ test('composition retains ACKed serving/draining snapshots and installs the peer
     }
     current = snapshot(7, true, 'current-7');
     current = snapshot(7);
+    const stream: Response = await publicManagementOptions.controlApi.handle(new Request('http://localhost/api/runtime/upstreams', {
+      headers: { Accept: 'text/event-stream' },
+    }));
+    expect(stream.headers.get('content-type')).toStartWith('text/event-stream');
+    const reader = stream.body!.getReader();
+    const frame = new TextDecoder().decode((await reader.read()).value);
+    expect(frame).toStartWith('data:');
+    expect(frame).toEndWith('\n\n');
+    expect(JSON.parse(frame.slice(5))).toMatchObject({ schema: 'bungee-runtime-upstreams-v1' });
     blockRuntimeSnapshot = true;
     const inFlightRuntimeResponse = publicManagementOptions.controlApi.handle(new Request('http://localhost/api/runtime/upstreams'));
     await new Promise<void>((resolve) => { snapshotStarted = resolve; });
     blockRuntimeShutdown = true;
     const shutdown = handle.shutdown();
+    expect((await reader.read()).done).toBe(true);
     const stoppedRuntimeResponse = await publicManagementOptions.controlApi.handle(new Request('http://localhost/api/runtime/upstreams'));
     expect(await stoppedRuntimeResponse.json()).toMatchObject({ availability: 'unknown', reason: 'runtime_unavailable' });
     expect(await (await inFlightRuntimeResponse).json()).toMatchObject({ availability: 'unknown', reason: 'runtime_unavailable' });

@@ -1,6 +1,8 @@
 import { validateDigest } from '../config-storage/repository-validation';
 import { isLowercaseUuid } from '../config-storage/validation';
 import {
+  type RuntimeEdgeKind,
+  type RuntimeStateEdgeRecord,
   type RuntimeStateStore,
   MAX_RUNTIME_STATE_SNAPSHOT_RECORDS,
   RuntimeStateSnapshotError,
@@ -18,7 +20,10 @@ export interface WorkerRuntimeSnapshotRecord {
   readonly upstream_id: string;
   /** Circuit-breaker state only; this is not proof of an active health probe. */
   readonly circuit_state: WorkerRuntimeCircuitState;
+  /** Requests in flight; WebSocket connections are load for upstream selection but are reported separately. */
   readonly active_request_count: number;
+  /** WebSocket connections in flight; present only while there is at least one. */
+  readonly active_connections?: number;
   readonly last_used_time: number | null;
   readonly last_failure_time: number | null;
   readonly consecutive_failures: number;
@@ -40,9 +45,12 @@ export interface WorkerRuntimeSnapshotIdentity {
   readonly plugin_catalog_hash: string;
 }
 
+export type WorkerRuntimeEdgeRecord = RuntimeStateEdgeRecord;
+
 export interface WorkerRuntimeSnapshotComplete {
   readonly kind: 'complete';
   readonly records: readonly WorkerRuntimeSnapshotRecord[];
+  readonly edges?: readonly WorkerRuntimeEdgeRecord[];
 }
 
 export type WorkerRuntimeSnapshotOverflowReason = 'record_count' | 'payload_bytes';
@@ -88,12 +96,17 @@ const ROOT_KEYS = [
   'worker_instance_id', 'worker_slot',
 ] as const;
 const COMPLETE_RESULT_KEYS = ['kind', 'records'] as const;
+const COMPLETE_RESULT_WITH_EDGES_KEYS = ['edges', 'kind', 'records'] as const;
+const EDGE_KEYS = ['active_request_count', 'edge_kind', 'from_id', 'plugin_name', 'to_id'] as const;
+const EDGE_ACTIVITY_KEYS = ['active_request_count', 'edge_kind', 'from_id', 'last_activity_at', 'plugin_name', 'rx_bytes', 'to_id', 'tx_bytes'] as const;
+const EDGE_KINDS = new Set<RuntimeEdgeKind>(['client_route', 'route_route', 'route_service', 'service_service', 'route_endpoint', 'service_endpoint']);
 const OVERFLOW_RESULT_KEYS = ['kind', 'reason', 'upstream_count'] as const;
 const RECORD_KEYS = [
   'active_request_count', 'circuit_state', 'consecutive_failures', 'consecutive_successes',
   'health_check_failures', 'health_check_successes', 'last_failure_time', 'last_used_time',
   'recovery_attempt_count', 'state_key', 'upstream_id',
 ] as const;
+const RECORD_WITH_CONNECTIONS_KEYS = [...RECORD_KEYS, 'active_connections'] as const;
 const CIRCUIT_STATES = new Set<WorkerRuntimeCircuitState>(['HEALTHY', 'UNHEALTHY', 'HALF_OPEN']);
 
 function invalid(message: string, cause?: unknown): never {
@@ -140,9 +153,35 @@ function nullableEpoch(value: Record<string, unknown>, key: string): number | nu
   return value[key] === null ? null : epoch(value, key);
 }
 
+function normalizeEdge(value: unknown, index: number): WorkerRuntimeEdgeRecord {
+  const input = plain(value);
+  // Traffic or one continuous activity window, never a partial window.
+  const hasActivity = 'last_activity_at' in input || 'tx_bytes' in input || 'rx_bytes' in input;
+  exact(input, hasActivity ? EDGE_ACTIVITY_KEYS : EDGE_KEYS);
+  const edgeKind = text(input, 'edge_kind') as RuntimeEdgeKind;
+  if (!EDGE_KINDS.has(edgeKind)) invalid(`result.edges[${index}].edge_kind is invalid`);
+  const pluginName = input.plugin_name;
+  if (typeof pluginName !== 'string') invalid(`result.edges[${index}].plugin_name must be a string`);
+  const activeRequestCount = safeInteger(input, 'active_request_count', 0);
+  if (activeRequestCount === 0 && !hasActivity) invalid(`result.edges[${index}] carries neither traffic nor activity`);
+  return {
+    from_id: text(input, 'from_id'),
+    to_id: text(input, 'to_id'),
+    edge_kind: edgeKind,
+    plugin_name: pluginName,
+    active_request_count: activeRequestCount,
+    ...(hasActivity ? {
+      last_activity_at: epoch(input, 'last_activity_at'),
+      tx_bytes: safeInteger(input, 'tx_bytes', 0),
+      rx_bytes: safeInteger(input, 'rx_bytes', 0),
+    } : {}),
+  };
+}
+
 function normalizeRecord(value: unknown, index: number): WorkerRuntimeSnapshotRecord {
   const input = plain(value);
-  exact(input, RECORD_KEYS);
+  const hasConnections = 'active_connections' in input;
+  exact(input, hasConnections ? RECORD_WITH_CONNECTIONS_KEYS : RECORD_KEYS);
   const stateKey = text(input, 'state_key');
   const upstreamId = text(input, 'upstream_id');
   const circuitState = text(input, 'circuit_state') as WorkerRuntimeCircuitState;
@@ -152,6 +191,7 @@ function normalizeRecord(value: unknown, index: number): WorkerRuntimeSnapshotRe
     upstream_id: upstreamId,
     circuit_state: circuitState,
     active_request_count: safeInteger(input, 'active_request_count', 0),
+    ...(hasConnections ? { active_connections: safeInteger(input, 'active_connections', 1) } : {}),
     last_used_time: nullableEpoch(input, 'last_used_time'),
     last_failure_time: nullableEpoch(input, 'last_failure_time'),
     consecutive_failures: safeInteger(input, 'consecutive_failures', 0),
@@ -202,7 +242,7 @@ function normalizeRoot(value: unknown): WorkerRuntimeSnapshot {
   const resultInput = plain(input.result);
   let result: WorkerRuntimeSnapshotResult;
   if (resultInput.kind === 'complete') {
-    exact(resultInput, COMPLETE_RESULT_KEYS);
+    exact(resultInput, 'edges' in resultInput ? COMPLETE_RESULT_WITH_EDGES_KEYS : COMPLETE_RESULT_KEYS);
     if (!Array.isArray(resultInput.records)) invalid('result.records must be an array');
     // Check cardinality before touching any record; hostile entries stay unread.
     if (resultInput.records.length > MAX_WORKER_RUNTIME_SNAPSHOT_RECORDS) {
@@ -215,7 +255,15 @@ function normalizeRoot(value: unknown): WorkerRuntimeSnapshot {
       if (seen.has(key)) invalid('records contain a duplicate state_key/upstream_id pair');
       seen.add(key);
     }
-    result = { kind: 'complete', records };
+    let edges: WorkerRuntimeEdgeRecord[] | undefined;
+    if ('edges' in resultInput) {
+      if (!Array.isArray(resultInput.edges)) invalid('result.edges must be an array');
+      if (resultInput.edges.length > MAX_WORKER_RUNTIME_SNAPSHOT_RECORDS) {
+        return overflowRoot(identity, 'record_count', resultInput.edges.length);
+      }
+      edges = resultInput.edges.map((edge, index) => normalizeEdge(edge, index));
+    }
+    result = edges?.length ? { kind: 'complete', records, edges } : { kind: 'complete', records };
   } else if (resultInput.kind === 'overflow') {
     exact(resultInput, OVERFLOW_RESULT_KEYS);
     const reason = resultInput.reason;
@@ -244,6 +292,10 @@ function freezeSnapshot(snapshot: WorkerRuntimeSnapshot): WorkerRuntimeSnapshot 
   if (snapshot.result.kind === 'complete') {
     Object.freeze(snapshot.result.records);
     for (const record of snapshot.result.records) Object.freeze(record);
+    if (snapshot.result.edges) {
+      Object.freeze(snapshot.result.edges);
+      for (const edge of snapshot.result.edges) Object.freeze(edge);
+    }
   }
   return Object.freeze(snapshot);
 }
@@ -288,7 +340,7 @@ export function createWorkerRuntimeSnapshotFromState(input: WorkerRuntimeSnapsho
   return normalizeWorkerRuntimeSnapshotBody({
     schema: WORKER_RUNTIME_SNAPSHOT_SCHEMA,
     ...input,
-    result: { kind: 'complete', records: runtime.records },
+    result: runtime.edges?.length ? { kind: 'complete', records: runtime.records, edges: runtime.edges } : { kind: 'complete', records: runtime.records },
   });
 }
 

@@ -27,6 +27,13 @@ import { getTrustedDataIdentity, getTrustedServingTarget, parseWorkerTransportSe
 import { isLowercaseUuid } from '../config-storage/validation';
 import { getWorkerPluginStorageFactory } from './runtime-dependencies';
 import type { PluginServiceHost } from '../plugin-services';
+import { logger } from '../logger';
+
+/** Storage reports this when its worker thread exit is unconfirmed; it must never read as released. */
+function isUnreleasedResource(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'resourceUnreleased' in error
+    && (error as { resourceUnreleased?: unknown }).resourceUnreleased === true;
+}
 
 type RuntimeStateTarget = {
   readonly revision: number;
@@ -79,7 +86,11 @@ export type ProductionResources = {
   createRuntimeState(config: AppConfig, options?: { readonly startHealthChecks?: boolean }): RuntimeStateStore;
   cleanupRuntimeState(state: RuntimeStateStore): void;
   readonly requestLogging?: RequestLoggerDependencies;
-  initializeRequestLogging?(signal?: AbortSignal): Promise<void>;
+  /**
+   * Opens the access-log storage, which also carries topology history. History keeps no client
+   * address unless the request-log collector is active (`requestLogging`).
+   */
+  initializeRequestLogging?(signal?: AbortSignal, requestLogging?: boolean): Promise<void>;
   initializePluginContext(): void;
   cleanupPluginContexts(): Promise<void>;
   initializePluginRuntime(config: AppConfig, activatedPluginNames: readonly string[], services?: PluginServiceHost, beforeBootstrap?: (signal: AbortSignal) => Promise<void>, signal?: AbortSignal): Promise<{
@@ -216,7 +227,15 @@ export function createConfigWorkerLifecycle(
           throw new ConfigWorkerLifecycleReadinessError(readiness.failed);
         }
         const loggingEnabled = hasRequestLogCollector(gatewayHooks());
-        if (loggingEnabled) await resources.initializeRequestLogging?.(shutdownSignal);
+        // Topology history needs this storage even without request logging, where an ordinary
+        // storage failure only degrades history. A cancelled start or an unreleased storage
+        // thread still fails it.
+        try { await resources.initializeRequestLogging?.(shutdownSignal, loggingEnabled); }
+        catch (error) {
+          if (loggingEnabled || shutdownSignal.aborted || isUnreleasedResource(error)) throw error;
+          // The raw error can carry storage paths, so only the fact is reported.
+          logger.warn('Topology history storage unavailable');
+        }
         shutdownSignal.throwIfAborted();
         const requestLogging = loggingEnabled ? resources.requestLogging : undefined;
         const fetchHandler: WebSocketFetch = async (request, nativeServer) => {
@@ -344,7 +363,7 @@ export function createConfigWorkerLifecycle(
           plugin_status: pluginRuntime.status,
         };
       } catch (error) {
-        let cleanupFailed = error instanceof PluginRuntimeInitializationCleanupError;
+        let cleanupFailed = error instanceof PluginRuntimeInitializationCleanupError || isUnreleasedResource(error);
         const failures: unknown[] = [error];
         let observationEnded = server === null;
         if (server !== null) {
@@ -439,22 +458,23 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
   const requestHandler = await import('../worker/request/handler');
   let accessLog: Awaited<ReturnType<typeof createAsyncAccessLog>> | undefined;
   let openingLog: Promise<void> | undefined;
+  let requestLoggingEnabled = false;
   const accessLogPath = process.env.BUNGEE_ACCESS_DB_PATH ?? join(process.cwd(), 'logs', 'access.db');
   const logDirectory = dirname(accessLogPath);
   const bodyStorage = new BodyStorageManager({}, process.env.BUNGEE_BODY_LOG_DIR ?? join(logDirectory, 'bodies'));
   const headerStorage = new HeaderStorageManager({}, process.env.BUNGEE_HEADER_LOG_DIR ?? join(logDirectory, 'headers'));
   return {
-    initializeRequestLogging(signal?: AbortSignal) {
+    initializeRequestLogging(signal?: AbortSignal, requestLogging = false) {
       return openingLog ??= (async () => {
-        const plugins = pluginRuntime.getPluginRegistry()?.getAllPluginStateSnapshots();
-        if (!plugins || ![...plugins.values()].some(plugin => plugin.persistedEnabled === 'enabled'
-          && plugin.manifest?.capabilities?.includes('requestLogging'))) return;
+        // The live collector, not the plugin registry, decides what request logging may store.
+        requestLoggingEnabled = requestLogging;
+        // Topology history needs only the database; the file sink belongs to request logging.
         accessLog = await createAsyncAccessLog(accessLogPath, process.env.BUNGEE_FILE_LOG_DIR ?? logDirectory,
-          { role: 'worker', optionalStorage: true, signal });
+          { role: 'worker', optionalStorage: true, signal, fileStorage: requestLogging });
       })();
     },
     get requestLogging() {
-      if (!accessLog || (!accessLog.databaseAvailable && !accessLog.fileAvailable)) return undefined;
+      if (!requestLoggingEnabled || !accessLog || (!accessLog.databaseAvailable && !accessLog.fileAvailable)) return undefined;
       return { ownerId, accessLogWriter: accessLog.databaseAvailable ? accessLog : undefined,
         fileLogWriter: accessLog.fileAvailable ? { write: accessLog.writeFinalAttempt } : undefined,
         bodyStorage, headerStorage };
@@ -468,7 +488,15 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
         retentionDays: body?.retention_days ?? current.retentionDays,
       });
     },
-    createRuntimeState: createRuntimeStateStore,
+    // Every production version, including prepared hot updates, reports topology history through this sink.
+    createRuntimeState(config, options) {
+      const state = createRuntimeStateStore(config, options);
+      // Without the collector, history proves only that a route was reached: the client address
+      // never crosses into the observability worker, while per-route counts stay.
+      state.setTopologyWriter(entries => accessLog?.recordTopologyEdges?.(requestLoggingEnabled ? entries
+        : entries.map(entry => entry.edgeKind === 'client_route' ? { ...entry, fromId: 'client:unknown' } : entry)));
+      return state;
+    },
     cleanupRuntimeState: state => state.cleanup(),
     initializePluginContext() {
       pluginContexts.initializePluginContextManager(getWorkerPluginStorageFactory());

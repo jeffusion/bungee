@@ -75,6 +75,7 @@ export type ConfigControlApiOptions = {
   readonly isMutationReady: () => boolean | ConfigControlMutationReadiness;
   readonly publicationBlockingReason?: () => string | null;
   readonly runtimeUpstreams?: () => Promise<Response>;
+  readonly streamUpstreams?: (request: Request, authorized: () => Promise<boolean>) => Response;
   readonly pluginCatalogApi?: {
     matches(path: string): boolean;
     handle(request: Request, snapshot: RepositorySnapshot): Promise<Response>;
@@ -1301,6 +1302,12 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
             routes: buildRouteBodyPlans(snapshot.aggregate) });
         }
         if (path === '/api/runtime/upstreams' && request.method === 'GET') {
+          if (request.headers.get('accept')?.toLowerCase() === 'text/event-stream') {
+            const auth = serializedOptions.managementAuth!;
+            if (!serializedOptions.streamUpstreams) return json({ error: 'runtime_unavailable' }, 503);
+            // Reauthorize the bound session without counting background pushes as user activity.
+            return serializedOptions.streamUpstreams(request, () => auth.authorized(request, 'config.read'));
+          }
           return serializedOptions.runtimeUpstreams === undefined
             ? json({ error: 'runtime_unavailable' }, 503)
             : await serializedOptions.runtimeUpstreams();

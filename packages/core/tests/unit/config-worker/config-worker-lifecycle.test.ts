@@ -129,6 +129,23 @@ function fixture(options: {
 }
 
 describe('config worker Bun lifecycle', () => {
+  test('optional topology storage may be unavailable, but cannot leave an unowned worker', async () => {
+    const unavailable = fixture();
+    unavailable.resources.initializeRequestLogging = async () => { throw new Error('storage unavailable'); };
+    const lifecycle = createTestLifecycle(async () => unavailable.resources);
+    const started = await lifecycle.start(config, startCurrentMessage());
+    await lifecycle.stop(started.handle);
+
+    const unreleased = fixture();
+    unreleased.resources.initializeRequestLogging = async () => {
+      throw Object.assign(new Error('worker exit unknown'), { resourceUnreleased: true });
+    };
+    const blocked = createTestLifecycle(async () => unreleased.resources);
+    await expect(blocked.start(config, startCurrentMessage())).rejects.toBeInstanceOf(ConfigWorkerLifecycleCleanupError);
+    expect(unreleased.calls).not.toContain('serve');
+    expect(unreleased.calls).toContain('cleanup-runtime');
+  });
+
   test('initializes resources in order before publishing the loopback port', async () => {
     const testFixture = fixture();
     const lifecycle = createTestLifecycle(async () => testFixture.resources);

@@ -64,6 +64,7 @@ export {
 } from './worker-runtime-snapshot';
 export type {
   WorkerRuntimeCircuitState,
+  WorkerRuntimeEdgeRecord,
   WorkerRuntimeSnapshot,
   WorkerRuntimeSnapshotComplete,
   WorkerRuntimeSnapshotErrorCode,

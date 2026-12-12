@@ -92,6 +92,8 @@ export interface ProxyAttemptOptions {
   readonly beforeReuse?:(identity:import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
   readonly beforeSend?: (target: { url: string; model: string | null; body: unknown }) => Promise<void>;
   readonly onRequestDispatch?: () => void;
+  readonly onUpstreamExecution?: () => void;
+  readonly onTransfer?: (txBytes: number, rxBytes: number) => void;
   readonly takePhysicalBudget?: () => void;
   /** The request orchestrator owns Service/root failure and finally hooks. */
   readonly managesRequestLifecycle?:boolean;
@@ -899,7 +901,7 @@ export async function executeForward(
     || (requestSignal?.aborted === true && error === requestSignal.reason)
     || (attemptController.signal.aborted && error === attemptController.signal.reason)
     || (deadlineController.signal.aborted && error === deadlineController.signal.reason);
-  const trackResponseWire = (source: ReadableStream<Uint8Array>,onRead?:()=>void): ReadableStream<Uint8Array> => {
+  const trackResponseWire = (source: ReadableStream<Uint8Array>,onRead?:()=>void, onChunk?: (bytes: number) => void): ReadableStream<Uint8Array> => {
     const wireReader = source.getReader();
     let finishWire!: () => void; let failWire!: (error:unknown) => void;
     const wireTeardown = new Promise<void>((resolve,reject) => {finishWire=resolve;failWire=reject;});
@@ -925,7 +927,10 @@ export async function executeForward(
             if (failure) failWire(failure.error);
             else finishWire();
             controller.close();
-          } else controller.enqueue(part.value);
+          } else {
+            controller.enqueue(part.value);
+            if (part.value.byteLength) onChunk?.(part.value.byteLength);
+          }
         } catch (error) {
           if (wireCancelling) return;
           const lockFailure = releaseWireReader();
@@ -1210,7 +1215,9 @@ export async function executeForward(
       await attemptOptions?.beforeSend?.({ url: finalTargetUrl.href,
         model: null,
         body: immutableSnapshot(finalBody) });
-      if (!requestWrite && !['GET','HEAD'].includes(requestSnapshot.method)) fetchOptions.body = requestSnapshot.bodySource?.take() ?? requestSnapshot.body ?? null;
+      if (!requestWrite && !['GET','HEAD'].includes(requestSnapshot.method)) {
+        fetchOptions.body = requestSnapshot.bodySource?.take(bytes => attemptOptions?.onTransfer?.(bytes, 0)) ?? requestSnapshot.body ?? null;
+      }
       if (requestWrite && !['GET','HEAD'].includes(requestSnapshot.method)) {
         fetchOptions.body = JSON.stringify(finalBody);
         if(requestOverride)fetchHeaders.set('content-type','application/json');
@@ -1218,6 +1225,10 @@ export async function executeForward(
           throw new BodyProcessingError(413,'request_body_too_large');
         const outputLease=new BodyBufferLease();responseBodyOwners.push(outputLease);outputLease.add(Buffer.byteLength(fetchOptions.body as string));
       }
+      const payload = fetchOptions.body;
+      const bufferedBytes = typeof payload === 'string' ? Buffer.byteLength(payload)
+        : ArrayBuffer.isView(payload) || payload instanceof ArrayBuffer ? payload.byteLength
+        : payload instanceof Blob ? payload.size : 0;
       reconcileEntityHeaders(fetchHeaders,fetchOptions.body ?? null,requestWrite);
       attemptContext.headers = headersToRecord(fetchHeaders);
       attemptContext.body = finalBody;
@@ -1274,7 +1285,11 @@ export async function executeForward(
         for (const name of ['content-length','content-encoding','transfer-encoding','sec-websocket-key','sec-websocket-version','sec-websocket-protocol']) fetchHeaders.delete(name);
         let upstreamWaitPhase: ReturnType<RequestLogger['startPhase']> | undefined;
         const nativeOptions = {url:finalTargetUrl,headers:fetchHeaders,body:finalBody,signal:attemptSignal,
-          onExecution: () => reqLogger?.beginExecution('websocket'),
+          onTransfer: attemptOptions.onTransfer,
+          onExecution: () => {
+            attemptOptions.onUpstreamExecution?.();
+            reqLogger?.beginExecution('websocket');
+          },
           onDispatch: () => {
             if (persistentNative) {
               throwIfAttemptCannotDispatch();
@@ -1296,10 +1311,13 @@ export async function executeForward(
       } else {
         reqLogger?.startPhase('upstream_response_wait');
         reqLogger?.beginExecution('http');
+        attemptOptions?.onUpstreamExecution?.();
         proxyRes = await abortable(fetch(finalTargetUrl.href, fetchOptions).then(response => {
           reqLogger?.recordUpstreamResponse(response.status);
           return response;
         }), attemptSignal, late => late.body, attemptOptions?.trackBackgroundSettlement);
+        // A rejected fetch is not evidence that a buffered body left the gateway.
+        attemptOptions?.onTransfer?.(bufferedBytes, 0);
       }
       if (!attemptOptions?.nativeWebSocket) responsePhase = reqLogger?.startPhase('response_processing');
       upstreamResponse = proxyRes;
@@ -1392,7 +1410,9 @@ export async function executeForward(
     let originalConsumed=proxyRes.body===null;
     let rawRepresentationChanged=false;
     if(proxyRes.body){
-      const tracked=new Response(trackResponseWire(proxyRes.body,()=>{originalConsumed=true;}),{status:proxyRes.status,statusText:proxyRes.statusText,headers:proxyRes.headers});
+      // Native WebSocket payloads were already metered before conversion to SSE.
+      const onChunk = attemptOptions?.nativeWebSocket ? undefined : (bytes: number) => attemptOptions?.onTransfer?.(0, bytes);
+      const tracked=new Response(trackResponseWire(proxyRes.body,()=>{originalConsumed=true;},onChunk),{status:proxyRes.status,statusText:proxyRes.statusText,headers:proxyRes.headers});
       for(const key of ['url','redirected','type'] as const)Object.defineProperty(tracked,key,{value:proxyRes[key]});
       proxyRes=tracked;
     }
