@@ -85,6 +85,9 @@ export interface HandleRequestRuntimeContext {
   websocketBridge?: import('../websocket').WebSocketBridge;
   nativeResponses?: import('../websocket/transport').NativeResponsesTurn;
   onNativeExecutionMetadata?: (metadata: RequestLogExecutionMetadata) => void;
+  /** The running native generation's control-frame sender; undefined once the generation ends. */
+  onNativeControl?: (send: ((payload: Record<string, unknown>) => boolean) | undefined) => void;
+  onNativeLateControl?: (event: Record<string, unknown>) => void;
   crossModelHistory?: import('./contracts').DispatchRequestPreparationInput['crossModelHistory'];
   skipEntryRate?: boolean;
   /** Host session receives the codec's logical history without re-reading the request body. */
@@ -1050,8 +1053,10 @@ async function executeHttpRequestInternal(
             const rawCompletion = result.streamCompletionState?.completion ?? result.completion;
             outcome = await awaitProtocolCompletion(rawCompletion, req.signal);
             const nativeTurn = runtimeContext?.nativeResponses;
-            const nativeEOF = result.responseOrigin === 'upstream' && outcome.status === 'completed' && !req.signal.aborted
-              && nativeTurn?.connection.markHostCompleted(nativeTurn.turnId) === true;
+            // An interrupted turn ended by its own terminal event keeps the persistent socket reusable.
+            const nativeEOF = result.responseOrigin === 'upstream'
+              && (outcome.status === 'completed' || outcome.status === 'incomplete' || outcome.status === 'cancelled')
+              && !req.signal.aborted && nativeTurn?.connection.markHostCompleted(nativeTurn.turnId) === true;
             // Wire EOF may precede accounting, but settlement awaits both.
             if (result.observationCompletion || nativeEOF) { try { controller.close(); } catch { /* Client already left. */ } closed = true; }
             await result.observationCompletion;
@@ -1599,6 +1604,7 @@ async function executeHttpRequestInternal(
               websocketBridge: runtimeContext?.websocketBridge,
               nativeWebSocket: runtimeContext?.transport === 'websocket' && route.websocket?.enabled === true && (dispatch.protocol ?? 'responses') === 'responses',
               nativeResponses: nativePath && trustedIdentity ? nativeResponses : undefined,
+              onNativeControl: runtimeContext?.onNativeControl, onNativeLateControl: runtimeContext?.onNativeLateControl,
               nativeResponsesScope: nativePath && trustedIdentity ? JSON.stringify([
                 dispatch.entryRouteId ?? entryRoute.id ?? entryRoute.path, route.id ?? currentRouteId,
                 serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,

@@ -21,6 +21,7 @@ type ObserveResponse = (message: string, failure: HostedErrorOutcome | undefined
 type SendResponse = (message: unknown, failure?: HostedErrorOutcome, onQueued?: () => void) => Promise<void>;
 const TERMINALS = new Set(['response.completed','response.incomplete','response.failed','response.cancelled']);
 const RESPONSE_CANCELLED = new Error('response.cancel');
+const RESPONSE_INTERRUPTED = new Error('response.interrupt');
 
 const DIAGNOSTIC_NAMES = new Set(['Error', 'TypeError', 'SyntaxError', 'RangeError', 'AggregateError',
   'AbortError', 'TimeoutError', 'BodyProcessingError', 'DataAdmissionError', 'ResponsesCodecError', 'UpstreamNetworkError', 'UpstreamTimeoutError']);
@@ -95,6 +96,7 @@ function generationError(payload: unknown): {code: string; type: string; details
 /** One connection owns one active logical generation; the transport owns all queues. */
 export class ResponsesWebSocketSession {
   private active:AbortController|undefined;
+  private activeControl:((payload:Record<string,unknown>)=>boolean)|undefined;
   private readonly connectionId=randomUUID();
   private readonly activeTurns=new Set<Promise<void>>();
   private uncleanFailure:unknown;
@@ -142,6 +144,15 @@ export class ResponsesWebSocketSession {
       if(!this.active)return reject('codex_router_no_active_response');
       this.active.abort(RESPONSE_CANCELLED);return;
     }
+    if(value.type==='response.interrupt'){
+      if((value.response_id!==undefined && (typeof value.response_id!=='string' || !value.response_id || value.response_id.length>256))
+        || (value.mode!==undefined && (typeof value.mode!=='string' || !value.mode || value.mode.length>128)))return reject('codex_router_invalid_websocket_event');
+      // Without a running turn the interrupt has nothing to stop: it must not disturb the connection.
+      if(!this.active)return;
+      // A live native turn receives the frame itself, so the provider ends it with its own terminal event.
+      if(this.activeControl?.(value))return;
+      this.active.abort(RESPONSE_INTERRUPTED);return;
+    }
     if(value.type!=='response.create'){
       // Client event types are diagnostic identifiers; free-form payloads can carry prompts or credentials.
       try {
@@ -154,7 +165,7 @@ export class ResponsesWebSocketSession {
     }
     if(this.active)return reject('codex_router_response_busy',409);
     const controller=new AbortController();this.active=controller;
-    const releaseActive = () => { if (this.active === controller) this.active = undefined; };
+    const releaseActive = () => { if (this.active === controller) { this.active = undefined; this.activeControl = undefined; } };
     // Reserve the generation synchronously before starting any asynchronous work.
     const turn=this.generate(session,send,value,requestId,AbortSignal.any([session.signal,controller.signal]),releaseActive,operationId,connectionId,
        this.input.logging && this.input.config.logging?.body?.enabled && this.input.logging.captureBody !== false ? message : undefined,onExecutionMetadata).finally(releaseActive);
@@ -176,6 +187,8 @@ export class ResponsesWebSocketSession {
     let terminalSent = false;
     let completed = false;
     let nativeFinish: Promise<void> | undefined;
+    // This generation stops owning the connection's control channel once its terminal frame is sent.
+    let owning = true;
     // The gateway reports the real body settlement; an unreported settlement is
     // never treated as clean, so a version slot cannot be reclaimed on a guess.
     const turnBodySettled = Promise.withResolvers<BodySettlementOutcome>();
@@ -206,12 +219,27 @@ export class ResponsesWebSocketSession {
     };
     const finishTerminal = () => {
       terminalSent = true;
+      owning = false;
       // Native turn ownership changes synchronously; keep awaiting its close in finally.
       void commitNative().catch(() => undefined);
       releaseActive();
     };
     const publish = () => {
       try { onExecutionMetadata?.({ ...inner, syntheticTerminal, settled: outerFinished && inner.settled, executionCause: executionCause ?? inner.executionCause ?? fallbackCause }); } catch { /* logging only */ }
+    };
+    // An acknowledgement after the terminal event follows the terminal frame instead of preceding it.
+    let lateControls: Record<string, unknown>[] | undefined = [];
+    let lateControlDirect = false;
+    const flushLateControls = () => {
+      const pending = lateControls; lateControls = undefined;
+      for (const event of pending ?? []) void session.send(JSON.stringify(event)).catch(() => undefined);
+      // Later acknowledgements belong to no running generation; they are forwarded as they arrive.
+      lateControlDirect = true;
+    };
+    const receiveLateControl = (event: Record<string, unknown>) => {
+      if (session.signal.aborted) return;
+      if (lateControlDirect) { void session.send(JSON.stringify(event)).catch(() => undefined); return; }
+      if (lateControls && lateControls.length < 4) lateControls.push(event);
     };
     const receiveMetadata = (metadata: RequestLogExecutionMetadata) => { inner = metadata; publish(); };
     publish();
@@ -283,6 +311,7 @@ export class ResponsesWebSocketSession {
       gatewayRequested = true;
       response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,
         nativeResponses:nativeTurn,onNativeExecutionMetadata:receiveMetadata,
+        onNativeControl: sendControl => { if (owning) this.activeControl = sendControl; }, onNativeLateControl: receiveLateControl,
         onBodySettled:outcome=>{turnBodySettled.resolve(outcome);},
         ...(this.input.trackAuxiliary===undefined?{}:{trackAuxiliary:settlement=>this.input.trackAuxiliary!(settlement)}),
         ...(operationId && connectionId && this.input.logging ? {operationLog:{operationId,connectionId,message,logging:this.input.logging,onExecutionMetadata:receiveMetadata}}:{}),
@@ -340,10 +369,12 @@ export class ResponsesWebSocketSession {
       const terminalEvent = heldTerminal;
       if (!terminalEvent) throw new Error('Responses stream ended without terminal');
       signal.throwIfAborted();
-      const terminalDigest = terminalEvent.type === 'response.completed'
-        ? createHash('sha256').update(JSON.stringify(terminalEvent)).digest('hex') : undefined;
+      const reusableTerminal = terminalEvent.type === 'response.completed' || terminalEvent.type === 'response.incomplete' || terminalEvent.type === 'response.cancelled';
+      const terminalDigest = reusableTerminal ? createHash('sha256').update(JSON.stringify(terminalEvent)).digest('hex') : undefined;
       const {id, output} = terminalEvent.response ?? {};
-      const terminalHistory = terminalDigest && completeHistory && typeof id === 'string' && Array.isArray(output)
+      // An interrupted response is committed like a completed one; other unfinished responses are not continued from.
+      const interruptedIncomplete = terminalEvent.type === 'response.incomplete' && (terminalEvent.response as Record<string,any>|undefined)?.incomplete_details?.reason === 'interrupted';
+      const terminalHistory = (terminalEvent.type === 'response.completed' || interruptedIncomplete) && terminalDigest && completeHistory && typeof id === 'string' && Array.isArray(output)
         ? {id, items: [...logicalInput, ...output]} : undefined;
       await settleSource('websocket terminal read');
       stage = 'client_send';
@@ -356,19 +387,25 @@ export class ResponsesWebSocketSession {
         try {
           if (terminalHistory) this.remember(terminalHistory.id, body.model, terminalHistory.items);
         } finally { finishTerminal(); }
+        flushLateControls();
       });
     }catch(error){
       const innerCause = inner.executionCause;
+      const callerCancelled = signal.reason === RESPONSE_CANCELLED || signal.reason === RESPONSE_INTERRUPTED;
       const interruptedByPeer = signal.reason === MANAGED_WEBSOCKET_PEER_CLOSED
         && (!innerCause || (innerCause.kind === 'cancelled' && innerCause.code === 'request_aborted'));
+      // The gateway only sees an aborted signal; the caller knows which of its own commands caused it.
+      const stoppedByCaller = callerCancelled
+        && (!innerCause || (innerCause.kind === 'cancelled' && innerCause.code === 'request_aborted'));
       executionCause = interruptedByPeer ? { kind: 'interrupted', code: 'websocket_peer_closed' }
-        : innerCause ?? (signal.reason === RESPONSE_CANCELLED ? { kind: 'cancelled', source: 'caller', code: 'response_cancelled' }
-        : error instanceof DataAdmissionError ? { kind: 'rejected', code: error.code }
+        : stoppedByCaller ? { kind: 'cancelled', source: 'caller', code: signal.reason === RESPONSE_INTERRUPTED ? 'response_interrupted' : 'response_cancelled' }
+        : innerCause ?? (error instanceof DataAdmissionError ? { kind: 'rejected', code: error.code }
           : stage === 'client_send' ? { kind: 'transport_error', code: 'websocket_send_failed' } : undefined);
       if (!executionCause) fallbackCause = { kind: 'transport_error', code: 'codex_router_generation_failed' };
       if (!signal.aborted && !(error instanceof DataAdmissionError)) recordGenerationFailure(requestId, stage, error);
       await settleSource('websocket turn failed');
-      if(!session.signal.aborted && !terminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,signal.reason === RESPONSE_CANCELLED ? 'cancelled' : 'failed',finishTerminal);
+      const interruptedOutcome = callerCancelled ? 'cancelled' : 'failed';
+      if(!session.signal.aborted && !terminalSent)await this.error(send,signal.aborted?'codex_router_generation_cancelled':error instanceof DataAdmissionError?error.code:'codex_router_generation_failed',error instanceof DataAdmissionError?error.status:signal.aborted?499:502,error instanceof DataAdmissionError?error.details:undefined,undefined,interruptedOutcome,finishTerminal);
     }finally {
       terminalLease?.dispose();
       await settleSource('websocket turn settled');
@@ -377,6 +414,8 @@ export class ResponsesWebSocketSession {
         if (!outcome.clean) recordUnclean(outcome.error);
       }
       await commitNative();
+      lateControls = undefined;
+      owning = false;
       releaseActive();
       outerFinished = true; publish();
     }

@@ -881,3 +881,133 @@ test('a native WebSocket terminal allows immediate continuation with completed h
     }
   } finally { upstream.stop(true); }
 });
+
+test('response.interrupt reaches a native upstream and only cancels a non-native generation',async()=>{
+  const opening=(id:string)=>({type:'response.created',response:{object:'response',id,status:'in_progress',output:[]}});
+  const completed=(id:string,output:unknown[])=>({type:'response.completed',response:{id,object:'response',status:'completed',model:'unbound-model',output,
+    usage:{input_tokens:1,output_tokens:1,total_tokens:2}}});
+  // Encrypted reasoning keeps the next turn on the provider's own reference instead of inline plaintext history.
+  const interrupted=(id:string)=>({type:'response.incomplete',response:{id,object:'response',status:'incomplete',
+    incomplete_details:{reason:'interrupted'},output:[{type:'reasoning',summary:[],encrypted_content:'fixture-cipher'}]}});
+  const nativeCalls:any[]=[];let nativeConnections=0;let peer:Bun.ServerWebSocket<unknown>|undefined;
+  // The provider only finishes a generation when the test asks it to, so an interrupt always lands mid-turn.
+  let finish:(id:string,output?:unknown[])=>void=()=>{throw new Error('no generation is running');};
+  const accept=(socket:Bun.ServerWebSocket<unknown>,responseId:string)=>{
+    socket.send(JSON.stringify({type:'response.interrupt.accepted',response_id:responseId}));
+    socket.send(JSON.stringify(interrupted(responseId)));
+  };
+  let onInterrupt:(socket:Bun.ServerWebSocket<unknown>,responseId:string)=>void=accept;
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,fetch(request,server){if(server.upgrade(request))return;return new Response('WS required',{status:400});},
+    websocket:{
+      open(){nativeConnections++;},
+      message(socket,message){
+        peer=socket;const body=JSON.parse(String(message));nativeCalls.push(body);
+        if(body.type==='response.create'){
+          const id=`resp_${nativeCalls.filter(call=>call.type==='response.create').length}`;
+          finish=(responseId,output=[])=>socket.send(JSON.stringify(completed(responseId,output)));
+          socket.send(JSON.stringify(opening(id)));return;
+        }
+        onInterrupt(socket,body.response_id);
+      },
+    }});
+  const semantic:LogSemanticFact[]=[];
+  const target=`http://127.0.0.1:${upstream.port}`;
+  // Unbound models keep one persistent socket; a bound Responses model opens one socket per generation.
+  const env=await setup([{protocol:'responses',target,ws:true},{protocol:'responses',target,ws:true}],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+  });
+  const running=async(body:Record<string,unknown>)=>{
+    const start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',...body}));
+    await waitUntil(()=>env.events.slice(start).some(event=>event.type==='response.created'));
+    return {start,id:env.events.slice(start).find(event=>event.type==='response.created')!.response.id};
+  };
+  const completedTurn=async(body:Record<string,unknown>)=>{
+    const current=await running(body);
+    finish(current.id,[{type:'message',role:'assistant',content:[{type:'output_text',text:'answer'}]}]);
+    const frames=await env.terminal(current.start);
+    expect(frames.at(-1).type).toBe('response.completed');
+    return {...current,frames};
+  };
+  const interrupt=(responseId:string)=>env.client.send(JSON.stringify({type:'response.interrupt',response_id:responseId,mode:'discard_partial_items'}));
+  try{
+    // An interrupted response is a committed continuation point, and its connection stays open.
+    await completedTurn({model:'unbound-model',input:'first'});
+    const second=await running({model:'unbound-model',input:'long answer'});
+    interrupt(second.id);
+    const secondFrames=await env.terminal(second.start);
+    expect(secondFrames.map(event=>event.type)).toEqual(['response.created','response.interrupt.accepted','response.incomplete']);
+    expect(secondFrames[1]).toEqual({type:'response.interrupt.accepted',response_id:second.id});
+    expect(secondFrames[2].response.incomplete_details).toEqual({reason:'interrupted'});
+    expect(nativeCalls.filter(call=>call.type==='response.interrupt')).toEqual([{type:'response.interrupt',response_id:second.id,mode:'discard_partial_items'}]);
+    await waitUntil(()=>semantic.some(fact=>fact.kind==='closed'&&fact.candidate?.state==='incomplete'));
+    expect(nativeConnections).toBe(1);
+    await Bun.sleep(20);
+    await completedTurn({model:'unbound-model',previous_response_id:second.id,input:'next'});
+    expect(nativeConnections).toBe(1);
+    // An interrupted response is a committed continuation point: the next turn cites its reference upstream.
+    expect(nativeCalls.filter(call=>call.type==='response.create').at(-1).previous_response_id).toBe(second.id);
+
+    // A terminal event that outruns its acknowledgement is followed by it without disturbing the socket.
+    const fourth=await running({model:'unbound-model',input:'race'});
+    onInterrupt=()=>{};
+    interrupt(fourth.id);
+    await waitUntil(()=>nativeCalls.some(call=>call.type==='response.interrupt'&&call.response_id===fourth.id));
+    finish(fourth.id);
+    await waitUntil(()=>env.events.slice(fourth.start).some(event=>event.type==='response.completed'));
+    const late={type:'response.interrupt.accepted',response_id:fourth.id};
+    peer!.send(JSON.stringify(late));
+    await waitUntil(()=>env.events.slice(fourth.start).some(event=>event.type==='response.interrupt.accepted'));
+    expect(env.events.slice(fourth.start).map(event=>event.type)).toEqual(['response.created','response.completed','response.interrupt.accepted']);
+    await Bun.sleep(20);
+    await completedTurn({model:'unbound-model',previous_response_id:fourth.id,input:'after race'});
+    expect(nativeConnections).toBe(1);
+    onInterrupt=accept;
+
+    // A bound Responses model uses one socket per generation; that socket carries the control frame too.
+    await completedTurn({model:'m0',input:'bound'});
+    expect(nativeConnections).toBe(2);
+    const seventh=await running({model:'m0',input:'bound interrupt'});
+    interrupt(seventh.id);
+    const seventhFrames=await env.terminal(seventh.start);
+    expect(seventhFrames.map(event=>event.type)).toEqual(['response.created','response.interrupt.accepted','response.incomplete']);
+    expect(nativeCalls.at(-1)).toEqual({type:'response.interrupt',response_id:seventh.id,mode:'discard_partial_items'});
+    expect(nativeConnections).toBe(3);
+
+    // With nothing running there is nothing to stop; a malformed control frame is still refused.
+    const idle=env.events.length;
+    interrupt('resp_1');
+    await Bun.sleep(20);
+    expect(env.events.slice(idle)).toEqual([]);
+    env.client.send(JSON.stringify({type:'response.interrupt',response_id:123}));
+    expect((await env.terminal(idle)).at(-1)).toMatchObject({type:'error',status:422,error:{code:'codex_router_invalid_websocket_event'}});
+    await completedTurn({model:'unbound-model',input:'still alive'});
+  }finally{await env.close();upstream.stop(true);}
+});
+
+test('response.interrupt cancels a hosted HTTP generation as the caller stopping the response',async()=>{
+  const semantic:LogSemanticFact[]=[];
+  let aborted=0;
+  // The provider streams until the test ends the turn, so the interrupt always lands mid-generation.
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    const text=new TextEncoder().encode(`data: ${JSON.stringify(chat('partial answer')[0])}\n\n`);
+    const body=new ReadableStream<Uint8Array>({start(controller){controller.enqueue(text);request.signal.addEventListener('abort',()=>{aborted++;controller.error(new Error('aborted'));},{once:true});}});
+    return new Response(body,{headers:{'content-type':'text/event-stream'}});
+  }});
+  const env=await setup([{protocol:'chat_completions',target:`http://127.0.0.1:${upstream.port}`}],true,{
+    ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+  });
+  try{
+    const start=env.events.length;
+    env.client.send(JSON.stringify({type:'response.create',model:'m0',input:'long answer'}));
+    await waitUntil(()=>env.events.slice(start).some(event=>event.type==='response.output_text.delta'));
+    env.client.send(JSON.stringify({type:'response.interrupt',response_id:'resp_unknown',mode:'discard_partial_items'}));
+    expect((await env.terminal(start)).at(-1)).toMatchObject({type:'error',status:499,error:{code:'codex_router_generation_cancelled'}});
+    expect(env.events.slice(start).some(event=>event.type==='response.completed'||event.type==='response.incomplete')).toBe(false);
+    await waitUntil(()=>aborted===1&&semantic.some(fact=>fact.kind==='closed'&&fact.executionCause?.code==='response_interrupted'));
+    expect(semantic.find(fact=>fact.kind==='closed'&&fact.executionCause?.code==='response_interrupted')).toMatchObject({
+      executionCause:{kind:'cancelled',source:'caller',code:'response_interrupted'},
+    });  }finally{await env.close();upstream.stop(true);}
+});

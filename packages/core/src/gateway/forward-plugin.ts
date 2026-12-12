@@ -82,6 +82,8 @@ export interface ProxyAttemptOptions {
   readonly websocketBridge?: import('../websocket').WebSocketBridge;
   readonly nativeResponses?: import('../websocket/transport').NativeResponsesTurn;
   readonly nativeResponsesScope?: string;
+  readonly onNativeControl?: (send: ((payload: Record<string, unknown>) => boolean) | undefined) => void;
+  readonly onNativeLateControl?: (event: Record<string, unknown>) => void;
   readonly requestOverride?:GatewayRequestOverride;
   readonly servingRevision?: number;
   readonly attemptId: string;
@@ -1268,6 +1270,7 @@ export async function executeForward(
             if (protocolOutcome) reqLogger?.recordWebSocketProtocol(protocolOutcome);
             if (config.logging?.body?.enabled) reqLogger?.observeWebSocketMessage(direction, message, config.logging.body.max_size ?? DEFAULT_BODY_LOG_MAX_BYTES);
           },
+          onControl: attemptOptions.onNativeControl, onLateControl: attemptOptions.onNativeLateControl,
         };
         proxyRes = await abortable(persistentNative
           ? nativeTurn!.connection.request(nativeOptions, attemptOptions.nativeResponsesScope!, nativeTurn!)
