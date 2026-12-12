@@ -544,7 +544,8 @@ test('HTTP SSE has one main record and WebSocket paths one record per identified
     expect(completed).toHaveLength(3);
     expect(completed.filter(row => row.output.nativeRef.state === 'available')).toHaveLength(2);
     expect(completed.filter(row => row.output.nativeRef.state === 'unavailable' && row.output.contentRef.state === 'available')).toHaveLength(1);
-    expect(codex.find(row => row.result.state === 'unconfirmed')).toMatchObject({
+    expect(codex.find(row => row.result.state === 'cancelled')).toMatchObject({
+      result: { state: 'cancelled', basis: 'transport', code: 'websocket_client_closed' },
       output: { nativeRef: { state: 'unavailable', reason: 'ambiguous' } },
     });
     expect((await queryLogs(errorPath)).some(row => row.result.state === 'failed')).toBe(true);
@@ -578,9 +579,9 @@ test('HTTP SSE has one main record and WebSocket paths one record per identified
   expect(new Set(nativeOperations.map(row => row.requestId)).size).toBe(4);
   expect(nativeOperations.filter(row => row.result.state === 'succeeded')).toHaveLength(3);
   expect(nativeOperations.every(row => row.status === null && row.transport.transportType === 'websocket' && row.transport.httpStatus === null)).toBe(true);
-  const unfinished = nativeOperations.filter(row => row.result.state === 'unconfirmed');
+  const unfinished = nativeOperations.filter(row => row.result.state === 'cancelled');
   expect(unfinished).toHaveLength(1);
-  expect(unfinished[0]!.result).toMatchObject({ state: 'unconfirmed', reason: expect.any(String) });
+  expect(unfinished[0]!.result).toMatchObject({ state: 'cancelled', basis: 'transport', code: 'websocket_client_closed' });
   expect(unfinished[0]!.output.nativeRef).toEqual({ state: 'unavailable', reason: 'ambiguous' });
   const nativeBodies = await Promise.all(nativeOperations.map(async row => ({
     row, request: (await loadNative(row, 'input') as unknown[])[0],
@@ -828,7 +829,9 @@ test('Responses WS success survives client disconnect only after confirmed compl
     await waitUntil(async () => {
       const rows = await queryLogs(path);
       const operation = rows[0];
-      return rows.length === 1 && operation?.result.state === (completed ? 'succeeded' : 'unconfirmed')
+      return rows.length === 1 && (completed
+        ? operation?.result.state === 'succeeded'
+        : operation?.result.state === 'cancelled' && operation.result.basis === 'transport' && operation.result.code === 'websocket_client_disconnected')
         && (operationId === undefined || operation.requestId === operationId)
         && operation.status === null && operation.transport.transportType === 'websocket' && operation.transport.httpStatus === null;
     }, `wrong result after WS close ${path}`, 12000);
@@ -852,7 +855,7 @@ test('Responses WS success survives client disconnect only after confirmed compl
   await waitUntil(async () => {
     const rows = await queryLogs(path);
     return rows.length === 2 && rows.some(row => row.result.state === 'succeeded' && row.result.basis === 'protocol')
-      && rows.some(row => row.result.state === 'unconfirmed');
+      && rows.some(row => row.result.state === 'cancelled' && row.result.basis === 'transport' && row.result.code === 'websocket_client_disconnected');
   }, 'the confirmed WebSocket operation lost its terminal result', 12000);
   expectedDisconnectOperationCounts.set(path, 2);
 }, 45000);
