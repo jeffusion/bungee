@@ -1,6 +1,6 @@
 import {parseBodyParserLimit} from '../config-storage/global-scalars';
 import {createHash,randomUUID} from 'node:crypto';
-import type {AppConfig,RouteConfig} from '@jeffusion/bungee-types';
+import type {AppConfig} from '@jeffusion/bungee-types';
 import type {GatewayAuxiliaryIdentity,GatewayAuxiliaryRequest,GatewayAuxiliaryResult} from './contracts';
 import type {HandleRequestRuntimeContext} from './request-plugin';
 import {runGatewayRequest} from './runtime';
@@ -19,7 +19,7 @@ export function auxiliaryCredentialIdentity(headers:Headers,model:string,upstrea
 }
 
 /** Bound by the host to a single parent and frozen serving configuration. */
-export async function executeAuxiliaryRequest(parent:Request,config:AppConfig,_entry:RouteConfig,runtime:HandleRequestRuntimeContext|undefined,input:GatewayAuxiliaryRequest,signal:AbortSignal,targets:readonly import('./contracts').GatewayDispatchTarget[],trackSettlement?:(settlement:Promise<BodySettlementOutcome>)=>void):Promise<GatewayAuxiliaryResult> {
+export async function executeAuxiliaryRequest(parent:Request,config:AppConfig,pluginName:string|undefined,runtime:HandleRequestRuntimeContext|undefined,input:GatewayAuxiliaryRequest,signal:AbortSignal,targets:readonly import('./contracts').GatewayDispatchTarget[],trackSettlement?:(settlement:Promise<BodySettlementOutcome>)=>void):Promise<GatewayAuxiliaryResult> {
   if(runtime?.auxiliary)throw new DataAdmissionError(422,'auxiliary_recursion_forbidden');
   if(!targets.some(target=>target.type===input.target.type && target.id===input.target.id))throw new DataAdmissionError(403,'dispatch_target_not_declared');
   if(input.protocol!=='responses' || typeof input.model!=='string' || !input.model)throw new DataAdmissionError(422,'auxiliary_request_invalid');
@@ -44,7 +44,7 @@ export async function executeAuxiliaryRequest(parent:Request,config:AppConfig,_e
   let response: Response;
   try {
     response=await runGatewayRequest(request,config,{servingRevision:runtime?.servingRevision,runtimeState:runtime?.runtimeState,
-      auxiliary:{target:input.target,parentRequestId:runtime?.parentRequestId,onIdentity:async actual=>{identity=actual;reused=await input.reuse?.(actual);return reused!==undefined;}},
+      auxiliary:{target:input.target,pluginName,parentRequestId:runtime?.parentRequestId,onIdentity:async actual=>{identity=actual;reused=await input.reuse?.(actual);return reused!==undefined;}},
       onCompletion:value=>{completion=value;}, onBodySettled: trackSettlement ? child.resolve : undefined});
   } catch (error) {
     wrapper.resolve({ clean: true });

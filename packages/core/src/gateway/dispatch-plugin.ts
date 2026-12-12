@@ -17,7 +17,7 @@ export class DispatchPlugin implements Plugin {
       if (!targets.some(target => target.type === dispatch.target.type && target.id === dispatch.target.id)) throw new DataAdmissionError(403,'dispatch_target_not_declared');
       signal.throwIfAborted();
       const route=resolveDispatchTarget(config,entry,dispatch.target,context,dispatch.protocol);
-      return {route,effective:resolveEffectiveRoute(config,route),context,entryRouteId:entry.id ?? entry.path,target:dispatch.target,requiredUpstreamId:dispatch.requiredUpstreamId,protocol:dispatch.protocol,adapter:dispatch.adapter,canonicalInput:dispatch.canonicalInput,diagnostics:dispatch.diagnostics,prepareRequest:dispatch.prepareRequest};
+      return {route,effective:resolveEffectiveRoute(config,route),context,entryRouteId:entry.id ?? entry.path,target:dispatch.target,pluginName:dispatch.pluginName,requiredUpstreamId:dispatch.requiredUpstreamId,protocol:dispatch.protocol,adapter:dispatch.adapter,canonicalInput:dispatch.canonicalInput,diagnostics:dispatch.diagnostics,prepareRequest:dispatch.prepareRequest};
     });
   }
 }

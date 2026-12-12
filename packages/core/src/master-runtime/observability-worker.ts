@@ -32,17 +32,20 @@ async function sampleRequestLogBootId(): Promise<string | undefined> {
   try { return await readKernelBootSessionId(); }
   catch { console.warn('Request log kernel boot identity unavailable'); }
 }
-function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress', kernelBootId?: string) {
+function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress', kernelBootId?: string, fileStorage = true) {
   accessLogLabel = label;
   try { accessLog = new AccessLogWriter(path, 4096, kernelBootId); }
   catch (error) {
     if (!optional) throw error;
     console.error(`${label} request log database unavailable`);
   }
-  try { accessFile = new FileLogWriter(directory, 4096); }
-  catch { console.error(`${label} request log file storage unavailable`); }
+  if (fileStorage) {
+    try { accessFile = new FileLogWriter(directory, 4096); }
+    catch { console.error(`${label} request log file storage unavailable`); }
+  }
   // Every physical reducer, including owner-end/deadline recovery, emits only committed projection.
-  accessLog?.setProjectionSink(entry => {
+  // Without the file sink none is installed: a no-op sink would still consume pending JSONL corrections.
+  if (fileStorage) accessLog?.setProjectionSink(entry => {
     void accessFile?.write(entry).catch(() => console.error(`${label} file access log write failed`));
   });
   return { database: accessLog !== undefined, file: accessFile !== undefined };
@@ -116,7 +119,7 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
   }
   if (method === 'openAccessLog') {
     if (accessLog || accessFile) throw new Error('access_log_already_open');
-    const available = openAccessLog(args[0], args[1], args[2], args[3], await sampleRequestLogBootId());
+    const available = openAccessLog(args[0], args[1], args[2], args[3], await sampleRequestLogBootId(), args[5] !== false);
     try {
       if (args[4]) accessLog?.replaceIngressOwner(args[4].lockId, args[4].ownerId);
       return available;
@@ -146,6 +149,7 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
           case 'patchMetadata': accepted = accessLog.patchMetadata(fact.value); break;
           case 'endOwner': accepted = accessLog.endOwner(fact.value); break;
           case 'writeAttempt': accepted = accessLog.writeAttempt(fact.value); break;
+          case 'recordTopologyEdges': accepted = accessLog.recordTopologyEdges(fact.value); break;
           default: throw new Error('unknown_access_log_fact');
         }
         if (accepted === false) {

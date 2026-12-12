@@ -47,7 +47,7 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
     getGlobalAdmissionHandlers:()=>[{pluginName:'fixture',resolveAdmissionModel:({body}:any)=>body?.model??null,prepareAdmissionAttempt:async({target}:any)=>{
       budgets.push({requestId:target.requestId,attemptId:target.attemptId});return {onResult:async(result:any)=>{settlements.push({...result,requestId:target.requestId});}};
     }}],invokeAdmissionRpc:async()=>undefined,runWithRequestLeases:(_leases:any,run:any)=>run(),dispatchRequest:async(_route:any,input:any)=>{
-      dispatches++;if(options.dispatchModel)input.context.body={...input.context.body,model:options.dispatchModel};return {target:{type:'route',id:'final'},prepareRequest:async(preparation:DispatchRequestPreparationInput)=>{prepares++;return options.prepare(preparation);}};
+      dispatches++;if(options.dispatchModel)input.context.body={...input.context.body,model:options.dispatchModel};return {pluginName:'fixture',target:{type:'route',id:'final'},prepareRequest:async(preparation:DispatchRequestPreparationInput)=>{prepares++;return options.prepare(preparation);}};
     }};
   setScopedPluginRegistry(registry);
   const secret=generateWorkerTransportSecret();

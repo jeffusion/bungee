@@ -1,99 +1,345 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { cubicOut } from 'svelte/easing';
+  import { untrack } from 'svelte';
   import { _, isLoading } from '$i18n';
   import { Button } from '$components/ui/button';
-  import { StatusDot } from '$components/industrial';
+  import { LoadingIndicator } from '$components/industrial';
   import RouteIcon from 'lucide-svelte/icons/route';
   import Layers from 'lucide-svelte/icons/layers';
   import Globe from 'lucide-svelte/icons/globe';
-  import SquarePen from 'lucide-svelte/icons/square-pen';
+  import type { PluginSchema } from '$api/plugins';
   import type { Route, Service } from '$api/routes';
   import { runtimeStatus, type RuntimeUpstreamsResponse } from '$api/runtime';
-  import type { RouteUpstreamAttemptsSnapshot, TimeRange } from '$types';
-  import { buildRouteTopology, getRelatedTopologyElements, getStrictActiveEdgeIds, orderTopologyColumns, topologyTargetLabel,
-    type RecordedRouteTarget, type TopologyEdge, type TopologyRoute, type TopologyService, type TopologyEndpoint } from '$utils/route-topology';
+  import type { RouteUpstreamAttemptsSnapshot, TimeRange, TopologyEdgeStatsSnapshot } from '$types';
+  import type { TopologyNode, TopologyNodeSelection } from './RouteTopologyDetailDrawer.svelte';
+  import RouteTopologyCompact, { compactLayout } from './RouteTopologyCompact.svelte';
+  import RouteTopologyClients from './RouteTopologyClients.svelte';
+  import {
+    buildRouteTopology,
+    createTopologyFlowDisplay,
+    filterActiveTopology,
+    getRelatedTopologyElements,
+    layoutSchematicTopology,
+    orderTopologyColumns,
+    projectTopologyTargets,
+    recentTopologyClients,
+    topologyTargetLabel,
+    type TopologyClient,
+    type TopologyEdge,
+    type TopologyEndpoint,
+    type TopologyRoute,
+    type TopologyService,
+  } from '$utils/route-topology';
 
-  let { routes, services, runtime, routeUpstreams = null, range = '1h', statsLoading = false, statsUnavailable = false, partialGraph = false, autoHeight = false }: {
-    routes: readonly Route[]; services: readonly Service[]; runtime: RuntimeUpstreamsResponse | null;
-    routeUpstreams?: RouteUpstreamAttemptsSnapshot | null; range?: TimeRange; statsLoading?: boolean; statsUnavailable?: boolean; partialGraph?: boolean; autoHeight?: boolean;
+  let {
+    routes,
+    services,
+    allRoutes,
+    pluginSchemas = null,
+    runtime,
+    routeUpstreams = null,
+    topologyEdges = null,
+    range = '1h',
+    statsLoading = false,
+    statsUnavailable = false,
+    configLoading = false,
+    configUnavailable = false,
+    autoHeight = false,
+    defaultActiveOnly = false,
+    selectedNodeId = null,
+    onSelectNode,
+  }: {
+    routes: readonly Route[];
+    services: readonly Service[];
+    allRoutes?: readonly Route[];
+    pluginSchemas?: Readonly<Record<string, PluginSchema>> | null;
+    runtime: RuntimeUpstreamsResponse | null;
+    routeUpstreams?: RouteUpstreamAttemptsSnapshot | null;
+    topologyEdges?: TopologyEdgeStatsSnapshot | null;
+    range?: TimeRange;
+    statsLoading?: boolean;
+    statsUnavailable?: boolean;
+    configLoading?: boolean;
+    configUnavailable?: boolean;
+    autoHeight?: boolean;
+    defaultActiveOnly?: boolean;
+    selectedNodeId?: string | null;
+    onSelectNode?: (selection: TopologyNodeSelection | null) => void;
   } = $props();
 
-  type Node = TopologyRoute | TopologyService | TopologyEndpoint;
+  type Node = TopologyNode;
   const healthDots = { healthy: 'ok', degraded: 'warn', mixed: 'warn', unhealthy: 'danger', unknown: 'idle', neutral: 'idle', empty: 'idle' } as const;
-  const statusStripes = { ok: 'border-l-emerald-500/70', warn: 'border-l-amber-400', danger: 'border-l-red-500', accent: 'border-l-nexus-500', idle: 'border-l-zinc-600' } as const;
+  const statusStripeBg = { ok: 'bg-emerald-500/80', warn: 'bg-amber-400', danger: 'bg-red-500', accent: 'bg-nexus-500', idle: 'bg-zinc-600' } as const;
   const legend = [['bg-emerald-500/80', 'healthy'], ['bg-amber-400', 'degraded'], ['bg-red-500', 'unhealthy'], ['bg-nexus-500', 'directResponse']] as const;
   const routeLimit = 12;
+  const MIN_ZOOM = 0.35;
+  const MAX_ZOOM = 2.5;
+
   let width = $state(0);
+  let viewportWidth = $state(0);
   let viewportHeight = $state(0);
   let issuesOnly = $state(false);
+  let activeOnly = $state(untrack(() => defaultActiveOnly));
   let expanded = $state(false);
-  let selected = $state<string | null>(null);
-  let detailTrigger: HTMLElement | null = null;
+  let localSelectedId = $state<string | null>(null);
   let hovered = $state<string | null>(null);
-  let root: HTMLDivElement | undefined = $state();
-  let details: HTMLElement | undefined = $state();
-  let canvas: HTMLDivElement | undefined = $state();
-  let lines: { edge: TopologyEdge; path: string; x1: number; y1: number; x2: number; y2: number }[] = $state.raw([]);
-  const narrow = $derived(width < 640);
-  const model = $derived(buildRouteTopology({ routes, services, runtime, routeUpstreams: statsUnavailable ? null : routeUpstreams }));
+  let hoveredEdgeId = $state<string | null>(null);
+  let hoverEnterTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let viewportEl: HTMLDivElement | undefined = $state();
+
+  function cancelHoverTimers() {
+    if (hoverEnterTimer) { clearTimeout(hoverEnterTimer); hoverEnterTimer = null; }
+    if (hoverLeaveTimer) { clearTimeout(hoverLeaveTimer); hoverLeaveTimer = null; }
+  }
+
+  function clearHoverImmediate() {
+    cancelHoverTimers();
+    hovered = null;
+    hoveredEdgeId = null;
+  }
+
+  function scheduleHoverNode(id: string) {
+    if (isPanning) return;
+    if (hoverLeaveTimer) { clearTimeout(hoverLeaveTimer); hoverLeaveTimer = null; }
+    if (hoverEnterTimer) { clearTimeout(hoverEnterTimer); hoverEnterTimer = null; }
+    if (hovered === id && hoveredEdgeId === null) return;
+    // Fast switch when already focused; deliberate 90ms intent delay from idle to prevent flicker while crossing nodes.
+    const delay = hovered !== null || hoveredEdgeId !== null || selectedNode ? 30 : 90;
+    hoverEnterTimer = setTimeout(() => {
+      hoverEnterTimer = null;
+      if (isPanning) return;
+      hoveredEdgeId = null;
+      hovered = id;
+    }, delay);
+  }
+
+  function scheduleHoverEdge(id: string) {
+    if (isPanning) return;
+    if (hoverLeaveTimer) { clearTimeout(hoverLeaveTimer); hoverLeaveTimer = null; }
+    if (hoverEnterTimer) { clearTimeout(hoverEnterTimer); hoverEnterTimer = null; }
+    if (hoveredEdgeId === id && hovered === null) return;
+    const delay = hovered !== null || hoveredEdgeId !== null || selectedNode ? 30 : 90;
+    hoverEnterTimer = setTimeout(() => {
+      hoverEnterTimer = null;
+      if (isPanning) return;
+      hovered = null;
+      hoveredEdgeId = id;
+    }, delay);
+  }
+
+  function scheduleHoverLeave() {
+    if (hoverEnterTimer) { clearTimeout(hoverEnterTimer); hoverEnterTimer = null; }
+    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
+    // 140ms grace window so moving between a node and its adjacent edge transitions seamlessly without flashing back.
+    hoverLeaveTimer = setTimeout(() => {
+      hoverLeaveTimer = null;
+      hovered = null;
+      hoveredEdgeId = null;
+    }, 140);
+  }
+
+  $effect(() => () => cancelHoverTimers());
+
+  // Crisp 2D viewport pan & zoom (unified gesture state machine: mouse drag, Ctrl/⌘+wheel, trackpad & touch pinch)
+  let view = $state({ x: 0, y: 0, k: 1 });
+  let viewFrame: number | null = null;
+  let zoomTarget: number | null = null;
+  let isPanning = $state(false);
+  let userAdjustedView = $state(false);
+  let suppressNextClick = false;
+  let lastAutoFitSig = '';
+
+  const narrow = $derived(width > 0 && width < 640);
+  const flowDisplay = createTopologyFlowDisplay();
+  const displayRuntime = $derived(flowDisplay(runtime));
+  const receivedAt = $derived(displayRuntime?.receivedAt ?? performance.now());
+  let clock = $state(performance.now());
+  const model = $derived(buildRouteTopology({
+    routes,
+    services,
+    allRoutes,
+    pluginSchemas,
+    runtime: displayRuntime,
+    elapsedMs: Math.max(clock, performance.now()) - receivedAt,
+    routeUpstreams,
+    topologyEdges,
+  }));
   const summary = $derived(model.summary);
-  const activeEdges = $derived(getStrictActiveEdgeIds(model, !partialGraph));
-  const hasIssues = $derived(model.routes.some(route => route.hasIssue));
-  const nodeById = $derived(new Map<string, Node>([...model.routes, ...model.services, ...model.endpoints].map(node => [node.id, node])));
-  const edgesBySource = $derived.by(() => {
+  $effect(() => {
+    if (!Number.isFinite(model.nextExpiryMs)) return;
+    const wait = receivedAt + model.nextExpiryMs - performance.now();
+    const timer = setTimeout(() => { clock = performance.now(); }, Math.max(1, Math.ceil(wait)));
+    return () => clearTimeout(timer);
+  });
+  const primaryRoutes = $derived(model.routes.filter(route => !route.isDispatchContext));
+  const hasIssues = $derived(primaryRoutes.some(route => route.hasIssue));
+  function indexEdges(edges: readonly TopologyEdge[]) {
     const result = new Map<string, TopologyEdge[]>();
-    for (const edge of model.edges) {
+    for (const edge of edges) {
       const items = result.get(edge.fromId) ?? [];
       items.push(edge); result.set(edge.fromId, items);
     }
     return result;
-  });
-  const eligibleRoutes = $derived((issuesOnly && hasIssues ? model.routes.filter(route => route.hasIssue) : model.routes)
+  }
+  const edgesBySource = $derived(indexEdges(model.edges));
+  const activeSlice = $derived(filterActiveTopology(model));
+  const activeFilterApplied = $derived(activeOnly && !issuesOnly);
+  const statsRetained = $derived(Boolean(routeUpstreams ?? topologyEdges));
+  const loading = $derived(configLoading || statsLoading);
+  const canvasSize = $derived(autoHeight ? 'h-[min(70dvh,600px)] min-h-[420px]' : 'min-h-0 flex-1');
+  // Active-only filter must run before the routeLimit slice so a route whose traffic first
+  // appears beyond the 12th sorted slot is never misreported as "no active paths".
+  const eligibleRoutes = $derived((activeFilterApplied
+      ? primaryRoutes.filter(route => activeSlice.nodeIds.has(route.id))
+      : issuesOnly && hasIssues ? primaryRoutes.filter(route => route.hasIssue)
+      : primaryRoutes)
     .toSorted((a, b) => Number(b.hasIssue) - Number(a.hasIssue)
-      || (b.recordedSummary?.totalAttempts ?? 0) - (a.recordedSummary?.totalAttempts ?? 0)));
-  const visibleRoutes = $derived(expanded ? eligibleRoutes : eligibleRoutes.slice(0, routeLimit));
-  const visible = $derived(collect(visibleRoutes.map(route => route.id)));
-  const visibleServices = $derived(model.services.filter(node => visible.nodeIds.has(node.id)));
-  const visibleEndpoints = $derived(model.endpoints.filter(node => visible.nodeIds.has(node.id)));
-  const ordered = $derived(orderTopologyColumns(visibleRoutes, visibleServices, visibleEndpoints, visible.edges));
-  const maxRows = $derived(Math.max(ordered.routes.length, ordered.services.length, ordered.endpoints.length));
-  const compact = $derived(!autoHeight && !narrow && viewportHeight > 0 && maxRows > 0 && viewportHeight + 4 < 48 + maxRows * 50);
-  const selectedNode = $derived(selected && visible.nodeIds.has(selected) ? nodeById.get(selected) : undefined);
-  const focusId = $derived(selectedNode?.id ?? hovered);
-  const focusRelated = $derived(getRelatedTopologyElements(model, focusId));
-  const ports = $derived.by(() => {
-    const result = new Map<string, { x: number; y: number; rank: number; opacity: number }>();
-    for (const { edge, x1, y1, x2, y2 } of lines) {
-      const focused = focusRelated.edgeIds.has(edge.id);
-      const rank = activeEdges.has(edge.id) ? 3 : edge.isCycle || edge.missingTarget ? 2 : focused ? 1 : 0;
-      const opacity = edgeOpacity(focused);
-      for (const [x, y] of [[x1, y1], [x2, y2]]) {
-        const key = `${x}:${y}`;
-        const previous = result.get(key);
-        if (!previous || rank > previous.rank || (rank === previous.rank && opacity > previous.opacity)) {
-          result.set(key, { x, y, rank, opacity });
-        }
-      }
-    }
-    return [...result];
+      || (b.directIngressActive + b.internalDispatchActive) - (a.directIngressActive + a.internalDispatchActive)
+      || (b.directIngressRequests + b.internalDispatchRequests + (b.recordedSummary?.totalAttempts ?? 0))
+        - (a.directIngressRequests + a.internalDispatchRequests + (a.recordedSummary?.totalAttempts ?? 0))));
+  const selectedPrimaryRoutes = $derived(expanded ? eligibleRoutes : eligibleRoutes.slice(0, routeLimit));
+
+  const visible = $derived.by(() => {
+    const base = collect(selectedPrimaryRoutes.map(route => route.id));
+    const filteredNodeIds = activeFilterApplied
+      ? new Set([...base.nodeIds].filter(id => activeSlice.nodeIds.has(id)))
+      : base.nodeIds;
+    const filteredBaseEdges = activeFilterApplied
+      ? base.edges.filter(edge => activeSlice.edgeIds.has(edge.id) && filteredNodeIds.has(edge.fromId) && filteredNodeIds.has(edge.toId))
+      : base.edges;
+
+    const clientEdges = model.edges.filter(edge => edge.kind === 'client_route' && edge.recent && filteredNodeIds.has(edge.toId));
+    const clientIds = new Set(clientEdges.map(edge => edge.fromId));
+    return {
+      nodeIds: filteredNodeIds,
+      clients: model.clients.filter(client => clientIds.has(client.id)),
+      edges: [...clientEdges, ...filteredBaseEdges],
+    };
   });
 
-  function edgeOpacity(focused: boolean) {
-    return focusId && !focused ? selectedNode ? 0.2 : 0.35 : 1;
+  const projected = $derived(projectTopologyTargets(model, visible.edges));
+  const recentNodes = $derived(new Set(projected.edges.filter(edge => edge.recent).flatMap(edge => [edge.fromId, edge.toId])));
+  const ordered = $derived(orderTopologyColumns(
+    projected.routes.filter(route => visible.nodeIds.has(route.id)),
+    projected.services.filter(service => visible.nodeIds.has(service.id)),
+    projected.endpoints,
+    projected.edges,
+  ));
+  const visibleClients = $derived(visible.clients);
+  const visibleRoutes = $derived(ordered.routes);
+  const showGraph = $derived(!loading && !configUnavailable && visibleRoutes.length > 0);
+  const visibleServices = $derived(ordered.services);
+  const visibleEndpoints = $derived(ordered.endpoints);
+  const compact = $derived(narrow && showGraph ? compactLayout(visibleRoutes, visibleServices, visibleEndpoints, projected.edges) : null);
+  const world = $derived(compact ?? schematic);
+  const minZoom = $derived(compact && viewportWidth > 8 && viewportHeight > 50
+    ? Math.min(MIN_ZOOM, (viewportWidth - 8) / compact.width, (viewportHeight - 50) / compact.height)
+    : MIN_ZOOM);
+  const clients = $derived(showGraph ? recentTopologyClients(model, new Set(visibleRoutes.map(route => route.id))) : []);
+  let scope = $state<string | null>(null);
+  let selectedIp = $state<string | null>(null);
+
+  $effect(() => {
+    if (selectedIp && !clients.some(client => client.ip === selectedIp)) selectedIp = null;
+    if (!showGraph || (scope && scope !== '*' && (!compact || !visibleRoutes.some(route => route.id === scope)))) scope = null;
+  });
+  const instanceCount = $derived(visibleEndpoints.reduce((sum, ep) => sum + ep.instances.length, 0));
+  const nodeById = $derived(new Map<string, Node>([...visibleClients, ...visibleRoutes, ...visibleServices, ...visibleEndpoints].map(node => [node.id, node])));
+
+  const displayDispatchCount = $derived(activeFilterApplied
+    ? projected.edges.filter(edge => Boolean(edge.dispatch)).length
+    : summary.pluginDispatchCount);
+  const displaySharedCount = $derived(activeFilterApplied
+    ? visibleServices.filter(service => service.kind === 'service' && service.consumerCount > 1).length
+    : summary.sharedServiceCount);
+
+  const schematic = $derived(layoutSchematicTopology(
+    visibleClients,
+    visibleRoutes,
+    visibleServices,
+    visibleEndpoints,
+    projected.edges,
+    selectedIp,
+  ));
+
+  const effectiveSelectedId = $derived(onSelectNode ? selectedNodeId : localSelectedId);
+  const selectedNode = $derived(effectiveSelectedId ? nodeById.get(effectiveSelectedId) : undefined);
+  const pinnedClient = $derived(!compact && selectedIp ? visibleClients.find(client => client.label === selectedIp) : undefined);
+  const focusId = $derived(pinnedClient?.id ?? selectedNode?.id ?? (hovered && nodeById.has(hovered) ? hovered : null));
+  const focusRelated = $derived.by(() => {
+    const focus = focusId && nodeById.get(focusId);
+    if (!focus || !isClientNode(focus)) return getRelatedTopologyElements(projected, focusId);
+    const direct = projected.edges.filter(edge => edge.kind === 'client_route' && edge.recent && edge.fromId === focus.id);
+    return { nodeIds: new Set([focus.id, ...direct.map(edge => edge.toId)]), edgeIds: new Set(direct.map(edge => edge.id)) };
+  });
+  const hoveredEdge = $derived(!pinnedClient && hoveredEdgeId ? projected.edges.find(edge => edge.id === hoveredEdgeId) : undefined);
+
+  const nodeStats = $derived.by(() => {
+    const map = new Map<string, { total: number; duration: number; avgMs: number }>();
+    function add(id: string, edge: TopologyEdge) {
+      const cur = map.get(id) ?? { total: 0, duration: 0, avgMs: 0 };
+      if (edge.stats && edge.stats.totalCount > 0) {
+        cur.total += edge.stats.totalCount;
+        cur.duration += edge.stats.avgDurationMs * edge.stats.totalCount;
+      }
+      map.set(id, cur);
+    }
+    // Routes measure outbound traffic; services and targets measure inbound traffic.
+    for (const edge of projected.edges) {
+      if (edge.kind.startsWith('route_')) add(edge.fromId, edge);
+      if (edge.kind.endsWith('_service') || edge.kind.endsWith('_endpoint')) add(edge.toId, edge);
+    }
+    for (const row of map.values()) if (row.total) row.avgMs = Math.round(row.duration / row.total);
+    return map;
+  });
+
+  function isClientNode(node: Node): node is TopologyClient { return 'ipCount' in node; }
+  function isRouteNode(node: Node): node is TopologyRoute { return 'path' in node; }
+  function isServiceNode(node: Node): node is TopologyService { return 'name' in node; }
+  function isEndpointNode(node: Node): node is TopologyEndpoint { return 'target' in node; }
+
+  function formatCompact(count: number): string {
+    if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+    if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+    return String(count);
   }
 
-  function trackHover(element: HTMLElement, id: string | null) {
-    if (id === null) return;
-    const enter = (event: PointerEvent) => { if (event.pointerType !== 'touch') hovered = id; };
-    const leave = () => { if (hovered === id) hovered = null; };
-    element.addEventListener('pointerenter', enter);
-    element.addEventListener('pointerleave', leave);
-    return { destroy() {
-      element.removeEventListener('pointerenter', enter);
-      element.removeEventListener('pointerleave', leave);
-      leave();
-    } };
+  function labelOf(node: Node): string {
+    if (isClientNode(node)) {
+      if (node.kind === 'idle') return $_('routeTopology.clientIdle');
+      if (node.kind === 'aggregate') return $_('routeTopology.clientOthers', { values: { count: node.ipCount } });
+      return node.label;
+    }
+    if (isRouteNode(node)) return node.path;
+    if (isServiceNode(node)) return node.name;
+    return node.displayTarget;
+  }
+
+  function stateOf(node: Node) {
+    if (isClientNode(node)) {
+      if (recentNodes.has(node.id)) return { dot: 'accent' as const, key: 'routeTopology.liveFlow' };
+      if (node.failedRequests > 0 && node.failedRequests === node.totalRequests) return { dot: 'danger' as const, key: 'routeTopology.unhealthy' };
+      if (node.totalRequests > 0) return { dot: 'ok' as const, key: 'routeTopology.healthy' };
+      return { dot: 'idle' as const, key: 'routeTopology.clientIdle' };
+    }
+    if (isEndpointNode(node) && node.instances.length === 1) return runtimeStatus[node.circuitState];
+    if (isEndpointNode(node)) return { dot: healthDots[node.health], key: `routeTopology.${node.health}` };
+    if (node.kind === 'missing_route') return { dot: 'danger' as const, key: 'routeTopology.dispatchMissingRoute' };
+    if (node.kind === 'missing' || node.kind === 'missing_service') return { dot: 'danger' as const, key: 'routeTopology.missing' };
+    if (node.kind === 'direct_response') return { dot: 'accent' as const, key: 'routeTopology.directResponse' };
+    return { dot: healthDots[node.health], key: `routeTopology.${node.health}` };
+  }
+
+  function edgeOpacity(edge: TopologyEdge): number {
+    if (hoveredEdge) return edge.id === hoveredEdge.id ? 1 : 0.16;
+    if (!focusId) return 1;
+    return focusRelated.edgeIds.has(edge.id) ? 1 : selectedNode ? 0.15 : 0.22;
+  }
+
+  function nodeDimmed(nodeId: string): boolean {
+    if (hoveredEdge) return hoveredEdge.fromId !== nodeId && hoveredEdge.toId !== nodeId;
+    if (!focusId) return false;
+    return !focusRelated.nodeIds.has(nodeId);
   }
 
   function collect(ids: string[]) {
@@ -112,396 +358,496 @@
   }
 
   function measureViewport(element: HTMLElement) {
-    const observer = new ResizeObserver(([entry]) => { viewportHeight = entry.contentRect.height; });
+    const observer = new ResizeObserver(([entry]) => {
+      viewportWidth = entry.contentRect.width;
+      viewportHeight = entry.contentRect.height;
+    });
     observer.observe(element);
     return { destroy: () => observer.disconnect() };
   }
 
-  $effect(() => {
-    if (!selected) return;
-    function handleClick(event: MouseEvent) {
-      const target = event.target;
-      if (!(target instanceof Element) || window.getSelection()?.toString() || details?.contains(target)) return;
-      if (root?.contains(target) && target.closest('[data-topology-card], button, a, summary, input, select, textarea')) return;
-      void closeSelected();
+  let isZoomGesturing = $state(false);
+  let zoomSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function stopViewMotion() {
+    if (viewFrame !== null) cancelAnimationFrame(viewFrame);
+    viewFrame = null;
+    zoomTarget = null;
+    if (zoomSettleTimer !== null) clearTimeout(zoomSettleTimer);
+    zoomSettleTimer = null;
+    isZoomGesturing = false;
+  }
+
+  function markZoomGesturing() {
+    stopViewMotion();
+    isZoomGesturing = true;
+    zoomSettleTimer = setTimeout(() => {
+      zoomSettleTimer = null;
+      isZoomGesturing = false;
+    }, 120);
+  }
+
+  function moveView(target: typeof view, animate: boolean, buttonZoom = false) {
+    stopViewMotion();
+    if (!animate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      view = target;
+      return;
     }
-    function handleKeydown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        void closeSelected(true);
+    // Keep pan and scale on one timeline; CSS would interpolate from scale(1) when leaving native zoom.
+    const start = untrack(() => view);
+    const startedAt = performance.now();
+    if (buttonZoom) zoomTarget = target.k;
+    isZoomGesturing = true;
+    function tick(now: number) {
+      const t = Math.max(0, (now - startedAt) / 200);
+      if (t >= 1) {
+        view = target;
+        viewFrame = null;
+        zoomTarget = null;
+        isZoomGesturing = false;
+        return;
       }
+      const progress = 1 - (1 - t) ** 3;
+      view = {
+        x: start.x + (target.x - start.x) * progress,
+        y: start.y + (target.y - start.y) * progress,
+        k: start.k + (target.k - start.k) * progress,
+      };
+      viewFrame = requestAnimationFrame(tick);
     }
-    document.addEventListener('click', handleClick, true);
-    document.addEventListener('keydown', handleKeydown);
-    return () => {
-      document.removeEventListener('click', handleClick, true);
-      document.removeEventListener('keydown', handleKeydown);
+    viewFrame = requestAnimationFrame(tick);
+  }
+
+  function fitView(animate = true, manual = false) {
+    const vw = viewportWidth || viewportEl?.clientWidth || 1000;
+    const vh = viewportHeight || viewportEl?.clientHeight || 460;
+    const padX = narrow ? 4 : 10;
+    const padY = 6;
+    // Allow natural fit up to 1.15x on wide viewports when the graph is compact, and down to 0.52x so dense graphs stay completely visible without bottom clipping.
+    const availableHeight = vh - (narrow ? 38 : 0);
+    const fitK = Math.min((vw - padX * 2) / Math.max(1, world.width), (availableHeight - padY * 2) / Math.max(1, world.height));
+    const k = narrow ? Math.max(manual ? minZoom : 0.8, Math.min(1, fitK)) : Math.max(0.52, Math.min(1.22, fitK));
+    userAdjustedView = false;
+    const x = world.width * k < vw ? Math.round((vw - world.width * k) / 2) : padX;
+    const y = world.height * k < availableHeight ? Math.round((availableHeight - world.height * k) / 2) : padY;
+    moveView({ x, y, k }, animate);
+  }
+
+  function zoomTo(targetK: number, originX?: number, originY?: number, animate = false) {
+    const vw = viewportWidth || viewportEl?.clientWidth || 1000;
+    const vh = viewportHeight || viewportEl?.clientHeight || 460;
+    const cx = originX ?? vw / 2;
+    const cy = originY ?? vh / 2;
+    const nextK = Math.min(MAX_ZOOM, Math.max(minZoom, targetK));
+    const ratio = nextK / view.k;
+    userAdjustedView = true;
+    const target = { k: nextK, x: cx - (cx - view.x) * ratio, y: cy - (cy - view.y) * ratio };
+    if (animate) moveView(target, true, true);
+    else {
+      markZoomGesturing();
+      view = target;
+    }
+  }
+
+  function zoomBy(factor: number, originX?: number, originY?: number, animate = true) {
+    zoomTo((animate ? zoomTarget ?? view.k : view.k) * factor, originX, originY, animate);
+  }
+
+  /**
+   * Unified single-source gesture controller on the canvas element.
+   * Modes are strictly mutually exclusive:
+   * - 'idle' -> 1 pointer down enters 'pan'
+   * - 'pan' -> 2nd pointer down cancels pan and enters 'pinch'
+   * - 'pinch' -> lifting 1 finger enters 'pinch-cooldown' (ignores stray movement until ALL fingers lift)
+   * - any pointerup/pointercancel/blur cleans pointers deterministically so stale pointers can never leak.
+   */
+  function bindCanvasGestures(element: HTMLElement) {
+    type Mode = 'idle' | 'pan' | 'pinch' | 'pinch-cooldown';
+    let mode: Mode = 'idle';
+    const pointers = new Map<number, { x: number; y: number; type: string }>();
+    let panAnchor: { pointerId: number; startX: number; startY: number; origX: number; origY: number; startedOnCard: boolean; moved: boolean } | null = null;
+    let pinchAnchor: { dist: number; midX: number; midY: number; origX: number; origY: number; origK: number } | null = null;
+
+    const armSuppressClick = () => {
+      suppressNextClick = true;
+      setTimeout(() => { suppressNextClick = false; }, 120);
     };
-  });
+
+    const resetAll = () => {
+      pointers.clear();
+      panAnchor = null;
+      pinchAnchor = null;
+      mode = 'idle';
+      isPanning = false;
+    };
+
+    const enterPinch = () => {
+      const pts = [...pointers.values()];
+      if (pts.length < 2) return;
+      const rect = element.getBoundingClientRect();
+      const [a, b] = pts;
+      const dist = Math.hypot(b!.x - a!.x, b!.y - a!.y);
+      if (dist < 1) return;
+      panAnchor = null;
+      mode = 'pinch';
+      isPanning = true;
+      userAdjustedView = true;
+      clearHoverImmediate();
+      pinchAnchor = {
+        dist,
+        midX: (a!.x + b!.x) / 2 - rect.left,
+        midY: (a!.y + b!.y) / 2 - rect.top,
+        origX: view.x,
+        origY: view.y,
+        origK: view.k,
+      };
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target.closest('[data-topology-hud], a')) return;
+      stopViewMotion();
+
+      // Per W3C Pointer Events, isPrimary === true always starts a fresh primary interaction;
+      // clear any orphaned pointers from OS-swallowed touch/mouse sequences so a later single-finger drag can never become a pinch.
+      if (event.pointerType === 'mouse' || event.isPrimary) {
+        resetAll();
+      }
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, type: event.pointerType });
+
+      if (pointers.size >= 2) {
+        event.preventDefault();
+        event.stopPropagation();
+        enterPinch();
+        return;
+      }
+
+      if (mode === 'pinch-cooldown') {
+        // Only one finger left/re-entered while still cooling down; do not pan
+        return;
+      }
+
+      const startedOnCard = Boolean(event.target.closest('[data-topology-card]'));
+      if (!startedOnCard) event.preventDefault();
+      event.stopPropagation();
+      mode = 'pan';
+      pinchAnchor = null;
+      panAnchor = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        origX: view.x,
+        origY: view.y,
+        startedOnCard,
+        moved: false,
+      };
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      const tracked = pointers.get(event.pointerId);
+      if (!tracked) return;
+      tracked.x = event.clientX;
+      tracked.y = event.clientY;
+
+      if (mode === 'pinch') {
+        if (pointers.size < 2 || !pinchAnchor) return;
+        event.preventDefault();
+        const rect = element.getBoundingClientRect();
+        const [a, b] = [...pointers.values()];
+        const nextDist = Math.hypot(b!.x - a!.x, b!.y - a!.y);
+        if (nextDist < 1) return;
+        const nextMidX = (a!.x + b!.x) / 2 - rect.left;
+        const nextMidY = (a!.y + b!.y) / 2 - rect.top;
+        const nextK = Math.min(MAX_ZOOM, Math.max(minZoom, pinchAnchor.origK * (nextDist / pinchAnchor.dist)));
+        const ratio = nextK / pinchAnchor.origK;
+        markZoomGesturing();
+        view = {
+          k: nextK,
+          x: nextMidX - (pinchAnchor.midX - pinchAnchor.origX) * ratio,
+          y: nextMidY - (pinchAnchor.midY - pinchAnchor.origY) * ratio,
+        };
+        return;
+      }
+
+      if (mode === 'pinch-cooldown') {
+        // Ignore residual single-finger movement after lifting one finger from a pinch
+        event.preventDefault();
+        return;
+      }
+
+      if (mode === 'pan' && panAnchor && event.pointerId === panAnchor.pointerId) {
+        const dx = event.clientX - panAnchor.startX;
+        const dy = event.clientY - panAnchor.startY;
+        if (!panAnchor.moved) {
+          if (Math.hypot(dx, dy) < 4) return;
+          panAnchor.moved = true;
+          isPanning = true;
+          userAdjustedView = true;
+          clearHoverImmediate();
+        }
+        event.preventDefault();
+        view = { ...view, x: panAnchor.origX + dx, y: panAnchor.origY + dy };
+      }
+    };
+
+    const onPointerEnd = (event: PointerEvent) => {
+      if (!pointers.has(event.pointerId)) return;
+      pointers.delete(event.pointerId);
+
+      if (mode === 'pinch') {
+        pinchAnchor = null;
+        armSuppressClick();
+        if (pointers.size === 0) {
+          resetAll();
+        } else if (pointers.size === 1) {
+          // Critical: DO NOT transition the remaining finger into a pan drag!
+          mode = 'pinch-cooldown';
+          isPanning = false;
+        } else {
+          enterPinch();
+        }
+        return;
+      }
+
+      if (mode === 'pinch-cooldown') {
+        if (pointers.size === 0) {
+          armSuppressClick();
+          resetAll();
+        }
+        return;
+      }
+
+      if (mode === 'pan' && panAnchor && event.pointerId === panAnchor.pointerId) {
+        const { moved, startedOnCard } = panAnchor;
+        resetAll();
+        if (moved) {
+          armSuppressClick();
+        } else if (event.type === 'pointerup' && !startedOnCard && effectiveSelectedId) {
+          selectNode(null, null);
+        }
+        return;
+      }
+
+      if (pointers.size === 0) resetAll();
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      const isPinchOrModifier = event.ctrlKey || event.metaKey;
+      if (!isPinchOrModifier && !autoHeight) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = element.getBoundingClientRect();
+      const scaleUnit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 200 : 1;
+      const dy = Math.max(-120, Math.min(120, event.deltaY * scaleUnit));
+      if (dy === 0) return;
+      const sensitivity = isPinchOrModifier ? 0.0085 : 0.0022;
+      const factor = Math.exp(-dy * sensitivity);
+      zoomBy(factor, event.clientX - rect.left, event.clientY - rect.top, false);
+    };
+
+    // Safari macOS trackpad pinch-to-zoom sends non-standard GestureEvents
+    type SafariGestureEvent = UIEvent & { scale: number; clientX: number; clientY: number };
+    let safariBaseK = 1;
+    const onGestureStart = (raw: Event) => {
+      const event = raw as SafariGestureEvent;
+      event.preventDefault();
+      resetAll();
+      stopViewMotion();
+      safariBaseK = view.k;
+    };
+    const onGestureChange = (raw: Event) => {
+      const event = raw as SafariGestureEvent;
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      zoomTo(safariBaseK * event.scale, event.clientX - rect.left, event.clientY - rect.top, false);
+    };
+    const onGestureEnd = (raw: Event) => { raw.preventDefault(); };
+
+    const onVisibilityOrBlur = () => resetAll();
+
+    element.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
+    window.addEventListener('blur', onVisibilityOrBlur);
+    document.addEventListener('visibilitychange', onVisibilityOrBlur);
+    element.addEventListener('wheel', onWheel, { passive: false });
+    element.addEventListener('gesturestart', onGestureStart, { passive: false });
+    element.addEventListener('gesturechange', onGestureChange, { passive: false });
+    element.addEventListener('gestureend', onGestureEnd, { passive: false });
+    return {
+      destroy() {
+        stopViewMotion();
+        resetAll();
+        element.removeEventListener('pointerdown', onPointerDown);
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('pointerup', onPointerEnd, true);
+        window.removeEventListener('pointercancel', onPointerEnd, true);
+        window.removeEventListener('blur', onVisibilityOrBlur);
+        document.removeEventListener('visibilitychange', onVisibilityOrBlur);
+        element.removeEventListener('wheel', onWheel);
+        element.removeEventListener('gesturestart', onGestureStart);
+        element.removeEventListener('gesturechange', onGestureChange);
+        element.removeEventListener('gestureend', onGestureEnd);
+      },
+    };
+  }
 
   $effect(() => {
-    const element = canvas, edges = visible.edges;
-    void compact;
-    if (narrow || !element || !ordered.routes.length) return;
-    let current = true, frame = 0;
-    const queue = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const box = element.getBoundingClientRect();
-        const rects = new Map([...element.querySelectorAll<HTMLElement>('[data-topology-node]')]
-          .map(node => [node.dataset.topologyNode, node.getBoundingClientRect()]));
-        lines = edges.flatMap(edge => {
-          const from = rects.get(edge.fromId), to = rects.get(edge.toId);
-          if (!from || !to) return [];
-          const x1 = from.right - box.left, y1 = from.top - box.top + from.height / 2;
-          const y2 = to.top - box.top + to.height / 2;
-          if (Math.abs(from.left - to.left) < 1) {
-            const x2 = to.right - box.left;
-            const bend = x1 + 15 + Math.min(28, Math.abs(y2 - y1) / 8);
-            return [{ edge, x1, y1: y1 - 4, x2, y2: y2 + 4,
-              path: `M ${x1} ${y1 - 4} C ${bend} ${y1 - 10}, ${bend} ${y2 + 10}, ${x2} ${y2 + 4}` }];
-          }
-          const x2 = to.left - box.left;
-          const dx = Math.max(32, Math.abs(x2 - x1) * 0.45);
-          return [{ edge, x1, y1, x2, y2, path: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}` }];
-        });
-      });
-    };
-    const observer = new ResizeObserver(queue);
-    void tick().then(() => {
-      if (!current) return;
-      observer.observe(element);
-      for (const node of element.querySelectorAll<HTMLElement>('[data-topology-node]')) observer.observe(node);
-      queue();
-    });
-    return () => { current = false; observer.disconnect(); cancelAnimationFrame(frame); };
+    if (!viewportWidth || !viewportHeight || !showGraph) return;
+    const vpSig = `${Math.round(viewportWidth / 40)}x${Math.round(viewportHeight / 40)}`;
+    const sig = `${narrow}|${world.width}x${world.height}|${vpSig}`;
+    if (!lastAutoFitSig.startsWith(`${narrow}|`)) {
+      lastAutoFitSig = sig;
+      fitView(false);
+    } else if (!userAdjustedView && sig !== lastAutoFitSig) {
+      lastAutoFitSig = sig;
+      // Smoothly animate layout shifts (e.g. dynamic live-client column entering/exiting) instead of snapping.
+      fitView(true);
+    }
   });
 
-  const labelOf = (node: Node) => 'path' in node ? node.path : 'name' in node ? node.name : node.displayTarget;
-  function stateOf(node: Node) {
-    if ('target' in node && node.instances.length === 1) return runtimeStatus[node.circuitState];
-    if ('target' in node) return { dot: healthDots[node.health], key: `routeTopology.${node.health}` };
-    if (node.kind === 'missing' || node.kind === 'missing_service') return { dot: 'danger', key: 'routeTopology.missing' } as const;
-    if (node.kind === 'direct_response') return { dot: 'accent', key: 'routeTopology.directResponse' } as const;
-    return { dot: healthDots[node.health], key: `routeTopology.${node.health}` };
-  }
-  function splitTarget(target: string) {
-    const slash = target.indexOf('/');
-    return slash > 0 ? { host: target.slice(0, slash), path: target.slice(slash) } : { host: target, path: '' };
-  }
-  async function closeSelected(restoreFocus = false) {
-    const trigger = restoreFocus ? detailTrigger : null;
-    selected = null;
-    detailTrigger = null;
-    if (!trigger) return;
-    await tick();
-    if (selected === null && trigger.isConnected) trigger.focus({ preventScroll: true });
-  }
-  function toggleNode(id: string, trigger: HTMLElement) {
-    if (selected === id) {
-      void closeSelected();
+  function selectNode(id: string | null, trigger: HTMLElement | null) {
+    if (suppressNextClick) return;
+    if (!id) {
+      if (onSelectNode) onSelectNode(null);
+      else localSelectedId = null;
+      return;
+    }
+    const node = nodeById.get(id);
+    if (!node) return;
+    if (onSelectNode) {
+      onSelectNode({ nodeId: id, node, model: isEndpointNode(node) ? projected : model, range, statsLoading, trigger });
     } else {
-      detailTrigger = trigger;
-      selected = id;
+      localSelectedId = localSelectedId === id ? null : id;
     }
   }
-  function openHistory(id: string, trigger: HTMLElement | null) {
-    detailTrigger = trigger;
-    selected = id;
-    void showHistory();
-  }
-  const detailsSurface = 'border border-carbon-500 bg-carbon-900 shadow-industrial-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500';
-  function slideSheet(_node: Element) {
-    const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
-    return {
-      duration: reduced ? 0 : 200,
-      easing: cubicOut,
-      css: (t: number) => `transform: translateY(${(1 - t) * 100}%); opacity: ${Math.min(1, t * 1.4)};`,
-    };
-  }
-  async function showHistory() {
-    await tick();
-    details?.focus({ preventScroll: true });
-  }
+
+  const inspectorText = $derived.by(() => {
+    if ($isLoading) return '';
+    if (hoveredEdge) {
+      const src = nodeById.get(hoveredEdge.fromId);
+      const dst = nodeById.get(hoveredEdge.toId);
+      const base = `${src ? labelOf(src) : hoveredEdge.fromId} → ${dst ? labelOf(dst) : hoveredEdge.toId}`;
+      const extra: string[] = [];
+      if (hoveredEdge.dispatch) extra.push(hoveredEdge.dispatch.pluginName);
+      if (hoveredEdge.stats?.totalCount) {
+        extra.push($_('routeTopology.requestCount', { values: { count: hoveredEdge.stats.totalCount.toLocaleString() } }));
+        extra.push(`${$_('routeTopology.avgLatency')} ${hoveredEdge.stats.avgDurationMs}ms`);
+        if (hoveredEdge.stats.failedCount > 0) extra.push($_('routeTopology.failedShort', { values: { count: hoveredEdge.stats.failedCount } }));
+      }
+      if (hoveredEdge.txBytes !== undefined) extra.push(`TX ${hoveredEdge.txBytes.toLocaleString()} B`);
+      if (hoveredEdge.rxBytes !== undefined) extra.push(`RX ${hoveredEdge.rxBytes.toLocaleString()} B`);
+      if (hoveredEdge.recent) extra.push($_('routeTopology.liveFlow'));
+      return [base, ...extra].join(' · ');
+    }
+    const target = hovered ? nodeById.get(hovered) : selectedNode;
+    if (!target) return '';
+    if (isClientNode(target)) {
+      if (target.kind === 'idle') return $_('routeTopology.clientIdleHelp');
+      const parts = [labelOf(target)];
+      if (target.totalRequests) parts.push($_('routeTopology.requestCount', { values: { count: target.totalRequests.toLocaleString() } }), `${$_('routeTopology.avgLatency')} ${target.avgDurationMs}ms`);
+      if (target.activeRequests > 0) parts.push($_('routeTopology.active', { values: { count: target.activeRequests } }));
+      return parts.join(' · ');
+    }
+    if (isRouteNode(target)) {
+      const parts = [target.path, $_(stateOf(target).key)];
+      if (target.directIngressRequests > 0) parts.push($_('routeTopology.directIngressCount', { values: { count: target.directIngressRequests.toLocaleString() } }));
+      if (target.internalDispatchRequests > 0) parts.push($_('routeTopology.internalDispatchCount', { values: { count: target.internalDispatchRequests.toLocaleString() } }));
+      return parts.join(' · ');
+    }
+    if (isServiceNode(target)) {
+      const agg = nodeStats.get(target.id);
+      const parts = [target.name, $_(stateOf(target).key)];
+      if (target.consumerCount > 1) parts.push($_('routeTopology.sharedConsumers', { values: { count: target.consumerCount } }));
+      if (agg?.total) parts.push($_('routeTopology.requestCount', { values: { count: agg.total.toLocaleString() } }), `${$_('routeTopology.avgLatency')} ${agg.avgMs}ms`);
+      return parts.join(' · ');
+    }
+    return `${topologyTargetLabel(target.target)} · ${$_(stateOf(target).key)}`;
+  });
 </script>
 
-{#snippet active(node: Node, detail = false)}
-  {#if 'target' in node}
-    {@const count = node.activeRequests ?? 0}
-    {#if node.activeStatus === 'complete' && (detail || count > 0)}
-      <span class="whitespace-nowrap {count > 0 ? 'text-nexus-300' : 'text-zinc-300'}">{$_('routeTopology.active', { values: { count } })}</span>
-    {:else if detail && node.activeStatus === 'unavailable'}
-      <span>{$_('runtime.unavailable')}</span>
-    {/if}
-  {:else if detail}
-    {#if node.reachableActiveStatus === 'complete' && (node.reachableActiveRequests ?? 0) > 0}
-      <span class="text-zinc-300" title={$_('routeTopology.reachableHelp')}>{$_('routeTopology.reachableActive', { values: { count: node.reachableActiveRequests } })}</span>
-    {:else if node.reachableActiveStatus === 'unavailable'}
-      <span title={$_('routeTopology.reachableHelp')}>{$_('runtime.unavailable')}</span>
-    {/if}
+{#snippet nodeCount(node: TopologyRoute | TopologyService | TopologyEndpoint)}
+  {@const requests = isRouteNode(node) ? node.directIngressRequests + node.internalDispatchRequests : 0}
+  {@const count = isRouteNode(node) ? requests || node.recordedSummary?.totalAttempts || 0 : isServiceNode(node) ? node.consumerCount : node.instances.length}
+  {#if count > (isRouteNode(node) ? 0 : 1)}
+    {@const key = isRouteNode(node) ? (requests ? 'requestCount' : 'attemptCount') : isServiceNode(node) ? 'sourceCount' : 'endpointPool'}
+    <span class="shrink-0 border border-carbon-600 bg-carbon-900/85 px-0.5 font-mono text-3xs tabular-nums text-zinc-200"
+      title={isServiceNode(node) ? $_('routeTopology.sharedConsumers', { values: { count } }) : undefined}>
+      {$_(`routeTopology.${key}`, { values: { count: isRouteNode(node) ? formatCompact(count) : count } })}
+    </span>
   {/if}
 {/snippet}
 
-{#snippet metric(value: string, label: string, tint = 'text-zinc-200')}
-  <span class="border border-carbon-600 bg-carbon-900/85 px-1 font-mono text-2xs tabular-nums {tint}" title={label}>
-    <span aria-hidden="true">{value}</span><span class="sr-only">{label}</span>
+{#snippet nodeDetails(node: TopologyRoute | TopologyService | TopologyEndpoint)}
+  {@const active = isRouteNode(node) ? node.directIngressActive + node.internalDispatchActive : isEndpointNode(node) && node.activeStatus !== 'complete' ? null : node.activeRequests}
+  {@const health = stateOf(node)}
+  {@const stats = nodeStats.get(node.id)}
+  {@const dispatchIssue = isRouteNode(node) && node.hasDispatchIssue}
+  <span class="flex w-full items-center gap-2 font-mono text-2xs tabular-nums">
+    {#if isRouteNode(node) && node.kind === 'direct_response'}
+      <span class="mr-auto truncate text-nexus-300">{$_('routeTopology.directResponseLocal')}</span>
+    {:else}
+      <span class="mr-auto truncate {health.dot === 'danger' ? 'text-red-300' : health.dot === 'warn' || dispatchIssue ? 'text-amber-300' : 'text-zinc-400'}">
+        {$_(health.key)}{dispatchIssue ? ` · ${$_('routeTopology.dispatchIssue')}` : ''}
+      </span>
+    {/if}
+    {#if stats?.total}<span class="shrink-0 text-zinc-400" title="{$_('routeTopology.avgLatency')} {stats.avgMs}ms">{$_('routeTopology.average')} {stats.avgMs}ms</span>{/if}
+    {#if active && active > 0}<span class="shrink-0 font-semibold text-nexus-300">{$_('routeTopology.active', { values: { count: active } })}</span>{/if}
   </span>
 {/snippet}
 
-{#snippet columnTitle(Icon: typeof RouteIcon, key: string, count: number)}
-  <h3 class="flex items-center gap-2 {compact ? 'mb-1.5' : 'mb-2'}">
-    <span class="inline-flex shrink-0 items-center gap-1.5 border border-carbon-600/80 bg-carbon-900 px-2 py-1 text-xs font-semibold text-zinc-200">
-      <Icon class="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
-      <span>{$_(key)}</span>
-    </span>
-    <span class="h-px flex-1 bg-carbon-600/70" aria-hidden="true"></span>
-    <span class="shrink-0 font-mono text-2xs tabular-nums text-zinc-400">{count}</span>
-  </h3>
-{/snippet}
-
-{#snippet nodeView(node: Node, anchor = false)}
-  {@const health = stateOf(node)}
-  {@const isSelected = selectedNode?.id === node.id}
-  {@const isRelated = focusRelated.nodeIds.has(node.id)}
-  {@const icon = 'path' in node ? RouteIcon : 'name' in node ? Layers : null}
-  <div data-topology-card data-topology-node={anchor ? node.id : undefined} use:trackHover={anchor ? node.id : null}
-    class="relative z-10 flex min-w-0 items-center border border-l-2 motion-safe:transition-colors
-      {compact && anchor ? 'min-h-control-lg' : 'min-h-control-touch'}
-      {isSelected ? 'border-nexus-500 border-l-nexus-400 bg-nexus-500/15' : `${statusStripes[health.dot]} ${'name' in node ? 'border-carbon-500/90 bg-carbon-600/65 hover:border-carbon-500 hover:bg-carbon-600/90' : 'border-carbon-500/65 bg-carbon-700 hover:border-carbon-500 hover:bg-carbon-600/75'}`}
-      {focusId && !isRelated ? selectedNode ? 'opacity-40' : 'opacity-75' : ''}"
-    class:border-dashed={'kind' in node && node.kind === 'missing'}>
-    <button type="button" class="flex min-w-0 flex-1 self-stretch flex-col justify-center gap-0.5 px-2.5 text-left focus-visible:z-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 {compact && anchor ? 'py-1.5' : 'py-2'}"
-      aria-pressed={isSelected} onclick={(event) => toggleNode(node.id, event.currentTarget)}>
-      <span class="flex w-full min-w-0 items-center gap-1.5">
-        {#if icon}{@const Icon = icon}<Icon class="h-3 w-3 shrink-0 text-zinc-400" aria-hidden="true" />{/if}
-        <span class="min-w-0 flex-1 truncate font-mono text-xs font-semibold text-zinc-100" title={labelOf(node)}>
-          {#if 'displayTarget' in node}
-            {@const target = splitTarget(node.displayTarget)}
-            {target.host}<span class="font-normal text-zinc-400">{target.path}</span>
-          {:else}{labelOf(node)}{/if}
-        </span>
-        <span class="flex shrink-0 items-center gap-1 whitespace-nowrap empty:hidden">
-          {#if 'recordedSummary' in node && node.recordedSummary && node.recordedSummary.totalAttempts > 0}
-            {@const records = node.recordedSummary}
-            {@const suffix = records.truncated ? '+' : ''}
-            {@const total = records.totalAttempts.toLocaleString() + suffix}
-            {@render metric(total, $_('routeTopology.routeShortAttempts', { values: { range, count: total } }))}
-            {#if records.failedAttempts > 0}
-              {@const failed = records.failedAttempts.toLocaleString() + suffix}
-              {@render metric(failed, $_('routeTopology.failedShort', { values: { count: failed } }), 'text-red-300')}
-            {/if}
-          {:else if 'consumerCount' in node}
-            {#if node.consumerCount > 1}{@render metric(`${node.consumerCount}×`, $_('routeTopology.sharedConsumers', { values: { count: node.consumerCount } }))}{/if}
-            {#if node.depth > 1}{@render metric(`L${node.depth}`, $_('routeTopology.depth', { values: { count: node.depth } }))}{/if}
-          {:else if 'instances' in node}
-            {#if node.instances.length > 1}{@render metric(`×${node.instances.length}`, $_('routeTopology.endpointPool', { values: { count: node.instances.length } }))}{/if}
-            {#if node.activeStatus === 'complete' && (node.activeRequests ?? 0) > 0}
-              {@render metric($_('routeTopology.active', { values: { count: node.activeRequests } }), $_('routeTopology.active', { values: { count: node.activeRequests } }), 'text-nexus-300')}
-            {/if}
-          {/if}
-        </span>
-      </span>
-      {#if health.dot === 'ok'}<span class="sr-only">{$_(health.key)}</span>
-      {:else}
-        {@const status = [$_(health.key), ...('instances' in node ? [
-          ...(node.unhealthyCount > 0 && node.unhealthyCount < node.instances.length ? [$_('routeTopology.unhealthyCount', { values: { count: node.unhealthyCount } })] : []),
-          ...(node.degradedCount > 0 && node.degradedCount < node.instances.length ? [$_('routeTopology.degradedCount', { values: { count: node.degradedCount } })] : []),
-        ] : [])].join(' · ')}
-        <span class="block w-full truncate text-2xs {health.dot === 'danger' ? 'text-red-300' : health.dot === 'warn' ? 'text-amber-300' : 'text-zinc-400'}" title={status}>{status}</span>
-      {/if}
-    </button>
-  </div>
-{/snippet}
-
-{#snippet records(rows: readonly RecordedRouteTarget[], showRoute: boolean, stacked = false)}
-  {#if rows.length && stacked}
-    <ul class="space-y-1.5">
-      {#each rows as row (JSON.stringify([row.routePath, row.upstream]))}
-        <li class="space-y-1.5 border border-carbon-600/80 bg-carbon-800/80 p-2">
-          <div class="flex items-start justify-between gap-2 text-2xs">
-            <div class="min-w-0 break-all font-mono">
-              <p class="text-zinc-200">{topologyTargetLabel(row.upstream)}</p>
-              {#if showRoute}<p class="text-zinc-400">{row.routePath}</p>{/if}
-            </div>
-            <span class="max-w-[40%] text-right text-zinc-400">{$_(`routeTopology.${row.matchStatus}`)}</span>
-          </div>
-          <dl class="grid grid-cols-3 gap-x-2 gap-y-1 font-mono text-2xs tabular-nums">
-            {#each [['attempts', row.totalAttempts], ['succeeded', row.successAttempts], ['failed', row.failedAttempts], ['cancelled', row.cancelledAttempts], ['pending', row.pendingAttempts], ['failureRate', row.failureRate]] as [key, value] (key)}
-              <div class="min-w-0">
-                <dt class="text-zinc-500">{$_(`routeTopology.${key}`)}</dt>
-                <dd class="break-words {key === 'failed' && typeof value === 'number' && value > 0 ? 'text-red-300' : 'text-zinc-200'}">
-                  {typeof value !== 'number' ? '—' : key === 'failureRate' ? `${value.toFixed(1)}%` : value.toLocaleString()}
-                </dd>
-              </div>
-            {/each}
-          </dl>
-        </li>
-      {/each}
-    </ul>
-  {:else if rows.length}
-    <div class="overflow-x-auto">
-      <table class="w-full border-collapse text-left font-mono text-2xs tabular-nums text-zinc-300">
-        <thead class="border-b border-carbon-600 text-zinc-400"><tr>
-          {#if showRoute}<th scope="col" class="p-1.5">{$_('routeTopology.route')}</th>{/if}
-          <th scope="col" class="p-1.5">{$_('routeTopology.recordedTarget')}</th>
-          {#each ['attempts', 'succeeded', 'failed', 'cancelled', 'pending', 'failureRate'] as key (key)}
-            <th scope="col" class="whitespace-nowrap p-1.5 text-right">{$_(`routeTopology.${key}`)}</th>
-          {/each}
-          <th scope="col" class="p-1.5">{$_('routeTopology.configMatch')}</th>
-        </tr></thead>
-        <tbody>
-          {#each rows as row (JSON.stringify([row.routePath, row.upstream]))}
-            <tr class="border-b border-carbon-700 align-top">
-              {#if showRoute}<td class="break-all p-1.5">{row.routePath}</td>{/if}
-              <td class="break-all p-1.5">{topologyTargetLabel(row.upstream)}</td>
-              {#each [row.totalAttempts, row.successAttempts, row.failedAttempts, row.cancelledAttempts, row.pendingAttempts] as count}
-                <td class="p-1.5 text-right">{count.toLocaleString()}</td>
-              {/each}
-              <td class="p-1.5 text-right">{row.failureRate == null ? '—' : `${row.failureRate.toFixed(1)}%`}</td>
-              <td class="p-1.5">{$_(`routeTopology.${row.matchStatus}`)}</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {:else}
-    <p class="text-xs text-zinc-400">{$_(summary.historyAvailability === 'truncated' ? 'routeTopology.noVisibleHistory' : 'routeTopology.noHistory')}</p>
-  {/if}
-{/snippet}
-
-{#snippet selectedDetails(node: Node)}
-  {@const health = stateOf(node)}
-  {@const SelectedIcon = 'path' in node ? RouteIcon : 'name' in node ? Layers : Globe}
-  {@const historyRows = 'path' in node ? node.recordedTargets : 'target' in node ? node.matchedRouteRecords : []}
-  <header class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-carbon-600/80 bg-carbon-950/75 px-3 py-2">
-    <div class="flex min-w-0 items-start gap-2">
-      <SelectedIcon class="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
-      <div class="min-w-0">
-        <h3 class="break-all font-mono text-xs font-semibold text-zinc-100">{'target' in node ? topologyTargetLabel(node.target) : labelOf(node)}</h3>
-        {#if 'ownerLabel' in node}<p class="break-all text-2xs text-zinc-400">{node.ownerLabel}</p>{/if}
-      </div>
-    </div>
-    <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-zinc-400">
-      <span class="inline-flex items-center gap-1.5 border border-carbon-600 bg-carbon-900 px-2 py-0.5 text-2xs text-zinc-200"><StatusDot status={health.dot} />{$_(health.key)}</span>
-      {#if 'consumerCount' in node && node.consumerCount > 1}
-        <span>{$_('routeTopology.sharedConsumers', { values: { count: node.consumerCount } })}</span>
-      {/if}
-      {#if 'instances' in node && node.instances.length > 1}
-        <span>{$_('routeTopology.endpointPool', { values: { count: node.instances.length } })}</span>
-      {/if}
-      {@render active(node, true)}
-      {#if 'target' in node && node.weight !== undefined}<span>{$_('routeTopology.weight', { values: { count: node.weight } })}</span>{/if}
-      {#if 'target' in node && node.priority !== undefined}<span>{$_('routeTopology.priority', { values: { count: node.priority } })}</span>{/if}
-      {#if node.editHref}
-        <a class="inline-flex items-center gap-1 border border-carbon-600 bg-carbon-800 px-2 py-0.5 font-mono text-2xs text-zinc-200 transition-colors hover:border-nexus-500/70 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500" href={node.editHref} aria-label={$_('routeTopology.edit', { values: { name: labelOf(node) } })}>
-          <SquarePen class="h-3 w-3" aria-hidden="true" />{$_('common.edit')}
-        </a>
-      {/if}
-    </div>
-  </header>
-  <div class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2">
-    {#if 'instances' in node && node.instances.length > 1}
-      <h4 class="nx-label">{$_('routeTopology.instancesTitle')}</h4>
-      {#if narrow}
-        <ul class="space-y-1.5" aria-label={$_('routeTopology.instancesTitle')}>
-          {#each node.instances as instance, index (instance.id)}
-            {@const status = runtimeStatus[instance.circuitState]}
-            <li class="space-y-1.5 border border-carbon-600 p-2 font-mono text-2xs text-zinc-300">
-              <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
-                <p class="min-w-0 break-all">#{index + 1}{instance.description ? ` · ${instance.description}` : ''}</p>
-                <span class="inline-flex items-center gap-1.5"><StatusDot status={status.dot} />{$_(status.key)}</span>
-              </div>
-              <dl class="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-                <div><dt class="text-zinc-400">{$_('routeTopology.inFlight')}</dt><dd>{instance.activeStatus === 'complete' ? instance.activeRequests : $_('runtime.unavailable')}</dd></div>
-                <div><dt class="text-zinc-400">{$_('upstream.weight')}</dt><dd>{instance.weight ?? '—'}</dd></div>
-                <div><dt class="text-zinc-400">{$_('upstream.priority')}</dt><dd>{instance.priority ?? '—'}</dd></div>
-              </dl>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full border-collapse text-left font-mono text-2xs tabular-nums text-zinc-300" aria-label={$_('routeTopology.instancesTitle')}>
-            <thead class="border-b border-carbon-600 text-zinc-400"><tr>
-              <th scope="col" class="p-1.5">{$_('routeTopology.instance')}</th>
-              <th scope="col" class="p-1.5">{$_('routeTopology.status')}</th>
-              {#each ['routeTopology.inFlight', 'upstream.weight', 'upstream.priority'] as key (key)}
-                <th scope="col" class="whitespace-nowrap p-1.5 text-right">{$_(key)}</th>
-              {/each}
-            </tr></thead>
-            <tbody>
-              {#each node.instances as instance, index (instance.id)}
-                {@const status = runtimeStatus[instance.circuitState]}
-                <tr class="border-b border-carbon-700 align-top">
-                  <th scope="row" class="break-all p-1.5 font-normal">#{index + 1}{instance.description ? ` · ${instance.description}` : ''}</th>
-                  <td class="p-1.5"><span class="inline-flex items-center gap-1.5"><StatusDot status={status.dot} />{$_(status.key)}</span></td>
-                  <td class="p-1.5 text-right">{instance.activeStatus === 'complete' ? instance.activeRequests : $_('runtime.unavailable')}</td>
-                  <td class="p-1.5 text-right">{instance.weight ?? '—'}</td>
-                  <td class="p-1.5 text-right">{instance.priority ?? '—'}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    {/if}
-    {#if 'path' in node || 'target' in node}
-      {#if summary.historyAvailability === 'unavailable'}
-        <p class="text-2xs text-zinc-400">{$_(statsLoading ? 'routeTopology.historyLoading' : 'routeTopology.historyUnavailable')}</p>
-      {:else if historyRows.length}
-        <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <h4 class="nx-label" title={$_('routeTopology.historyHelp')}>{$_('routeTopology.historyTitle')} · {range}</h4>
-          {#if 'path' in node}
-            <p class="text-2xs text-zinc-300">{$_(node.recordedSummary?.truncated ? 'routeTopology.partialAttempts' : 'routeTopology.routeAttempts', { values: { count: node.recordedSummary?.totalAttempts ?? 0 } })}</p>
-          {/if}
-        </div>
-        {@render records(historyRows, 'target' in node, narrow)}
-      {:else}
-        <p class="text-2xs text-zinc-400" title={$_('routeTopology.historyHelp')}>{$_('routeTopology.historyTitle')} · {range} · {$_(summary.historyAvailability === 'truncated' ? 'routeTopology.noVisibleHistory' : 'routeTopology.noHistory')}</p>
-      {/if}
-    {:else}
-      <p class="text-2xs text-zinc-400">{$_('routeTopology.serviceHistory')}</p>
-    {/if}
-  </div>
-{/snippet}
-
-<div class="flex min-w-0 flex-col gap-2 {autoHeight ? '' : 'h-full min-h-0 overflow-hidden'}" bind:this={root} use:measureWidth data-testid="route-topology" data-view={narrow ? 'details' : 'graph'}>
+<div class="flex min-w-0 flex-col gap-2 {autoHeight ? '' : 'h-full min-h-0 overflow-hidden'}" use:measureWidth data-testid="route-topology" data-view={narrow ? 'compact' : 'graph'}>
   {#if !$isLoading}
+    {@const targetCounts = $_('routeTopology.targetCounts', { values: { targets: visibleEndpoints.length, instances: instanceCount } })}
     <div class="shrink-0 space-y-1.5">
       <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-carbon-600/80 pb-2">
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-zinc-300">
-          <span>{$_('routeTopology.counts', { values: { routes: summary.routeCount, services: summary.serviceCount, endpoints: summary.endpointCount } })}</span>
-          {#if summary.sharedServiceCount}<span class="text-zinc-400">{$_('routeTopology.shared', { values: { count: summary.sharedServiceCount } })}</span>{/if}
+        <div class="{loading || configUnavailable || (activeFilterApplied && statsUnavailable && !showGraph) ? 'hidden' : 'flex'} flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-zinc-300">
+          <span>{$_('routeTopology.counts', { values: {
+            routes: visibleRoutes.filter(r => r.kind !== 'missing_route').length,
+            services: visibleServices.filter(s => s.kind === 'service').length,
+          } })} · {targetCounts}</span>
+          {#if displayDispatchCount}<span class="text-zinc-400">{$_('routeTopology.dispatchCount', { values: { count: displayDispatchCount } })}</span>{/if}
+          {#if displaySharedCount}<span class="text-zinc-400">{$_('routeTopology.shared', { values: { count: displaySharedCount } })}</span>{/if}
           {#if summary.unhealthyEndpointCount}<span class="text-red-300">{$_('routeTopology.unhealthyCount', { values: { count: summary.unhealthyEndpointCount } })}</span>{/if}
           {#if summary.degradedEndpointCount}<span class="text-amber-300">{$_('routeTopology.degradedCount', { values: { count: summary.degradedEndpointCount } })}</span>{/if}
           {#if summary.missingServiceCount}<span class="text-red-300">{$_('routeTopology.missingCount', { values: { count: summary.missingServiceCount } })}</span>{/if}
+          {#if summary.missingRouteCount}<span class="text-red-300">{$_('routeTopology.missingRouteCount', { values: { count: summary.missingRouteCount } })}</span>{/if}
           {#if summary.cycleCount}<span class="text-red-300">{$_('routeTopology.cycleCount', { values: { count: summary.cycleCount } })}</span>{/if}
         </div>
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {#if visibleRoutes.length}
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-zinc-400">
+        <div class="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
+          {#if showGraph}
+            <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-zinc-400">
               {#each legend as [stripe, key] (key)}
-                <span class="inline-flex items-center gap-1.5"><span aria-hidden="true" class="inline-block h-2.5 w-0.5 shrink-0 {stripe}"></span>{$_(`routeTopology.${key}`)}</span>
+                <span class="inline-flex items-center gap-1"><span aria-hidden="true" class="inline-block h-2.5 w-0.5 shrink-0 {stripe}"></span>{$_(`routeTopology.${key}`)}</span>
               {/each}
-              {#if !narrow}
-                <span class="inline-flex items-center gap-1.5" title={$_('routeTopology.liveFlowHelp')}>
+                {#if summary.pluginDispatchCount > 0}
+                  <span class="inline-flex items-center gap-1" title={$_('routeTopology.pluginDispatchHelp')}>
+                    <svg class="h-2 w-5 text-zinc-400" viewBox="0 0 20 8" aria-hidden="true">
+                      <path d="M0 4H20" stroke="currentColor" stroke-width="1.4" stroke-dasharray="4 3" />
+                    </svg>
+                    {$_('routeTopology.pluginDispatch')}
+                  </span>
+                {/if}
+                <span class="inline-flex items-center gap-1" title={$_('routeTopology.liveFlowHelp')}>
                   <svg class="h-2 w-5 text-nexus-400" viewBox="0 0 20 8" aria-hidden="true">
                     <path d="M0 4H20" stroke="currentColor" stroke-width="1.8" stroke-dasharray="6 6" />
                   </svg>
                   {$_('routeTopology.liveFlow')}
                 </span>
-              {:else}
-                <span>{$_('routeTopology.detailsMode')}</span>
-              {/if}
             </div>
           {/if}
-          {#if hasIssues || eligibleRoutes.length > routeLimit}
+          {#if primaryRoutes.length}
             <div class="flex flex-wrap items-center gap-1">
+              <Button size="sm" variant={activeFilterApplied ? 'outline' : 'ghost'} aria-pressed={activeFilterApplied} onclick={() => { activeOnly = !activeOnly; if (activeOnly) issuesOnly = false; selectNode(null, null); }}>
+                {$_('routeTopology.activeTrafficOnly')}
+              </Button>
               {#if hasIssues}
-                <Button size="sm" variant={issuesOnly ? 'outline' : 'ghost'} aria-pressed={issuesOnly} onclick={() => { issuesOnly = !issuesOnly; void closeSelected(); }}>{$_('routeTopology.onlyIssues')}</Button>
+                <Button size="sm" variant={issuesOnly ? 'outline' : 'ghost'} aria-pressed={issuesOnly} onclick={() => { issuesOnly = !issuesOnly; if (issuesOnly) activeOnly = false; selectNode(null, null); }}>{$_('routeTopology.onlyIssues')}</Button>
               {/if}
               {#if eligibleRoutes.length > routeLimit}
-                <Button size="sm" variant="ghost" aria-expanded={expanded} onclick={() => { expanded = !expanded; void closeSelected(); }}>
+                <Button size="sm" variant="ghost" aria-expanded={expanded} onclick={() => { expanded = !expanded; selectNode(null, null); }}>
                   {expanded ? $_('routeTopology.collapse', { values: { count: routeLimit } }) : $_('routeTopology.expand', { values: { count: eligibleRoutes.length } })}
                 </Button>
               {/if}
@@ -509,139 +855,355 @@
           {/if}
         </div>
       </div>
-      {#if !expanded && eligibleRoutes.length > routeLimit}
+      {#if showGraph && !expanded && eligibleRoutes.length > routeLimit}
         <p class="text-2xs text-zinc-400">{$_('routeTopology.clipped', { values: { count: routeLimit } })}</p>
       {/if}
-      {#if statsLoading && summary.historyAvailability === 'unavailable'}
-        <p class="text-xs text-zinc-400">{$_('routeTopology.historyLoading')}</p>
-      {:else if summary.historyAvailability === 'unavailable'}
+      {#if showGraph && statsUnavailable && statsRetained}
+        <p class="text-xs text-amber-300">{$_('routeTopology.statsRefreshFailed')}</p>
+      {:else if showGraph && (statsUnavailable || summary.historyAvailability === 'unavailable')}
         <p class="text-xs text-zinc-400">{$_('routeTopology.historyUnavailable')}</p>
-      {:else if summary.historyAvailability === 'truncated'}
+      {:else if showGraph && summary.historyAvailability === 'truncated'}
         <p class="text-xs text-amber-300">{$_('routeTopology.historyTruncated', { values: { limit: summary.historyLimit ?? 0 } })}</p>
-      {:else if !model.routes.some(route => route.recordedTargets.length)}
-        <p class="text-xs text-zinc-400">{$_('routeTopology.noHistory')}</p>
-      {/if}
-      {#if summary.unattributedAttempts}
-        <p class="text-xs text-zinc-400">{$_('routeTopology.unattributed', { values: { count: summary.unattributedAttempts } })}</p>
       {/if}
     </div>
 
-    {#if !visibleRoutes.length}
-      <p class="py-3 text-sm text-zinc-400">{$_('routeTopology.noRoutes')}</p>
+    {#if !showGraph}
+      <div class="flex flex-col items-center justify-center gap-2 text-center text-sm {canvasSize}">
+        {#if loading}
+          <LoadingIndicator height="none" label={$_(configLoading ? 'routeTopology.configLoading' : 'routeTopology.historyLoading')} />
+        {:else if configUnavailable}
+          <p class="text-red-300">{$_('routeTopology.configUnavailable')}</p>
+        {:else if !primaryRoutes.length}
+          <p class="text-zinc-400">{$_('routeTopology.noRoutes')}</p>
+        {:else if statsUnavailable}
+          <p class="text-amber-300">{$_(statsRetained ? 'routeTopology.statsRefreshFailed' : 'routeTopology.activeStatsUnavailable')}</p>
+          <Button variant="ghost" size="sm" onclick={() => { activeOnly = false; selectNode(null, null); }}>{$_('routeTopology.viewAll')}</Button>
+        {:else}
+          <p class="text-zinc-400">{$_('routeTopology.noActivePaths')}</p>
+        {/if}
+      </div>
     {:else}
       <div class="relative flex flex-col {autoHeight ? '' : 'min-h-0 flex-1 overflow-hidden'}">
-        {#if narrow}
-          <div class="pr-0.5 {autoHeight ? '' : 'min-h-0 flex-1 overflow-y-auto'}">
-            <div class="grid gap-1.5">
-              {#each visibleRoutes as route (route.id)}
-                <details class="border border-carbon-600 bg-carbon-900/40">
-                  <summary class="cursor-pointer break-all px-2.5 py-2 font-mono text-xs text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500">
-                    {route.path} · {$_(stateOf(route).key)}
-                  </summary>
-                  <div class="space-y-2 px-2.5 pb-2.5">
-                    {@render nodeView(route)}
-                    {#each collect([route.id]).edges as edge (edge.id)}
-                      {@const source = nodeById.get(edge.fromId)}
-                      {@const target = nodeById.get(edge.toId)}
-                      {#if source && target}
-                        <div>
-                          <p class="mb-0.5 break-all text-2xs {edge.missingTarget || edge.isCycle ? 'text-red-300' : 'text-zinc-400'}">
-                            {labelOf(source)} → {labelOf(target)}{edge.isCycle ? ` · ${$_('routeTopology.cycle')}` : ''}
-                          </p>
-                          {@render nodeView(target)}
-                        </div>
-                      {/if}
-                    {/each}
-                    {#if route.recordedTargets.length}
-                      <Button size="sm" variant="ghost" onclick={(event) => openHistory(route.id, event.currentTarget instanceof HTMLElement ? event.currentTarget : null)}>{$_('routeTopology.historyTitle')} · {range}</Button>
-                    {/if}
-                  </div>
-                </details>
-              {/each}
-            </div>
-          </div>
-        {:else}
-          <div class="relative flex min-w-0 flex-col px-1 py-1.5 {autoHeight ? '' : 'min-h-0 flex-1 overflow-auto'}" use:measureViewport>
-            <div bind:this={canvas} class="relative mx-auto {autoHeight ? '' : 'my-auto'} grid w-full shrink-0 items-start justify-between {visibleServices.length
-              ? 'max-w-[1080px] grid-cols-[minmax(0,232px)_minmax(0,208px)_minmax(0,304px)] gap-x-8'
-              : 'max-w-[820px] grid-cols-[minmax(0,248px)_minmax(0,320px)] gap-x-10'}">
-              <svg class="pointer-events-none absolute inset-0 z-0 h-full w-full overflow-visible" aria-hidden="true">
-                {#each lines as line (line.edge.id)}
-                  {@const emphasized = focusRelated.edgeIds.has(line.edge.id)}
-                  {@const { isCycle, missingTarget } = line.edge}
-                  {@const opacity = edgeOpacity(emphasized)}
-                  {#if activeEdges.has(line.edge.id)}
-                    <g {opacity}>
-                      <path d={line.path} fill="none" stroke="currentColor" stroke-width={emphasized ? 2.4 : 1.8} class="text-nexus-500/35" />
-                      <path d={line.path} fill="none" stroke="currentColor" stroke-width={emphasized ? 2.4 : 1.8}
-                        stroke-dasharray="6 6" class="topology-live-flow text-nexus-400" />
-                    </g>
-                  {:else}
-                    <path d={line.path} fill="none" stroke="currentColor" stroke-width={emphasized ? 2 : 1.25}
-                      stroke-dasharray={isCycle ? '4 4' : undefined}
-                      class={isCycle || missingTarget ? 'text-red-400' : emphasized ? 'text-nexus-400' : 'text-zinc-500/75'}
-                      {opacity} />
-                  {/if}
-                {/each}
-              </svg>
-              <div class="min-w-0 {compact ? 'space-y-1' : 'space-y-1.5'}">
-                {@render columnTitle(RouteIcon, 'routeTopology.routes', ordered.routes.length)}
-                {#each ordered.routes as route (route.id)}{@render nodeView(route, true)}{/each}
-              </div>
-              {#if visibleServices.length}
-                <div class="min-w-0 {compact ? 'space-y-1' : 'space-y-1.5'}">
-                  {@render columnTitle(Layers, 'routeTopology.services', ordered.services.length)}
-                  {#each ordered.services as service (service.id)}{@render nodeView(service, true)}{/each}
-                </div>
-              {/if}
-              <div class="min-w-0 {compact ? 'space-y-1' : 'space-y-1.5'}">
-                {@render columnTitle(Globe, 'routeTopology.endpoints', ordered.endpoints.length)}
-                {#each ordered.endpoints as endpoint (endpoint.id)}{@render nodeView(endpoint, true)}{/each}
-                {#if !visibleEndpoints.length}<p class="text-xs text-zinc-500">{$_('runtime.notApplicable')}</p>{/if}
-              </div>
-              <svg class="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible" aria-hidden="true">
-                {#each ports as [key, port] (key)}
-                  <circle cx={port.x} cy={port.y} r="2.5" stroke="currentColor" opacity={port.opacity}
-                    class={port.rank === 3 ? 'fill-current text-nexus-400' : port.rank === 2 ? 'fill-carbon-800 text-red-400' : port.rank === 1 ? 'fill-carbon-800 text-nexus-400' : 'fill-carbon-800 text-zinc-400/80'} />
-                {/each}
-              </svg>
-            </div>
-          </div>
-        {/if}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            bind:this={viewportEl}
+            use:measureViewport
+            use:bindCanvasGestures
+            role="application"
+            aria-label={$_('dashboard.routeTopology')}
+            class="topology-viewport relative min-w-0 select-none touch-none overflow-hidden bg-transparent {isPanning ? 'cursor-grabbing' : 'cursor-grab'} {canvasSize}"
+            ondragstart={(event) => event.preventDefault()}
+          >
+            <div class="topology-schematic-grid pointer-events-none absolute inset-0" aria-hidden="true"></div>
 
-        {#if autoHeight}
-          <div class="pointer-events-none fixed inset-x-0 bottom-0 z-30 overflow-hidden px-4 pb-3 pt-2 sm:px-6">
-            <div class="mx-auto w-full max-w-screen-xl px-4">
-              {#if selectedNode}
-                <section bind:this={details} transition:slideSheet tabindex="-1" aria-label={$_('routeTopology.selectedDetails')}
-                  class="pointer-events-auto flex max-h-[min(55dvh,28rem)] min-h-0 flex-col overflow-hidden {detailsSurface}">
-                  {@render selectedDetails(selectedNode)}
-                </section>
+            <div class="topology-pan absolute left-0 top-0"
+              style="transform: translate({isZoomGesturing || isPanning ? view.x : Math.round(view.x)}px, {isZoomGesturing || isPanning ? view.y : Math.round(view.y)}px);">
+              <div class="topology-world relative origin-top-left"
+                style="{isZoomGesturing ? `transform: scale(${view.k});` : `zoom: ${view.k};`} width: {world.width}px; height: {world.height}px;">
+              {#if compact}
+                <RouteTopologyCompact layout={compact} centerX={(viewportWidth / 2 - view.x) / view.k}
+                  {clients} {selectedIp} selectedId={effectiveSelectedId} {stateOf} {selectNode}
+                  openClients={(id) => { if (!suppressNextClick) scope = id; }} />
+              {:else}
+
+              <!-- Industrial Schematic Layer Headers (24px INGRESS bus rail permanently anchored on left, zero layout shift) -->
+              <div class="pointer-events-none absolute left-0 right-0 top-0 z-10 flex items-center border-b border-carbon-600/60 pb-1.5 pt-2 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">
+                <span class="absolute transition-colors duration-200 {visibleClients.length > 0 ? 'text-nexus-300' : 'text-zinc-500'}" style="left: {schematic.columns.clients.x}px;">
+                  // IN{#if clients.length > 0} · {schematic.ingressTraces.length}{/if}
+                  {#if clients.length > schematic.ingressTraces.length}
+                    <button type="button" data-topology-card class="pointer-events-auto px-1 text-nexus-300 hover:underline"
+                      title={$_('routeTopology.allClients')} onclick={() => { if (!suppressNextClick) scope = '*'; }}>+{clients.length - schematic.ingressTraces.length}</button>
+                  {/if}
+                </span>
+                <span class="absolute" style="left: {schematic.columns.routes.x}px;">// 01 {$_('routeTopology.routes')} · {visibleRoutes.length}</span>
+                {#if schematic.columns.services}
+                  <span class="absolute" style="left: {schematic.columns.services.x}px;">// 02 {$_('routeTopology.services')} · {visibleServices.length}</span>
+                {/if}
+                <span class="absolute" style="left: {schematic.columns.endpoints.x}px;">// {schematic.columns.services ? '03' : '02'} {$_('routeTopology.endpoints')} · {visibleEndpoints.length}</span>
+              </div>
+
+              <!-- Layer 1 SVG: Sharp 90-Degree Orthogonal Bus Traces & Horizontal Ingress Traces -->
+              <svg class="pointer-events-none absolute left-0 top-0 z-0 overflow-visible" width={schematic.width} height={schematic.height} aria-hidden="true">
+                {#each schematic.ingressTraces as trace (trace.clientId)}
+                  {@const isFocused = focusRelated.nodeIds.has(trace.clientId)}
+                  {@const opacity = focusId && !isFocused ? 0.16 : 1}
+                  <g style="opacity: {opacity}" class="topology-edge-group">
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <path d={trace.path} fill="none" stroke="transparent" stroke-width="6" class="pointer-events-auto"
+                      onpointerenter={() => scheduleHoverNode(trace.clientId)} onpointerleave={scheduleHoverLeave} />
+                    <rect x={trace.startX - 2} y={trace.y - 5} width="4" height="10" class="fill-nexus-400" />
+                    <path d={trace.path} fill="none" stroke="currentColor" stroke-width={isFocused ? 3.8 : 3} class="pointer-events-none topology-edge-stroke text-nexus-500/30" />
+                    <path d={trace.path} fill="none" stroke="currentColor" stroke-width={isFocused ? 2 : 1.7}
+                      stroke-dasharray="7 9" class="pointer-events-none topology-live-flow topology-edge-stroke text-nexus-400" />
+                  </g>
+                {/each}
+                {#each schematic.edgePaths as item (item.edge.id)}
+                  {@const { edge } = item}
+                  {@const isLive = edge.recent}
+                  {@const isFocused = Boolean(hoveredEdgeId === edge.id || (focusId && focusRelated.edgeIds.has(edge.id)))}
+                  {@const opacity = edgeOpacity(edge)}
+                  {@const hasHighFailure = Boolean(edge.stats && edge.stats.failedCount > 0 && edge.stats.failureRate !== null && edge.stats.failureRate >= 50)}
+                  {@const isAlert = edge.isCycle || edge.missingTarget || hasHighFailure}
+                  <g style="opacity: {opacity}" class="topology-edge-group">
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <path d={item.path} fill="none" stroke="transparent" stroke-width="10" class="pointer-events-auto"
+                      onpointerenter={() => scheduleHoverEdge(edge.id)}
+                      onpointerleave={scheduleHoverLeave} />
+                    {#if isLive}
+                      <path d={item.path} fill="none" stroke="currentColor" stroke-width={isFocused ? 3.8 : 3} stroke-linejoin="miter" class="topology-edge-stroke text-nexus-500/30" />
+                      <path d={item.path} fill="none" stroke="currentColor" stroke-width={isFocused ? 2 : 1.7} stroke-linejoin="miter"
+                        stroke-dasharray="7 9" class="topology-live-flow topology-edge-stroke text-nexus-400" />
+                    {:else}
+                      <path d={item.path} fill="none" stroke="currentColor" stroke-linejoin="miter"
+                        stroke-width={isFocused ? 1.8 : 1.45}
+                        stroke-dasharray={edge.dispatch ? '4 3' : edge.isCycle ? '4 4' : undefined}
+                        class="topology-edge-stroke {isAlert ? 'text-red-400' : isFocused ? 'text-nexus-400' : 'text-zinc-400/90'}" />
+                    {/if}
+                  </g>
+                {/each}
+              </svg>
+
+              <!-- Layer 2 HTML: 24px Vertical Hardware INGRESS Bus Rail + Frameless Silkscreen IP Callouts -->
+              <button
+                type="button"
+                data-topology-card
+                data-topology-ingress-rail
+                disabled={visibleClients.length === 0}
+                class="topology-node-card absolute z-10 flex items-center justify-center border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500
+                  {visibleClients.length > 0 ? 'cursor-pointer border-nexus-500/70 bg-nexus-500/10 text-nexus-300 hover:border-nexus-400' : 'cursor-default border-carbon-500/70 bg-carbon-800/70 text-zinc-500'}"
+                style="left: {schematic.columns.clients.x}px; top: {schematic.columns.clients.y}px; width: {schematic.columns.clients.w}px; height: {schematic.columns.clients.h}px;"
+                title="{$_('routeTopology.liveClientsColumn')} · {clients.length} · {$_('routeTopology.allClients')}"
+                aria-label="{$_('routeTopology.allClients')} · {clients.length}"
+                onclick={() => { if (!suppressNextClick) scope = '*'; }}
+              >
+                <span class="select-none font-mono text-2xs font-semibold tracking-[0.22em] [writing-mode:vertical-rl] rotate-180">INGRESS</span>
+              </button>
+
+              {#each schematic.ingressTraces as trace (trace.clientId)}
+                {@const isSelected = (pinnedClient ?? selectedNode)?.id === trace.clientId}
+                {@const dim = Boolean(focusId && !focusRelated.nodeIds.has(trace.clientId))}
+                <button
+                  type="button"
+                  data-topology-card
+                  data-topology-node={trace.clientId}
+                  aria-pressed={isSelected}
+                  class="topology-node-card absolute z-20 flex -translate-y-full gap-0.5 bg-carbon-900/90 py-0.5 text-left font-mono text-2xs font-semibold leading-none tracking-tight tabular-nums focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500
+                    text-nexus-300 hover:text-nexus-200
+                    {dim ? 'opacity-20' : ''}"
+                  style="left: {trace.startX + 4}px; top: {trace.y - 3}px; max-width: 102px;"
+                  title={trace.label}
+                  onpointerenter={(event) => { if (event.pointerType !== 'touch') scheduleHoverNode(trace.clientId); }}
+                  onpointerleave={scheduleHoverLeave}
+                  onclick={(event) => selectNode(trace.clientId, event.currentTarget)}
+                >
+                  <span class="truncate">{trace.label}</span>
+                </button>
+              {/each}
+
+              <!-- Layer 2 HTML: Column 1 — All Routes (Uniform 48px Compact Industrial Cards, Rectangular Left Bar) -->
+              {#each visibleRoutes as route (route.id)}
+                {@const box = schematic.boxes.get(route.id)}
+                {#if box}
+                  {@const health = stateOf(route)}
+                  {@const isSelected = selectedNode?.id === route.id}
+                  {@const live = route.recentIngress || recentNodes.has(route.id)}
+                  {@const isRelated = Boolean(focusId && focusRelated.nodeIds.has(route.id))}
+                  {@const dim = nodeDimmed(route.id)}
+                  <button
+                    type="button"
+                    data-topology-card
+                    data-topology-node={route.id}
+                    aria-pressed={isSelected}
+                    class="topology-node-card absolute z-10 flex flex-col justify-center gap-0 border py-1 pl-2.5 pr-2 text-left focus-visible:z-20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500
+                      {isSelected ? 'border-nexus-500 bg-nexus-500/15' : live ? 'border-nexus-500/80 bg-carbon-700 hover:border-nexus-400 hover:bg-carbon-600/75' : isRelated ? 'border-nexus-500/75 bg-carbon-600/75 hover:border-nexus-400' : 'border-carbon-500/65 bg-carbon-700 hover:border-nexus-500/85 hover:bg-carbon-600/75'}
+                      {dim ? 'opacity-20' : ''}"
+                    class:border-dashed={route.kind === 'missing_route'}
+                    style="left: {box.x}px; top: {box.y}px; width: {box.w}px; height: {box.h}px;"
+                    onpointerenter={(event) => { if (event.pointerType !== 'touch') scheduleHoverNode(route.id); }}
+                    onpointerleave={scheduleHoverLeave}
+                    onclick={(event) => selectNode(route.id, event.currentTarget)}
+                  >
+                    <span aria-hidden="true" class="topology-status-bar pointer-events-none absolute -bottom-px -left-px -top-px w-[2px] {isSelected ? 'bg-nexus-400' : live || isRelated ? 'bg-nexus-500' : statusStripeBg[health.dot]}"></span>
+                    <span class="flex w-full min-w-0 items-center justify-between gap-2">
+                      <span class="flex min-w-0 items-center gap-1.5">
+                        <RouteIcon class="h-3.5 w-3.5 shrink-0 {live ? 'text-nexus-400' : 'text-zinc-400'}" aria-hidden="true" />
+                        <span class="truncate font-mono text-label font-semibold text-zinc-100" title={route.path}>{route.path}</span>
+                      </span>
+                      {@render nodeCount(route)}
+                    </span>
+                    {@render nodeDetails(route)}
+                  </button>
+                {/if}
+              {/each}
+
+              <!-- Layer 2 HTML: Column 2 — All Services (Uniform 48px Compact Industrial Cards, Rectangular Left Bar) -->
+              {#each visibleServices as service (service.id)}
+                {@const box = schematic.boxes.get(service.id)}
+                {#if box}
+                  {@const health = stateOf(service)}
+                  {@const isSelected = selectedNode?.id === service.id}
+                  {@const live = recentNodes.has(service.id)}
+                  {@const isRelated = Boolean(focusId && focusRelated.nodeIds.has(service.id))}
+                  {@const dim = nodeDimmed(service.id)}
+                  <button
+                    type="button"
+                    data-topology-card
+                    data-topology-node={service.id}
+                    aria-pressed={isSelected}
+                    class="topology-node-card absolute z-10 flex flex-col justify-center gap-0 border py-1 pl-2.5 pr-2 text-left focus-visible:z-20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500
+                      {isSelected ? 'border-nexus-500 bg-nexus-500/15' : live ? 'border-nexus-500/80 bg-carbon-600/65 hover:border-nexus-400 hover:bg-carbon-600/90' : isRelated ? 'border-nexus-500/75 bg-carbon-600/90 hover:border-nexus-400' : 'border-carbon-500/90 bg-carbon-600/65 hover:border-nexus-500/85 hover:bg-carbon-600/90'}
+                      {dim ? 'opacity-20' : ''}"
+                    class:border-dashed={service.kind === 'missing'}
+                    style="left: {box.x}px; top: {box.y}px; width: {box.w}px; height: {box.h}px;"
+                    onpointerenter={(event) => { if (event.pointerType !== 'touch') scheduleHoverNode(service.id); }}
+                    onpointerleave={scheduleHoverLeave}
+                    onclick={(event) => selectNode(service.id, event.currentTarget)}
+                  >
+                    <span aria-hidden="true" class="topology-status-bar pointer-events-none absolute -bottom-px -left-px -top-px w-[2px] {isSelected ? 'bg-nexus-400' : live || isRelated ? 'bg-nexus-500' : statusStripeBg[health.dot]}"></span>
+                    <span class="flex w-full min-w-0 items-center justify-between gap-1.5">
+                      <span class="flex min-w-0 items-center gap-1.5">
+                        <Layers class="h-3.5 w-3.5 shrink-0 {live ? 'text-nexus-400' : 'text-zinc-400'}" aria-hidden="true" />
+                        <span class="truncate font-mono text-label font-semibold text-zinc-100" title={service.name}>{service.name}</span>
+                      </span>
+                      {@render nodeCount(service)}
+                    </span>
+                    {@render nodeDetails(service)}
+                  </button>
+                {/if}
+              {/each}
+
+              <!-- Layer 2 HTML: Column 3 — Upstream Endpoints (Uniform 48px, Full Host + Path + Latency, Rectangular Left Bar) -->
+              {#each visibleEndpoints as endpoint (endpoint.id)}
+                {@const box = schematic.boxes.get(endpoint.id)}
+                {#if box}
+                  {@const health = stateOf(endpoint)}
+                  {@const isSelected = selectedNode?.id === endpoint.id}
+                  {@const live = recentNodes.has(endpoint.id)}
+                  {@const isRelated = Boolean(focusId && focusRelated.nodeIds.has(endpoint.id))}
+                  {@const dim = nodeDimmed(endpoint.id)}
+                  <button
+                    type="button"
+                    data-topology-card
+                    data-topology-node={endpoint.id}
+                    aria-pressed={isSelected}
+                    class="topology-node-card absolute z-10 flex flex-col justify-center gap-0 border py-1 pl-2.5 pr-2 text-left focus-visible:z-20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500
+                      {isSelected ? 'border-nexus-500 bg-nexus-500/15' : live ? 'border-nexus-500/80 bg-carbon-700 hover:border-nexus-400 hover:bg-carbon-600/75' : isRelated ? 'border-nexus-500/75 bg-carbon-600/75 hover:border-nexus-400' : 'border-carbon-500/65 bg-carbon-700 hover:border-nexus-500/85 hover:bg-carbon-600/75'}
+                      {dim ? 'opacity-20' : ''}"
+                    style="left: {box.x}px; top: {box.y}px; width: {box.w}px; height: {box.h}px;"
+                    onpointerenter={(event) => { if (event.pointerType !== 'touch') scheduleHoverNode(endpoint.id); }}
+                    onpointerleave={scheduleHoverLeave}
+                    onclick={(event) => selectNode(endpoint.id, event.currentTarget)}
+                  >
+                    <span aria-hidden="true" class="topology-status-bar pointer-events-none absolute -bottom-px -left-px -top-px w-[2px] {isSelected ? 'bg-nexus-400' : live || isRelated ? 'bg-nexus-500' : statusStripeBg[health.dot]}"></span>
+                    <span class="flex w-full min-w-0 items-center justify-between gap-2">
+                      <span class="flex min-w-0 items-center gap-1.5">
+                        <Globe class="h-3.5 w-3.5 shrink-0 {live ? 'text-nexus-400' : 'text-zinc-400'}" aria-hidden="true" />
+                        <span class="truncate font-mono text-label font-semibold text-zinc-100" title={endpoint.displayTarget}>{endpoint.displayTarget}</span>
+                      </span>
+                      {@render nodeCount(endpoint)}
+                    </span>
+                    {@render nodeDetails(endpoint)}
+                  </button>
+                {/if}
+              {/each}
+
+              <!-- Layer 3 SVG: Hardware Port Dots -->
+              <svg class="pointer-events-none absolute left-0 top-0 z-20 overflow-visible" width={schematic.width} height={schematic.height} aria-hidden="true">
+                {#each schematic.ingressTraces as trace (trace.clientId)}
+                  {#each trace.branches as branch (branch.edgeId)}
+                    <circle cx={trace.endX} cy={branch.y} r="2.5" style="opacity: {focusId && !focusRelated.edgeIds.has(branch.edgeId) ? 0.16 : 1}"
+                      class="topology-port-dot fill-nexus-400 stroke-nexus-400" stroke-width="1.3" />
+                  {/each}
+                {/each}
+                {#each schematic.edgePaths as item (item.edge.id)}
+                  {@const isLive = item.edge.recent}
+                  {@const opacity = edgeOpacity(item.edge)}
+                  <circle cx={item.startX} cy={item.startY} r={isLive ? 3.2 : 2.6} style="opacity: {opacity}"
+                    class="topology-port-dot {isLive ? 'fill-nexus-500 text-nexus-400' : 'fill-carbon-900 text-zinc-400'}" stroke="currentColor" />
+                  <circle cx={item.endX} cy={item.endY} r={isLive ? 3.2 : 2.6} style="opacity: {opacity}"
+                    class="topology-port-dot {isLive ? 'fill-nexus-500 text-nexus-400' : 'fill-carbon-900 text-zinc-400'}" stroke="currentColor" />
+                {/each}
+              </svg>
               {/if}
+              </div>
+            </div>
+
+            {#if selectedIp}
+                <button type="button" data-topology-hud class="absolute bottom-2.5 left-2 z-30 flex max-w-[48%] items-center gap-1 border border-nexus-500 bg-carbon-900 px-2 py-1.5 font-mono text-2xs text-nexus-300"
+                  aria-label="{$_('routeTopology.clearClient')} · {selectedIp}" onclick={() => selectedIp = null}>
+                  <span class="truncate">{selectedIp}</span> ×
+                </button>
+            {:else if !compact}
+            <div class="topology-inspector pointer-events-none absolute bottom-2.5 left-2.5 z-30 max-w-[65%] truncate border border-carbon-500 bg-carbon-900/95 px-2.5 py-1 font-mono text-2xs text-zinc-200 {inspectorText ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1'}"
+              aria-hidden={!inspectorText}>
+              {inspectorText || '\u00a0'}
+            </div>
+            {/if}
+
+            <div data-topology-hud class="absolute bottom-2.5 right-2.5 z-30 flex items-center gap-1 border border-carbon-600 bg-carbon-900/95 p-1 font-mono text-2xs text-zinc-300" role="toolbar" aria-label={$_('routeTopology.canvasControls')}>
+              <button type="button" class="border border-carbon-600 bg-carbon-800 px-1.5 py-0.5 hover:border-nexus-500/70 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500" aria-label={$_('routeTopology.zoomOut')} onclick={() => zoomBy(0.86)}>−</button>
+              <span class="min-w-[36px] text-center tabular-nums text-zinc-300">{Math.round(view.k * 100)}%</span>
+              <button type="button" class="border border-carbon-600 bg-carbon-800 px-1.5 py-0.5 hover:border-nexus-500/70 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500" aria-label={$_('routeTopology.zoomIn')} onclick={() => zoomBy(1.16)}>+</button>
+              <button type="button" class="border border-carbon-600 bg-carbon-800 px-1.5 py-0.5 hover:border-nexus-500/70 hover:text-nexus-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500" onclick={() => fitView(true, true)}>{$_('routeTopology.fitView')}</button>
             </div>
           </div>
-        {:else if selectedNode}
-          <section bind:this={details} transition:slideSheet tabindex="-1" aria-label={$_('routeTopology.selectedDetails')}
-            class="absolute inset-x-2 bottom-2 z-30 flex max-h-[55%] min-h-0 flex-col overflow-hidden {detailsSurface}">
-            {@render selectedDetails(selectedNode)}
-          </section>
-        {/if}
+        <RouteTopologyClients {clients} routes={visibleRoutes} bind:scope bind:selectedIp />
       </div>
     {/if}
   {/if}
 </div>
 
 <style>
+  .topology-schematic-grid {
+    background-image: radial-gradient(circle, rgba(161, 161, 170, 0.14) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .topology-node-card {
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .topology-status-bar {
+    transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .topology-edge-group {
+    transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .topology-edge-stroke {
+    transition: color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      stroke-width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      fill 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .topology-port-dot {
+    transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .topology-inspector {
+    transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .topology-live-flow {
-    animation: topology-live-flow 0.9s linear infinite;
+    animation: topology-live-flow 1.05s linear infinite;
   }
 
   @keyframes topology-live-flow {
-    from { stroke-dashoffset: 12; }
+    from { stroke-dashoffset: 32; }
     to { stroke-dashoffset: 0; }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .topology-live-flow { animation: none; }
+    .topology-node-card,
+    .topology-edge-group,
+    .topology-edge-stroke,
+    .topology-port-dot,
+    .topology-inspector { transition: none; }
   }
 </style>

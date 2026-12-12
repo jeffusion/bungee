@@ -1,5 +1,5 @@
 import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
-const runtimeState = createRuntimeStateStore();
+let runtimeState = createRuntimeStateStore();
 import {afterAll,afterEach,describe,expect,test,spyOn} from 'bun:test';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
 const runtime=await createDataPlaneRuntime();
@@ -25,7 +25,7 @@ async function consume(response:Response){const text=await response.text();await
 let registry:InstanceType<typeof ScopedPluginRegistry>|undefined;
 const stateKeys:string[]=[];
 async function install(config:AppConfig){registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);setScopedPluginRegistry(registry);runtimeState.initialize(config);}
-afterEach(async()=>{globalThis.fetch=originalFetch;setWorkerAdmissionSession(null);setScopedPluginRegistry(originalRegistry);runtimeState.cleanup();await registry?.destroy();registry=undefined;for(const key of stateKeys.splice(0))delete (globalThis as any)[key];});
+afterEach(async()=>{globalThis.fetch=originalFetch;setWorkerAdmissionSession(null);setScopedPluginRegistry(originalRegistry);runtimeState.cleanup();runtimeState=createRuntimeStateStore();await registry?.destroy();registry=undefined;for(const key of stateKeys.splice(0))delete (globalThis as any)[key];});
 afterAll(()=>runtime.close());
 describe('layered Service execution',()=>{
   test('an existing Endpoint selector override still selects within a leaf Service',async()=>{
@@ -119,8 +119,19 @@ describe('layered Service execution',()=>{
   test.each([[false,false],[false,true],[true,false],[true,true]])('parent %p and child %p control only their own layer',async(parent,child)=>{
     const config=configFor([service('a',[endpoint('a1'),endpoint('a2')],{load_balancing:{policy:'round_robin'},failover:{enabled:child,retry_on:[503]}}),service('b',[endpoint('b1')])],[ref('a'),ref('b')],parent);
     const calls:string[]=[];fetchMock(url=>{calls.push(url.hostname);return Response.json({ok:url.hostname==='b1.test'},{status:url.hostname==='b1.test'?200:503});});
-    await install(config);const response=await send(config);await consume(response);
+    await install(config);
+    const ingress:string[]=[],attempts:string[]=[];
+    runtimeState.setTopologyWriter(entries=>{
+      for(const edge of entries){
+        if(edge.outcome==='activity')continue;
+        if(edge.edgeKind==='client_route')ingress.push(edge.outcome);
+        if(edge.edgeKind==='service_endpoint')attempts.push(edge.outcome);
+      }
+    });
+    const response=await send(config);await consume(response);
     expect(calls).toEqual(['a1.test',...(child?['a2.test']:[]),...(parent?['b1.test']:[])]);expect(response.status).toBe(parent?200:503);
+    expect(ingress).toEqual([parent?'succeeded':'failed']);
+    expect(attempts).toEqual(['failed',...(child?['failed']:[]),...(parent?['succeeded']:[])]);
     expect(runtimeState.get('a')!.upstreams.map(endpoint=>endpoint.consecutive_failures)).toEqual(child?[1,1]:[0,0]);
   });
   test('initial selection skips unavailable priorities even with failover disabled; unknown and restored children are available',async()=>{
@@ -165,8 +176,12 @@ describe('layered Service execution',()=>{
     const path=new URL('../fixtures/service-frame-plugin.ts',import.meta.url).pathname;const plugin=(label:string)=>({name:'service-frame-fixture',path,options:{key,label}});
     const config=configFor([service('a',[endpoint('e',{plugins:[plugin('E')]})],{plugins:[plugin('A')]}),service('b',[endpoint('backup')])],[ref('a'),ref('b')]);
     config.routes[0].plugins=[plugin('R')];await install(config);let sends=0;
+    runtimeState.setTopologyWriter(()=>{throw new Error('history unavailable');});
     fetchMock(()=>{sends++;return new Response('data: {"value":1}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});});
     const response=await send(config);expect(await consume(response)).toContain('data: {"value":1}');
+    expect(runtimeState.getSnapshot().edges?.find(edge=>edge.edge_kind==='service_endpoint')).toMatchObject({
+      active_request_count:0,rx_bytes:Buffer.byteLength('data: {"value":1}\n\ndata: [DONE]\n\n'),
+    });
     expect(trace.filter(value=>value.endsWith(':chunk')).slice(0,3)).toEqual(['E:chunk','A:chunk','R:chunk']);expect(sends).toBe(1);
     expect(runtimeState.getActiveRequestCount('entry','ref-a')).toBe(0);
   });
@@ -183,7 +198,21 @@ describe('layered Service execution',()=>{
     expect(result?.response).toBeUndefined();expect(calls).toEqual(['a1.test','a2.test','b1.test']);
     expect(trace.filter(value=>value.endsWith(':handshake'))).toEqual(['R:handshake','A:handshake','E1:handshake','E2:handshake','B:handshake','E3:handshake']);
     expect(trace.indexOf('A:finally')).toBeLessThan(trace.indexOf('B:handshake'));expect(runtimeState.getActiveRequestCount('entry','ref-b')).toBe(1);
+    const idle=runtimeState.getSnapshot();
+    connected.onTransfer(4,0);
+    connected.onTransfer(0,6);
+    const transferred=runtimeState.getSnapshot();
     await connected.onClose(1000,'closed',{durationMs:1,clientMessages:0,upstreamMessages:0,clientBytes:0,upstreamBytes:0});await completion;
+    expect(idle.edges ?? []).toEqual([]);
+    expect(idle.records.find(record=>record.upstream_id==='b1')).toMatchObject({active_connections:1,active_request_count:0});
+    expect(transferred.edges?.map(edge=>[edge.from_id, edge.to_id, edge.edge_kind])).toEqual([
+      ['client:unknown','route:entry','client_route'],
+      ['route:entry','service:b','route_service'],
+      ['service:b','endpoint:["service","b","http://b1.test"]','service_endpoint'],
+    ]);
+    for (const edge of transferred.edges!) expect(edge).toMatchObject({active_request_count:0,tx_bytes:4,rx_bytes:6});
+    expect(runtimeState.getActiveRequestCount('b','b1')).toBe(0);
+    expect(runtimeState.getSnapshot().edges).toEqual(transferred.edges);
     expect(runtimeState.getActiveRequestCount('entry','ref-b')).toBe(0);expect(calls).toHaveLength(3);
   });
 

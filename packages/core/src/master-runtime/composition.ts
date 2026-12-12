@@ -94,7 +94,7 @@ import { createMenuApi } from './menu-api';
 import { createConfigControlApi } from './control-api';
 import { hasUnreleasedMasterStatsResource, type MasterStatsApi } from './master-stats';
 import { logCleanupMethod } from '../api/handlers/logs';
-import { runtimeUpstreams } from './runtime-upstreams';
+import { createRuntimeUpstreamStream, runtimeUpstreams } from './runtime-upstreams';
 import { serializeErrorChain } from './error-chain';
 import { PublicationTaskManager } from './publication-task-manager';
 import { MasterPublicationControlState } from './publication-control-state';
@@ -2859,6 +2859,12 @@ export async function startMasterComposition(
       });
       return { record, capability: declaration?.methodCapabilities?.[request.method] ?? declaration?.capability ?? null };
     };
+    const readUpstreams = () => runtimeUpstreams({
+      activeAdmission: () => resources.ingressController?.trustedActiveAdmissionIfFresh() ?? null,
+      lookupExactSession: (identity) => resources.workerFactory?.lookupExactControlSession?.(identity) ?? null,
+      now: dependencies.clock.now,
+      stopSignal: controlState.isPublicationEligible ? runtimePublicationAbort.signal : AbortSignal.abort('runtime unavailable'),
+    });
     controlApi = createConfigControlApi({
       updates: dependencies.updates,
       repository: resources.repository,
@@ -3220,12 +3226,8 @@ export async function startMasterComposition(
         resources.stats?.configureLogging?.(snapshot.aggregate.logical_configuration.logging);
         if (prospectiveSnapshot === null) await reconcileControl();
       },
-      runtimeUpstreams: () => runtimeUpstreams({
-        activeAdmission: () => resources.ingressController?.trustedActiveAdmissionIfFresh() ?? null,
-        lookupExactSession: (identity) => resources.workerFactory?.lookupExactControlSession?.(identity) ?? null,
-        now: dependencies.clock.now,
-        stopSignal: controlState.isPublicationEligible ? runtimePublicationAbort.signal : AbortSignal.abort('runtime unavailable'),
-      }),
+      runtimeUpstreams: readUpstreams,
+      streamUpstreams: createRuntimeUpstreamStream(readUpstreams, runtimePublicationAbort.signal),
     });
     masterUIHandler = createMasterUIHandler({
       catalog: { get: (name) => catalogRecords.find((record) => record.name === name) },

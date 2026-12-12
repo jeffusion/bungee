@@ -280,6 +280,15 @@ export class LogCleanupService {
         await new Promise<void>(resolve => setImmediate(resolve));
       }
     }
+    // A minute bucket can straddle the cutoff. Keep it if it contains newer activity.
+    const expiredEdges = 'SELECT bucket_ts,from_id,to_id,edge_kind,plugin_name FROM topology_edge_stats WHERE bucket_ts < ? AND last_seen_at < ? LIMIT ?';
+    while (await this.runSqliteStep(database, signal, timeout, false, () =>
+      database.query(expiredEdges).get(cutoff, cutoff, 1) !== null)) {
+      await this.runSqliteStep(database, signal, timeout, true, () =>
+        database.query(`DELETE FROM topology_edge_stats WHERE (bucket_ts,from_id,to_id,edge_kind,plugin_name) IN (${expiredEdges})`)
+          .run(cutoff, cutoff, BATCH_SIZE));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
     return deletedLogs;
   }
 

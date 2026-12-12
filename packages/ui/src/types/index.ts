@@ -122,6 +122,24 @@ export interface RouteUpstreamAttemptsSnapshot {
   limit: number;
   unattributedAttempts: number;
 }
+export interface TopologyEdgeStatsRow {
+  fromId: string;
+  toId: string;
+  edgeKind: 'client_route' | 'route_route' | 'route_service' | 'service_service' | 'route_endpoint' | 'service_endpoint';
+  pluginName: string;
+  totalCount: number;
+  successCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  avgDurationMs: number;
+  failureRate: number | null;
+  lastSeenAt: number;
+}
+export interface TopologyEdgeStatsSnapshot {
+  rows: TopologyEdgeStatsRow[];
+  truncated: boolean;
+  limit: number;
+}
 
 export interface DashboardStats {
   avgResponseTime: number;
@@ -135,6 +153,7 @@ export interface DashboardStats {
   failureRate: number | null;
   connectionUpstreams: UpstreamOutcomeStats[];
   routeUpstreams: RouteUpstreamAttemptsSnapshot;
+  topologyEdges?: TopologyEdgeStatsSnapshot;
   startTime: number;
   endTime: number;
   range: TimeRange;

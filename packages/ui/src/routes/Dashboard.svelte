@@ -6,8 +6,9 @@
   import { publicationMessage } from '$components/domain/config/publication-state';
   import type { RuntimeUpstreamsResponse } from '$api/runtime';
   import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
+  import RouteTopologyDetailDrawer, { type TopologyNodeSelection } from '$components/domain/route/RouteTopologyDetailDrawer.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
-  import type { RouteUpstreamAttemptsSnapshot, StatsHistoryV2, TimeRange, UpstreamOutcomeStats } from '$types';
+  import type { RouteUpstreamAttemptsSnapshot, StatsHistoryV2, TimeRange, TopologyEdgeStatsSnapshot, UpstreamOutcomeStats } from '$types';
   import DashboardBoard from '$components/dashboard/DashboardBoard.svelte';
   import TrendChart from '$components/dashboard/TrendChart.svelte';
   import Sparkline from '$components/dashboard/Sparkline.svelte';
@@ -25,6 +26,7 @@
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
   import type { ComponentType, SvelteComponent } from 'svelte';
   import { getConfigSnapshot } from '$api/config';
+  import { PluginsAPI, type PluginSchema } from '$api/plugins';
   import { toEditorRoute, toEditorService } from '$api/config-adapters';
   import { configActions } from '$stores/config';
   import type { Route, Service } from '$api/routes';
@@ -47,9 +49,13 @@
   let history: StatsHistoryV2 | null = $state(null);
   let upstreamStats: UpstreamOutcomeStats[] = $state([]);
   let routeUpstreamSnapshot: RouteUpstreamAttemptsSnapshot | null = $state(null);
+  let topologyEdgeSnapshot: TopologyEdgeStatsSnapshot | null = $state(null);
+  let topologySelection: TopologyNodeSelection | null = $state(null);
   let refreshing = $state(false);
   let statsError = $state(false);
   let configError = $state(false);
+  let configLoaded = $state(false);
+  let pluginSchemas: Record<string, PluginSchema> = $state({});
   let lastUpdated: number | null = $state(null);
   let statsStartTime: number | null = $state(null);
   let layoutEditing = $state(false);
@@ -135,13 +141,14 @@
       calculatedStats = dashboardMetrics(snapshot);
       upstreamStats = snapshot.upstreams;
       routeUpstreamSnapshot = snapshot.routeUpstreams && Array.isArray(snapshot.routeUpstreams.rows) ? snapshot.routeUpstreams : null;
+      topologyEdgeSnapshot = snapshot.topologyEdges && Array.isArray(snapshot.topologyEdges.rows) ? snapshot.topologyEdges : null;
       lastUpdated = snapshot.endTime;
       statsStartTime = snapshot.startTime;
       statsError = false;
     } catch {
       if (version !== requestVersion || disposed || layoutEditing) return;
       statsError = true;
-      history = null; calculatedStats = null; upstreamStats = []; routeUpstreamSnapshot = null;
+      history = null; calculatedStats = null; upstreamStats = [];
     }
     refreshing = false;
   }
@@ -155,11 +162,17 @@
     if (layoutEditing || disposed) return;
     const version = ++configVersion;
     try {
-      const { config: { logical_configuration: logical } } = await getConfigSnapshot();
+      const [snapshot, schemas] = await Promise.all([
+        getConfigSnapshot(),
+        PluginsAPI.getEnabledSchemas().catch(() => null),
+      ]);
       if (version !== configVersion || disposed || layoutEditing) return;
+      const logical = snapshot.config.logical_configuration;
       configActions.setConfig(logical);
       servicesData = logical.services.map(toEditorService);
       routesData = logical.routes.map(route => toEditorRoute(route, logical.services));
+      configLoaded = true;
+      if (schemas) pluginSchemas = schemas;
       configError = false;
     } catch (e) {
       if (version === configVersion && !disposed) configError = true;
@@ -251,7 +264,8 @@
     selectedRange;
     untrack(() => {
       requestVersion++;
-      history = null; calculatedStats = null; upstreamStats = []; routeUpstreamSnapshot = null;
+      statsError = false;
+      history = null; calculatedStats = null; upstreamStats = []; routeUpstreamSnapshot = null; topologyEdgeSnapshot = null;
       loadStatistics();
     });
   });
@@ -634,8 +648,11 @@
           {/if}
         </div>
       {:else if definition.id === 'health.topology'}
-        <RouteTopologyGraph routes={routesData} services={servicesData} runtime={$runtimeUpstreams}
-          routeUpstreams={routeUpstreamSnapshot} range={selectedRange} statsLoading={refreshing && !history} statsUnavailable={statsError} />
+        <RouteTopologyGraph routes={routesData} services={servicesData} {pluginSchemas} runtime={$runtimeUpstreams}
+          configLoading={!configLoaded && !configError} configUnavailable={!configLoaded && configError}
+          routeUpstreams={routeUpstreamSnapshot} topologyEdges={topologyEdgeSnapshot} range={selectedRange}
+          statsLoading={!history && !statsError} statsUnavailable={statsError || (!!history && !routeUpstreamSnapshot)}
+          defaultActiveOnly selectedNodeId={topologySelection?.nodeId ?? null} onSelectNode={(sel) => { topologySelection = sel; }} />
       {:else if definition.id === 'health.services'}
         <div class="flex h-full min-h-0 flex-col">
           <div class="dashboard-health-summary flex shrink-0 flex-wrap gap-x-4 gap-y-1.5 border-b border-carbon-600 pb-2.5"><span class="dashboard-stat">{$_('nav.services')} <b>{servicesStats?.totalServices ?? '—'}</b></span><span class="dashboard-stat">{$_('dashboardLayout.health.healthy')} <b>{servicesStats?.healthyServices ?? '—'}</b></span><span class="dashboard-stat">{$_('dashboardLayout.endpoints')} <b>{servicesStats?.healthyEndpoints ?? '—'}/{servicesStats?.totalEndpoints ?? '—'}</b></span></div>
@@ -682,6 +699,7 @@
       {/if}
     {/snippet}
   </DashboardBoard>
+  <RouteTopologyDetailDrawer bind:selection={topologySelection} />
 </div>
 
 <style>

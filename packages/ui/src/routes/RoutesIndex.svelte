@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount } from 'svelte';
   import { get } from 'svelte/store';
   import { location, push, querystring } from 'svelte-spa-router';
   import ArrowRight from 'lucide-svelte/icons/arrow-right';
@@ -9,15 +9,17 @@
   import { _, isLoading } from '$i18n';
   import { resolveRouteEndpoints, RoutesAPI } from '$api/routes';
   import type { Route, Service } from '$api/routes';
+  import { PluginsAPI, type PluginSchema } from '$api/plugins';
   import { ConfigurationStaleError } from '$api/config';
   import { getDashboardStats } from '$api/stats';
-  import type { RouteUpstreamAttemptsSnapshot } from '$types';
+  import type { RouteUpstreamAttemptsSnapshot, TopologyEdgeStatsSnapshot } from '$types';
   import { findRuntimeUpstream, runtimeAvailabilityKey } from '$api/runtime';
   import { runtimeUpstreams } from '$stores/runtime';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import { getPluginBindingName } from '$components/domain/plugin/plugin-binding-model';
   import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
   import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
+  import RouteTopologyDetailDrawer, { type TopologyNodeSelection } from '$components/domain/route/RouteTopologyDetailDrawer.svelte';
   import EntityCardActions from '$components/domain/service/EntityCardActions.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
@@ -54,6 +56,7 @@
   // ------------------------------------------------------------------
   let routes: Route[] = $state([]);
   let services: Service[] = $state([]);
+  let pluginSchemas: Record<string, PluginSchema> = $state({});
   let loading = $state(true);
   let error: string | null = $state(null);
   const targetKinds = ['service', 'mixed', 'custom_endpoints', 'direct_response', 'missing_service', 'empty'] as const satisfies readonly RouteTargetSummaryKind[];
@@ -113,7 +116,8 @@
     if (showTargetsDrawer && !selectedRouteForTargets) showTargetsDrawer = false;
   });
   let topologyStats = $state<RouteUpstreamAttemptsSnapshot | null>(null);
-  let topologyStatsLoading = $state(false);
+  let topologyEdgeStats = $state<TopologyEdgeStatsSnapshot | null>(null);
+  let topologySelection = $state<TopologyNodeSelection | null>(null);
   let topologyStatsUnavailable = $state(false);
   let topologyStatsRequestId = 0;
   const canLoadTopologyStats = $derived(viewMode === 'topology' && !loading && routes.length > 0);
@@ -125,9 +129,13 @@
     const shouldShowLoading = !silent && isInitialLoad;
     try {
       if (shouldShowLoading) loading = true;
-      const snapshot = await RoutesAPI.listSnapshot();
+      const [snapshot, schemas] = await Promise.all([
+        RoutesAPI.listSnapshot(),
+        PluginsAPI.getEnabledSchemas().catch(() => null),
+      ]);
       routes = snapshot.routes;
       services = snapshot.services;
+      if (schemas) pluginSchemas = schemas;
       loadedRevision = snapshot.revision;
       error = null;
       isInitialLoad = false;
@@ -139,35 +147,28 @@
     }
   }
 
-  async function loadTopologyStats(silent = false) {
+  async function loadTopologyStats() {
     if (viewMode !== 'topology') return;
     const requestId = ++topologyStatsRequestId;
-    if (!silent) {
-      topologyStatsLoading = true;
-      topologyStatsUnavailable = false;
-    }
     try {
       const snapshot = await getDashboardStats('1h');
       if (requestId !== topologyStatsRequestId || viewMode !== 'topology') return;
       topologyStats = snapshot.routeUpstreams && Array.isArray(snapshot.routeUpstreams.rows) ? snapshot.routeUpstreams : null;
+      topologyEdgeStats = snapshot.topologyEdges && Array.isArray(snapshot.topologyEdges.rows) ? snapshot.topologyEdges : null;
       topologyStatsUnavailable = topologyStats === null;
     } catch {
       if (requestId !== topologyStatsRequestId || viewMode !== 'topology') return;
-      topologyStats = null;
       topologyStatsUnavailable = true;
-    } finally {
-      if (requestId === topologyStatsRequestId) topologyStatsLoading = false;
     }
   }
 
   $effect(() => {
     if (!canLoadTopologyStats) {
       topologyStatsRequestId++;
-      topologyStatsLoading = false;
       return;
     }
-    untrack(() => { void loadTopologyStats(topologyStats !== null); });
-    const interval = setInterval(() => void loadTopologyStats(true), 30000);
+    void loadTopologyStats();
+    const interval = setInterval(loadTopologyStats, 30000);
     return () => {
       topologyStatsRequestId++;
       clearInterval(interval);
@@ -702,9 +703,10 @@
         </div>
       {:else if viewMode === 'topology'}
         <div class="p-4" data-testid="routes-topology-panel">
-          <RouteTopologyGraph routes={topologyRoutes} {services} runtime={$runtimeUpstreams}
-            routeUpstreams={topologyStats} range="1h" statsLoading={topologyStatsLoading && !topologyStats}
-            statsUnavailable={topologyStatsUnavailable} autoHeight partialGraph={anyFiltersActive || topologyRoutes.length < routes.length} />
+          <RouteTopologyGraph routes={topologyRoutes} allRoutes={routes} {services} {pluginSchemas} runtime={$runtimeUpstreams}
+            routeUpstreams={topologyStats} topologyEdges={topologyEdgeStats} range="1h" statsLoading={!topologyStats && !topologyStatsUnavailable}
+            statsUnavailable={topologyStatsUnavailable} autoHeight
+            selectedNodeId={topologySelection?.nodeId ?? null} onSelectNode={(sel) => { topologySelection = sel; }} />
         </div>
       {:else}
         <div class="grid grid-cols-1 gap-3 bg-carbon-950/60 p-3 md:grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))]" data-testid="routes-board">
@@ -878,6 +880,8 @@
 
   <TargetsDrawer bind:open={showTargetsDrawer} owner={selectedRouteForTargets}
     title={selectedRouteForTargets?.path ?? ''} {services} trigger={targetsDrawerTrigger} />
+
+  <RouteTopologyDetailDrawer bind:selection={topologySelection} />
 
   <!-- ===== Delete confirm dialog ================================= -->
   <ConfirmDialog

@@ -21,6 +21,7 @@ import type { ExpressionContext } from '../expression-engine';
 import type { EffectiveRouteConfig, RuntimeUpstream } from '../worker/types';
 import { selectUpstream } from '../worker/upstream/selector';
 import type { RuntimeStateStore } from '../worker/state/runtime-state';
+import type { TopologyEdgeObservation } from '../logger/access-log-writer';
 import { getScopedPluginRegistry, type AttemptObservationOwner, type PrecompiledHooks } from '../scoped-plugin-registry';
 import { createRequestSnapshot, deriveRequestSnapshot, readSnapshotJson, RequestBodyTooLargeError } from '../worker/request/snapshot';
 import {
@@ -57,6 +58,7 @@ import { observeTransportResponse, claimBodySettlementOwnership, type BodySettle
 export type { BodySettlementOutcome } from './body-observation-stream';
 import { createRequestLog, selectRequestLogApplicationFactory, hasRequestLogCollector, observeRequestLogHttp, type RequestLogApplicationFactory, type RequestLogSession, type RequestLogExecutionMetadata } from './request-log';
 import { parseBodyParserLimit } from '../config-storage/global-scalars';
+import { buildAttemptEdges, normalizeTopologyClientId, trackActiveEdges, type AttemptEdgeRef } from './topology-edges';
 
 function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch' | 'cross_model_preparation' | 'required_upstream',
   reason: 'session_context_invalid' | 'dispatch_target_missing' | 'dispatch_protocol_mismatch' | 'dispatch_preparation_missing' | 'history_reference_mismatch' | 'canonical_input_missing' | 'history_reference_retained' | 'upstream_mismatch'): void {
@@ -76,7 +78,7 @@ export interface HandleRequestRuntimeContext {
   parentRequestId?:string;
   webSocketConnection?:{readonly id:string;readonly signal:AbortSignal};
   /** Core-only locked handoff: no dispatch hook or recursive preparation. */
-  auxiliary?:{target:import('./contracts').GatewayDispatchTarget;parentRequestId?:string;onIdentity:(identity:import('./contracts').GatewayAuxiliaryIdentity)=>Promise<boolean>};
+  auxiliary?:{target:import('./contracts').GatewayDispatchTarget;pluginName?:string;parentRequestId?:string;onIdentity:(identity:import('./contracts').GatewayAuxiliaryIdentity)=>Promise<boolean>};
   onCompletion?:(completion:Promise<RawResponseCompletion>)=>void;
   onBodySettled?: (outcome: BodySettlementOutcome) => void;
   trackAuxiliary?: (settlement: Promise<BodySettlementOutcome>) => void;
@@ -596,6 +598,7 @@ async function executeHttpRequestInternal(
   let success = true;
   let responseStatus: number | undefined;
   let routePath: string | undefined;
+  let ingressEdge: AttemptEdgeRef | undefined;
   let routeId: string | undefined;
   let routeServiceName: string | undefined;
   type ServiceFrame = {service:Service & {id:string};phase:PrecompiledHooks|null;context:MutableRequestContext;closed:boolean;release:()=>void};
@@ -784,6 +787,12 @@ async function executeHttpRequestInternal(
     const streamInterrupted = streamResult?.streamCompletionState?.interrupted ?? false;
     const streamCancelled = streamResult?.streamCompletionState?.cancelled ?? false;
     const finalSuccess = success && !streamInterrupted && !streamCancelled;
+    if (ingressEdge) {
+      try {
+        runtimeState?.recordTopologyEdges([{ ...ingressEdge, timestamp: Date.now(), durationMs: Math.max(0, latencyMs),
+          outcome: streamCancelled || req.signal.aborted ? 'cancelled' : finalSuccess ? 'succeeded' : 'failed' }]);
+      } catch { /* Observation must not interrupt request settlement. */ }
+    }
 
     await Promise.all(Array.from(pendingAttemptEnds.values()).map((end) => end(req.signal.aborted ? 'cancelled' : 'failed')));
     for(const finish of [...endpointFinalizers.values()])await finish(finalSuccess?'completed':req.signal.aborted?'cancelled':'failed');
@@ -1222,6 +1231,10 @@ async function executeHttpRequestInternal(
       success = false; responseStatus = 401;
       return finalizeLocalResponse(Response.json({ error: 'unauthorized' }, { status: 401, headers: { 'www-authenticate': 'Bearer' } }));
     }
+    if (!runtimeContext?.auxiliary) {
+      ingressEdge = { fromId: normalizeTopologyClientId(getTrustedWorkerPeer(req)), toId: `route:${route.id ?? route.path}`, edgeKind: 'client_route', pluginName: '' };
+      try { runtimeState?.recordEdgeActivity([ingressEdge], 0, 0); } catch { /* Observation must not reject a request. */ }
+    }
     if (routeDecision.response) {
       responseStatus = routeDecision.response.status;
       success = responseStatus < 400;
@@ -1265,7 +1278,7 @@ async function executeHttpRequestInternal(
     let dispatch:import('./contracts').GatewayDispatchDecision;
     if(runtimeContext?.auxiliary){
       const locked=resolveDispatchTarget(config,entryRoute,runtimeContext.auxiliary.target,dispatchContext,'responses');
-      dispatch={route:locked,effective:resolveEffectiveRoute(config,locked),context:dispatchContext,target:runtimeContext.auxiliary.target,entryRouteId:entryRoute.id??entryRoute.path,protocol:'responses'};
+      dispatch={route:locked,effective:resolveEffectiveRoute(config,locked),context:dispatchContext,target:runtimeContext.auxiliary.target,pluginName:runtimeContext.auxiliary.pluginName,entryRouteId:entryRoute.id??entryRoute.path,protocol:'responses'};
     }else dispatch=requireGatewayResult(await (requestRegistry ? requestRegistry.runWithRequestLeases(ownerLeases,dispatchWork) : dispatchWork()), 'onGatewayDispatch');
     const nativeResponses = runtimeContext?.nativeResponses;
     const nativePath = runtimeContext?.transport === 'websocket' && dispatch.route.websocket?.enabled === true
@@ -1329,7 +1342,7 @@ async function executeHttpRequestInternal(
             // A finalized request no longer owns an auxiliary settlement slot:
             // registering one after finalization would settle into a closed owner.
             if(finalizationPromise)throw new DataAdmissionError(409,'request_already_finalized');
-            const result=await executeAuxiliaryRequest(req,config,entryRoute,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,parentRequestId:requestId},
+            const result=await executeAuxiliaryRequest(req,config,dispatch.pluginName,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,parentRequestId:requestId},
               input,processingSignal,requestRegistry?.getDeclaredDispatchTargets(entryRoute.path)??[],
               (input.signal ? runtimeContext?.trackAuxiliary : undefined) ?? (runtimeContext?.onBodySettled ? trackAuxiliaryOutcome : undefined));
             // An explicit signal transfers cancellation to an aggregate caller; its own
@@ -1544,10 +1557,11 @@ async function executeHttpRequestInternal(
     };
 
     let repairClaimed=false;
+    const dispatchedAttempts = new WeakMap<RequestLogger, number>();
     const proxyWithRouteRetry = async (
       selectedUpstream: RuntimeUpstream,
       attemptLogger: RequestLogger,
-      layer:EffectiveRouteConfig, branchContext:MutableRequestContext, serviceIds:string[]
+      layer:EffectiveRouteConfig, branchContext:MutableRequestContext, serviceIds:string[], edges: readonly AttemptEdgeRef[]
     ): Promise<ProxyRequestResult> => {
       if(dispatch.requiredUpstreamId && selectedUpstream.upstream_id!==dispatch.requiredUpstreamId) {
         recordHistoryRejection(requestId, 'required_upstream', 'upstream_mismatch');
@@ -1638,6 +1652,10 @@ async function executeHttpRequestInternal(
                 preparedAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionPrepare.promise({session:dataAdmission!,target:{...target,transport:runtimeContext?.transport,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},signal:processingSignal,readBody:()=>requestOverride ? Promise.resolve(requestOverride.body):readSnapshotJson(branchSnapshot,'admission-body')}), 'onGatewayAdmissionPrepare');
               } : undefined,
               onRequestDispatch: () => { sent = true; },
+              onUpstreamExecution: () => dispatchedAttempts.set(currentLogger, Date.now()),
+              onTransfer: (tx, rx) => {
+                try { runtimeState?.recordEdgeActivity(edges, tx, rx); } catch { /* Never interrupt forwarding for metering. */ }
+              },
               observeRequest: owners.some(owner=>owner.observe?.request) ? async (rawEvent) => {
                 const event = Object.freeze({ ...rawEvent, keyId });
                 for (const owner of owners) {
@@ -1673,6 +1691,7 @@ async function executeHttpRequestInternal(
           const rejection = normalizeAdmissionError(error);
           if (rejection) currentLogger.recordExecutionCause({ kind: 'rejected', code: rejection.code });
           physicalError=error;
+          reportAttemptEdges(currentLogger, edges, req.signal.aborted && !isDeadlineFailure(error) ? 'cancelled' : 'failed');
           await end(req.signal.aborted && !isDeadlineFailure(error) ? 'cancelled' : 'failed');
           await endpointFinalizers.get(attemptId)?.(req.signal.aborted?'cancelled':'failed');
           if(requestOverride){
@@ -1698,6 +1717,7 @@ async function executeHttpRequestInternal(
         snapshot:branchSnapshot,route,signal:processingSignal,clientSignal:req.signal,runAttempt,finish:finishFromCompletion,
         claimRepair:()=>{if(repairClaimed)return false;repairClaimed=true;return true;},
         recordAttempt:async(result)=>{const currentLogger=attemptLoggers.get(result);if(!currentLogger)return;
+          reportAttemptEdges(currentLogger, edges, 'failed');
           if(!recoveryAttempt)currentLogger.setRequestType('retry');
           trackBodyLogTask((async()=>{const outcome=await result.completion;await completeAttempt(currentLogger,result.response.status,{routePath,upstream:selectedUpstream.target,
             protocolOutcome:outcome.status,protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,
@@ -1709,7 +1729,27 @@ async function executeHttpRequestInternal(
     class LocalServiceResponse {constructor(readonly response:Response){}}
     class SelectionUnavailableError extends Error {}
     type Branch = { result:ProxyRequestResult; endpoint:RuntimeUpstream; layer:EffectiveRouteConfig;
-      context:MutableRequestContext; frames:ServiceFrame[]; ownRetryable?:boolean; release:()=>void; logger:RequestLogger };
+      context:MutableRequestContext; frames:ServiceFrame[]; ownRetryable?:boolean; release:()=>void; logger:RequestLogger;
+      edges: readonly AttemptEdgeRef[] };
+    const reportAttemptEdges = (attemptLogger: RequestLogger, edges: readonly AttemptEdgeRef[], outcome: 'succeeded' | 'failed' | 'cancelled'): void => {
+      const startedAt = dispatchedAttempts.get(attemptLogger);
+      if (startedAt === undefined) return;
+      dispatchedAttempts.delete(attemptLogger);
+      try {
+        const now = Date.now();
+        const durationMs = Math.max(0, now - startedAt);
+        const batch: TopologyEdgeObservation[] = edges.filter(edge => edge.edgeKind !== 'client_route').map(edge => ({
+          timestamp: now,
+          fromId: edge.fromId,
+          toId: edge.toId,
+          edgeKind: edge.edgeKind,
+          ...(edge.pluginName ? { pluginName: edge.pluginName } : {}),
+          outcome,
+          durationMs,
+        }));
+        runtimeState?.recordTopologyEdges(batch);
+      } catch { /* Topology edge metering is best-effort and must never affect proxy traffic. */ }
+    };
     let attemptNumber=0;
     const expressionFor=(context:MutableRequestContext):ExpressionContext=>({headers:context.headers,body:context.body,
       request:{headers:context.headers,body:context.body},url:{pathname:context.url.pathname,search:context.url.search,
@@ -1724,6 +1764,8 @@ async function executeHttpRequestInternal(
         if(branch.ownRetryable || outcome.status==='failed' && outcome.code==='upstream_http_error' && !isNeutralClientError(branch.result.response.status,outcome,false))settleUpstreamFailure(branch.endpoint,'upstream_branch_failed',branch.layer);
         await completeAttempt(branch.logger,branch.result.response.status,{routePath,upstream:branch.endpoint.target,
           protocolOutcome:outcome.status,protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,success:false,errorMessage:'upstream branch failed'});
+        // Cancelling a discarded response body is not a client cancellation.
+        reportAttemptEdges(branch.logger, branch.edges, req.signal.aborted && !isDeadlineFailure(error) ? 'cancelled' : 'failed');
       }finally{
         branch.release();
         for(const frame of [...branch.frames].reverse())await closeServiceFrame(frame,false,branch.result.response.status,error);
@@ -1799,9 +1841,17 @@ async function executeHttpRequestInternal(
             if(choice.shouldTransitionToHalfOpen)endpoint.status='HALF_OPEN';
             endpoint.last_used_time=Date.now();
             const stateKey=layer.state_key ?? layer.path;
+            const attemptEdges = buildAttemptEdges(ingressEdge?.fromId, entryRoute, route, dispatch.target, dispatch.pluginName, serviceIds, endpoint.target);
             runtimeState?.incrementActiveRequests(stateKey,endpoint.upstream_id);
+            const releaseEdges=trackActiveEdges(runtimeState,attemptEdges);
             let released=false;
-            const release=()=>{if(released)return;released=true;runtimeState?.decrementActiveRequests(stateKey,endpoint.upstream_id);runtimeState?.releaseHalfOpenSlot(stateKey,endpoint.upstream_id);};
+            const release=()=>{
+              if(released)return;
+              released=true;
+              releaseEdges();
+              runtimeState?.decrementActiveRequests(stateKey,endpoint.upstream_id);
+              runtimeState?.releaseHalfOpenSlot(stateKey,endpoint.upstream_id);
+            };
             attemptNumber++;upstream=endpoint.target;transport.upstream=endpoint.target;lastAttemptedUpstreamId=endpoint.upstream_id;
             const recoveryAttempt=endpoint.status==='HALF_OPEN';
             const isFailoverAttempt=!!effectiveRoute.failover?.enabled || serviceIds.some(id=>serviceById(config,id).failover?.enabled) || attemptNumber>1;
@@ -1812,9 +1862,9 @@ async function executeHttpRequestInternal(
             attemptLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
             attemptLogger.addStep('upstream_selected',{target:urlForLog(endpoint.target),serviceIds});
             try{
-              const result=await proxyWithRouteRetry(endpoint,attemptLogger,layer,context,serviceIds);
+              const result=await proxyWithRouteRetry(endpoint,attemptLogger,layer,context,serviceIds,attemptEdges);
               attemptLogger=result.attemptLogger ?? attemptLogger;
-              branch={result,endpoint,layer,context,frames:[],release,logger:attemptLogger};
+              branch={result,endpoint,layer,context,frames:[],release,logger:attemptLogger,edges:attemptEdges};
             }catch(caught){
               attemptLogger=finalAttemptLogger ?? attemptLogger;
               attemptLogger.endPhase();
@@ -1826,6 +1876,7 @@ async function executeHttpRequestInternal(
                 protocolOutcome:req.signal.aborted && !isDeadlineFailure(error)?'cancelled'
                   : error instanceof UpstreamResponseValidationError && attemptLogger.getExecutionCause()?.kind==='rejected'?undefined:'failed',success:false,
                 protocolCode:isUpstreamTimeoutError(error)?'upstream_timeout':error instanceof DataAdmissionError?error.code:undefined,errorMessage:error instanceof Error?error.message:'upstream_failed'});
+              reportAttemptEdges(attemptLogger, attemptEdges, req.signal.aborted && !isDeadlineFailure(error) ? 'cancelled' : 'failed');
               throw error;
             }
           }
@@ -1874,6 +1925,11 @@ async function executeHttpRequestInternal(
         await completeAttempt(attemptLogger,result.response.status,{routePath,upstream:endpoint.target,protocolOutcome:outcome.status,
           protocolCode:'code' in outcome?outcome.code:undefined,protocolError:'error' in outcome?outcome.error:undefined,
           success:outcome.status==='completed'&&result.response.ok});
+        reportAttemptEdges(
+          attemptLogger,
+          finalBranch.edges,
+          outcome.status === 'cancelled' ? 'cancelled' : outcome.status === 'completed' && result.response.ok ? 'succeeded' : 'failed',
+        );
       }finally{finalBranch.release();}
     };
     if(!result.response.body)await settleFinal(await result.completion);

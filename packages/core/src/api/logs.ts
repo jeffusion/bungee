@@ -54,6 +54,24 @@ export interface RouteUpstreamAttemptsSnapshot {
   limit: number;
   unattributedAttempts: number;
 }
+export interface TopologyEdgeStatsRow {
+  fromId: string;
+  toId: string;
+  edgeKind: 'client_route' | 'route_route' | 'route_service' | 'service_service' | 'route_endpoint' | 'service_endpoint';
+  pluginName: string;
+  totalCount: number;
+  successCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  avgDurationMs: number;
+  failureRate: number | null;
+  lastSeenAt: number;
+}
+export interface TopologyEdgeStatsSnapshot {
+  rows: TopologyEdgeStatsRow[];
+  truncated: boolean;
+  limit: number;
+}
 
 export interface DashboardStats extends Omit<TimeSeriesStatsPoint,'timestamp'> {
   timeSeries: TimeSeriesStatsPoint[];
@@ -62,6 +80,7 @@ export interface DashboardStats extends Omit<TimeSeriesStatsPoint,'timestamp'> {
   totalConnections: number;
   connectionUpstreams: UpstreamOutcomeStats[];
   routeUpstreams: RouteUpstreamAttemptsSnapshot;
+  topologyEdges: TopologyEdgeStatsSnapshot;
 }
 export type StatsHistoryInterval = '10s'|'1m'|'5m';
 const transportSql = "json_extract(record_json,'$.transport.outcome')";
@@ -355,13 +374,58 @@ export class LogQueryService {
     });
     return { rows, truncated: source.length > limit, limit, unattributedAttempts };
   }
+  private queryTopologyEdgeStats(startTime: number, endTime: number, limit = 1000): TopologyEdgeStatsSnapshot {
+    const startBucket = Math.floor(startTime / 60_000) * 60_000;
+    const endBucket = Math.floor(endTime / 60_000) * 60_000;
+    let source: Array<{
+      from_id: string; to_id: string; edge_kind: TopologyEdgeStatsRow['edgeKind']; plugin_name: string;
+      total_count: number; success_count: number; failed_count: number; cancelled_count: number;
+      total_duration_ms: number; last_seen_at: number;
+    }>;
+    try {
+      source = this.db.query<typeof source[number], [number, number, number]>(`
+        SELECT from_id, to_id, edge_kind, plugin_name,
+          SUM(total_count) AS total_count,
+          SUM(success_count) AS success_count,
+          SUM(failed_count) AS failed_count,
+          SUM(cancelled_count) AS cancelled_count,
+          SUM(total_duration_ms) AS total_duration_ms,
+          MAX(last_seen_at) AS last_seen_at
+        FROM topology_edge_stats
+        WHERE bucket_ts >= ? AND bucket_ts <= ?
+        GROUP BY from_id, to_id, edge_kind, plugin_name
+        ORDER BY last_seen_at DESC, total_count DESC, from_id, to_id
+        LIMIT ?
+      `).all(startBucket, endBucket, limit + 1);
+    } catch {
+      return { rows: [], truncated: false, limit };
+    }
+    const rows: TopologyEdgeStatsRow[] = source.slice(0, limit).map(row => {
+      const eligible = row.total_count - row.cancelled_count;
+      return {
+        fromId: row.from_id,
+        toId: row.to_id,
+        edgeKind: row.edge_kind,
+        pluginName: row.plugin_name,
+        totalCount: row.total_count,
+        successCount: row.success_count,
+        failedCount: row.failed_count,
+        cancelledCount: row.cancelled_count,
+        avgDurationMs: row.total_count > 0 ? Math.round(row.total_duration_ms / row.total_count) : 0,
+        failureRate: eligible > 0 ? row.failed_count / eligible * 100 : null,
+        lastSeenAt: row.last_seen_at,
+      };
+    });
+    return { rows, truncated: source.length > limit, limit };
+  }
   async getDashboardStats(startTime:number,endTime:number,interval:'minute'|'30min'|'hour'|'day'):Promise<DashboardStats> {
     return this.db.transaction(()=>{
       const connections=this.queryStats(startTime,endTime,'connection');
       return {timeSeries:this.queryTimeSeriesStats(startTime,endTime,interval),upstreams:this.upstreams(startTime,endTime),
         ...this.queryStats(startTime,endTime),connectionCounts:connections.requestCounts,totalConnections:connections.totalRequests,
         connectionUpstreams:this.upstreams(startTime,endTime,'connection'),
-         routeUpstreams:this.queryRouteUpstreamAttempts(startTime,endTime,500)};
+         routeUpstreams:this.queryRouteUpstreamAttempts(startTime,endTime,500),
+         topologyEdges:this.queryTopologyEdgeStats(startTime,endTime,1000)};
     })();
   }
   async getUpstreamDistribution(startTime:number,endTime:number,limit=10) { return this.upstreams(startTime,endTime).slice(0,limit).map(({upstream,count,percentage})=>({upstream,count,percentage})); }

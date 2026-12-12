@@ -19,6 +19,12 @@ The listener selects one admitted worker per request and streams the request and
 
 HTTP bodies are opaque streams by default. Worker rules, explicit plugin requirements, and effective admission policies request content views only when needed; read-only views preserve original wire bytes. All HTTP response bodies share completion, cancellation, and drain handling. See [HTTP body architecture](./http-body.md) for directional rules, decoding and replay limits, SSE envelopes, and bounded observers.
 
+## Upstream runtime observations
+
+`GET /api/runtime/upstreams` returns a single JSON snapshot by default. With `Accept: text/event-stream`, each SSE message carries a complete snapshot, not a delta or a replay of missed events. The master samples the admitted workers once per second while there are subscribers. Subscribers share collection, but the master rechecks each subscriber's identity and `config.read` permission before delivery.
+
+Mounted views in one management page share one stream. They discard live state on disconnection and request a fresh snapshot on reconnect. The last unsubscribe closes the stream. The topology displays observed transfer activity for 30 seconds from the last transfer; repeated snapshots do not extend the deadline.
+
 ## Revision Publication
 
 1. An online configuration write enters the publication queue. The master starts replacement workers with the prospective revision, content hash, plugin catalog hash and activation set. Each worker compiles the snapshot and acknowledges its private port and validated hashes.

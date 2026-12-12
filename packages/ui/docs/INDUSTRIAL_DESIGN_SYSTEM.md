@@ -131,7 +131,10 @@ or its title span. Both share one CSS definition in `app.css`.
 
 The root is **14px**, set once in `app.css` as `html { font-size: 14px }`
 (**1rem = 14px**). `text-sm` is **12.25px**, `text-xs` is **10.5px**,
-`text-label` is 11px and `text-2xs` is 10px. Check Chinese
+`text-label` is 11px, `text-2xs` is 10px and `text-3xs` is 9px (12px
+line-height). `text-3xs` is reserved for compact bordered tags on topology
+node cards (12px line-height + 1px borders = 14px tag height); it does not
+replace `text-2xs` secondary rows or any form text role. Check Chinese
 glyphs as well as English; an AA contrast ratio alone does not establish
 comfortable reading at small sizes. Preserve input sizes, panel geometry and
 the orange accent when migrating text.

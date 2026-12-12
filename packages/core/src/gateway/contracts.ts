@@ -66,13 +66,14 @@ export interface DispatchRequestPreparationResult {
 }
 export interface DispatchRequestDecision extends DispatchRequestPreparationResult {
   readonly target:GatewayDispatchTarget; readonly protocol?:LLMProtocol; readonly requiredUpstreamId?:string;
+  readonly pluginName?:string;
   readonly prepareRequest?:(input:DispatchRequestPreparationInput)=>Promise<DispatchRequestPreparationResult>;
 }
 export interface GatewayDispatchInput extends Omit<DispatchRequestInput,'targets'> { readonly config: AppConfig; readonly entry: RouteConfig }
 export interface GatewayDispatchDecision {
   readonly route: RouteConfig; readonly effective: EffectiveRouteConfig;
   readonly context: import('../hooks').MutableRequestContext;
-  readonly entryRouteId?: string; readonly target?: GatewayDispatchTarget; readonly requiredUpstreamId?: string; readonly protocol?: LLMProtocol; readonly adapter?: import('../plugin.types').Plugin;
+  readonly entryRouteId?: string; readonly target?: GatewayDispatchTarget; readonly pluginName?: string; readonly requiredUpstreamId?: string; readonly protocol?: LLMProtocol; readonly adapter?: import('../plugin.types').Plugin;
   readonly canonicalInput?: readonly unknown[];
   readonly diagnostics?: readonly DispatchConversionDiagnostic[];
   readonly prepareRequest?:DispatchRequestDecision['prepareRequest'];

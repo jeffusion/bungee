@@ -97,6 +97,7 @@ module.exports = {
         'control-touch': '3.1429rem',
       },
       fontSize: {
+        '3xs': ['0.6429rem', { lineHeight: '0.8571rem' }], // 9px / 12px
         '2xs': ['0.7143rem', { lineHeight: '1rem' }], // 10px / 14px
         label: ['0.7857rem', { lineHeight: '1.1429rem' }], // 11px / 16px
       },

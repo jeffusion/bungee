@@ -118,7 +118,8 @@
     // Measure intrinsic content, not the flexible body's allocated height.
     const fitKpis = () => {
       frame = 0;
-      let nextHeight = GRID_ROW_HEIGHT;
+      // Empty metrics during refresh must not shrink the entire board.
+      let nextHeight = refreshing ? rowHeight : GRID_ROW_HEIGHT;
       for (const card of element.querySelectorAll<HTMLElement>('.dashboard-kpi-card')) {
         const header = card.querySelector<HTMLElement>('header');
         const body = card.querySelector<HTMLElement>('.nx-panel-body');
@@ -153,6 +154,9 @@
     grid.on('dragstop resizestop', () => { readGrid(); announcement = $_('dashboardLayout.adjusted'); });
     return { destroy() { syncVersion++; observer.disconnect(); cancelAnimationFrame(frame); observeKpiSizes = () => {}; grid?.destroy(false); grid = undefined; } };
   }
+  $effect(() => {
+    if (lastUpdated !== null) observeKpiSizes();
+  });
   // Svelte owns card DOM and component lifetimes; GridStack only owns geometry.
   $effect(() => {
     const layout = cloneLayout(active);
@@ -514,6 +518,7 @@
   .dashboard-mobile-card[data-height=standard] { height: var(--standard); }
   .dashboard-mobile-card[data-height=tall] { height: var(--tall); }
   .dashboard-mobile-card[data-card-id="plugin:native:token-stats:token-stats-time"] { --compact: 240px; --standard: 300px; --tall: 400px; }
+  .dashboard-mobile-card[data-card-id="health.topology"] { --compact: 510px; --standard: 620px; --tall: 720px; }
   .dashboard-mobile-card[data-presentation=kpi] { --compact: 144px; }
   .dashboard-mobile-card[data-group=kpi] { --compact: 144px; }
   .dashboard-mobile-card[data-group=kpi][data-height=compact] :global(.nx-panel-body) { padding-block: 10px; }

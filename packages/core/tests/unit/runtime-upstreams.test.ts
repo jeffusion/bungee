@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import { runtimeUpstreams } from '../../src/master-runtime/runtime-upstreams';
+import { createRuntimeUpstreamStream, runtimeUpstreams } from '../../src/master-runtime/runtime-upstreams';
 import type { AdmissionSet } from '../../src/ingress';
-import type { WorkerRuntimeSnapshot, WorkerRuntimeSnapshotRecord } from '../../src/supervision';
+import type { WorkerRuntimeEdgeRecord, WorkerRuntimeSnapshot, WorkerRuntimeSnapshotRecord } from '../../src/supervision';
 
 const HASH = `sha256:${'a'.repeat(64)}`;
 const CATALOG = `sha256:${'b'.repeat(64)}`;
@@ -39,6 +39,32 @@ async function collect(set: AdmissionSet, snapshots: Map<string, WorkerRuntimeSn
 }
 
 describe('master runtime upstream aggregation', () => {
+  test('shares the in-flight snapshot but authorizes delivery separately and releases subscribers', async () => {
+    const stop = new AbortController();
+    let reads = 0;
+    const stream = createRuntimeUpstreamStream(async () => {
+      reads++;
+      return Response.json({ generated_at: 42 });
+    }, stop.signal);
+    const subscribe = (allowed: boolean) =>
+      stream(new Request('http://localhost/api/runtime/upstreams'), async () => allowed).body!.getReader();
+    const first = subscribe(true);
+    const second = subscribe(true);
+    const revoked = subscribe(false);
+    try {
+      const [a, b, denied] = await Promise.all([first.read(), second.read(), revoked.read()]);
+      expect(reads).toBe(1);
+      expect(new TextDecoder().decode(a.value)).toMatch(/^data: *\{"generated_at":42\}\n\n$/);
+      expect(b.value).toEqual(a.value);
+      expect(denied.done).toBe(true);
+      await first.cancel();
+      stop.abort();
+      expect((await second.read()).done).toBe(true);
+    } finally {
+      stop.abort();
+    }
+  });
+
   test('marks missing records unknown and only sums complete upstreams', async () => {
     const set = admission();
     const body = await collect(set, new Map([[set.workers[0]!.worker_instance_id, snapshot(set, 0, [record()])]]));
@@ -214,5 +240,103 @@ describe('master runtime upstream aggregation', () => {
     resolveSnapshot?.(late);
     await Promise.resolve();
     expect(lateRecordsRead).toBe(false);
+  });
+
+  test('aggregates per-edge active_request_count across workers and omits active_edges when idle', async () => {
+    const set = admission();
+    const idleBody = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, snapshot(set, 0, [record()])],
+      [set.workers[1]!.worker_instance_id, snapshot(set, 1, [record()])],
+    ]));
+    expect('active_edges' in idleBody).toBe(false);
+
+    const s0 = snapshot(set, 0, [record()]);
+    const s1 = snapshot(set, 1, [record()]);
+    const withEdges0: WorkerRuntimeSnapshot = {
+      ...s0,
+      result: {
+        kind: 'complete',
+        records: s0.result.kind === 'complete' ? s0.result.records : [],
+        edges: [
+          { from_id: 'route:r-agy', to_id: 'route:r-openai', edge_kind: 'route_route', plugin_name: 'agy-router', active_request_count: 2 },
+          { from_id: 'route:r-agy', to_id: 'service:svc-shared', edge_kind: 'route_service', plugin_name: 'agy-router', active_request_count: 1 },
+        ],
+      },
+    };
+    const withEdges1: WorkerRuntimeSnapshot = {
+      ...s1,
+      result: {
+        kind: 'complete',
+        records: s1.result.kind === 'complete' ? s1.result.records : [],
+        edges: [
+          { from_id: 'route:r-agy', to_id: 'route:r-openai', edge_kind: 'route_route', plugin_name: 'agy-router', active_request_count: 3 },
+        ],
+      },
+    };
+    const activeBody = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, withEdges0],
+      [set.workers[1]!.worker_instance_id, withEdges1],
+    ]));
+    expect(activeBody.active_edges).toEqual([
+      { from_id: 'route:r-agy', to_id: 'route:r-openai', edge_kind: 'route_route', plugin_name: 'agy-router', active_request_count: 5 },
+      { from_id: 'route:r-agy', to_id: 'service:svc-shared', edge_kind: 'route_service', plugin_name: 'agy-router', active_request_count: 1 },
+    ]);
+  });
+
+  test('sums WebSocket connections per upstream and omits them while idle', async () => {
+    const set = admission();
+    const idle = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, snapshot(set, 0, [record()])],
+      [set.workers[1]!.worker_instance_id, snapshot(set, 1, [record()])],
+    ]));
+    expect(idle.upstreams[0]).not.toHaveProperty('active_connections');
+    expect(idle.upstreams[0].workers[0]).not.toHaveProperty('active_connections');
+
+    const connected = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, snapshot(set, 0, [{ ...record(), active_request_count: 0, active_connections: 2 }])],
+      [set.workers[1]!.worker_instance_id, snapshot(set, 1, [{ ...record(), active_request_count: 1, active_connections: 3 }])],
+    ]));
+    expect(connected.upstreams[0]).toMatchObject({ active_request_count: 1, active_connections: 5 });
+    expect(connected.upstreams[0].workers.map((worker: any) => worker.active_connections)).toEqual([2, 3]);
+
+    // A missing worker leaves the upstream partial instead of turning its share into zero.
+    const partial = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, snapshot(set, 0, [{ ...record(), active_request_count: 0, active_connections: 2 }])],
+    ]));
+    expect(partial.upstreams[0]).toMatchObject({ active_request_count: null });
+    expect(partial.upstreams[0]).not.toHaveProperty('active_connections');
+  });
+
+  test('merges edge activity across workers as latest timestamp with summed bytes and counts', async () => {
+    const set = admission();
+    const shared = { from_id: 'route:entry', to_id: 'service:shared', edge_kind: 'route_service' as const, plugin_name: 'router' };
+    const client = { from_id: 'client:10.0.0.1', to_id: 'route:entry', edge_kind: 'client_route' as const, plugin_name: '' };
+    const withEdges = (slot: number, edges: readonly WorkerRuntimeEdgeRecord[]): WorkerRuntimeSnapshot =>
+      ({ ...snapshot(set, slot, []), result: { kind: 'complete', records: [record()], edges } });
+    const body = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, withEdges(0, [
+        { ...shared, active_request_count: 1, last_activity_at: 40, tx_bytes: 10, rx_bytes: 20 },
+        { ...client, active_request_count: 1 },
+      ])],
+      [set.workers[1]!.worker_instance_id, withEdges(1, [
+        { ...shared, active_request_count: 2, last_activity_at: 70, tx_bytes: 5, rx_bytes: 7 },
+        { ...client, active_request_count: 0, last_activity_at: 60, tx_bytes: 3, rx_bytes: 4 },
+      ])],
+    ]));
+    expect(body.active_edges).toEqual([
+      { ...client, active_request_count: 1, last_activity_at: 60, tx_bytes: 3, rx_bytes: 4 },
+      { ...shared, active_request_count: 3, last_activity_at: 70, tx_bytes: 15, rx_bytes: 27 },
+    ]);
+
+    const largest = Number.MAX_SAFE_INTEGER;
+    const capped = await collect(set, new Map([
+      [set.workers[0]!.worker_instance_id, withEdges(0, [
+        { ...shared, active_request_count: largest, last_activity_at: 70, tx_bytes: largest, rx_bytes: largest },
+      ])],
+      [set.workers[1]!.worker_instance_id, withEdges(1, [
+        { ...shared, active_request_count: largest, last_activity_at: 70, tx_bytes: largest, rx_bytes: largest },
+      ])],
+    ]));
+    expect(capped.active_edges[0]).toMatchObject({ active_request_count: largest, tx_bytes: largest, rx_bytes: largest });
   });
 });

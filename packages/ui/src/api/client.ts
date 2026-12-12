@@ -25,7 +25,7 @@ function errorMessage(body: unknown, status: number): string {
 
 export type ApiRequestOptions = RequestInit & { preserveSessionOnUnauthorized?: boolean };
 type ManagementAuthPolicy = { readonly provider?: string; readonly cookieOnly?: boolean };
-async function request<T>(path: string, options: ApiRequestOptions = {}, base = API_BASE, managementAuth?: ManagementAuthPolicy): Promise<T> {
+async function send(path: string, options: ApiRequestOptions = {}, base = API_BASE, managementAuth?: ManagementAuthPolicy): Promise<Response> {
   const url = `${base}${path}`;
   const mayInvalidateSession = authenticationRequestGuard();
   const token = getToken();
@@ -54,6 +54,11 @@ async function request<T>(path: string, options: ApiRequestOptions = {}, base = 
     if (typeof window !== 'undefined') window.location.hash = '#/login';
   }
 
+  return response;
+}
+
+async function request<T>(path: string, options: ApiRequestOptions = {}, base = API_BASE, managementAuth?: ManagementAuthPolicy): Promise<T> {
+  const response = await send(path, options, base, managementAuth);
   if (response.status === 204) return undefined as T;
   let data: unknown;
   try { data = await response.json(); }
@@ -82,6 +87,16 @@ export const api = {
   }),
   delete: <T>(path: string) => request<T>(path, { method: 'DELETE' })
 };
+
+/** Server-sent events on the same credential and session policy as other reads; the caller owns reading and cancellation. */
+export async function openEventStream(path: string, signal?: AbortSignal): Promise<ReadableStreamDefaultReader<Uint8Array>> {
+  const response = await send(path, { signal, headers: { Accept: 'text/event-stream' } });
+  if (!response.body || !response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+    void response.body?.cancel();
+    throw new ApiError(response.status, null, errorMessage(null, response.status));
+  }
+  return response.body.getReader();
+}
 
 /** Fixed cookie-only login transport for a selected management provider. */
 export function managementLogin<T = unknown>(provider: string, input: unknown): Promise<T> {
