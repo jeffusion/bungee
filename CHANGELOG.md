@@ -1,3 +1,10 @@
+# [6.33.0](https://github.com/jeffusion/bungee/compare/v6.32.1...v6.33.0) (2026-12-16)
+
+
+### Features
+
+* **core,ui:** 新增边级流量观测与交互式拓扑 ([bf442d9](https://github.com/jeffusion/bungee/commit/bf442d9d75e49e58f8c2cfcf2dab5b3fddd8e307))
+
 ## [6.32.1](https://github.com/jeffusion/bungee/compare/v6.32.0...v6.32.1) (2026-12-12)
 
 
