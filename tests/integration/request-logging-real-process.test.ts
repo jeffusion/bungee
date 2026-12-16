@@ -23,7 +23,7 @@ let master: OwnedMaster | undefined;
 let upstream: ReturnType<typeof Bun.serve<string>>;
 const startup: GatewayMasterStartupState = { attempted: false, errors: [] };
 const sockets = new Set<WebSocket>();
-const expectedDisconnectOperationCounts = new Map<string, number>();
+const expectedMainRequests = new Map<string, number | string[]>();
 let expectedRetryJsonlEntries: Array<{ requestId: string; status: number }> | undefined;
 const management = () => `http://127.0.0.1:${lease.base}`;
 const proxy = () => `http://127.0.0.1:${lease.block.ports[1]}`;
@@ -101,12 +101,31 @@ async function queryLogs(path: string, groupBy?: 'chain', scope: 'request' | 'co
   return (result.body as LogQueryResult).data;
 }
 
-function storedMainRequestIds(path: string): string[] {
+function openLiveReader(path: string): Database {
+  const db = new Database(path, { readonly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=500');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function verifyStoredMainRequests(errors: unknown[]): void {
+  if (!expectedMainRequests.size) return;
   const db = new Database(fixture.accessDbPath, { readonly: true });
   try {
-    return db.query<{ request_id: string }, [string]>(
+    const query = db.query<{ request_id: string }, [string]>(
       "SELECT request_id FROM access_logs WHERE path = ? AND main_request = 1 AND scope = 'request'",
-    ).all(path).map(row => row.request_id);
+    );
+    for (const [path, expected] of expectedMainRequests) {
+      try {
+        const ids = query.all(path).map(row => row.request_id);
+        if (typeof expected === 'number') expect(ids, path).toHaveLength(expected);
+        else expect(ids.toSorted(), path).toEqual(expected.toSorted());
+      } catch (error) { errors.push(error); }
+    }
   } finally { db.close(); }
 }
 
@@ -386,10 +405,7 @@ afterAll(async () => {
   if (stopped) {
     try { await verifyRetryJsonlEntries(); } catch (error) { errors.push(error); }
     // The logs API can hide extra rows, so inspect storage after its writers have exited.
-    for (const [path, count] of expectedDisconnectOperationCounts) {
-      try { expect(storedMainRequestIds(path), path).toHaveLength(count); }
-      catch (error) { errors.push(error); }
-    }
+    try { verifyStoredMainRequests(errors); } catch (error) { errors.push(error); }
   }
   try { await upstream?.stop(true); } catch (error) { errors.push(error); }
   try { if (lease) { await releasePortBlock(lease); released = true; } } catch (error) { quarantinePortBlock(lease); errors.push(error); }
@@ -480,7 +496,7 @@ test('ordinary HTTP records supported bodies and opaque WebSocket records only i
   expect(unclaimed.result).toMatchObject({ state: 'succeeded', basis: 'http' });
   expect(unclaimed.protocol).toBeUndefined();
   expect(await queryLogs('/plain/echo')).toEqual([]);
-  expect(storedMainRequestIds('/plain/echo')).toEqual([]);
+  expectedMainRequests.set('/plain/echo', []);
 }, 45000);
 
 test('HTTP SSE has one main record and WebSocket paths one record per identified client request', async () => {
@@ -564,7 +580,7 @@ test('HTTP SSE has one main record and WebSocket paths one record per identified
   const aliased = await queryLogs('/codex/aliased');
   const http = aliased[0]!;
   expect(http).toMatchObject({ requestId: http.accessId, status: 200, protocol: 'responses', operation: 'response.create', result: { state: 'failed', basis: 'protocol' }, transport: { outcome: 'completed', httpStatus: 200 } });
-  expect(storedMainRequestIds('/codex/aliased')).toEqual([http.requestId]);
+  expectedMainRequests.set('/codex/aliased', [http.requestId]);
   const httpAttempts = (await chainDetail(http.requestId)).attempts;
   expect(httpAttempts.every(attempt => attempt.accessId === http.requestId && attempt.recordKind === 'attempt')).toBe(true);
   expect(await loadNative(http, 'output')).toEqual([
@@ -572,10 +588,11 @@ test('HTTP SSE has one main record and WebSocket paths one record per identified
     { event: 'message', data: { type: 'response.failed', response: { id: expect.any(String), object: 'response', status: 'failed', model: 'fail', output: [] } } },
   ]);
   const nativeOperations = codex;
+  expect(nativeOperations).toHaveLength(4);
   const nativeAccessId = nativeOperations[0]?.accessId;
   expect(nativeAccessId).toBeString();
   expect(nativeOperations.every(row => row.accessId === nativeAccessId && row.requestId !== nativeAccessId)).toBe(true);
-  expect(storedMainRequestIds('/codex/responses')).toHaveLength(4);
+  expectedMainRequests.set('/codex/responses', nativeOperations.map(row => row.requestId));
   expect(new Set(nativeOperations.map(row => row.requestId)).size).toBe(4);
   expect(nativeOperations.filter(row => row.result.state === 'succeeded')).toHaveLength(3);
   expect(nativeOperations.every(row => row.status === null && row.transport.transportType === 'websocket' && row.transport.httpStatus === null)).toBe(true);
@@ -605,7 +622,7 @@ test('HTTP SSE has one main record and WebSocket paths one record per identified
   const managedOperations = await queryLogs('/chatgpt/responses');
   const managedAccessId = managedOperations[0]?.accessId;
   expect(managedAccessId).toBeString();
-  expect(storedMainRequestIds('/chatgpt/responses')).toHaveLength(3);
+  expectedMainRequests.set('/chatgpt/responses', managedOperations.map(row => row.requestId));
   expect(managedOperations.map(row => row.result.state).sort()).toEqual(['failed', 'failed', 'succeeded']);
   expect(managedOperations.every(row => row.observation === 'complete')).toBe(true);
   expect(managedOperations.every(row => row.accessId === managedAccessId && row.requestId !== managedAccessId
@@ -775,7 +792,7 @@ test('Responses SSE terminal results survive client cancellation after the targe
     });
     expect(attempts[0]!.protocolOutcome).toBe(name === 'success' ? 'completed' : name === 'failure' ? 'failed' : undefined);
     if (name === 'success') {
-      const db = new Database(fixture.accessDbPath, { readonly: true });
+      const db = openLiveReader(fixture.accessDbPath);
       try {
         expect(db.query("SELECT json_extract(facts,'$.semantic.candidate.state') AS candidate FROM request_log_facts WHERE request_id=?").get(row.requestId))
           .toEqual({ candidate: 'succeeded' });
@@ -812,7 +829,7 @@ test('Responses WS success survives client disconnect only after confirmed compl
           operationId = operations[0]!.requestId;
           return true;
         }, `WS operation was not visible ${path}`, 12000);
-        const db = new Database(fixture.accessDbPath, { readonly: true });
+        const db = openLiveReader(fixture.accessDbPath);
         try {
           await waitUntil(() => {
             const semantic = db.query<{ kind: string | null; candidate: string | null }, [string]>(
@@ -835,7 +852,7 @@ test('Responses WS success survives client disconnect only after confirmed compl
         && (operationId === undefined || operation.requestId === operationId)
         && operation.status === null && operation.transport.transportType === 'websocket' && operation.transport.httpStatus === null;
     }, `wrong result after WS close ${path}`, 12000);
-    expectedDisconnectOperationCounts.set(path, 1);
+    expectedMainRequests.set(path, 1);
   }
   const path = '/codex/disconnect-before-terminal/responses';
   const socket = await connect(path);
@@ -857,7 +874,7 @@ test('Responses WS success survives client disconnect only after confirmed compl
     return rows.length === 2 && rows.some(row => row.result.state === 'succeeded' && row.result.basis === 'protocol')
       && rows.some(row => row.result.state === 'cancelled' && row.result.basis === 'transport' && row.result.code === 'websocket_client_disconnected');
   }, 'the confirmed WebSocket operation lost its terminal result', 12000);
-  expectedDisconnectOperationCounts.set(path, 2);
+  expectedMainRequests.set(path, 2);
 }, 45000);
 
 test('master takeover preserves the live HTTP owner and completes the same running request', async () => {
@@ -916,9 +933,8 @@ async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence): Pr
     crossDatabaseSnapshot: false, fenceTimestamp: 'event_time_not_commit_time' };
   snapshot.logDbReadStartedAt = Date.now();
   try {
-    const db = new Database(fixture.accessDbPath, { readonly: true });
+    const db = openLiveReader(fixture.accessDbPath);
     try {
-      db.exec('PRAGMA busy_timeout=500');
       db.transaction(() => {
       snapshot.request = db.query(`SELECT settled,owner_pending,deadline,
         json_extract(facts,'$.binding') AS binding,
@@ -937,9 +953,8 @@ async function ownerExitFailure(error: unknown, evidence: OwnerExitEvidence): Pr
   finally { snapshot.logDbReadEndedAt = Date.now(); }
   snapshot.configDbReadStartedAt = Date.now();
   try {
-    const db = new Database(fixture.configDbPath, { readonly: true });
+    const db = openLiveReader(fixture.configDbPath);
     try {
-      db.exec('PRAGMA busy_timeout=500');
       db.transaction(() => {
       const id = evidence.worker?.workerInstanceId ?? '';
       snapshot.launch = db.query(`SELECT worker_instance_id,master_generation,worker_slot,registered_at
@@ -1240,7 +1255,7 @@ test('an exact worker exit leaves its nonterminal operation unconfirmed after a 
   expect(ended).toMatchObject({ requestId: running!.requestId, accessId: running!.accessId,
     ownerId: running!.ownerId, observationOwnerId: running!.observationOwnerId,
     result: { state: 'unconfirmed', reason: 'owner_ended' } });
-  const db = new Database(fixture.accessDbPath, { readonly: true });
+  const db = openLiveReader(fixture.accessDbPath);
   try {
     expect(db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM request_log_owner_ends WHERE owner_id = ?').get(running!.observationOwnerId!))
       .toEqual({ count: 1 });
@@ -1329,7 +1344,7 @@ test('master recovery fences the exact WebSocket owner that died while the maste
     expect(ended[direction].nativeRef.state).not.toBe('pending');
     expect(ended[direction].contentRef.state).not.toBe('pending');
   }
-  const db = new Database(fixture.accessDbPath, {readonly:true});
+  const db = openLiveReader(fixture.accessDbPath);
   try {
     expect(db.query('SELECT owner_id,reason,ended_at FROM request_log_owner_ends WHERE owner_id=?').get(running!.observationOwnerId))
       .toEqual({owner_id:running!.observationOwnerId,reason:'process_exit',ended_at:ended.observationEndedAt});
@@ -1338,7 +1353,7 @@ test('master recovery fences the exact WebSocket owner that died while the maste
   finishHeldOperation!();
   await waitUntil(() => socket.readyState === WebSocket.CLOSED, 'offline worker death did not close its client', 5000);
   expect(await readLogs()).toEqual([ended]);
-  expect(storedMainRequestIds(path)).toEqual([running!.requestId]);
+  expectedMainRequests.set(path, [running!.requestId]);
   evidence.stage = 'management-only unadopted cohort';
   const recovery = await requestJson(`${management()}/api/config/runtime`, {}, fixture);
   expect(recovery.response.status).toBe(200);
