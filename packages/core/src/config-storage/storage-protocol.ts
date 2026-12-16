@@ -3,7 +3,7 @@ import { ConfigRepositoryError, type ConfigRepositoryErrorCode, type Configurati
 
 /** Every callable storage endpoint is named here; no arbitrary property dispatch. */
 export const STORAGE_METHODS = [
-  'getRuntimeEpoch',
+  'getRuntimeEpoch', 'bindIngressLock', 'assertIngressLockForStartup', 'recoverInterruptedPublication',
   'getMenuLayout', 'putMenuLayout',
   'getPublicationRetirementRetry','requestPublicationRetirementRetry',
   'freezePublicationRetirementDrainStart',
@@ -26,7 +26,7 @@ export type StorageMethod = typeof STORAGE_METHODS[number];
 export type StorageParameters<M extends StorageMethod> = Parameters<ConfigRepository[M]>;
 export type StorageResult<M extends StorageMethod> = ReturnType<ConfigRepository[M]>;
 export const READ_METHODS: ReadonlySet<StorageMethod> = new Set([
-  'getRuntimeEpoch',
+  'getRuntimeEpoch', 'assertIngressLockForStartup',
   'getControlProjection', 'getMenuLayout', 'getPublicationRetirementRetry',
   'getPublicationServingSet', 'getServingSnapshot', 'getActivePublication',
   'getOutstandingPublicationCandidates', 'getWorkerLaunch', 'getWorkerLaunchAllocationFacts', 'getUnsettledWorkerLaunches', 'getWorkerLaunchInventory',

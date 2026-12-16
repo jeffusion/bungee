@@ -1,4 +1,4 @@
-import { ConfigRepository } from '../../../src/config-storage';
+import { ConfigRepository, ConfigRepositoryError } from '../../../src/config-storage';
 import { configurationRepositoryFixture } from '../../helpers/config-repository';
 import { armProcessLifetimeGuard } from '../../../src/supervision/process-lifetime-guard';
 import { randomUUID } from 'node:crypto';
@@ -1403,6 +1403,12 @@ test('debt-only pass fences a crashed reservation without forking', async () => 
     repository.claimPublicationTarget(CATALOG, 2);
     repository.beginPublication('debt-reservation', 3);
     repository.beginWorkerAttempt('debt-reservation', 0, 0, 'initial', 4);
+    const corruption = new ConfigRepositoryError('schema_corrupt', 'cannot fence the reservation');
+    const fence = launchRepository.fenceWorkerLaunchNotStarted;
+    Object.assign(launchRepository, { fenceWorkerLaunchNotStarted: async () => { throw corruption; } });
+    const registry = { active: null, prepared: null, retired: [] };
+    expect(await workers.settleWorkerLaunchDebt(registry).catch(error => error)).toBe(corruption);
+    Object.assign(launchRepository, { fenceWorkerLaunchNotStarted: fence });
     const result = await workers.settleWorkerLaunchDebt({ active: null, prepared: null, retired: [] });
     expect(result).toMatchObject({ fenced: [allocation], unknown: [], released: [] });
     expect(repository.getUnsettledWorkerLaunches()).toEqual([]);

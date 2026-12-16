@@ -8,6 +8,8 @@ import type { SupervisionState } from '../supervision/state-repository';
 import { consumeControllerClaimCapability, type ControllerClaimCapability } from '../master-runtime/instance-lock';
 import { ConfigurationStorageResultUnknownError, READ_METHODS,
   type StorageMethod, type StorageParameters, type StorageResult, type StorageResponse } from './storage-protocol';
+import type { ColdStartResult } from './runtime-cutover';
+import type { IngressLockFileIdentity } from './ingress-lock-binding';
 
 export interface ConfigurationStorageWorker {
   postMessage(message: unknown): void;
@@ -367,6 +369,18 @@ export class AsyncConfigRepository {
 
   getRuntimeEpoch(): Promise<number> {
     return this.rpc('getRuntimeEpoch');
+  }
+
+  bindIngressLock(path: string, expected?: IngressLockFileIdentity): Promise<void> {
+    return expected === undefined ? this.rpc('bindIngressLock', path) : this.rpc('bindIngressLock', path, expected);
+  }
+
+  assertIngressLockForStartup(path: string): Promise<void> {
+    return this.rpc('assertIngressLockForStartup', path);
+  }
+
+  recoverInterruptedPublication(ingressLockPath: string): Promise<ColdStartResult> {
+    return this.rpc('recoverInterruptedPublication', ingressLockPath);
   }
 
   getRecovery(...args: Parameters<ConfigRepository['getRecovery']>): Promise<ReturnType<ConfigRepository['getRecovery']>> {

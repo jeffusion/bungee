@@ -1,22 +1,29 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import { startMasterComposition, type MasterProcessDependencies, type MasterProcessCoordinator } from '../../../src/master-runtime/composition';
 import { handleManagementRequest, trackManagementResponse, type ManagementListenerOptions } from '../../../src/management-listener';
 import { MasterRuntime } from '../../../src/master-runtime/runtime';
 import { MasterStatsInitializationError } from '../../../src/master-runtime/master-stats';
-import type { ConfigPublicationWorkerProcess, PreparedWorkerAdmission, ServingConfigWorker } from '../../../src/config-publication';
+import { MasterConfigPublicationCoordinator, type ConfigPublicationWorkerProcess, type PreparedWorkerAdmission, type ServingConfigWorker } from '../../../src/config-publication';
 import type { DaemonBootstrap } from '../../../src/daemon-control/bootstrap';
 import type { DaemonMetadataV1 } from '@jeffusion/bungee-types';
 import { DAEMON_AUTHORIZATION_HEADER, DAEMON_BOOT_HEADER, DAEMON_INSTANCE_HEADER, DAEMON_PID_HEADER, DAEMON_SHUTDOWN_PATH } from '../../../src/daemon-control';
 import { installMasterSignalHandlers } from '../../../src/master-runtime/signal-handlers';
 import { ComponentRecovery } from '../../../src/master-runtime/component-recovery';
+import { acquireMasterInstanceLock, type MasterInstanceLock } from '../../../src/master-runtime/instance-lock';
 import { WorkerAdmissionRegistry } from '../../../src/public-listener/admission-registry';
 import { runtimePluginState } from '../../helpers/runtime-plugin-state';
-import type { ControlProjection, RepositorySnapshot } from '../../../src/config-storage';
+import type { ActiveConfigurationPublication, ControlProjection, RepositorySnapshot } from '../../../src/config-storage';
+import { ConfigRepository, ConfigRepositoryError } from '../../../src/config-storage';
+import { ConfigurationStorageResultUnknownError } from '../../../src/config-storage/storage-protocol';
+import type { ColdStartResult } from '../../../src/config-storage/runtime-cutover';
+import { PluginDependencyGraph } from '../../../src/plugin-dependencies';
+import { armProcessLifetimeGuard, writeProcessLifetimeHeldAck } from '../../../src/supervision/process-lifetime-guard';
+import { deriveSupervisionProcessKey } from '../../../src/supervision/protocol';
 import { throwIfPublicationCancelled } from '../../../src/config-publication/publication-runner';
 import * as processIdentity from '../../../src/master-runtime/process-identity';
 import type { AdmissionSet } from '../../../src/ingress';
@@ -471,6 +478,331 @@ describe('master process composition', () => {
     } finally {
       if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
       else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+    }
+  });
+
+  test.each(['recovered', 'publishing-recovered', 'ingress-held', 'proof-blocked', 'worker-count-mismatch', 'catalog-mismatch', 'unknown-result', 'missing-provider',
+    'foreground-matching-lock', 'foreground-lock-mismatch'] as const)(
+    'guards cold-start recovery and reports its outcome for %s', async (scenario) => {
+      const root = await mkdtemp(join(tmpdir(), 'bungee-cold-start-'));
+      const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 7).toString('base64');
+      const { dependencies, events, factoryOptions, managementOptions } = fixture(undefined, true, true);
+      const configDbPath = join(root, 'bungee.db');
+      const configDbLockPath = `${configDbPath}.lock`;
+      const pluginLockPath = join(root, 'plugin-state.db.lock');
+      const ingressLockPath = join(root, 'ingress.instance.lock');
+      const configuredIngressLockPath = scenario === 'foreground-lock-mismatch' ? join(root, 'other.ingress.instance.lock') : ingressLockPath;
+      const accessLockPath = join(root, 'access.db.lock');
+      const lockPaths = [configDbLockPath, accessLockPath, pluginLockPath, ingressLockPath];
+      const locks: MasterInstanceLock[] = [];
+      const runtimeRecovery = new ComponentRecovery('fixture-owner', 'fixture-boot', {
+        nowNs: () => 1n, supervisor: false, timer: null,
+        exit: () => { throw new Error('fixture requested an unexpected restart'); },
+        sleep: async () => {},
+      });
+      const recovered = scenario === 'recovered' || scenario === 'publishing-recovered';
+      const blockedWithSameCount = scenario === 'proof-blocked';
+      const workerCount = scenario === 'worker-count-mismatch' ? 3 : OPTIONS.workerCount;
+      const initial = recoverySnapshot() as RepositorySnapshot;
+      let snapshot = blockedWithSameCount ? {
+        ...initial, aggregate: { ...initial.aggregate, plugin_activations: [{ plugin_name: 'dependent' }] },
+      } : initial;
+      const pluginDependencies = new PluginDependencyGraph([
+        { name: 'dependency', version: '1.0.0' },
+        { name: 'dependent', version: '1.0.0', dependencies: { dependency: '^1.0.0' } },
+      ]);
+      const catalogHash = scenario === 'catalog-mismatch' ? `sha256:${'b'.repeat(64)}` as const : HASH;
+      const draining: ActiveConfigurationPublication = {
+        snapshot, plugin_catalog_hash: catalogHash, targets: [],
+        operation: { mutation_id: 'startup-draining', request_hash: HASH, expected_revision: 6, committed_revision: 7,
+          kind: 'config', target_worker_count: 2, drain_recovery_generation: 0, last_drain_recovery_previous_generation: null,
+          plugin_catalog_hash: catalogHash, cancel_requested: false, prepare_started: true, created_at: 10, updated_at: 20,
+          state: scenario === 'publishing-recovered' ? 'publishing' : 'draining', result_status: null, error_code: null, error_detail: null },
+      };
+      let epoch = 0;
+      let ownerReleased = false;
+      let runPublicationQueue: (() => Promise<void>) | undefined;
+      const activePublication = () => epoch === 0 && !ownerReleased ? draining : null;
+      let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+      try {
+        if (scenario === 'ingress-held') locks.push(await acquireMasterInstanceLock(ingressLockPath));
+        handle = await startMasterComposition({
+          ...dependencies, runtimeRecovery, hasWholeInstanceSupervisor: () => !scenario.startsWith('foreground-'),
+          readOptions: () => ({ ...OPTIONS, configDbPath, configDbLockPath, workerCount, ingressInstanceLockPath: configuredIngressLockPath }),
+          buildPluginCatalog: async () => {
+            const catalog = await dependencies.buildPluginCatalog();
+            if (!blockedWithSameCount) return catalog;
+            return { ...catalog, toCompileOptions: () => ({ ...catalog.toCompileOptions(), pluginDependencies,
+              availablePlugins: new Set(['dependency', 'dependent']) }) };
+          },
+          acquireInstanceLock: async (path) => {
+            expect([configDbLockPath, '/work/logs/access.db.lock', pluginLockPath, ingressLockPath]).toContain(path);
+            const lock = await acquireMasterInstanceLock(path === '/work/logs/access.db.lock' ? accessLockPath : path);
+            locks.push(lock);
+            return lock;
+          },
+          createCoordinator: () => ({
+            recoverAndPublish: async () => { events.push('recover-existing-owner'); return null; },
+            startCurrent: async () => ({ kind: 'startup_ready', serving: [] }),
+            publish: async () => { throw new Error('unexpected fixture publication'); },
+          }),
+          createRuntime: (options) => {
+            const runtime = dependencies.createRuntime(options);
+            runPublicationQueue = async () => {
+              options.publicationTasks.wake();
+              await options.publicationTasks.enqueueRecovery(async () => ({ kind: 'complete' }));
+            };
+            return { ...runtime, start: async () => {
+              if (blockedWithSameCount || scenario === 'worker-count-mismatch') await options.coordinator.recoverAndPublish();
+              await runtime.start();
+            } };
+          },
+          openRepository: async (path, options) => {
+            const repository = await dependencies.openRepository(path, blockedWithSameCount ? { ...options, compileOptions: undefined } : options);
+            if (options.compileOptions !== undefined) events.push('catalog-open');
+            return {
+              ...repository,
+              close: async () => {
+                if (scenario === 'unknown-result') throw new Error('storage closure unconfirmed');
+                await repository.close();
+              },
+              getSnapshot: () => snapshot,
+              getActivePublication: async () => activePublication(),
+              assertIngressLockForStartup: async (lockPath) => {
+                events.push('ingress-lock-checked');
+                expect(lockPath).toBe(configuredIngressLockPath);
+                expect(options.compileOptions).toBeUndefined();
+                if (lockPath !== ingressLockPath) throw new ConfigRepositoryError('invalid_operation', 'fixture ingress lock mismatch');
+              },
+              claimPublicationTarget: async () => blockedWithSameCount || scenario === 'worker-count-mismatch' ? activePublication() : null,
+              commit: async (command) => {
+                events.push('startup-configuration-write');
+                snapshot = { ...snapshot, revision: snapshot.revision + 1, aggregate: command.aggregate };
+                return { kind: 'committed', snapshot, operation: draining.operation };
+              },
+              applyPendingRequestLogsDefault: async () => {
+                if (ownerReleased && snapshot.revision === initial.revision) {
+                  snapshot = { ...snapshot, revision: snapshot.revision + 1, aggregate: { ...snapshot.aggregate,
+                    plugin_activations: [...snapshot.aggregate.plugin_activations, { plugin_name: 'request-logs' }] } };
+                }
+              },
+              getRuntimeRecoveryStartupGate: async () => {
+                events.push('budget-checked');
+                return { kind: 'ready', budget: { tickets: 0, last_ticket_id: null, retry_boot_id: null, retry_at_ns: null,
+                  healthy_owner: null, healthy_boot_id: null, healthy_since_ns: null, healthy_last_ns: null } };
+              },
+              getManagementProtection: () => scenario === 'missing-provider'
+                ? { required: true, selectedProvider: 'protected-provider', generation: 1 } : ANONYMOUS_MANAGEMENT_PROTECTION,
+              getRuntimeEpoch: async () => epoch,
+              async recoverInterruptedPublication(lockPath): Promise<ColdStartResult> {
+                expect(lockPath).toBe(ingressLockPath);
+                events.push('cold-start');
+                expect(events).toContain('budget-checked');
+                expect(events).not.toContain('ingress');
+                expect(events).not.toContain('factory');
+                expect(options.compileOptions).toBeUndefined();
+                for (const path of lockPaths) await expect(acquireMasterInstanceLock(path)).rejects.toMatchObject({ code: 'held' });
+                if (scenario === 'unknown-result') throw new ConfigurationStorageResultUnknownError('recoverInterruptedPublication');
+                if (recovered) epoch += 1;
+                const result = { status: epoch === 1 ? 'recovered' : 'blocked', reason_code: epoch === 1 ? null : 'worker_guard_missing',
+                  revision: snapshot.revision, runtime_epoch: epoch, worker_count: 2, detail: 'private guard detail' } as const;
+                return result;
+              },
+            };
+          },
+        });
+        const response = await managementOptions()!.controlApi.handle(new Request('http://127.0.0.1/api/config/runtime'));
+        if (scenario === 'foreground-lock-mismatch') {
+          expect(response?.status).toBe(503);
+          expect(runtimeRecovery).toMatchObject({ state: 'stopped', reason: 'ingress_lock_mismatch' });
+          expect(events).toContain('ingress-lock-checked');
+          for (const stage of ['budget-checked', 'claim', 'cold-start', 'catalog-open', 'ingress', 'ingress-connect', 'factory']) {
+            expect(events).not.toContain(stage);
+          }
+          await handle.shutdown();
+          return;
+        }
+        expect(events).toContain('ingress-lock-checked');
+        expect(events.indexOf('ingress-lock-checked')).toBeLessThan(events.indexOf('claim'));
+        if (scenario === 'unknown-result' || scenario === 'missing-provider') {
+          expect(response?.status).toBe(503);
+          expect(events).not.toContain('catalog-open');
+          expect(events).not.toContain('ingress');
+          expect(events).not.toContain('factory');
+          if (scenario === 'unknown-result') {
+            await expect(handle.shutdown()).rejects.toBeInstanceOf(AggregateError);
+            for (const path of lockPaths) await expect(acquireMasterInstanceLock(path)).rejects.toMatchObject({ code: 'held' });
+          } else {
+            expect(events).not.toContain('cold-start');
+            await handle.shutdown();
+          }
+          return;
+        }
+        expect(response?.status).toBe(200);
+        expect(response?.headers.get('cache-control')).toBe('no-store');
+        const status = await response!.json();
+        expect(JSON.stringify(status)).not.toContain('private guard detail');
+        expect(status.publication).toMatchObject({ target_revision: 7, target_worker_count: workerCount, serving_worker_count: 0,
+          cold_start: scenario === 'foreground-matching-lock' ? null : {
+            status: recovered ? 'recovered' : scenario === 'ingress-held' ? 'skipped' : 'blocked',
+            reason_code: recovered ? null : scenario === 'ingress-held' ? 'ingress_instance_held' : 'worker_guard_missing',
+            revision: 7, runtime_epoch: epoch, worker_count: 2 } });
+        if (scenario === 'proof-blocked' || scenario === 'catalog-mismatch') {
+          expect(status.publication.blocking_reason).toBe(scenario === 'catalog-mismatch' ? 'plugin_catalog_mismatch' : 'worker_guard_missing');
+        }
+        if (blockedWithSameCount) {
+          expect(events).toContain('recover-existing-owner');
+          expect(events).not.toContain('startup-configuration-write');
+          expect(status.config.plugin_activations).toEqual([{ plugin_name: 'dependent' }]);
+          ownerReleased = true;
+          await runPublicationQueue!();
+          const settled = await managementOptions()!.controlApi.handle(new Request('http://127.0.0.1/api/config/runtime'));
+          expect(await settled!.json()).toMatchObject({ revision: 8, config: { plugin_activations: [
+            { plugin_name: 'dependent' }, { plugin_name: 'request-logs' },
+          ] }, publication: { owner: null, cold_start: { status: 'blocked', revision: 7 } } });
+        }
+        if (scenario === 'worker-count-mismatch') {
+          expect(status.publication.blocking_reason).toBe('worker_count_mismatch_restart_required');
+          expect(events).not.toContain('recover-existing-owner');
+        }
+        expect(factoryOptions()).toMatchObject({ runtimeWorkersDirectory: join(root, 'runtime', epoch === 1 ? 'workers-1' : 'workers') });
+        expect(events).toContain('ingress-connect');
+        if (scenario === 'ingress-held' || scenario === 'foreground-matching-lock') expect(events).not.toContain('cold-start');
+        else await (await acquireMasterInstanceLock(ingressLockPath)).release();
+        await handle.shutdown();
+      } finally {
+        handle?.removeSignalHandlers();
+        runtimeRecovery.dispose();
+        for (const lock of locks.reverse()) await lock.release();
+        if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+        else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== 'linux')('refreshes the authenticated ingress binding without changing frozen publication proof', async () => {
+    const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    const previousToken = process.env.BUNGEE_UPDATE_TOKEN;
+    process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 7).toString('base64');
+    process.env.BUNGEE_UPDATE_TOKEN = 'fixture-same-pid-update';
+    try {
+      for (const scenario of ['matching-lock', 'invalid-ack', 'unheld-lock', 'recovered-ack'] as const) {
+        const root = await mkdtemp(join(tmpdir(), 'bungee-ingress-binding-'));
+        const configDbPath = join(root, 'bungee.db');
+        const lockPath = join(root, 'ingress.instance.lock');
+        const { dependencies, events } = fixture(undefined, true, true);
+        let config: ConfigRepository | undefined;
+        let guard: ReturnType<typeof armProcessLifetimeGuard> | undefined;
+        let lock: MasterInstanceLock | undefined;
+        let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+        let recoverIngress: (() => Promise<unknown>) | undefined;
+        let replaceIngress: (() => Promise<unknown>) | undefined;
+        try {
+          config = ConfigRepository.open(configDbPath);
+          const initial = config.getSnapshot();
+          const pending = config.commit({ kind: 'config', mutation_id: 'pending-ingress-binding', expected_revision: initial.revision,
+            created_at: 10, aggregate: initial.aggregate, target_worker_slots: scenario === 'recovered-ack' ? [] : [0, 1] });
+          expect(pending.kind).toBe('committed');
+          expect(config.getActivePublication()).toBeNull();
+          lock = await acquireMasterInstanceLock(lockPath);
+          if (scenario === 'unheld-lock') await lock.release();
+          handle = await startMasterComposition({
+            ...dependencies, hasWholeInstanceSupervisor: () => true,
+            readOptions: () => ({ ...OPTIONS, configDbPath, configDbLockPath: `${configDbPath}.lock`, ingressInstanceLockPath: lockPath }),
+            openRepository: async (path, options) => ({
+              ...await dependencies.openRepository(path, options),
+              getSnapshot: () => config!.getSnapshot(),
+              getActivePublication: async () => config!.getActivePublication(),
+              claimControllerWithCapability: async (_capability, controllerId, now) => config!.claimController(controllerId, now),
+              bindIngressLock: async (path, expected) => {
+                expect(events).toContain('ingress-connect');
+                if (scenario !== 'recovered-ack') expect(events).not.toContain('factory');
+                config!.bindIngressLock(path, expected);
+              },
+            }),
+            createCoordinator: () => ({
+              recoverAndPublish: async () => null,
+              startCurrent: async () => ({ kind: 'startup_ready', serving: [] }),
+              publish: async () => { throw new Error('unexpected fixture publication'); },
+            }),
+            createIngressController: options => {
+              const ingress = dependencies.createIngressController!();
+              const createCredential = () => {
+                const credential = deriveSupervisionProcessKey(options.rootKey, options.instanceId, 'ingress', crypto.randomUUID(), crypto.randomUUID());
+                guard = armProcessLifetimeGuard({ directory: join(root, 'runtime', 'ingress'), processInstanceId: credential.identity.process_instance_id });
+                return credential;
+              };
+              let credential = createCredential();
+              const writeAck = (key: Readonly<Uint8Array>) => writeProcessLifetimeHeldAck(`${options.instanceLockPath}.held`,
+                { ...guard!.facts, held: true }, credential.identity.boot_nonce, key);
+              writeAck(scenario === 'invalid-ack' || scenario === 'recovered-ack' ? Buffer.alloc(32, 1) : credential.process_key);
+              recoverIngress = async () => {
+                writeAck(credential.process_key);
+                return options.onRecovered!({ kind: 'same_boot' });
+              };
+              replaceIngress = async () => {
+                const previous = credential.identity;
+                guard!.closeAfterChildExit();
+                credential = createCredential();
+                writeAck(credential.process_key);
+                const event = { kind: 'new_boot' as const, token: 1, previous, current: credential.identity };
+                options.onNewBootAccepted!(event);
+                return options.onRecovered!(event);
+              };
+              ingress.attachedIngressIdentity = () => credential.identity;
+              ingress.status = async () => ({ pid: process.pid, state: 'attached',
+                registry: { active: null, prepared: null, retired: [], handoff: null } });
+              ingress.fenceAndStatus = async () => ({ active: null, prepared: null, retired: [], handoff: null });
+              return ingress;
+            },
+          });
+          expect(events).toContain('worker/admission');
+          if (scenario === 'recovered-ack') {
+            const mutation = 'pending-ingress-binding';
+            const liveProof = config.getDatabase().query('SELECT inode FROM runtime_ingress_locks');
+            const frozenProof = config.getDatabase().query('SELECT drain_recovery_generation,inode FROM runtime_publication_ingress_locks');
+            expect(liveProof.all()).toEqual([]);
+            expect(config.claimPublicationTarget(HASH, 11)?.operation.mutation_id).toBe(mutation);
+            await recoverIngress!();
+            const firstInode = (await lstat(lockPath, { bigint: true })).ino.toString();
+            expect(liveProof.all()).toEqual([{ inode: firstInode }]);
+            config.beginPublication(mutation, 12);
+            config.enterPublicationPrepare(mutation, initial.revision + 1, 13);
+            config.markDraining(mutation, 14);
+            expect(frozenProof.all()).toEqual([{ drain_recovery_generation: 0, inode: firstInode }]);
+
+            await lock.release();
+            await rename(lockPath, `${lockPath}.previous`);
+            lock = await acquireMasterInstanceLock(lockPath);
+            expect(await replaceIngress!()).toBe('complete');
+            const nextInode = (await lstat(lockPath, { bigint: true })).ino.toString();
+            expect(nextInode).not.toBe(firstInode);
+            expect(liveProof.all()).toEqual([{ inode: nextInode }]);
+            expect(frozenProof.all()).toEqual([{ drain_recovery_generation: 0, inode: firstInode }]);
+          }
+          await handle.shutdown();
+          config.close();
+          config = ConfigRepository.open(configDbPath);
+          const binding = config.getDatabase().query('SELECT runtime_epoch,lock_path,device,inode FROM runtime_ingress_locks').all();
+          const file = await lstat(lockPath, { bigint: true });
+          expect(binding).toEqual(scenario === 'matching-lock' || scenario === 'recovered-ack' ? [{ runtime_epoch: 0, lock_path: lockPath,
+            device: file.dev.toString(), inode: file.ino.toString() }] : []);
+          expect(config.getSnapshot().revision).toBe(initial.revision + 1);
+        } finally {
+          handle?.removeSignalHandlers();
+          config?.close();
+          await lock?.release();
+          guard?.closeAfterChildExit();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+      if (previousToken === undefined) delete process.env.BUNGEE_UPDATE_TOKEN;
+      else process.env.BUNGEE_UPDATE_TOKEN = previousToken;
     }
   });
 
@@ -1346,6 +1678,214 @@ function recoveryDependencies(input: {
     admit: (workers: readonly ServingConfigWorker[]) => { admitted = workers; },
   };
 }
+
+test('samples sustained data loss and repairs only a verified empty admission within the outage budget', async () => {
+  let now = 0;
+  let sample: (() => void) | undefined;
+  let drainQueue: (() => Promise<unknown>) | undefined;
+  let clearAdmission: (() => void) | undefined;
+  let active: AdmissionSet | null = null;
+  let trusted = true;
+  let canRecover = true;
+  let safetyBlocked = false;
+  let startSucceeds = false;
+  let staging = false;
+  const harness = recoveryDependencies({
+    withIngress: true,
+    realRuntime: true,
+    getCurrentRecovery: () => safetyBlocked
+      ? { recovery_id: 'held', state: 'stopped', final_reason_code: 'safety_outcome_unknown' } : null,
+    startCurrent: async ({ admission }, serving) => {
+      if (!startSucceeds) return { kind: 'startup_failed', failures: [], serving: [] };
+      staging = true;
+      const candidate = await admission.prepare([serving]);
+      await candidate.commit();
+      staging = false;
+      active = {
+        websocket_max_connections: null, websocket_max_message_bytes: 1024,
+        master_generation: serving.process.identity.master_generation, admission_sequence: 1,
+        revision: serving.revision, content_hash: serving.content_hash, plugin_catalog_hash: serving.plugin_catalog_hash,
+        workers: [{ ...serving.process.identity, boot_nonce: serving.boot_nonce!, private_port: serving.private_port }],
+      };
+      return { kind: 'startup_ready', serving: [serving] };
+    },
+  });
+  const { dependencies } = harness;
+  const sampleAt = async (at: number) => {
+    now = at;
+    sample!();
+    await drainQueue!();
+  };
+  const starts = () => harness.events.filter(event => event === 'startCurrent').length;
+  const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+  let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+  try {
+    process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 1).toString('base64');
+    handle = await startMasterComposition({
+      ...dependencies,
+      runtimeHealthSampling: {
+        now: () => now,
+        subscribe: (_intervalMs, callback) => {
+          sample = callback;
+          return () => { sample = undefined; };
+        },
+      },
+      createRuntime: options => {
+        drainQueue = () => options.publicationTasks.enqueueRecovery(async () => ({ kind: 'complete' }));
+        clearAdmission = () => options.admission.clear();
+        return dependencies.createRuntime(options);
+      },
+      createIngressController: options => {
+        const ingress = dependencies.createIngressController!(options);
+        const registry = ingress.trustedAdmissionRegistryIfFresh.bind(ingress);
+        return Object.assign(ingress, {
+          trustedActiveAdmissionIfFresh: () => trusted ? active : null,
+          trustedAdmissionRegistryIfFresh: () => trusted ? {
+            active, prepared: staging ? registry()?.prepared ?? null : null, retired: [],
+          } : null,
+          isRecoveryReady: () => canRecover,
+        });
+      },
+    });
+    expect(handle.updateReadiness!()).toMatchObject({ management: true, data: false });
+    expect(starts()).toBe(1);
+    await sampleAt(0);
+    await sampleAt(29_999);
+    expect(starts()).toBe(1);
+    trusted = false;
+    await sampleAt(30_000);
+    expect(starts()).toBe(1);
+    trusted = true;
+    canRecover = false;
+    await sampleAt(60_000);
+    expect(starts()).toBe(1);
+    canRecover = true;
+    safetyBlocked = true;
+    await sampleAt(90_000);
+    expect(starts()).toBe(1);
+    safetyBlocked = false;
+    await sampleAt(120_000);
+    await sampleAt(149_999);
+    expect(starts()).toBe(2);
+    await sampleAt(150_000);
+    await sampleAt(180_000);
+    expect(starts()).toBe(3);
+
+    startSucceeds = true;
+    await harness.coordinator().startCurrent(harness.repository.getSnapshot());
+    await sampleAt(181_000);
+    expect(handle.updateReadiness!()).toMatchObject({ management: true, data: true });
+    active = null;
+    clearAdmission!();
+    await sampleAt(182_000);
+    await sampleAt(211_999);
+    expect(starts()).toBe(4);
+    await sampleAt(212_000);
+    expect(starts()).toBe(5);
+    expect(handle.updateReadiness!()).toMatchObject({ management: true, data: true });
+    await handle.shutdown();
+    expect(sample).toBeUndefined();
+  } finally {
+    await handle?.shutdown();
+    handle?.removeSignalHandlers();
+    if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+  }
+});
+
+test.each(['evidence', 'rebuild exception', 'rebuild outcome', 'creation permit', 'capacity write', 'settlement write', 'admission unknown'] as const)(
+  'dispatches a fatal data repair from %s after releasing the queue', async (stage) => {
+    let now = 0;
+    let sample: (() => void) | undefined;
+    let drainQueue: (() => Promise<unknown>) | undefined;
+    let fail = false;
+    let readingCreationPermit = false;
+    const corruption = new ConfigRepositoryError('schema_corrupt', 'fixture configuration storage corruption');
+    const harness = recoveryDependencies({
+      withIngress: true,
+      realRuntime: true,
+      getCurrentRecovery: () => {
+        if (fail && stage === 'evidence') throw corruption;
+        return null;
+      },
+      startCurrent: async () => {
+        if (!fail) return { kind: 'startup_failed', failures: [], serving: [] };
+        if (stage === 'rebuild exception') throw new Error('fixture worker rebuild failed', { cause: corruption });
+        return { kind: 'startup_outcome_unknown', fatal: true, code: 'startup_failure', failures: [], serving: [], pending: [],
+          error: stage === 'admission unknown' ? new Error('fixture admission outcome unknown')
+            : new AggregateError([corruption], 'fixture worker rebuild failed') };
+      },
+    });
+    const debtWrite = stage === 'capacity write' || stage === 'settlement write';
+    if (debtWrite) {
+      const identity = harness.serving.process.identity;
+      Object.assign(harness.repository, { getWorkerLaunchInventory: async () => fail
+        ? [{ kind: 'launch', launch: { identity, admitted: true, exited: stage === 'capacity write' } }] : [] });
+      Object.assign(harness.workerFactory, {
+        reclaimExitedWorkerLaunchCapacity: async () => { throw corruption; },
+        settleWorkerLaunchDebt: async () => { throw new Error('launch settlement failed', { cause: corruption }); },
+      });
+    }
+    const { dependencies } = harness;
+    const previousSecret = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    let handle: Awaited<ReturnType<typeof startMasterComposition>> | undefined;
+    try {
+      process.env.BUNGEE_PLUGIN_SECRETS_KEY = Buffer.alloc(32, 1).toString('base64');
+      handle = await startMasterComposition({
+        ...dependencies,
+        runtimeHealthSampling: {
+          now: () => now,
+          subscribe: (_intervalMs, callback) => {
+            sample = callback;
+            return () => { sample = undefined; };
+          },
+        },
+        createRuntime: options => {
+          drainQueue = () => options.publicationTasks.enqueueRecovery(async () => ({ kind: 'complete' }));
+          return dependencies.createRuntime(options);
+        },
+        createIngressController: options => Object.assign(dependencies.createIngressController!(options), {
+          isRecoveryReady: () => true,
+        }),
+        ...(stage === 'creation permit' ? {
+          openRepository: async (path, options) => ({
+            ...await dependencies.openRepository(path, options),
+            getWorkerLaunchInventory: async () => {
+              if (readingCreationPermit) throw corruption;
+              return [];
+            },
+          }),
+          createCoordinator: options => {
+            const fixture = dependencies.createCoordinator(options);
+            const coordinator = new MasterConfigPublicationCoordinator(options);
+            return { ...fixture, startCurrent: (...args) => {
+              if (!fail) return fixture.startCurrent(...args);
+              readingCreationPermit = true;
+              return coordinator.startCurrent(args[0], args[1], args[2], args[3]);
+            } };
+          },
+        } satisfies Partial<MasterProcessDependencies> : {}),
+      });
+      expect(handle.updateReadiness!()).toMatchObject({ management: true, data: false });
+      sample!();
+      fail = true;
+      now = 30_000;
+      sample!();
+      await drainQueue!();
+      expect(handle.updateReadiness!()).toMatchObject({ management: stage === 'admission unknown', data: false });
+      if (stage === 'admission unknown') expect(harness.gate().isActive()).toBe(true);
+      if (stage === 'creation permit') expect(readingCreationPermit).toBe(true);
+      else expect(harness.events.filter(event => event === 'startCurrent')).toHaveLength(stage === 'evidence' || debtWrite ? 1 : 2);
+      await handle.shutdown();
+      expect(sample).toBeUndefined();
+    } finally {
+      await handle?.shutdown();
+      handle?.removeSignalHandlers();
+      if (previousSecret === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      else process.env.BUNGEE_PLUGIN_SECRETS_KEY = previousSecret;
+    }
+  },
+);
 
 test('log cleanup starts once data admission becomes ready and stops before management drains', async () => {
   const harness = recoveryDependencies({ withIngress: true, realRuntime: true });

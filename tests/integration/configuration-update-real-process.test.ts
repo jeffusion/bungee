@@ -454,7 +454,6 @@ describe.serial('configuration updates while the old generation drains', () => {
       plugins: [],
       preparePlugins: prepareCandidateGatePlugin,
     });
-    lease = await reservePortBlock();
     const gate = Promise.withResolvers<void>();
     streamGate = gate.promise;
     releaseStream = () => gate.resolve();
@@ -492,6 +491,8 @@ describe.serial('configuration updates while the old generation drains', () => {
         aggregate: aggregate(upstreamA.port), kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
       baselineRevision = revision + 1;
     } finally { repository.close(); }
+    // Bind the upstreams first so port 0 cannot reuse the released ingress discovery port.
+    lease = await reservePortBlock();
     master = await startMaster(fixture, lease);
     await waitForHealth(master, lease.base, fixture);
   }, 90_000);

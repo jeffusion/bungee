@@ -14,6 +14,14 @@ export type RuntimeCutover = Readonly<{
   confirmed_at: number;
 }>;
 
+export type ColdStartResult = Readonly<{
+  status: 'skipped' | 'blocked' | 'recovered';
+  reason_code: string | null;
+  revision: number;
+  runtime_epoch: number;
+  worker_count: number;
+}>;
+
 export function readRuntimeEpoch(db: Database): number {
   const row = sqliteGet<{ runtime_epoch: number }, []>(db, `SELECT ${CURRENT_RUNTIME_EPOCH} AS runtime_epoch`);
   if (row === null || !Number.isSafeInteger(row.runtime_epoch) || row.runtime_epoch < 0) {
@@ -46,12 +54,19 @@ export function recordRuntimeCutover(db: Database, stoppedContainerId: string, n
 
   const cutover = { runtime_epoch: readRuntimeEpoch(db) + 1, stopped_container_id: stoppedContainerId,
     saved_revision: readActiveRevision(db), confirmed_at: now };
-  db.run(`INSERT INTO runtime_cutovers(runtime_epoch,stopped_container_id,saved_revision,confirmed_at,recovery_budget_json)
-    VALUES (?,?,?,?,?)`, [cutover.runtime_epoch, cutover.stopped_container_id, cutover.saved_revision, cutover.confirmed_at,
+  db.run(`INSERT INTO runtime_cutovers(runtime_epoch,source,stopped_container_id,saved_revision,confirmed_at,recovery_budget_json)
+    VALUES (?,'stopped_docker',?,?,?,?)`, [cutover.runtime_epoch, cutover.stopped_container_id, cutover.saved_revision, cutover.confirmed_at,
     JSON.stringify(readRuntimeRecoveryBudget(db))]);
   db.run(`UPDATE runtime_recovery_budget SET tickets=0,ticket_id=NULL,ticket_boot_id=NULL,retry_at_ns=NULL,
     healthy_owner=NULL,healthy_boot_id=NULL,healthy_since_ns=NULL,healthy_last_ns=NULL WHERE id=1`);
   return cutover;
+}
+
+export function recordInterruptedPublicationCutover(db: Database, epoch: number, revision: number,
+  mutationId: string, hostBootId: string): void {
+  db.run(`INSERT INTO runtime_cutovers(runtime_epoch,source,source_mutation_id,host_boot_id,saved_revision,confirmed_at,recovery_budget_json)
+    VALUES (?,'interrupted_publication',?,?,?,?,?)`, [epoch, mutationId, hostBootId, revision, Date.now(),
+    JSON.stringify(readRuntimeRecoveryBudget(db))]);
 }
 
 export function auditRuntimeCutovers(db: Database, activeRevision: number): void {
@@ -60,5 +75,13 @@ export function auditRuntimeCutovers(db: Database, activeRevision: number): void
   if (cutovers.length === 0 || cutovers.some((row, index) => row.runtime_epoch !== index ||
     row.saved_revision < (cutovers[index - 1]?.saved_revision ?? 1) || row.saved_revision > activeRevision)) {
     throw new ConfigRepositoryError('schema_corrupt', 'runtime cutover sequence is invalid');
+  }
+  if (sqliteGet<{ runtime_epoch: number }, []>(db, `SELECT c.runtime_epoch FROM runtime_cutovers c
+    JOIN configuration_operations o ON o.mutation_id=c.source_mutation_id
+    LEFT JOIN runtime_publication_ingress_locks i ON i.runtime_epoch=o.runtime_epoch AND i.mutation_id=o.mutation_id
+      AND i.drain_recovery_generation=o.drain_recovery_generation
+    WHERE c.source='interrupted_publication' AND (o.runtime_epoch<>c.runtime_epoch-1 OR o.state NOT IN ('publishing','draining')
+      OR i.runtime_epoch IS NULL) LIMIT 1`)) {
+    throw new ConfigRepositoryError('schema_corrupt', 'interrupted publication cutover source is invalid');
   }
 }

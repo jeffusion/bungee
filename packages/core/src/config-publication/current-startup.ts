@@ -198,11 +198,21 @@ export async function runCurrentStartup(
         throwIfPublicationCancelled(options.signal, true);
       } catch (error) {
         if (isPublicationCancelled(error)) throw error;
+        // A failure recording an accepted admission cannot make those workers safe to terminate.
+        if (admissionState === 'committed') {
+          return { kind: 'startup_outcome_unknown', fatal: true, code: 'startup_failure',
+            error, failures, serving, pending: [] };
+        }
         admissionState = isOutcomeUnknown(error) || !isDefinitelyNotCommitted(error) ? 'outcome_unknown' : 'not_committed';
         if (admissionState === 'outcome_unknown') {
-          await options.workerFactory.markCommitted(serving.map(({ process }) => process));
+          try { await options.workerFactory.markCommitted(serving.map(({ process }) => process)); }
+          catch (recordError) {
+            return { kind: 'startup_outcome_unknown', fatal: true, code: 'outcome_unknown',
+              error: new AggregateError([error, recordError], 'admission and launch recording are unconfirmed'),
+              failures, serving, pending: [] };
+          }
           return { kind: 'startup_degraded', http_status: 202, error_code: 'admission_outcome_unknown',
-            recovery_disposition: 'fatal', failures: [processError(error, -1)], serving };
+            recovery_disposition: 'fatal', cause: error, failures: [processError(error, -1)], serving };
         }
         startupError = error;
       }

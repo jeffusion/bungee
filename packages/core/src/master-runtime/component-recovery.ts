@@ -17,6 +17,7 @@ export class ComponentRecovery {
   private flight: Promise<void> | null = null;
   private keeper: ReturnType<typeof setInterval> | null = null;
   private healthFlight: Promise<void> | null = null;
+  private ingressLockPath: string | undefined;
   private timerArmed = false;
   private disposed = false;
   readonly sample: () => RuntimeRecoverySample;
@@ -44,10 +45,11 @@ export class ComponentRecovery {
     // Docker must see a live stopped master, rather than another exited process.
     if (!this.disposed) this.keeper ??= setInterval(() => {},60_000);
   }
-  async startup(repository: ComponentRecoveryRepository): Promise<void> {
+  async startup(repository: ComponentRecoveryRepository, ingressLockPath?: string): Promise<void> {
+    this.ingressLockPath = ingressLockPath;
     try {
       while (true) {
-        const gate = await repository.getRuntimeRecoveryStartupGate(this.sample());
+        const gate = await repository.getRuntimeRecoveryStartupGate(this.sample(), ingressLockPath);
         this.budget = gate.budget;
         if (gate.kind === 'stopped') { this.stop(gate.reason); throw new ComponentRecoveryStopped(gate.reason); }
         if (gate.kind === 'ready') { this.state = 'healthy'; this.reason = null; return; }
@@ -65,7 +67,7 @@ export class ComponentRecovery {
     this.flight = (async () => {
       if (!repository) { this.stop('restart_budget_unavailable'); return; }
       if (!this.options.supervisor || !this.options.timer) { this.stop('whole_instance_exit_unavailable'); return; }
-      try { this.budget = await repository.consumeRuntimeRecoveryRestartTicket(randomUUID(),this.sample()); }
+      try { this.budget = await repository.consumeRuntimeRecoveryRestartTicket(randomUUID(),this.sample(),this.ingressLockPath); }
       catch (error) {
         this.stop((error as {code?:string})?.code === 'attempts_exhausted' ? 'restart_budget_exhausted' : 'restart_budget_unavailable'); return;
       }

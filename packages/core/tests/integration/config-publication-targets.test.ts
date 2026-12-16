@@ -1,10 +1,14 @@
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { copyFileSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ConfigurationAggregate, Sha256Digest } from '@jeffusion/bungee-types';
+import { DEFAULT_PUBLICATION_POLICY } from '@jeffusion/bungee-types';
 import {
+  AsyncConfigRepository,
   CONFIG_MIGRATIONS,
   ConfigRepository,
   ConfigRepositoryError,
@@ -17,8 +21,12 @@ import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerp
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 import { settleWorkerLaunch } from '../helpers/worker-launch';
-import { acquireMasterInstanceLock } from '../../src/master-runtime/instance-lock';
+import { acquireMasterInstanceLock, mintControllerClaimCapability } from '../../src/master-runtime/instance-lock';
+import { KERNEL_CLOCK_DOMAIN, readKernelDeadlineClockId } from '../../src/master-runtime/kernel-monotonic-clock';
 import { prepareStoppedDockerCutover } from '../../src/master-runtime/runtime-upgrade';
+import { armProcessLifetimeGuard, PROCESS_LIFETIME_GUARD_ENV } from '../../src/supervision/process-lifetime-guard';
+import { deriveWorkerSupervisionCredential, deriveWorkerSupervisionSeed } from '../../src/supervision/protocol';
+import { writeWorkerDescriptor, type WorkerDescriptorBody } from '../../src/supervision/worker-descriptor';
 
 setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
@@ -71,6 +79,16 @@ function openFileRepository(): { readonly repository: ConfigRepository; readonly
   return { repository, dbPath };
 }
 
+async function claimFileController(repository: ConfigRepository | AsyncConfigRepository, dbPath: string, id: string) {
+  const configLock = await acquireMasterInstanceLock(`${dbPath}.lock`);
+  try {
+    const accessLock = await acquireMasterInstanceLock(join(dbPath, '..', 'access.db.lock'));
+    try {
+      return await repository.claimControllerWithCapability(mintControllerClaimCapability(configLock, accessLock), id, CREATED_AT);
+    } finally { await accessLock.release(); }
+  } finally { await configLock.release(); }
+}
+
 function commit(
   repository: ConfigRepository, mutationId: string, expectedRevision: number,
   now = CREATED_AT, slots: readonly number[] = [0],
@@ -110,6 +128,13 @@ function guard(workerInstanceId: string, seed: string) {
 
 function allocation(mutationId: string, slot = 0, attemptNo = 1) {
   return { mutation_id: mutationId, worker_slot: slot, attempt_no: attemptNo } as const;
+}
+
+function signWorker(directory: string, descriptor: WorkerDescriptorBody, rootKey: Uint8Array) {
+  const { master_generation, worker_instance_id, worker_slot, boot_nonce } = descriptor;
+  const seed = deriveWorkerSupervisionSeed(rootKey, master_generation, worker_instance_id, worker_slot);
+  return writeWorkerDescriptor(join(directory, `${worker_instance_id}.json`), descriptor,
+    deriveWorkerSupervisionCredential(seed, boot_nonce).process_key);
 }
 
 afterEach(() => {
@@ -835,6 +860,316 @@ describe('worker launch storage', () => {
 });
 
 describe('publication safety barriers', () => {
+  test.skipIf(process.platform !== 'linux').each(['publishing', 'draining'] as const)(
+    'cold recovery during %s requires original worker locks and preserves the interrupted publication', async (state) => {
+    const { repository, dbPath } = openFileRepository();
+    const mutationId = 'cold-start-r2';
+    const candidate = identity('1050');
+    const retired = identity('1051');
+    const settled = identity('1052', 1);
+    const workersDirectory = join(dbPath, '..', 'runtime', 'workers');
+    const directory = join(workersDirectory, 'guards');
+    const candidateGuard = armProcessLifetimeGuard({ directory, processInstanceId: candidate.worker_instance_id });
+    const retiredGuard = armProcessLifetimeGuard({ directory, processInstanceId: retired.worker_instance_id });
+    const settledGuard = armProcessLifetimeGuard({ directory, processInstanceId: settled.worker_instance_id });
+    const child = Bun.spawn([process.execPath, new URL('../fixtures/process-lifetime-child.ts', import.meta.url).pathname], {
+      stdio: ['ignore', 'pipe', 'inherit', candidateGuard.fd],
+      env: { ...process.env, [PROCESS_LIFETIME_GUARD_ENV]: JSON.stringify(candidateGuard.facts),
+        BUNGEE_TEST_PROCESS_INSTANCE_ID: candidate.worker_instance_id },
+    });
+    const ingressPath = join(dbPath, '..', 'ingress.lock');
+    const ingressLock = await acquireMasterInstanceLock(ingressPath);
+    const otherIngressLock = await acquireMasterInstanceLock(join(dbPath, '..', 'other-ingress.lock'));
+    const originalKey = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+    const rootKey = randomBytes(32);
+    process.env.BUNGEE_PLUGIN_SECRETS_KEY = rootKey.toString('base64');
+    let client: AsyncConfigRepository | undefined;
+    try {
+      client = await AsyncConfigRepository.open(dbPath);
+      repository.assertIngressLockForStartup(otherIngressLock.path);
+      const stats = statSync(ingressPath, { bigint: true });
+      const ingressIdentity = { device: stats.dev.toString(), inode: stats.ino.toString() };
+      const initialController = await claimFileController(client, dbPath, uuid('1048'));
+      await client.bindIngressLock(ingressPath, ingressIdentity);
+      const publishingController = await claimFileController(client, dbPath, uuid('1049'));
+      await client.bindIngressLock(ingressPath, ingressIdentity);
+      expect(repository.getDatabase().query('SELECT controller_epoch FROM runtime_ingress_locks ORDER BY controller_epoch').all()).toEqual([
+        { controller_epoch: initialController.controller_epoch }, { controller_epoch: publishingController.controller_epoch },
+      ]);
+      const reader = child.stdout.getReader();
+      let output = '';
+      while (!output.includes('\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('worker exited before its lifetime guard acknowledgement');
+        output += Buffer.from(chunk.value).toString('utf8');
+      }
+      reader.releaseLock();
+      candidateGuard.closeAfterHeldAck(JSON.parse(output).held);
+      retiredGuard.closeAfterChildExit();
+      settledGuard.closeAfterChildExit();
+      const bootId = await readKernelDeadlineClockId();
+      const previous = repository.getSnapshot();
+      repository.registerWorkerLaunch(retired, retiredGuard.facts, null, CREATED_AT);
+      repository.recordWorkerLaunchAdmitted(retired.worker_instance_id, CREATED_AT);
+      repository.registerWorkerLaunch(settled, settledGuard.facts, null, CREATED_AT);
+      repository.recordWorkerLaunchAdmitted(settled.worker_instance_id, CREATED_AT);
+      repository.recordWorkerLaunchExit(settled.worker_instance_id, { kind: 'exited', cleanup: 'released' }, CREATED_AT);
+      rmSync(settledGuard.facts.path);
+
+      expect(await client.recoverInterruptedPublication(ingressPath)).toMatchObject({
+        status: 'skipped', reason_code: 'no_current_interrupted_publication', runtime_epoch: 0,
+      });
+      const candidateMember = { identity: candidate, boot_nonce: uuid('1053'), pid: child.pid, private_port: 3010,
+        revision: 2, content_hash: hashConfigurationContent(VALUE) as Sha256Digest, plugin_catalog_hash: CATALOG,
+        publication: { mutation_id: mutationId, attempt_no: 1, drain_recovery_generation: 0 }, guard: candidateGuard.facts,
+        kernel_boot_id: bootId };
+      const retiredMembers = [retired, settled].map((worker, index) => ({
+        identity: worker, boot_nonce: uuid(String(1054 + index)), pid: child.pid + index + 1, private_port: 3011 + index,
+        revision: 1, content_hash: previous.content_hash, plugin_catalog_hash: CATALOG, publication: null,
+        guard: [retiredGuard, settledGuard][index]!.facts, drain_id: uuid(String(1056 + index)),
+        deadline_boot_id: bootId, start_deadline_ns: null,
+      }));
+      if (state === 'publishing') {
+        repository.registerWorkerLaunch(candidate, candidateGuard.facts, null, CREATED_AT);
+        expect(repository.commitPrepared(prepareCommitCommand({
+          mutation_id: mutationId, expected_revision: 1, aggregate: VALUE, kind: 'config',
+          created_at: CREATED_AT, target_worker_slots: [0],
+        }), { pluginCatalogHash: CATALOG, workers: [candidateMember], retired: retiredMembers }).kind).toBe('committed');
+      } else {
+        expect(commit(repository, mutationId, 1).kind).toBe('committed');
+        claim(repository);
+        repository.beginPublication(mutationId, CREATED_AT + 1);
+        repository.assertIngressLockForStartup(otherIngressLock.path);
+        repository.beginWorkerAttempt(mutationId, 0, 0, 'initial', CREATED_AT + 1);
+        repository.registerWorkerLaunch(candidate, candidateGuard.facts, allocation(mutationId), CREATED_AT + 1);
+        repository.recordWorkerResult(mutationId, 0, { kind: 'converged', attempt_no: 1, applied_revision: 2 }, CREATED_AT + 1);
+        repository.enterPublicationPrepare(mutationId, 2, CREATED_AT + 1);
+        repository.freezePublicationServingSet(mutationId, 0, [candidateMember]);
+        repository.freezePublicationRetirement(mutationId, 0, retiredMembers, CREATED_AT + 1);
+        repository.markDraining(mutationId, CREATED_AT + 1);
+      }
+      const active = repository.getActivePublication()!;
+      const serving = repository.getPublicationServingSet(mutationId, 0)!;
+      const exitDeadlineNs = '1000000000';
+      const retirement = repository.recordPublicationRetirementEvidence(mutationId, retired.worker_instance_id,
+        'unknown', 'unknown', CREATED_AT + 2, { boot_id: bootId, exit_deadline_ns: exitDeadlineNs });
+      const history = repository.getOperationState(mutationId);
+      expect(() => repository.assertIngressLockForStartup(otherIngressLock.path)).toThrow('startup ingress lock does not match');
+      repository.assertIngressLockForStartup(ingressPath);
+      const budget = repository.consumeRuntimeRecoveryRestartTicket(uuid('1058'),
+        { owner: candidate.master_generation, boot_id: bootId, monotonic_ns: '0' });
+      const rebindFailure = await client.bindIngressLock(otherIngressLock.path).then(() => null, (error: unknown) => error);
+      expect(rebindFailure).toMatchObject({ code: 'invalid_operation' });
+      await client.bindIngressLock(ingressPath, ingressIdentity);
+      const recover = () => client!.recoverInterruptedPublication(ingressPath);
+      expect(await client.recoverInterruptedPublication(otherIngressLock.path)).toMatchObject({ status: 'blocked', reason_code: 'ingress_lock_mismatch' });
+      renameSync(ingressPath, `${ingressPath}.original`);
+      writeFileSync(ingressPath, 'replacement');
+      expect(() => repository.assertIngressLockForStartup(ingressPath)).toThrow('startup ingress lock does not match');
+      expect(await recover()).toMatchObject({ status: 'blocked', reason_code: 'ingress_lock_mismatch' });
+      renameSync(`${ingressPath}.original`, ingressPath);
+      repository.assertIngressLockForStartup(ingressPath);
+      const blocked = { status: 'blocked', revision: 2, runtime_epoch: 0, worker_count: 3 } as const;
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_guard_live' });
+      await claimFileController(client, dbPath, uuid('1059'));
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_guard_live' });
+      await claimFileController(client, dbPath, uuid('1060'));
+      child.kill('SIGKILL');
+      await child.exited;
+      expect(child.signalCode).toBe('SIGKILL');
+
+      const originalPath = `${retiredGuard.facts.path}.original`;
+      renameSync(retiredGuard.facts.path, originalPath);
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_guard_missing' });
+      writeFileSync(retiredGuard.facts.path, 'replacement');
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_guard_replaced' });
+      renameSync(originalPath, retiredGuard.facts.path);
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_descriptor_missing' });
+      const readyDescriptor = (member: typeof serving.workers[number] | typeof retirement.members[number]): WorkerDescriptorBody => {
+        const { identity, guard, boot_nonce, pid, private_port, revision, content_hash, plugin_catalog_hash, publication } = member;
+        return { schema: 'bungee-worker-descriptor-v1', role: 'worker', ...identity, boot_nonce, pid, private_port,
+          revision, content_hash, plugin_catalog_hash, lifetime_guard: { ...guard!, held: true }, control_port: 6010,
+          phase: 'serving', frozen: false, started_at: CREATED_AT, evidence: { kind: 'ready', message: { status: 'config-ready',
+            ...identity, boot_nonce, pid, private_port, revision, content_hash, plugin_catalog_hash, publication,
+            plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [] } } };
+      };
+      const sign = (descriptor: WorkerDescriptorBody, key = rootKey) => signWorker(workersDirectory, descriptor, key);
+      const servingDescriptor = readyDescriptor(serving.workers[0]!);
+      const retiredMember = retirement.members[0]!;
+      const retiredDescriptor = readyDescriptor(retiredMember);
+      await sign(servingDescriptor, randomBytes(32));
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_descriptor_invalid' });
+      await sign(servingDescriptor);
+      await sign({ ...retiredDescriptor, pid: retiredDescriptor.pid + 1 });
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_descriptor_conflict' });
+      const ready = retiredDescriptor.evidence.message!;
+      const worker = retiredMember.identity;
+      const forcedDrain = {
+        status: 'worker-drain-failed', ...worker, boot_nonce: ready.boot_nonce, pid: ready.pid, revision: retiredMember.revision,
+        content_hash: retiredMember.content_hash, plugin_catalog_hash: retiredMember.plugin_catalog_hash,
+        drain_id: retiredMember.drain_id, publication: null, policy: DEFAULT_PUBLICATION_POLICY, http_stopped: true,
+        error_code: state === 'publishing' ? 'timeout' : 'drain_failed', boot_id: bootId, exit_deadline_ns: exitDeadlineNs,
+        exit_remaining_ms: state === 'publishing' ? 0 : 1, cleanup_state: 'success',
+      } as const;
+      const stopped = { ...retiredDescriptor, phase: 'stopped', frozen: true, evidence: { kind: 'drain-failed', message: forcedDrain } } as const;
+      await sign({ ...stopped, cleanup: { cleanup_state: 'failed', revision: retiredMember.revision,
+        content_hash: retiredMember.content_hash, plugin_catalog_hash: retiredMember.plugin_catalog_hash, publication: null } });
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_cleanup_failed' });
+      await sign({ ...stopped, evidence: { ...stopped.evidence, message: { ...forcedDrain, cleanup_state: 'failed' } } });
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_cleanup_failed' });
+      for (const evidence of [{ cleanup_state: 'pending' }, { exit_deadline_ns: '1000000001' }, { drain_id: uuid('1061') }] as const) {
+        await sign({ ...stopped, evidence: { ...stopped.evidence, message: { ...forcedDrain, ...evidence } } });
+        expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_descriptor_conflict' });
+      }
+      await sign({ ...stopped, phase: 'draining' });
+      expect(await recover()).toEqual({ ...blocked, reason_code: 'worker_descriptor_conflict' });
+      expect(await client.getActivePublication()).toEqual(active);
+      await sign(stopped);
+
+      expect(await recover()).toEqual({ status: 'recovered', reason_code: null, revision: 2,
+        runtime_epoch: 1, worker_count: 3 });
+      expect(await recover()).toEqual({ status: 'skipped', reason_code: 'no_current_interrupted_publication',
+        revision: 2, runtime_epoch: 1, worker_count: 0 });
+      expect(await client.getActivePublication()).toBeNull();
+      expect(await client.getCurrentOperationState()).toBeNull();
+      expect(await client.getWorkerLaunchInventory()).toEqual([]);
+      expect(await client.getOperationState(mutationId)).toEqual(history);
+      expect(await client.getPublicationServingSet(mutationId, 0)).toEqual(serving);
+      expect(await client.getPublicationRetirement(mutationId)).toEqual(retirement);
+      expect(await client.getWorkerLaunch(candidate.worker_instance_id)).toMatchObject({ admitted: false, exited: false });
+      expect(await client.getWorkerLaunch(retired.worker_instance_id)).toMatchObject({ exited: false, cleanup_released: false });
+      expect(await client.getRuntimeRecoveryBudget()).toEqual(budget);
+      expect((await client.refreshControlProjection()).snapshot).toEqual(active.snapshot);
+      await client.verify();
+      expect(repository.getDatabase().query(`SELECT mutation_id,drain_recovery_generation,controller_epoch
+        FROM runtime_publication_ingress_locks`).all()).toEqual([
+        { mutation_id: mutationId, drain_recovery_generation: 0, controller_epoch: publishingController.controller_epoch },
+      ]);
+      const cutovers = repository.getDatabase().query(`SELECT source,stopped_container_id,source_mutation_id,host_boot_id,saved_revision
+        FROM runtime_cutovers ORDER BY runtime_epoch`).all();
+      expect(cutovers).toEqual([
+        { source: 'initial', stopped_container_id: null, source_mutation_id: null, host_boot_id: null, saved_revision: 1 },
+        { source: 'interrupted_publication', stopped_container_id: null, source_mutation_id: mutationId,
+          host_boot_id: candidateGuard.facts.host_boot_id, saved_revision: 2 },
+      ]);
+    } finally {
+      candidateGuard.closeAfterChildExit();
+      retiredGuard.closeAfterChildExit();
+      settledGuard.closeAfterChildExit();
+      child.kill('SIGKILL');
+      await child.exited;
+      await client?.close();
+      await otherIngressLock.release();
+      await ingressLock.release();
+      if (originalKey === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      else process.env.BUNGEE_PLUGIN_SECRETS_KEY = originalKey;
+    }
+  });
+
+  test.skipIf(process.platform !== 'linux').each(['publishing', 'draining'] as const)(
+    'an unbound controller preserves the saved publication and cannot reuse a preceding controller ingress lock in %s', async (state) => {
+    const { repository, dbPath } = openFileRepository();
+    const precedingLock = await acquireMasterInstanceLock(join(dbPath, '..', 'preceding-ingress.lock'));
+    const publishingLock = await acquireMasterInstanceLock(join(dbPath, '..', 'publishing-ingress.lock'));
+    const mutationId = 'draining-without-lock';
+    const aggregate = { ...VALUE, plugin_activations: [{ plugin_name: 'missing-plugin' }] };
+    try {
+      const preceding = await claimFileController(repository, dbPath, uuid('1100'));
+      repository.bindIngressLock(precedingLock.path);
+      const publishing = await claimFileController(repository, dbPath, uuid('1101'));
+      expect(publishing.controller_epoch).toBe(preceding.controller_epoch + 1);
+      expect(repository.commit({ kind: 'config', mutation_id: mutationId, expected_revision: 1, aggregate,
+        target_worker_slots: [], created_at: CREATED_AT }).kind).toBe('committed');
+      claim(repository);
+      repository.beginPublication(mutationId, CREATED_AT);
+      repository.enterPublicationPrepare(mutationId, 2, CREATED_AT);
+      if (state === 'draining') repository.markDraining(mutationId, CREATED_AT);
+      const saved = repository.getSnapshot();
+      const owner = repository.getActivePublication();
+      expect(owner?.operation).toMatchObject({ mutation_id: mutationId, state, prepare_started: true });
+      await claimFileController(repository, dbPath, uuid('1102'));
+      const reopened = ConfigRepository.open(dbPath, { compileOptions: { availablePlugins: new Set(), pluginSchemas: new Map() } });
+      try {
+        expect(() => reopened.assertIngressLockForStartup(publishingLock.path)).not.toThrow();
+        expect(reopened.recoverInterruptedPublication(precedingLock.path)).toMatchObject({ status: 'blocked',
+          reason_code: 'ingress_lock_unbound', runtime_epoch: 0 });
+        expect(() => reopened.bindIngressLock(publishingLock.path)).toThrow('ingress lock binding cannot change during publication');
+        expect(reopened.getSnapshot()).toEqual(saved);
+        expect(reopened.getActivePublication()).toEqual(owner);
+      } finally { reopened.close(); }
+    } finally {
+      await publishingLock.release();
+      await precedingLock.release();
+    }
+  });
+
+  test.skipIf(process.platform !== 'linux')('freezes ingress authority per publication generation and runtime epoch', async () => {
+    const { repository, dbPath } = openFileRepository();
+    const lock = await acquireMasterInstanceLock(join(dbPath, '..', 'ingress.lock'));
+    const drain = (id: string, expectedRevision: number) => {
+      expect(commit(repository, id, expectedRevision, CREATED_AT, []).kind).toBe('committed');
+      claim(repository);
+      repository.beginPublication(id, CREATED_AT);
+      repository.enterPublicationPrepare(id, expectedRevision + 1, CREATED_AT);
+      repository.markDraining(id, CREATED_AT);
+    };
+    try {
+      const first = await claimFileController(repository, dbPath, uuid('1110'));
+      repository.bindIngressLock(lock.path);
+      drain('first-lifecycle', 1);
+      repository.finalizePublication('first-lifecycle', { outcome: 'converged', old_workers_exited: true }, CREATED_AT);
+      drain('retried-lifecycle', 2);
+      repository.beginDrainingRecovery('retried-lifecycle', 0, CREATED_AT);
+      await claimFileController(repository, dbPath, uuid('1111'));
+      repository.beginDrainingRecovery('retried-lifecycle', 1, CREATED_AT);
+      repository.markDraining('retried-lifecycle', CREATED_AT);
+      expect(repository.recoverInterruptedPublication(lock.path)).toMatchObject({ status: 'blocked',
+        reason_code: 'ingress_lock_unbound', revision: 3, runtime_epoch: 0 });
+
+      const db = repository.getDatabase();
+      expect(prepareConfigurationRuntimeCutover(db, 'f'.repeat(64), CREATED_AT)).toMatchObject({ runtime_epoch: 1 });
+      const third = await claimFileController(repository, dbPath, uuid('1112'));
+      repository.bindIngressLock(lock.path);
+      drain('after-manual-cutover', 3);
+      expect(db.query(`SELECT mutation_id,drain_recovery_generation,runtime_epoch,controller_epoch
+        FROM runtime_publication_ingress_locks ORDER BY runtime_epoch,mutation_id,drain_recovery_generation`).all()).toEqual([
+        { mutation_id: 'first-lifecycle', drain_recovery_generation: 0, runtime_epoch: 0, controller_epoch: first.controller_epoch },
+        { mutation_id: 'retried-lifecycle', drain_recovery_generation: 0, runtime_epoch: 0, controller_epoch: first.controller_epoch },
+        { mutation_id: 'retried-lifecycle', drain_recovery_generation: 1, runtime_epoch: 0, controller_epoch: first.controller_epoch },
+        { mutation_id: 'after-manual-cutover', drain_recovery_generation: 0, runtime_epoch: 1, controller_epoch: third.controller_epoch },
+      ]);
+      expect(() => db.run(`UPDATE runtime_publication_ingress_locks SET lock_path='elsewhere'`)).toThrow('history is immutable');
+      repository.verify();
+    } finally { await lock.release(); }
+  });
+
+  test('migrations preserve stopped Docker history and replay protection through version 17', () => {
+    const db = new Database(databasePath(), { create: true, readwrite: true, strict: true });
+    try {
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 13));
+      const stoppedContainerId = 'e'.repeat(64);
+      db.run(`INSERT INTO runtime_cutovers(runtime_epoch,stopped_container_id,saved_revision,confirmed_at,recovery_budget_json)
+        VALUES (1,?,1,?,'{"tickets":1}')`, [stoppedContainerId, CREATED_AT]);
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 14));
+      expect(db.query('SELECT * FROM runtime_ingress_locks').all()).toEqual([]);
+      expect(db.query('SELECT * FROM runtime_publication_ingress_locks').all()).toEqual([]);
+      const before = db.query('SELECT * FROM runtime_cutovers WHERE runtime_epoch=1').get();
+      expect(before).toEqual({ runtime_epoch: 1, source: 'stopped_docker', stopped_container_id: stoppedContainerId,
+        source_mutation_id: null, host_boot_id: null, saved_revision: 1, confirmed_at: CREATED_AT, recovery_budget_json: '{"tickets":1}' });
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 15));
+      migrateConfigurationDatabase(db);
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+      expect(prepareConfigurationRuntimeCutover(db, stoppedContainerId, CREATED_AT + 1)).toEqual({ runtime_epoch: 1,
+        stopped_container_id: stoppedContainerId, saved_revision: 1, confirmed_at: CREATED_AT });
+      expect(() => db.run('UPDATE runtime_cutovers SET confirmed_at=confirmed_at+1 WHERE runtime_epoch=1')).toThrow('history is immutable');
+      expect(() => db.run('DELETE FROM runtime_cutovers WHERE runtime_epoch=1')).toThrow('history is immutable');
+      expect(() => db.run(`INSERT OR REPLACE INTO runtime_cutovers
+        SELECT 2,source,stopped_container_id,source_mutation_id,host_boot_id,saved_revision,confirmed_at,recovery_budget_json
+        FROM runtime_cutovers WHERE runtime_epoch=1`)).toThrow('history is immutable');
+      expect(db.query('SELECT * FROM runtime_cutovers WHERE runtime_epoch=1').get()).toEqual(before);
+    } finally { db.close(); }
+  });
+
   test('a stopped Docker cutover preserves draining history and lets the new catalog claim revision 9', async () => {
     const { repository, dbPath } = openFileRepository();
     for (let expected = 1; expected < 5; expected += 1) commit(repository, `saved-${expected + 1}`, expected, CREATED_AT, []);
@@ -1100,9 +1435,169 @@ describe('in-place publication ledger and commit binding', () => {
     }), publication(expectedRevision + 1, hashConfigurationContent(aggregate) as Sha256Digest, slots[0]!));
   }
 
+  test('opening with an incomplete catalog preserves a prepared in-place publication', () => {
+    const { repository, dbPath } = openFileRepository();
+    const mutationId = 'restore-in-place-catalog';
+    const aggregate = { ...CANDIDATE, plugin_activations: [{ plugin_name: 'missing-plugin' }] };
+    expect(inPlaceCommit(repository, mutationId, 1, aggregate).kind).toBe('committed');
+    const saved = repository.getSnapshot();
+    const active = repository.getActivePublication();
+    const ledger = repository.getActiveInPlacePublication();
+    expect(active?.operation).toMatchObject({ mutation_id: mutationId, state: 'publishing', prepare_started: true });
+    expect(ledger).toMatchObject({ mutation_id: mutationId, state: 'cutover_pending' });
+
+    const reopened = ConfigRepository.open(dbPath, { compileOptions: { availablePlugins: new Set(), pluginSchemas: new Map() } });
+    try {
+      expect(reopened.getSnapshot()).toEqual(saved);
+      expect(reopened.getActivePublication()).toEqual(active);
+      expect(reopened.getActiveInPlacePublication()).toEqual(ledger);
+    } finally { reopened.close(); }
+  });
+
+  test.skipIf(process.platform !== 'linux').each([
+    'cutover_pending', 'sealed', 'foreign_boot', 'reboot', 'reboot_without_proof', 'mixed_boot',
+  ] as const)(
+    'cold recovery preserves in-place ledger and fences the physical batch at %s', async (stage) => {
+      const { repository, dbPath } = openFileRepository();
+      const mutationId = 'in-place-cold-r2';
+      const originalKey = process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+      const key = randomBytes(32);
+      process.env.BUNGEE_PLUGIN_SECRETS_KEY = key.toString('base64');
+      const ingressPath = join(dbPath, '..', 'ingress.lock');
+      let ingress = await acquireMasterInstanceLock(ingressPath);
+      const directory = join(dbPath, '..', 'runtime', 'workers');
+      const previous = repository.getSnapshot();
+      const proposed = publication(2, CANDIDATE_HASH);
+      const proof = proposed.workerProofs[0]!;
+      const guard = armProcessLifetimeGuard({ directory: join(directory, 'guards'), processInstanceId: proof.identity.worker_instance_id });
+      const mountPath = '/run/secrets/bungee-recovery-host-key';
+      const temporaryKey = join(dbPath, '..', 'recovery-host-key');
+      const physicalKey = randomBytes(32);
+      const simulateReboot = stage === 'reboot' || stage === 'reboot_without_proof' || stage === 'mixed_boot';
+      let simulatedBootId: string | undefined;
+      let keyReads = 0;
+      let suspendKeyAfterRead: number | undefined;
+      const realOpen = fs.openSync;
+      const realLstat = fs.lstatSync;
+      const realRead = fs.readFileSync;
+      const realCanonical = fs.realpathSync;
+      const keyPath = spyOn(fs, 'realpathSync').mockImplementation(new Proxy(realCanonical, { apply(target, receiver, args) {
+        if (args[0] !== mountPath) return Reflect.apply(target, receiver, args);
+        return realCanonical(temporaryKey) === temporaryKey ? mountPath : temporaryKey;
+      } }));
+      const keyOpen = spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+        if (path !== mountPath) return realOpen(path, flags, mode);
+        if (++keyReads === suspendKeyAfterRead) return realOpen(`${temporaryKey}.missing`, flags, mode);
+        return realOpen(temporaryKey, flags, mode);
+      });
+      const keyStat = spyOn(fs, 'lstatSync').mockImplementation(new Proxy(realLstat, { apply(target, receiver, args) {
+        if (args[0] === mountPath) args[0] = temporaryKey;
+        return Reflect.apply(target, receiver, args);
+      } }));
+      const boot = spyOn(fs, 'readFileSync').mockImplementation(new Proxy(realRead, { apply(target, receiver, args) {
+        if (args[0] === '/proc/sys/kernel/random/boot_id' && args[1] === 'utf8' && simulatedBootId !== undefined) return simulatedBootId;
+        return Reflect.apply(target, receiver, args);
+      } }));
+      try {
+        if (simulateReboot && stage !== 'reboot_without_proof') writeFileSync(temporaryKey, physicalKey, { mode: 0o600 });
+        const controller = await claimFileController(repository, dbPath, uuid('1065'));
+        const lockStat = statSync(ingress.path, { bigint: true });
+        repository.bindIngressLock(ingress.path, { device: lockStat.dev.toString(), inode: lockStat.ino.toString() });
+        const differentWorkerBoot = stage === 'foreign_boot' || stage === 'mixed_boot';
+        const hostBootId = differentWorkerBoot ? `linux:${uuid('1066')}` : guard.facts.host_boot_id;
+        const recordedGuard = { ...guard.facts, host_boot_id: hostBootId };
+        repository.registerWorkerLaunch(proof.identity, recordedGuard, null, CREATED_AT);
+        repository.recordWorkerLaunchAdmitted(proof.identity.worker_instance_id, CREATED_AT);
+        expect(repository.commitPrepared(prepareCommitCommand({
+          mutation_id: mutationId, expected_revision: 1, aggregate: CANDIDATE, kind: 'config',
+          created_at: CREATED_AT, target_worker_slots: [0],
+        }), { ...proposed, previousContentHash: previous.content_hash,
+          previousAdmission: { ...proposed.previousAdmission, content_hash: previous.content_hash },
+          workerProofs: [{ ...proof, kernel_boot_id: KERNEL_CLOCK_DOMAIN + hostBootId }],
+        }).kind).toBe('committed');
+        const binding = repository.getDatabase().query('SELECT mutation_id,controller_epoch FROM runtime_publication_ingress_locks').get();
+        expect(binding).toEqual({ mutation_id: mutationId, controller_epoch: controller.controller_epoch });
+        if (stage === 'sealed') {
+          repository.markInPlacePublicationCutoverConfirmed(mutationId, CREATED_AT + 1);
+          repository.markDraining(mutationId, CREATED_AT + 1);
+          repository.markInPlacePublicationSealed(mutationId, CREATED_AT + 2);
+        }
+        const ledger = repository.getInPlacePublication(mutationId);
+        const blocked = { status: 'blocked', revision: 2, runtime_epoch: 0, worker_count: 1 } as const;
+        const earlyBlocked = { ...blocked, worker_count: 0 };
+        if (simulateReboot) simulatedBootId = uuid('1067');
+        if (stage === 'reboot_without_proof') {
+          writeFileSync(temporaryKey, physicalKey, { mode: 0o600 });
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...earlyBlocked, reason_code: 'host_recovery_proof_missing' });
+          expect(repository.getActivePublication()).toMatchObject({ operation: { mutation_id: mutationId } });
+          return;
+        }
+        if (stage === 'reboot') {
+          await ingress.release();
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...earlyBlocked, reason_code: 'ingress_lock_not_held' });
+          ingress = await acquireMasterInstanceLock(ingressPath);
+          rmSync(temporaryKey);
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...earlyBlocked, reason_code: 'host_recovery_key_unavailable' });
+          writeFileSync(temporaryKey, randomBytes(32), { mode: 0o600 });
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...earlyBlocked, reason_code: 'host_recovery_proof_invalid' });
+          writeFileSync(temporaryKey, physicalKey);
+          fs.chmodSync(temporaryKey, 0o644);
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...earlyBlocked, reason_code: 'host_recovery_key_unavailable' });
+          fs.chmodSync(temporaryKey, 0o600);
+        }
+        expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({
+          ...blocked, reason_code: differentWorkerBoot ? 'worker_guard_domain' : 'worker_guard_live',
+        });
+        guard.closeAfterChildExit();
+        const version = stage === 'sealed' ? repository.getSnapshot() : previous;
+        const descriptor: WorkerDescriptorBody = { schema: 'bungee-worker-descriptor-v1', role: 'worker', ...proof.identity,
+          pid: proof.pid, boot_nonce: proof.boot_nonce, control_port: 6_010, started_at: CREATED_AT,
+          phase: 'serving', frozen: false, lifetime_guard: { ...recordedGuard, held: true },
+          private_port: proof.private_port, revision: version.revision, content_hash: version.content_hash, plugin_catalog_hash: CATALOG,
+          evidence: { kind: 'ready', message: { status: 'config-ready', ...proof.identity,
+            pid: proof.pid, boot_nonce: proof.boot_nonce, private_port: proof.private_port,
+            revision: version.revision, content_hash: version.content_hash, plugin_catalog_hash: CATALOG, publication: null,
+            plugin_runtime_generation: 1, required_plugins: [], serving_plugins: [],
+          } },
+        };
+        if (!differentWorkerBoot) {
+          await signWorker(directory, { ...descriptor, content_hash: OTHER_CATALOG }, key);
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...blocked, reason_code: 'worker_descriptor_conflict' });
+        }
+        await signWorker(directory, descriptor, key);
+        if (stage === 'reboot') {
+          suspendKeyAfterRead = keyReads + 2;
+          expect(repository.recoverInterruptedPublication(ingress.path)).toEqual({ ...blocked, reason_code: 'host_recovery_key_unavailable' });
+          expect(repository.getRuntimeEpoch()).toBe(0);
+        }
+        expect(repository.recoverInterruptedPublication(ingress.path)).toEqual(differentWorkerBoot
+          ? { ...blocked, reason_code: 'worker_guard_domain' }
+          : { status: 'recovered', reason_code: null, revision: 2, runtime_epoch: 1, worker_count: 1 });
+        expect(repository.getInPlacePublication(mutationId)).toEqual(ledger);
+        expect(repository.getSnapshot()).toMatchObject({ revision: 2, content_hash: CANDIDATE_HASH });
+        if (differentWorkerBoot) {
+          expect(repository.getActivePublication()).toMatchObject({ operation: { mutation_id: mutationId, state: 'publishing' } });
+        } else {
+          expect(repository.getActivePublication()).toBeNull();
+          expect(repository.getWorkerLaunchInventory()).toEqual([]);
+        }
+        repository.verify();
+      } finally {
+        boot.mockRestore();
+        keyStat.mockRestore();
+        keyOpen.mockRestore();
+        keyPath.mockRestore();
+        guard.closeAfterChildExit();
+        await ingress.release();
+        if (originalKey === undefined) delete process.env.BUNGEE_PLUGIN_SECRETS_KEY;
+        else process.env.BUNGEE_PLUGIN_SECRETS_KEY = originalKey;
+      }
+    },
+  );
+
   test('upgrades from v12 and keeps the ledger row immutable once terminal', () => {
     const db = new Database(':memory:');
-    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, -1));
+    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 12));
     expect(db.query<{ v: number }, []>('SELECT max(version) AS v FROM schema_migrations').get()!.v).toBe(12);
     migrateConfigurationDatabase(db);
     expect(verifySchemaFingerprint(db, CONFIG_MIGRATIONS.at(-1)!.version, CONFIG_MIGRATIONS)).toBeUndefined();

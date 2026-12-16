@@ -69,6 +69,10 @@ describe('durable management protection', () => {
     db.run('DROP TABLE routes');
     db.run(CONFIG_SCHEMA_STATEMENTS.find(statement=>statement.startsWith('CREATE TABLE routes'))!);
     db.run('DROP TABLE management_protection');
+    db.run('DROP TRIGGER configuration_operations_freeze_ingress_lock');
+    db.run('DROP TRIGGER configuration_retirements_freeze_ingress_lock');
+    db.run('DROP TABLE runtime_publication_ingress_locks');
+    db.run('DROP TABLE runtime_ingress_locks');
     db.run('DROP TABLE configuration_in_place_publications');
     db.run('DROP TABLE configuration_worker_launch_capacity_reclaims');
     db.run('DROP TABLE configuration_worker_launch_facts');
@@ -167,6 +171,24 @@ describe('durable management protection', () => {
     const reopened = open(dbPath);
     expect(reopened.getControlProjection()).toEqual({ snapshot: saved, managementProtection: protection });
     expect(reopened.getOperation('protected-cutover')).toMatchObject({ state: 'converged' });
+  });
+
+  test('startup preserves management protection and the saved revision after publication preparation begins', () => {
+    const dbPath = path();
+    const repository = open(dbPath);
+    const id = 'prepared-with-provider';
+    expect(repository.commit(command(repository.getSnapshot(), id, ['identity-one', 'audit'])).kind).toBe('committed');
+    repository.claimPublicationTarget(CATALOG, 100);
+    repository.beginPublication(id, 101);
+    expect(repository.enterPublicationPrepare(id, 2, 102).kind).toBe('granted');
+    const saved = repository.getControlProjection();
+    const owner = repository.getActivePublication();
+
+    expect(() => open(dbPath, { compileOptions: { ...catalog, availablePlugins: new Set(['audit']) } }))
+      .toThrow('prepared publication requires the protected management provider');
+    const reopened = open(dbPath, { compileOptions: { ...catalog, availablePlugins: new Set(['identity-one']) } });
+    expect(reopened.getControlProjection()).toEqual(saved);
+    expect(reopened.getActivePublication()).toEqual(owner);
   });
 
   test.each(['after_materialization', 'after_targets'] as const)('rolls back protection and activation at %s', stage => {

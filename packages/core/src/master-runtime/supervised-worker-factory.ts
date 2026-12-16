@@ -12,6 +12,7 @@ import type { ConfigPublicationWorkerFactory, ConfigPublicationWorkerProcess, Se
 import type { ProcessCleanupResult } from '../config-publication/process-cleanup';
 import { admissionSetIdentity, parseAdmissionSet, type AdmissionRegistryStatus, type AdmissionSet } from '../ingress';
 import type { WorkerLaunch } from './process-options';
+import { classifyRecoveryError } from '../config-publication/recovery-disposition';
 import { samePublicationIdentity } from '../config-publication/message-fields';
 import { canonicalJson, canonicalJsonEquals } from '../config-storage/content-hash';
 import { isLowercaseUuid } from '../config-storage/validation';
@@ -723,7 +724,10 @@ export class SupervisedConfigWorkerFactory implements ConfigPublicationWorkerFac
           await repository.fenceWorkerLaunchNotStarted(entry.allocation.mutation_id,
             entry.allocation.worker_slot, entry.allocation.attempt_no, Date.now());
           fenced.push(entry.allocation);
-        } catch { unknown.push(entry.allocation); }
+        } catch (error) {
+          if (classifyRecoveryError(error) === 'fatal') throw error;
+          unknown.push(entry.allocation);
+        }
         continue;
       }
       const { launch } = entry;

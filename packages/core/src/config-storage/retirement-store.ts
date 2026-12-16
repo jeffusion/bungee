@@ -261,10 +261,12 @@ function currentServingAttemptKey(db: Database, mutationId: string): string {
   return canonicalJson(targets.map(target => [target.worker_slot, target.attempt_no]));
 }
 /** Any next attempt must preserve and retire every previously frozen authority. */
-export function assertPublicationServingAttemptsExited(db: Database, mutationId: string): void {
-  const history = sqliteAll<{ workers_json: string; exited_json: string }, [string]>(db,
-    'SELECT workers_json,exited_json FROM configuration_publication_serving_sets WHERE mutation_id=?', mutationId);
+export function assertPublicationServingAttemptsExited(db: Database, mutationId: string,
+  current?: PublicationServingSet): void {
+  const history = sqliteAll<{ generation: number; attempt_key: string; workers_json: string; exited_json: string }, [string]>(db,
+    'SELECT generation,attempt_key,workers_json,exited_json FROM configuration_publication_serving_sets WHERE mutation_id=?', mutationId);
   for (const prior of history) {
+    if (current && prior.generation === current.generation && prior.attempt_key === current.attempt_key) continue;
     const exited: unknown = JSON.parse(prior.exited_json);
     const workers = parseServingMembers(JSON.parse(prior.workers_json));
     if (!Array.isArray(exited) || exited.some(id => typeof id !== 'string' || !workers.some(worker => worker.identity.worker_instance_id === id))) {

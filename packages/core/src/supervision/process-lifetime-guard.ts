@@ -1,9 +1,10 @@
 import { dlopen, ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statfsSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { canonicalJson } from '../config-storage/content-hash';
+import { isLocalLinuxRecoveryFilesystem, VerifiedPublicationHostReboot } from '../config-storage/recovery-host-proof';
 import { isLowercaseUuid } from '../config-storage/validation';
 
 export const PROCESS_LIFETIME_GUARD_ENV = 'BUNGEE_PROCESS_LIFETIME_GUARD';
@@ -112,9 +113,7 @@ export function parseHeldProcessLifetimeGuardFacts(value: unknown): HeldProcessL
 
 function trustedFilesystem(path: string): boolean {
   if (process.platform === 'darwin') return functions().filesystem?.(path) === true;
-  // Local Linux ext, XFS, Btrfs, tmpfs and overlayfs. Network and unknown
-  // filesystems never produce proof, even if flock happens to succeed.
-  return process.platform === 'linux' && [0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630].includes(Number(statfsSync(path).type));
+  return isLocalLinuxRecoveryFilesystem(path);
 }
 const GUARD_ARMED = 'armed  ';
 const GUARD_RETIRED = 'retired';
@@ -213,13 +212,27 @@ export function holdInheritedProcessLifetimeGuard(environment: Readonly<NodeJS.P
 
 /** Existing-only probe. Confirmed keeps the lock until the durable irreversible fence. */
 export function probeExistingProcessLifetimeGuard(value: unknown): ProcessLifetimeGuardProbe {
+  return probeProcessLifetimeGuard(value);
+}
+
+/** An authenticated publication boot still requires the original free lifetime lock. */
+export function probeRebootedPublicationProcessLifetimeGuard(value: unknown, reboot: VerifiedPublicationHostReboot): ProcessLifetimeGuardProbe {
+  if (!(reboot instanceof VerifiedPublicationHostReboot)) return { kind: 'unknown', reason: 'domain' };
+  return probeProcessLifetimeGuard(value, reboot);
+}
+
+function probeProcessLifetimeGuard(value: unknown, reboot?: VerifiedPublicationHostReboot): ProcessLifetimeGuardProbe {
   let facts: ProcessLifetimeGuardFacts;
   try { facts = parseProcessLifetimeGuardFacts(value); }
   catch { return { kind: 'unknown', reason: 'malformed' }; }
+  const inGuardDomain = (): boolean => {
+    const current = processLifetimeHostBootId();
+    return reboot === undefined ? facts.host_boot_id === current : reboot.covers(facts.host_boot_id, current);
+  };
   let fd: number | undefined;
   try {
-    if (facts.host_boot_id !== processLifetimeHostBootId()) return { kind: 'unknown', reason: 'domain' };
-    fd = openSync(facts.path, constants.O_RDWR | constants.O_NOFOLLOW);
+    if (!inGuardDomain()) return { kind: 'unknown', reason: 'domain' };
+    fd = openSync(facts.path, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     closeOnExec(fd);
     // Classify a missing file before Darwin's filesystem probe returns false.
     if (!trustedFilesystem(facts.path)) return { kind: 'unknown', reason: 'filesystem' };
@@ -231,7 +244,7 @@ export function probeExistingProcessLifetimeGuard(value: unknown): ProcessLifeti
       ? { kind: 'live' } : { kind: 'unknown', reason: 'io' };
     // Reopening and fstat catches replacement during the probe; neither absent files
     // nor a new inode at the same path prove the original process exited.
-    const check = openSync(facts.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const check = openSync(facts.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try { if (!descriptorMatches(check, facts)) return { kind: 'unknown', reason: 'replaced' }; }
     finally { closeSync(check); }
     // A free original lock is an irreversible retirement point. Preserve its
@@ -246,8 +259,8 @@ export function probeExistingProcessLifetimeGuard(value: unknown): ProcessLifeti
     const fence: ProcessLifetimeRetirementFence = { facts, close: onceClose(fd), isCurrent() {
       let checkFd: number | undefined;
       try {
-        if (facts.host_boot_id !== processLifetimeHostBootId() || !descriptorMatches(heldFd, facts)) return false;
-        checkFd = openSync(facts.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        if (!inGuardDomain() || !descriptorMatches(heldFd, facts)) return false;
+        checkFd = openSync(facts.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const stored = readGuardFile(checkFd);
         return descriptorMatches(checkFd, facts) && stored.retired && canonicalJson(stored.facts) === canonicalJson(facts);
       } catch { return false; }
