@@ -1,3 +1,10 @@
+## [6.33.1](https://github.com/jeffusion/bungee/compare/v6.33.0...v6.33.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **core:** 恢复中断的配置发布并限制数据面自愈次数 ([758b778](https://github.com/jeffusion/bungee/commit/758b778917b669ce4983241c0e2c693abbe39fe1))
+
 # [6.33.0](https://github.com/jeffusion/bungee/compare/v6.32.1...v6.33.0) (2026-12-16)
 
 
