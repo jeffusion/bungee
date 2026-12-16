@@ -1,13 +1,15 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import * as fs from 'node:fs';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { ConfigRepository } from '../../src/config-storage';
 import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { CONFIG_SCHEMA_STATEMENTS } from '../../src/config-storage/schema';
+import { KERNEL_CLOCK_DOMAIN } from '../../src/master-runtime/kernel-monotonic-clock';
 import { settleWorkerLaunch } from '../helpers/worker-launch';
 
 let templateRoot: string;
@@ -105,6 +107,11 @@ test('migration 2 rollback and reopen preserve multiple operation, worker and re
       baseline.run('DROP TABLE routes');
       baseline.run(CONFIG_SCHEMA_STATEMENTS.find(statement=>statement.startsWith('CREATE TABLE routes'))!);
       baseline.run('DROP TABLE management_protection');
+      baseline.run('DROP TRIGGER configuration_operations_freeze_ingress_lock');
+      baseline.run('DROP TRIGGER configuration_retirements_freeze_ingress_lock');
+      baseline.run('DROP TRIGGER configuration_in_place_publications_freeze_ingress_lock');
+      baseline.run('DROP TABLE runtime_publication_ingress_locks');
+      baseline.run('DROP TABLE runtime_ingress_locks');
       const operationColumns = 'mutation_id,request_hash,expected_revision,committed_revision,kind,target_worker_count,state,result_status,error_code,error_detail,drain_recovery_generation,last_drain_recovery_previous_generation,created_at,updated_at';
       baseline.run(`CREATE TABLE operations_v1 AS SELECT ${operationColumns} FROM configuration_operations`);
       baseline.run('DROP TABLE configuration_operations');
@@ -207,6 +214,136 @@ test('restart budget is durable, idempotent, bounded and independent of config r
     expect(repository.getSnapshot().revision).toBe(1);
   } finally { repository.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+test.skipIf(process.platform !== 'linux').each(['idle', 'draining', 'draining-with-rotated-key', 'unattested'] as const)(
+  'restart budget checks host identity and preserves ticket history across reboots with %s storage', state => {
+    const { directory, path, repository: opened } = fixture();
+    let repository = opened;
+    const ingressPath = join(directory, 'ingress.lock');
+    const mountedKey = '/run/secrets/bungee-recovery-host-key';
+    const keyPath = join(directory, 'host-key');
+    const key = randomBytes(32);
+    const successorKey = state === 'draining-with-rotated-key' ? randomBytes(32) : null;
+    const draining = state === 'draining' || state === 'draining-with-rotated-key';
+    const priorBoot = '11111111-1111-4111-8111-111111111111';
+    const secondBoot = '22222222-2222-4222-8222-222222222222';
+    const thirdBoot = '33333333-3333-4333-8333-333333333333';
+    let kernelBoot = priorBoot;
+    let owner = randomUUID();
+    const sample = (monotonic_ns: string, boot = kernelBoot) => ({ owner, boot_id: `${KERNEL_CLOCK_DOMAIN}linux:${boot}`, monotonic_ns });
+    const resolveFile = <Args extends unknown[]>(args: Args): Args => {
+      if (args[0] === mountedKey) args[0] = keyPath;
+      return args;
+    };
+    const { realpathSync, openSync, lstatSync, readFileSync } = fs;
+    const fixtures = [
+      spyOn(fs, 'realpathSync').mockImplementation(new Proxy(realpathSync, { apply(target, receiver, args) {
+        const isHostKey = args[0] === mountedKey;
+        const actual = Reflect.apply(target, receiver, resolveFile(args));
+        return isHostKey && actual === keyPath ? mountedKey : actual;
+      } })),
+      spyOn(fs, 'openSync').mockImplementation(new Proxy(openSync, { apply(target, receiver, args) {
+        return Reflect.apply(target, receiver, resolveFile(args));
+      } })),
+      spyOn(fs, 'lstatSync').mockImplementation(new Proxy(lstatSync, { apply(target, receiver, args) {
+        return Reflect.apply(target, receiver, resolveFile(args));
+      } })),
+      spyOn(fs, 'readFileSync').mockImplementation(new Proxy(readFileSync, { apply(target, receiver, args) {
+        return args[0] === '/proc/sys/kernel/random/boot_id' && args[1] === 'utf8'
+          ? kernelBoot : Reflect.apply(target, receiver, args);
+      } })),
+    ];
+    const bind = () => {
+      const lock = fs.statSync(ingressPath, { bigint: true });
+      repository.claimController(randomUUID(), 1);
+      repository.bindIngressLock(ingressPath, { device: lock.dev.toString(), inode: lock.ino.toString() });
+    };
+    const stopped = { kind: 'stopped', reason: 'clock_domain_unknown' };
+    try {
+      fs.writeFileSync(ingressPath, '');
+      if (state !== 'unattested') fs.writeFileSync(keyPath, key, { mode: 0o600 });
+      bind();
+      if (draining) {
+        repository.commit({ mutation_id: 'cross-boot-budget', expected_revision: 1, kind: 'config', created_at: 1,
+          target_worker_slots: [], aggregate: { logical_configuration: { services: [], routes: [], plugins: [] }, plugin_activations: [] } });
+        repository.claimPublicationTarget(CATALOG, 2);
+        repository.beginPublication('cross-boot-budget', 2);
+        repository.markDraining('cross-boot-budget', 3);
+        expect(repository.getDatabase().query('SELECT mutation_id FROM runtime_publication_ingress_locks').get()).toEqual({ mutation_id: 'cross-boot-budget' });
+      }
+      const ticket = randomUUID();
+      const original = repository.consumeRuntimeRecoveryRestartTicket(ticket, sample('1000000000000'));
+      repository.close();
+      kernelBoot = secondBoot;
+      owner = randomUUID();
+      repository = ConfigRepository.open(path);
+      if (state === 'unattested') {
+        fs.writeFileSync(keyPath, key, { mode: 0o600 });
+        expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toMatchObject(stopped);
+        return;
+      }
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'))).toMatchObject(stopped);
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000', thirdBoot), ingressPath)).toMatchObject(stopped);
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), path)).toMatchObject(stopped);
+      rmSync(keyPath);
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toMatchObject(stopped);
+      fs.writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toMatchObject(stopped);
+      fs.writeFileSync(keyPath, key);
+      repository.getDatabase().run('UPDATE runtime_recovery_budget SET retry_at_ns=? WHERE id=1', ['1005000000001']);
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toMatchObject(stopped);
+      repository.getDatabase().run('UPDATE runtime_recovery_budget SET retry_at_ns=? WHERE id=1', [original.retry_at_ns]);
+      expect(repository.getRuntimeRecoveryStartupGate(sample('0'), ingressPath)).toMatchObject({ kind: 'waiting', remaining_ms: 5000, budget: original });
+      expect(repository.getRuntimeRecoveryStartupGate(sample('4999999999'), ingressPath)).toMatchObject({ kind: 'waiting', remaining_ms: 1 });
+      expect(() => repository.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample('4999999999'), ingressPath)).toThrow('backoff has not elapsed');
+      expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toEqual({ kind: 'ready', budget: original });
+      expect(repository.getDatabase().query('SELECT ticket_id,boot_id,retry_at_ns FROM runtime_recovery_tickets').all()).toEqual([
+        { ticket_id: ticket, boot_id: original.retry_boot_id, retry_at_ns: original.retry_at_ns },
+      ]);
+      const frozenBinding = () => repository.getDatabase().query('SELECT * FROM runtime_publication_ingress_locks').get();
+      const frozen = frozenBinding();
+      if (successorKey !== null) fs.writeFileSync(keyPath, successorKey);
+      bind();
+      if (successorKey !== null) fs.writeFileSync(keyPath, key);
+      if (state === 'idle') {
+        repository.close();
+        kernelBoot = thirdBoot;
+        owner = randomUUID();
+        repository = ConfigRepository.open(path);
+        expect(repository.getRuntimeRecoveryStartupGate(sample('5000000000'), ingressPath)).toEqual({ kind: 'ready', budget: original });
+        bind();
+      }
+      const successor = repository.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample('5000000000'), ingressPath);
+      expect(successor.tickets).toBe(2);
+      repository.close();
+      kernelBoot = state === 'idle' ? '44444444-4444-4444-8444-444444444444' : thirdBoot;
+      owner = randomUUID();
+      repository = ConfigRepository.open(path);
+      if (draining) {
+        expect(repository.getOperation('cross-boot-budget')?.state).toBe('draining');
+        expect(frozenBinding()).toEqual(frozen);
+      }
+      if (successorKey !== null) {
+        expect(repository.getRuntimeRecoveryStartupGate(sample('30000000000'), ingressPath)).toMatchObject(stopped);
+        fs.writeFileSync(keyPath, successorKey);
+        expect(repository.getRuntimeRecoveryStartupGate(sample('30000000000'), ingressPath)).toMatchObject(stopped);
+        return;
+      }
+      expect(repository.getRuntimeRecoveryStartupGate(sample('29999999999'), ingressPath)).toEqual({ kind: 'waiting', remaining_ms: 1, budget: successor });
+      expect(repository.getRuntimeRecoveryStartupGate(sample('30000000000'), ingressPath)).toEqual({ kind: 'ready', budget: successor });
+      expect(() => repository.consumeRuntimeRecoveryRestartTicket(randomUUID(), sample('30000000000'), ingressPath)).toThrow('budget is exhausted');
+      fs.renameSync(ingressPath, `${ingressPath}.old`);
+      fs.writeFileSync(ingressPath, '');
+      expect(repository.getRuntimeRecoveryStartupGate(sample('30000000000'), ingressPath)).toMatchObject(stopped);
+    } finally {
+      for (const mock of fixtures) mock.mockRestore();
+      successorKey?.fill(0);
+      key.fill(0);
+      repository.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 test('only continuous healthy samples from one physical owner and kernel clock reset tickets', () => {
   const repository = ConfigRepository.open(':memory:'); const owner = randomUUID();

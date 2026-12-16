@@ -85,7 +85,9 @@ import type { PreparedCommitCommand } from './prepared-command';
 import { readActiveRevision } from './current-revision';
 import { validateOperationRelations } from './operation-relations';
 import { readSchemaObjectFingerprint } from './schema-fingerprint';
-import { CURRENT_RUNTIME_EPOCH, readRuntimeEpoch } from './runtime-cutover';
+import { CURRENT_RUNTIME_EPOCH, readRuntimeEpoch, type ColdStartResult } from './runtime-cutover';
+import { recoverInterruptedPublication } from './interrupted-publication';
+import { bindIngressLock, readCheckedIngressLockBinding, type IngressLockFileIdentity } from './ingress-lock-binding';
 import {
   assertPublicationLaunchDebtSettled,
   bindPreparedWorkerLaunch,
@@ -105,7 +107,7 @@ import {
   type WorkerLaunchExitEvidence,
   type WorkerLaunchIdentity,
 } from './worker-launch-store';
-import type { ProcessLifetimeGuardFacts } from '../supervision/process-lifetime-guard';
+import type { ProcessLifetimeGuardFacts, ProcessLifetimeRetirementFence } from '../supervision/process-lifetime-guard';
 import type { AdmissionSet } from '../ingress/admission-set';
 import * as inPlacePublicationStore from './in-place-publication-store';
 import {
@@ -267,6 +269,13 @@ export class ConfigRepository {
       };
       if (removed.size === 0) return;
       const protection = readManagementProtection(this.db);
+      const owner = readPublicationOwner(this.db)?.operation;
+      if (owner?.state === 'draining' || (owner?.state === 'publishing' && owner.prepare_started)) {
+        if (protection.selectedProvider !== null && !available.has(protection.selectedProvider)) {
+          throw new ConfigRepositoryError('invalid_configuration', 'prepared publication requires the protected management provider');
+        }
+        return;
+      }
       const provider = protection.selectedProvider !== null && available.has(protection.selectedProvider)
         ? protection.selectedProvider : null;
       const now = Date.now(), operationId = randomUUID();
@@ -336,6 +345,29 @@ export class ConfigRepository {
 
   getRuntimeEpoch(): number {
     return runRepositoryAction(() => readRuntimeEpoch(this.db));
+  }
+
+  bindIngressLock(path: string, expected?: IngressLockFileIdentity): void {
+    return runRepositoryAction(() => this.mutationTransaction(() => bindIngressLock(this.db, path, expected)));
+  }
+
+  assertIngressLockForStartup(path: string): void {
+    const mismatch = runRepositoryAction(() => withConsistentRead(this.db, () => {
+      const operation = readPublicationOwner(this.db)?.operation;
+      return (operation?.state === 'publishing' || operation?.state === 'draining') &&
+        readCheckedIngressLockBinding(this.db, path, operation.mutation_id, operation.drain_recovery_generation) === 'ingress_lock_mismatch';
+    }));
+    if (mismatch) throw new ConfigRepositoryError('invalid_operation', 'startup ingress lock does not match the interrupted publication');
+  }
+
+  /** Bootstrap storage endpoint. The caller holds the exclusive instance locks. */
+  recoverInterruptedPublication(ingressLockPath: string): ColdStartResult {
+    const fences: ProcessLifetimeRetirementFence[] = [];
+    try {
+      return runRepositoryAction(() => this.mutationTransaction(() => recoverInterruptedPublication(this.db, ingressLockPath, fences)));
+    } finally {
+      for (const fence of fences) fence.close();
+    }
   }
 
   getMenuLayout() {

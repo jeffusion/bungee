@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { ConfigurationAggregate, Sha256Digest } from '@jeffusion/bungee-types';
-import type { CommitConfigurationResult, ConfigurationOperationState,
+import type { ActiveConfigurationPublication, CommitConfigurationResult, ConfigurationOperationState,
   ConfigurationResult, RepositorySnapshot } from '../config-storage';
 import { ConfigRepositoryError } from '../config-storage';
 import { validateMutationId } from '../config-storage/repository-validation';
 import { hashConfigurationContent, hashConfigurationRequest } from '../config-storage/content-hash';
 import type { PreparedConfigurationPublication } from '../config-storage/config-repository';
+import type { ColdStartResult } from '../config-storage/runtime-cutover';
 import { ConfigurationStorageResultUnknownError } from '../config-storage/storage-protocol';
 import { parseNormalizeCompileAggregate } from '../config-storage/aggregate';
 import { isPluginName } from '../config-storage/plugin-name';
@@ -18,7 +19,7 @@ import { logger } from '../logger';
 import { serializeErrorChain } from './error-chain';
 import { isLowercaseUuid } from '../config-storage/validation';
 import { buildRouteBodyPlans } from './route-body-plan';
-import { publicationCleanup, runtimeHealthSnapshot, type ConfigControlRuntimeHealth } from './runtime-status';
+import { coldStartSnapshot, publicationCleanup, runtimeHealthSnapshot, type ConfigControlRuntimeHealth } from './runtime-status';
 export type { ConfigControlRuntimeHealth } from './runtime-status';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' } as const;
@@ -105,10 +106,13 @@ export type ConfigControlApiOptions = {
   readonly isRecoveryReady?: () => boolean;
   readonly isCleanupRecoveryReady?: () => boolean;
   readonly requestCleanupRecovery?: (requestId:string,mutationId:string,revision:number)=>Promise<import('../config-storage/retirement-store').PublicationRetirementRetry>;
-  readonly runtimePublicationEvidence?: () => {
+  readonly runtimePublicationEvidence?: (owner?: ActiveConfigurationPublication | null) => {
     readonly serving_complete: boolean;
     readonly serving_revision: number | null;
+    readonly serving_worker_count?: number | null;
+    readonly blocking_reason?: string | null;
   };
+  readonly coldStart?: ColdStartResult | null;
   readonly runtimeHealth?: () => ConfigControlRuntimeHealth | Promise<ConfigControlRuntimeHealth>;
   readonly retirementDeadline?: (bootId: string, deadlineNs: string) => number | null;
 };
@@ -1272,9 +1276,9 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
           const retirement = currentOperation === null ? null : await repositoryCall(() =>
             serializedOptions.repository.getPublicationRetirement?.(currentOperation.operation.mutation_id) ?? null);
           const health = runtimeHealthSnapshot(await serializedOptions.runtimeHealth?.() ?? null);
-          const evidence = serializedOptions.runtimePublicationEvidence?.()
+          const evidence = serializedOptions.runtimePublicationEvidence?.(owner)
             ?? { serving_complete: false, serving_revision: null };
-          return json({ config: snapshot.aggregate, revision: snapshot.revision, content_hash: snapshot.content_hash,
+          return noStore(json({ config: snapshot.aggregate, revision: snapshot.revision, content_hash: snapshot.content_hash,
             workers: serializedOptions.admission.snapshot().map(runtimeWorker),
             health,
             publication: {
@@ -1291,14 +1295,21 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
               serving_complete: evidence.serving_complete,
               serving_revision: evidence.serving_revision,
               target_revision: snapshot!.revision,
-              blocking_reason: serializedOptions.publicationBlockingReason?.() ?? (owner !== null ? 'active_publication_in_progress' : null),
+              ...(evidence.serving_worker_count === undefined && serializedOptions.coldStart === undefined ? {} : {
+                serving_worker_count: evidence.serving_worker_count ?? null,
+                target_worker_count: serializedOptions.workerCount,
+                cold_start: coldStartSnapshot(serializedOptions.coldStart ?? null),
+              }),
+              blocking_reason: evidence.blocking_reason ?? serializedOptions.publicationBlockingReason?.()
+                ?? (owner !== null ? 'active_publication_in_progress' : null),
             },
-          });
+          }));
         }
         if (path === '/api/runtime/routes' && request.method === 'GET') {
+          const evidence = serializedOptions.runtimePublicationEvidence?.();
           return json({ schema: 'bungee-route-body-plan-v1', source: 'committed_configuration',
             revision: snapshot.revision, content_hash: snapshot.content_hash,
-            publication: serializedOptions.runtimePublicationEvidence?.() ?? { serving_complete: false, serving_revision: null },
+            publication: { serving_complete: evidence?.serving_complete ?? false, serving_revision: evidence?.serving_revision ?? null },
             routes: buildRouteBodyPlans(snapshot.aggregate) });
         }
         if (path === '/api/runtime/upstreams' && request.method === 'GET') {

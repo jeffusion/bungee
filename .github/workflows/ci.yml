@@ -242,6 +242,12 @@ jobs:
             test -s /tmp/ci-bungee.db
           '
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+      - name: Verify recovery after SIGKILL during publication
+        run: bun --no-env-file tests/manual/docker-interrupted-publication.ts --image bungee:ci-check
+
   proof:
     needs: [plan, test, docker]
     if: always()

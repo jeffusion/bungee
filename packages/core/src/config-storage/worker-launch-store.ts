@@ -508,6 +508,12 @@ export function readWorkerLaunch(db: Database, workerInstanceId: string): Worker
   return row === null ? null : launchFromRow(db, row);
 }
 
+export function readCurrentWorkerLaunch(db: Database, workerInstanceId: string): WorkerLaunch | null {
+  const row = sqliteGet<IntentRow, [string]>(db, `${INTENT_SELECT} WHERE worker_instance_id=?
+    AND runtime_epoch=${CURRENT_RUNTIME_EPOCH}`, workerInstanceId);
+  return row === null ? null : launchFromRow(db, row);
+}
+
 /** The trusted controller has authenticated failed cleanup and proved the exact original guard free. */
 export function recordWorkerLaunchCapacityReclaimed(
   db: Database, workerInstanceId: string, guard: ProcessLifetimeGuardFacts, updatedAt: number,

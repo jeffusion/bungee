@@ -191,6 +191,7 @@ export type PublicationFailure = {
 export type StartupPublicationOutcome =
   | { readonly kind: 'startup_ready'; readonly serving: readonly ServingConfigWorker[] }
   | { readonly kind: 'startup_degraded'; readonly http_status: 202; readonly error_code: 'old_worker_drain_failed' | 'control_readiness_failed' | 'admission_outcome_unknown';
+      readonly cause?: unknown;
       readonly recovery_disposition: PublicationRecoveryDisposition;
       readonly failures: readonly PublicationFailure[]; readonly serving: readonly ServingConfigWorker[] }
   | { readonly kind: 'startup_failed'; readonly failures: readonly PublicationFailure[];

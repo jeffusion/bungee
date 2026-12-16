@@ -1,4 +1,25 @@
 import type { PublicationRetirement } from '../config-storage/retirement-store';
+import type { ColdStartResult } from '../config-storage/runtime-cutover';
+
+const COLD_START_REASONS = new Set([
+  'ingress_instance_held', 'ingress_lock_unverified', 'ingress_lock_unbound', 'ingress_lock_mismatch',
+  'ingress_lock_not_held', 'host_recovery_proof_missing', 'host_recovery_key_unavailable', 'host_recovery_proof_invalid',
+  'unsupported_platform', 'no_current_interrupted_publication', 'in_place_publication_pending',
+  'recovery_pending', 'other_retirement_pending', 'publication_evidence_incomplete', 'publication_evidence_invalid',
+  'worker_evidence_conflict', 'worker_cleanup_failed', 'worker_evidence_missing', 'worker_reservation_pending',
+  'worker_admission_missing', 'worker_descriptor_conflict', 'worker_descriptor_invalid',
+  'worker_descriptor_key_unavailable', 'worker_descriptor_missing',
+  'other_worker_launch_pending', 'guard_domain_unavailable', 'worker_guard_live', 'worker_guard_changed',
+  'worker_guard_missing', 'worker_guard_replaced', 'worker_guard_domain', 'worker_guard_filesystem',
+  'worker_guard_io', 'worker_guard_malformed',
+]);
+
+export function coldStartSnapshot(value: ColdStartResult | null): ColdStartResult | null {
+  if (value === null) return null;
+  const { status, reason_code, revision, runtime_epoch, worker_count } = value;
+  return { status, reason_code: reason_code === null || COLD_START_REASONS.has(reason_code) ? reason_code : 'unclassified',
+    revision, runtime_epoch, worker_count };
+}
 
 export type ConfigControlRuntimeHealth = Readonly<{
   observed_at: number;

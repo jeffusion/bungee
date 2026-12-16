@@ -3,7 +3,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DEFAULT_PUBLICATION_POLICY, type ConfigurationAggregate, type Sha256Digest } from '@jeffusion/bungee-types';
-import { ConfigRepository } from '../../../src/config-storage';
+import { ConfigRepository, ConfigRepositoryError } from '../../../src/config-storage';
 import {
   MasterConfigPublicationCoordinator as BaseMasterConfigPublicationCoordinator,
   type MasterConfigPublicationCoordinatorOptions,
@@ -706,12 +706,16 @@ describe('MasterConfigPublicationCoordinator', () => {
       messageListeners.size === 0 && exitListeners.size === 0)).toBeTrue();
   });
 
-  test('commits the exact ready current set before reporting startup ready', async () => {
+  test.each(['committed', 'storage failure', 'ack lost', 'ack and recording failed'] as const)('retains current admission after commit with %s', async (stage) => {
     // Given
     const { repository } = readonlyStartupRepository();
     const events: string[] = [];
     const admission = new FakeAdmissionController(events);
     const factory = new FakeFactory(events);
+    const corruption = new ConfigRepositoryError('schema_corrupt', 'cannot record admitted launch');
+    const lostAck = new Error('acknowledgement lost', { cause: corruption });
+    if (stage === 'ack lost' || stage === 'ack and recording failed') admission.afterCommit = () => { throw lostAck; };
+    if (stage === 'storage failure' || stage === 'ack and recording failed') factory.markCommitted = () => { throw corruption; };
     const coordinator = new MasterConfigPublicationCoordinator({
       repository, workerFactory: factory, workerCount: 1, admission,
       clock: { now: () => CREATED_AT + 100 }, startupApplyTimeoutMs: 100, drainTimeoutMs: 100,
@@ -730,7 +734,20 @@ describe('MasterConfigPublicationCoordinator', () => {
     const outcome = await pending;
 
     // Then
-    expect(outcome.kind).toBe('startup_ready');
+    if (stage === 'ack lost') {
+      if (outcome.kind !== 'startup_degraded') throw new Error('lost the unconfirmed admission');
+      expect(outcome.cause).toBe(lostAck);
+    } else if (stage !== 'committed') {
+      if (outcome.kind !== 'startup_outcome_unknown') throw new Error('lost the post-commit storage error');
+      if (stage === 'storage failure') expect(outcome.error).toBe(corruption);
+      else {
+        if (!(outcome.error instanceof AggregateError)) throw new Error('lost admission or launch recording error');
+        expect(outcome.error.errors).toEqual([lostAck, corruption]);
+      }
+      expect(outcome.serving[0]?.process).toBe(worker);
+      expect(outcome.pending).toEqual([]);
+    } else expect(outcome.kind).toBe('startup_ready');
+    expect(events.some(event => event.startsWith('terminate:'))).toBeFalse();
     expect(events.filter((event) => event === 'prepare' || event === 'commit' || event.startsWith('ready:')))
       .toEqual([`ready:${worker.pid}`, 'prepare', 'commit']);
     expect(admission.registry.select()?.process).toBe(worker);

@@ -40,10 +40,21 @@ services:
       - data:/usr/app/data
       - logs:/usr/app/logs
 
+      # Optional Linux host reboot recovery. Provision a unique host-local key
+      # before enabling this mount. See docs/architecture/runtime.md.
+      # - type: bind
+      #   source: /etc/bungee/recovery-host-key
+      #   target: /run/secrets/bungee-recovery-host-key
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+
       # Optional: Mount .env file for secrets
       # - ./.env:/usr/app/.env:ro
 
     restart: unless-stopped
+    # Allow the default 5-minute drain plus worker exit and storage shutdown.
+    stop_grace_period: 6m
 
     # Health check using custom script (built into image)
     healthcheck:
