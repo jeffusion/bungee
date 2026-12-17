@@ -19,7 +19,12 @@ import { isSqliteBusyError } from '../../src/config-storage/sqlite-errors';
 import { canonicalJson } from '../../src/config-storage/content-hash';
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
 import { readRepositorySnapshot, verifyAndReadRepositorySnapshot, verifyRepositoryIntegrity } from '../../src/config-storage/repository-snapshot';
-import { appendServingSnapshot } from '../../src/config-storage/serving-snapshot';
+import { appendServingSnapshot, getServingSnapshot } from '../../src/config-storage/serving-snapshot';
+import { claimPublicationTarget } from '../../src/config-storage/active-publication';
+import { commitTransaction } from '../../src/config-storage/commit-transaction';
+import { finalizeOfflineOperation } from '../../src/config-storage/operation-store';
+import { prepareCommitCommand } from '../../src/config-storage/prepared-command';
+import { resolveRedactionActions } from '@jeffusion/bungee-types/redaction';
 import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
@@ -521,6 +526,286 @@ describe('ConfigRepository initialization and migration', () => {
       expect(settled.getSnapshot().revision).toBe(3);
       expect(settled.getSnapshot().aggregate.plugin_activations).toEqual(explicitSave ? [] : [{ plugin_name: 'request-logs' }]);
     } finally { settled.close(); }
+  });
+
+  const REDACTION_CATALOG_HASH = `sha256:${'e'.repeat(64)}` as const;
+  const PENDING_ROUTE_ENDPOINT = '30000000-0000-4000-8000-000000000003';
+  interface InlineRule { type: 'literal' | 'regex'; pattern: string; replacement?: string }
+  interface BoundAction { ruleId: string; replacement?: string }
+  const inlineRule = (type: InlineRule['type'], pattern: string, replacement?: string): InlineRule =>
+    (replacement === undefined ? { type, pattern } : { type, pattern, replacement });
+  // Every occurrence is its own object: a configuration graph may not alias values.
+  const account = (): InlineRule => inlineRule('regex', 'acct-[0-9]+', '[ACCOUNT]');
+  const secret = (): InlineRule => inlineRule('literal', '内部项目代号');
+  const ACCOUNT: InlineRule = account();
+  const SECRET: InlineRule = secret();
+  const effective = (rule: InlineRule): InlineRule => ({ ...rule, replacement: rule.replacement ?? '[REDACTED]' });
+  const actionsOf = (binding: { readonly options?: Record<string, unknown> }): BoundAction[] =>
+    (binding.options as { actions: BoundAction[] }).actions;
+
+  /**
+   * A schema 13 database. Inline rule bindings are still the persisted format; `owner` leaves a claimed
+   * publication behind: `current` froze a revision without inline rules, `historical` one that still had them.
+   */
+  function inlineRedactionFixture(state: { routeOptions?: Record<string, unknown> | null; routeEnabled?: boolean;
+    owner?: 'current' | 'historical' } = {}) {
+    const db = new Database(':memory:', { strict: true });
+    try {
+      db.run('PRAGMA foreign_keys=ON');
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 17));
+      const compile = (input: unknown) => {
+        const parsed = parseNormalizeCompileAggregate(input);
+        if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+        return parsed.value;
+      };
+      const commit = (input: unknown, mutationId: string, targetSlots: readonly number[], offline = false) => {
+        const current = readRepositorySnapshot(db);
+        const prepared = prepareCommitCommand({ mutation_id: mutationId, expected_revision: current.revision,
+          aggregate: compile(input), kind: 'config', created_at: current.revision, target_worker_slots: targetSlots });
+        // An offline commit records its offline identity beside the request hash.
+        const command = offline ? { ...prepared, managementProvider: null,
+          requestHash: hashConfigurationRequest({ kind: prepared.kind, expected_revision: prepared.expectedRevision,
+            aggregate: prepared.aggregate, target_worker_slots: prepared.targetSlots, offline_management: true }) } : prepared;
+        db.transaction(() => {
+          commitTransaction(db, command, {}, current, offline);
+          if (targetSlots.length === 0) finalizeOfflineOperation(db, mutationId, current.revision);
+        }).immediate();
+      };
+      const binding = (n: number, position: number, options?: Record<string, unknown>, enabled = true) => ({
+        id: `41000000-0000-4000-8000-${String(n).padStart(12, '0')}`, position, name: 'request-body-redaction',
+        ...(options === undefined ? {} : { options }), enabled,
+      });
+      const logging = { body: { enabled: true, max_size: 2048, retention_days: 3 } };
+      const inlineInput = {
+        plugin_activations: [{ plugin_name: 'request-body-redaction' }],
+        logical_configuration: {
+          logging,
+          services: [{ id: IDS.service, position: 0, name: 'primary',
+            endpoints: [{ id: IDS.serviceUpstream, position: 0, target: 'https://service.example.com', plugins: [binding(1, 0, { rules: [secret(), account()] })] }],
+            plugins: [{ id: IDS.serviceBinding, position: 0, name: 'audit', options: { level: 'info' }, enabled: true },
+              binding(2, 1, { rules: [account(), secret(), secret()] }, false)] }],
+          routes: [
+            { id: IDS.serviceRoute, position: 0, path: '/service',
+              endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com',
+                plugins: [binding(4, 0, { rules: [inlineRule('regex', 'x+', '')] })] }],
+              plugins: [binding(3, 0, state.routeOptions === null ? undefined : state.routeOptions ?? { rules: [secret()] }, state.routeEnabled ?? true)] },
+            // Attached but disabled without rules: a route that is still pending setup.
+            { id: IDS.directRoute, position: 1, path: '/pending',
+              endpoints: [{ id: PENDING_ROUTE_ENDPOINT, position: 0, target: 'https://pending.example.com' }],
+              plugins: [binding(5, 0, undefined, false)] },
+          ],
+          plugins: [],
+        },
+      };
+      const pendingInput = {
+        plugin_activations: [{ plugin_name: 'request-body-redaction' }],
+        logical_configuration: {
+          logging,
+          services: [{ id: IDS.service, position: 0, name: 'primary',
+            endpoints: [{ id: IDS.serviceUpstream, position: 0, target: 'https://service.example.com' }],
+            plugins: [{ id: IDS.serviceBinding, position: 0, name: 'audit', options: { level: 'info' }, enabled: true },
+              binding(2, 1, undefined, false)] }],
+          routes: [
+            { id: IDS.serviceRoute, position: 0, path: '/service',
+              endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com' }],
+              plugins: [binding(3, 0, undefined, false)] },
+            { id: IDS.directRoute, position: 1, path: '/pending',
+              endpoints: [{ id: PENDING_ROUTE_ENDPOINT, position: 0, target: 'https://pending.example.com' }],
+              plugins: [binding(5, 0, undefined, false)] },
+          ],
+          plugins: [],
+        },
+      };
+      if (state.owner === 'current') {
+        commit(pendingInput, 'claimed-before', [0]);
+        claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 2);
+        commit(inlineInput, 'inline-after', []);
+      } else if (state.owner === 'historical') {
+        commit(inlineInput, 'inline-redaction', [0]);
+        // The claim persists its ledger rows and only refuses to hand a historical snapshot out; this is the
+        // state an executable that still loaded the old format leaves behind.
+        expect(() => claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 1))
+          .toThrow('current configuration schema');
+        commit(pendingInput, 'pending-after', [], true);
+      } else {
+        commit(inlineInput, 'inline-redaction', []);
+      }
+      const beforeUpgrade = readRepositorySnapshot(db);
+      appendServingSnapshot(db, beforeUpgrade, REDACTION_CATALOG_HASH);
+      return { db, beforeUpgrade };
+    } catch (error) {
+      db.close(true);
+      throw error;
+    }
+  }
+
+  test('lifts inline redaction rules into the rule catalog once and keeps bindings, history and identities', () => {
+    const { db, beforeUpgrade } = inlineRedactionFixture();
+    try {
+      const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
+      const snapshots = db.query('SELECT * FROM configuration_serving_snapshots').all();
+      migrateConfigurationDatabase(db);
+      const upgraded = readRepositorySnapshot(db);
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      expect(upgraded.revision).toBe(3);
+      expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
+      const { services, routes, logging } = upgraded.aggregate.logical_configuration;
+      const catalog = logging!.redaction!;
+      const definitions = (binding: { readonly options?: Record<string, unknown> }): InlineRule[] =>
+        resolveRedactionActions(catalog, actionsOf(binding))!
+          .map(({ type, pattern, replacement }) => ({ type, pattern, replacement: replacement ?? '[REDACTED]' }));
+
+      // Each binding keeps its own order, repeats and replacements; equal definitions stay independent entries.
+      expect(definitions(services[0]!.endpoints[0]!.plugins[0]!)).toEqual([effective(SECRET), effective(ACCOUNT)]);
+      expect(definitions(services[0]!.plugins[1]!)).toEqual([effective(ACCOUNT), effective(SECRET), effective(SECRET)]);
+      expect(definitions(routes[0]!.plugins[0]!)).toEqual([effective(SECRET)]);
+      expect(definitions(routes[0]!.endpoints![0]!.plugins[0]!)).toEqual([effective(inlineRule('regex', 'x+', ''))]);
+      expect(actionsOf(services[0]!.endpoints[0]!.plugins[0]!)).toEqual([
+        { ruleId: expect.any(String) },
+        { ruleId: expect.any(String), replacement: '[ACCOUNT]' },
+      ]);
+      expect(actionsOf(routes[0]!.plugins[0]!)).toEqual([{ ruleId: expect.any(String) }]);
+      expect(actionsOf(routes[0]!.endpoints![0]!.plugins[0]!)).toEqual([{ ruleId: expect.any(String), replacement: '' }]);
+      expect(routes[1]!.plugins).toEqual([{ id: '41000000-0000-4000-8000-000000000005', position: 0, name: 'request-body-redaction', enabled: false }]);
+      expect(services[0]!.plugins).toEqual([
+        { id: IDS.serviceBinding, position: 0, name: 'audit', options: { level: 'info' }, enabled: true },
+        { id: '41000000-0000-4000-8000-000000000002', position: 1, name: 'request-body-redaction', enabled: false,
+          options: { actions: [
+            { ruleId: expect.any(String), replacement: '[ACCOUNT]' },
+            { ruleId: expect.any(String) },
+            { ruleId: expect.any(String) },
+          ] } },
+      ]);
+      const actionIds = [services[0]!.endpoints[0]!.plugins[0]!, services[0]!.plugins[1]!, routes[0]!.plugins[0]!, routes[0]!.endpoints![0]!.plugins[0]!]
+        .flatMap(binding => actionsOf(binding).map(({ ruleId }) => ruleId));
+      // Bindings never borrow each other's entries.
+      expect(actionIds).toHaveLength(7);
+      expect(new Set(actionIds)).toEqual(new Set(catalog.rules.map(({ id }) => id)));
+      expect(logging).toEqual({ body: { enabled: true, max_size: 2048, retention_days: 3 }, redaction: catalog });
+      expect(catalog.logRuleIds).toEqual([]);
+      expect(catalog.rules).toHaveLength(7);
+      expect(new Set(catalog.rules.map(({ id }) => id)).size).toBe(7);
+      expect(catalog.rules.every(({ id }) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))).toBe(true);
+      expect(catalog.rules.map(({ name }) => name)).toEqual(['Rule 1', 'Rule 2', 'Rule 3', 'Rule 4', 'Rule 5', 'Rule 6', 'Rule 7']);
+      expect(catalog.rules[0]).toMatchObject({ name: 'Rule 1', type: 'regex', pattern: 'acct-[0-9]+' });
+      expect(catalog.rules.every(rule => Object.keys(rule).every(key => ['id', 'name', 'type', 'pattern'].includes(key)))).toBe(true);
+
+      // Earlier revisions stay auditable bytes and never load as the current configuration.
+      expect(db.query('SELECT * FROM configuration_revisions WHERE revision<=2 ORDER BY revision').all()).toEqual(history);
+      expect(db.query('SELECT * FROM configuration_serving_snapshots').all()).toEqual(snapshots);
+      expect(() => getServingSnapshot(db, { revision: 2, content_hash: beforeUpgrade.content_hash, plugin_catalog_hash: REDACTION_CATALOG_HASH }))
+        .toThrow('current configuration schema');
+      migrateConfigurationDatabase(db);
+      expect(readRepositorySnapshot(db)).toEqual(upgraded);
+      expect(db.query('SELECT count(*) AS count FROM configuration_operations').get()).toEqual({ count: 2 });
+      verifyRepositoryIntegrity(db);
+    } finally { db.close(true); }
+  });
+
+  test('keeps a binding that is pending setup and its revision, even while a publication is unfinished', () => {
+    const db = new Database(':memory:', { strict: true });
+    try {
+      db.run('PRAGMA foreign_keys=ON');
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 17));
+      const before = readRepositorySnapshot(db);
+      const prepared = prepareCommitCommand({ mutation_id: 'pending-setup', expected_revision: before.revision, kind: 'config',
+        created_at: 1, target_worker_slots: [0], aggregate: { ...EMPTY_AGGREGATE, plugin_activations: [{ plugin_name: 'request-body-redaction' }],
+          logical_configuration: { services: [], plugins: [], routes: [{ id: IDS.serviceRoute, position: 0, path: '/service',
+            endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com' }],
+            plugins: [{ id: IDS.routeBinding, position: 0, name: 'request-body-redaction', enabled: false }] }] } } });
+      db.transaction(() => commitTransaction(db, prepared, {}, before)).immediate();
+      const claimed = claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 2);
+
+      // A disabled binding without rules is pending setup in every format, never a historical one.
+      migrateConfigurationDatabase(db);
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      expect(readRepositorySnapshot(db)).toEqual(claimed!.snapshot);
+      expect(getServingSnapshot(db, { revision: 2, content_hash: claimed!.snapshot.content_hash, plugin_catalog_hash: REDACTION_CATALOG_HASH })!.aggregate)
+        .toEqual(claimed!.snapshot.aggregate);
+    } finally { db.close(true); }
+  });
+
+  test('clears a disabled binding with empty inline rules and commits that change without a catalog', () => {
+    const db = new Database(':memory:', { strict: true });
+    try {
+      db.run('PRAGMA foreign_keys=ON');
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 17));
+      const before = readRepositorySnapshot(db);
+      const aggregate = parseNormalizeCompileAggregate({ plugin_activations: [], logical_configuration: {
+        logging: { body: { enabled: true, max_size: 2048, retention_days: 3 } },
+        services: [{ id: IDS.service, position: 0, name: 'primary',
+          endpoints: [{ id: IDS.serviceUpstream, position: 0, target: 'https://service.example.com' }],
+          plugins: [{ id: IDS.serviceBinding, position: 0, name: 'request-body-redaction', enabled: false, options: { rules: [] } }] }],
+        plugins: [],
+        routes: [{ id: IDS.serviceRoute, position: 0, path: '/service',
+          endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com' }],
+          plugins: [{ id: IDS.routeBinding, position: 0, name: 'request-body-redaction', enabled: false, options: { rules: [], note: 'kept' } }] }] } });
+      if (!aggregate.ok) throw new Error(JSON.stringify(aggregate.errors));
+      const prepared = prepareCommitCommand({ mutation_id: 'cleared-inline', expected_revision: before.revision,
+        aggregate: aggregate.value, kind: 'config', created_at: 1, target_worker_slots: [] });
+      db.transaction(() => {
+        commitTransaction(db, prepared, {}, before);
+        finalizeOfflineOperation(db, 'cleared-inline', 1);
+      }).immediate();
+
+      // Only `rules` leaves the bindings: they stay attached, disabled and pending setup, so this is still a new revision.
+      migrateConfigurationDatabase(db);
+      const upgraded = readRepositorySnapshot(db);
+      expect(upgraded.revision).toBe(3);
+      const logical = upgraded.aggregate.logical_configuration;
+      expect(logical.logging).toEqual({ body: { enabled: true, max_size: 2048, retention_days: 3 } });
+      expect(logical.routes[0]!.plugins).toEqual([{ id: IDS.routeBinding, position: 0, name: 'request-body-redaction', enabled: false, options: { note: 'kept' } }]);
+      expect(logical.services[0]!.plugins).toEqual([{ id: IDS.serviceBinding, position: 0, name: 'request-body-redaction', enabled: false }]);
+      migrateConfigurationDatabase(db);
+      expect(readRepositorySnapshot(db)).toEqual(upgraded);
+      expect(db.query('SELECT count(*) AS count FROM configuration_operations').get()).toEqual({ count: 2 });
+    } finally { db.close(true); }
+  });
+
+  test('rolls back the rule catalog conversion, bindings and migration marker together', () => {
+    const { db, beforeUpgrade } = inlineRedactionFixture();
+    try {
+      expect(() => migrateConfigurationDatabase(db, undefined, { faultInjection(stage) { if (stage === 'after_targets') throw new Error('conversion interrupted'); } }))
+        .toThrow('configuration migration failed');
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+      expect(readRepositorySnapshot(db)).toEqual(beforeUpgrade);
+      const options = db.query<{ options_json: string }, []>("SELECT options_json FROM plugin_bindings WHERE plugin_name='request-body-redaction' AND options_json IS NOT NULL").all();
+      expect(options).toHaveLength(4);
+      expect(options.every(row => row.options_json.includes('"rules"'))).toBe(true);
+      expect(db.query('SELECT count(*) AS count FROM configuration_operations').get()).toEqual({ count: 1 });
+      migrateConfigurationDatabase(db);
+      expect(readRepositorySnapshot(db).revision).toBe(3);
+    } finally { db.close(true); }
+  });
+
+  test('refuses unusable inline rules and an unfinished publication without changing the old schema', () => {
+    // An enabled binding has nothing to run without inline rules, whatever else its options hold.
+    for (const routeOptions of [{ rules: [] }, {}, null,
+      { rules: [secret()], ruleIds: ['cb4eacc4-06c6-43e0-ad86-f445ee29d0cc'] },
+      { rules: [inlineRule('regex', '(acct-)', '$2')] }]) {
+      const unusable = inlineRedactionFixture({ routeOptions });
+      try {
+        expect(() => migrateConfigurationDatabase(unusable.db)).toThrow('binding 41000000-0000-4000-8000-000000000003');
+        expect(unusable.db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+        expect(readRepositorySnapshot(unusable.db)).toEqual(unusable.beforeUpgrade);
+      } finally { unusable.db.close(true); }
+    }
+    const claimed = inlineRedactionFixture({ owner: 'current' });
+    try {
+      expect(() => migrateConfigurationDatabase(claimed.db)).toThrow('publication claimed-before (committed)');
+      expect(claimed.db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+      expect(readRepositorySnapshot(claimed.db)).toEqual(claimed.beforeUpgrade);
+    } finally { claimed.db.close(true); }
+  });
+
+  test('refuses to resume a publication whose frozen snapshot predates the rule catalog', () => {
+    const { db } = inlineRedactionFixture({ owner: 'historical' });
+    try {
+      expect(readRepositorySnapshot(db).revision).toBe(3);
+      expect(() => migrateConfigurationDatabase(db)).toThrow('publication inline-redaction (committed)');
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+      expect(readRepositorySnapshot(db).revision).toBe(3);
+    } finally { db.close(true); }
   });
 
   test.each([1, 16 * 1024 * 1024, 100 * 1024 * 1024])('persists WS message bytes %p through export snapshots and reopening', (limit) => {

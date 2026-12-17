@@ -10,6 +10,7 @@
       "@jeffusion/bungee-core/plugin": ["packages/core/src/gateway/plugin.ts"],
       "@jeffusion/bungee-types": ["packages/types/src/index.ts"],
       "@jeffusion/bungee-types/types": ["packages/types/src/types.ts"],
+      "@jeffusion/bungee-types/redaction": ["packages/types/src/redaction.ts"],
       "@jeffusion/bungee-types/daemon-file": ["packages/types/src/daemon-file.ts"],
       "@jeffusion/bungee-llms": ["packages/llms/src/index.ts"],
       "@jeffusion/bungee-llms/plugin-api": ["packages/llms/src/plugin-api.ts"],

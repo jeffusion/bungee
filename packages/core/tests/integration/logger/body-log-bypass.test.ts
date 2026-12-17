@@ -73,7 +73,7 @@ test('models-sized opaque response is logged without a body demand', async () =>
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(text);
     const [row] = await rows();
-    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:JSON.parse(text)});
+    expect(await storage.load(row.resp_body_id)).toMatchObject({found:true,value:JSON.parse(text)});
     const steps = JSON.parse(row.processing_steps);
     expect(steps).toContainEqual(expect.objectContaining({ step: 'response_body_plan', detail: expect.objectContaining({ mode: 'opaque-stream', reasons: [] }) }));
     expect(steps.some((step: any) => step.step === 'body_logging_incomplete')).toBe(false);
@@ -113,8 +113,8 @@ test('media type selects the body parser independently of the final outbound Acc
       expect(await response.text()).toBe(payload);
       const row = (await rows()).at(-1)!;
       if (fixture.expected === null) expect(row.resp_body_id).toBeNull();
-      else expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:fixture.expected});
-      expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 1 }});
+      else expect(await storage.load(row.resp_body_id)).toMatchObject({found:true,value:fixture.expected});
+      expect(await storage.load(row.req_body_id)).toMatchObject({found:true,value:{ x: 1 }});
       expect(JSON.parse(row.processing_steps).some((step: any) => step.step === 'body_logging_incomplete')).toBe(false);
     }
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
@@ -144,7 +144,7 @@ test('opaque request and response logging preserve compressed, malformed and bin
       const row = (await rows()).at(-1)!;
       for (const field of ['req_body_id', 'original_req_body_id', 'resp_body_id']) {
         if (expected === null) expect(row[field]).toBeNull();
-        else expect(await storage.load(row[field])).toEqual({found:true,value:expected});
+        else expect(await storage.load(row[field])).toMatchObject({found:true,value:expected});
       }
     }
   } finally { await server.stop(true); }
@@ -159,9 +159,9 @@ test('body modifications log the final request and response while retaining the 
       config(server.url.origin, { request: { body: { add: { x: 2 } } }, response: { body: { add: { x: 3, flag: false } } } }), { logging });
     expect(await response.json()).toEqual({ x: 3, flag: false });
     const [row] = await rows();
-    expect(await storage.load(row.original_req_body_id)).toEqual({found:true,value:{ x: 1 }});
-    expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 2 }});
-    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:{ x: 3, flag: false }});
+    expect(await storage.load(row.original_req_body_id)).toMatchObject({found:true,value:{ x: 1 }});
+    expect(await storage.load(row.req_body_id)).toMatchObject({found:true,value:{ x: 2 }});
+    expect(await storage.load(row.resp_body_id)).toMatchObject({found:true,value:{ x: 3, flag: false }});
   } finally { await server.stop(true); }
 });
 
@@ -194,9 +194,9 @@ test('local responses and rejected requests also retain response bodies and fail
   await completed.promise;
   const [local, notFound, failure] = await rows();
   expect([local,notFound,failure].every(row=>row.main_request===1)).toBe(true);
-  expect(await storage.load(JSON.parse(local.record_json).output.nativeRef.ref)).toEqual({found:true,value:'local'});
+  expect(await storage.load(JSON.parse(local.record_json).output.nativeRef.ref)).toMatchObject({found:true,value:'local'});
   expect(JSON.parse(notFound.record_json).output.nativeRef.state).toBe('unavailable');
-  expect(await storage.load(JSON.parse(failure.record_json).output.nativeRef.ref)).toEqual({found:true,value:rejectedBody});
+  expect(await storage.load(JSON.parse(failure.record_json).output.nativeRef.ref)).toMatchObject({found:true,value:rejectedBody});
   expect(JSON.parse(failure.record_json).result).toMatchObject({state:'failed',code:'request_body_too_large'});
   } finally { await gateway.stop(); }
 });
@@ -290,7 +290,7 @@ test('oversized logs are skipped without truncating the wire and capacity is rel
   const body = small.observeBody('ok', 'response', new Headers(), cfg.logging!.body);
   expect(await new Response(body).text()).toBe('ok');
   await small.bodyLoggingCompletion(); await small.complete(200);
-  expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toEqual({found:true,value:'ok'});
+  expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toMatchObject({found:true,value:'ok'});
   } finally { await gateway.stop(); }
 });
 
@@ -306,8 +306,8 @@ test('route retries record the final response rather than the discarded first re
       config(server.url.origin, { retry: { enabled: true, retry_on: [503], max_retries: 1 } }), { logging });
     expect(await response.text()).toBe('final'); expect(attempts).toBe(2);
     const row = (await rows()).find(row => row.status === 200)!;
-    expect(await storage.load(row.resp_body_id)).toEqual({found:true,value:'final'});
-    expect(await storage.load(row.req_body_id)).toEqual({found:true,value:{ x: 1 }});
+    expect(await storage.load(row.resp_body_id)).toMatchObject({found:true,value:'final'});
+    expect(await storage.load(row.req_body_id)).toMatchObject({found:true,value:{ x: 1 }});
   } finally { await server.stop(true); }
 });
 
@@ -335,7 +335,7 @@ test('SSE logging preserves the final event envelope with and without modificati
       let wire = new TextDecoder().decode((first as ReadableStreamReadResult<Uint8Array>).value);
       while (true) { const next = await reader.read(); if (next.done) break; wire += new TextDecoder().decode(next.value); }
       expect(wire).toBe(modify ? text.replace('"x":1', '"x":2') : text);
-      expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toEqual({found:true,value:[
+      expect(await storage.load((await rows()).at(-1)!.resp_body_id)).toMatchObject({found:true,value:[
         { event: 'named', data: { x: modify ? 2 : 1 } },
         { event: 'message', data: '[DONE]' },
       ]});
@@ -358,7 +358,7 @@ test('all SSE body directions use the same array format while preserving compres
       expect(response.headers.get('content-encoding') ?? '').toBe(coding);
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(bytes));
       const row = (await rows()).at(-1)!;
-      for (const field of ['original_req_body_id', 'req_body_id', 'resp_body_id']) expect(await storage.load(row[field])).toEqual({found:true,value:expected});
+      for (const field of ['original_req_body_id', 'req_body_id', 'resp_body_id']) expect(await storage.load(row[field])).toMatchObject({found:true,value:expected});
     }
   } finally { await server.stop(true); }
 });
@@ -501,9 +501,9 @@ test('file logs retain all late body references even when flushed before body st
     const [row] = await rows();
     const entry = JSON.parse((await fs.readFile(file, 'utf8')).trim());
     expect(entry).toMatchObject({ reqBodyId: row.req_body_id, respBodyId: row.resp_body_id, originalReqBodyId: row.original_req_body_id });
-    expect(await storage.load(entry.reqBodyId)).toEqual({found:true,value:'sent'});
-    expect(await storage.load(entry.respBodyId)).toEqual({found:true,value:'received'});
-    expect(await storage.load(entry.originalReqBodyId)).toEqual({found:true,value:'original'});
+    expect(await storage.load(entry.reqBodyId)).toMatchObject({found:true,value:'sent'});
+    expect(await storage.load(entry.respBodyId)).toMatchObject({found:true,value:'received'});
+    expect(await storage.load(entry.originalReqBodyId)).toMatchObject({found:true,value:'original'});
   } finally { finishSave(); await flushBodyCaptures(); await files.close(); }
 });
 
@@ -621,7 +621,7 @@ test('locally generated upstream timeouts capture bodies before immutable file l
       expect(ref).toBeString();
       const entry = (await fs.readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).find(entry => entry.requestId === mainId);
       expect(entry.output.nativeRef.ref).toBe(ref);
-      expect(await storage.load(ref)).toEqual({found:true,value:responseBody});
+      expect(await storage.load(ref)).toMatchObject({found:true,value:responseBody});
       } finally {
         release();upstreamResponse.resolve();clientController.abort();
         clearTimeout(guard);

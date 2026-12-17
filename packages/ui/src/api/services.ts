@@ -1,7 +1,8 @@
 import { saveLogicalConfiguration } from './configuration-save';
+import { mergeRedactionForCommit, type RedactionCommitContext } from './redaction-commit';
 import { getConfigSnapshot } from './config';
 import { toEditorService, toV2Service, type EditorService } from './config-adapters';
-import type { ConfigurationService } from '@jeffusion/bungee-types';
+import type { ConfigurationService, RedactionCatalog } from '@jeffusion/bungee-types';
 import { cloneDeep, isEqual } from 'lodash-es';
 
 export type Service = EditorService;
@@ -54,16 +55,17 @@ export class ServicesAPI {
     return (await this.list()).find((service) => service.name === name) ?? null;
   }
 
-  static async getForEdit(name: string, id?: string): Promise<{ service: Service; baseline: ServiceBaseline } | null> {
+  static async getForEdit(name: string, id?: string): Promise<{ service: Service; baseline: ServiceBaseline; catalog?: RedactionCatalog } | null> {
     const logical = (await getConfigSnapshot()).config.logical_configuration;
     const existing = logical.services.find((service) => id === undefined ? service.name === name : service.id === id);
     if (existing === undefined) return null;
-    return { service: toEditorService(existing), baseline: structuredClone(persistedService(existing)) };
+    return { service: toEditorService(existing), baseline: structuredClone(persistedService(existing)), catalog: logical.logging?.redaction };
   }
 
-  static async create(service: Service): Promise<ServiceBaseline> {
+  static async create(service: Service, redaction?: RedactionCommitContext): Promise<ServiceBaseline> {
     // Snapshot reactive drafts before the first await.
     service = cloneDeep(service);
+    redaction = redaction ? cloneDeep(redaction) : undefined;
     const snapshot = await getConfigSnapshot();
     const logical = snapshot.config.logical_configuration;
     if (logical.services.some((candidate) => candidate.name === service.name)) {
@@ -71,17 +73,19 @@ export class ServicesAPI {
     }
     const position = logical.services.reduce((maximum, candidate) => Math.max(maximum, candidate.position), -1) + 1;
     const created = toV2Service(service, undefined, position);
+    const merged = mergeRedactionForCommit(logical, created.plugins, redaction);
     await saveLogicalConfiguration(snapshot, {
-      ...logical,
+      ...merged,
       services: [...logical.services, created],
     });
     return created;
   }
 
-  static async update(originalName: string, updatedService: Service, baseline: ServiceBaseline): Promise<ServiceBaseline> {
+  static async update(originalName: string, updatedService: Service, baseline: ServiceBaseline, redaction?: RedactionCommitContext): Promise<ServiceBaseline> {
     // Snapshot reactive drafts before the first await.
     updatedService = cloneDeep(updatedService);
     baseline = cloneDeep(baseline);
+    redaction = redaction ? cloneDeep(redaction) : undefined;
     const snapshot = await getConfigSnapshot();
     const logical = snapshot.config.logical_configuration;
     const existing = logical.services.find((service) => service.id === baseline.id);
@@ -93,8 +97,9 @@ export class ServicesAPI {
       throw new ServiceConflictError(updatedService.name);
     }
     const replacement = toV2Service(updatedService, existing, existing.position);
+    const merged = mergeRedactionForCommit(logical, replacement.plugins, redaction);
     await saveLogicalConfiguration(snapshot, {
-      ...logical,
+      ...merged,
       services: logical.services.map((service) => service.id === existing.id ? replacement : service),
     });
     return replacement;

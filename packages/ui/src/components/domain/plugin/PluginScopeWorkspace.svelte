@@ -18,7 +18,7 @@
 
   let {
     items, selectedKey, onselect, disabled = false, title, tag, showFilters = 'auto', filterThreshold,
-    labels, testId = 'plugin-scope-workspace', railFooter, children,
+    labels, testId = 'plugin-scope-workspace', filterClass = '', railFooter, children,
   }: {
     items: readonly PluginScopeItem[];
     selectedKey: string;
@@ -30,6 +30,7 @@
     filterThreshold?: number;
     labels?: Partial<PluginScopeWorkspaceLabels>;
     testId?: string;
+    filterClass?: string;
     railFooter?: Snippet;
     children: Snippet;
   } = $props();
@@ -101,7 +102,7 @@
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
             <Input id={`${uid}-search`} type="search" size="sm" class="pl-8" bind:value={search} aria-label={t('search')} placeholder={t('search')} />
           </div>
-          <SegmentedControl size="sm" stretch options={filterOptions} value={filter} ariaLabel={t('filterAria')}
+          <SegmentedControl size="sm" stretch class={filterClass} options={filterOptions} value={filter} ariaLabel={t('filterAria')}
             onchange={value => { if (value === 'all' || value === 'configured' || value === 'unconfigured') filter = value; }} />
           {#if hidden || !visible.length}
             <div class="space-y-1">

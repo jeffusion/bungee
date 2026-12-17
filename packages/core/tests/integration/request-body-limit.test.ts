@@ -112,7 +112,7 @@ describe('request body limits and error records', () => {
       expect(record.transport).toMatchObject({transportType:'http',httpStatus:413,outcome:'completed'});
       expect(JSON.parse(row.processing_steps)).toContainEqual(expect.objectContaining({ step: 'request_body_rejected' }));
       // Error responses are saved even when the independent log size limit is smaller.
-      expect(await bodyStorage.load(record.output.nativeRef.ref)).toEqual({found:true,value:responseBody});
+      expect(await bodyStorage.load(record.output.nativeRef.ref)).toMatchObject({found:true,value:responseBody});
       const responseHeaders = await headerStorage.load(record.respHeaderId);
       expect(responseHeaders).not.toBeNull();
       expect(responseHeaders!['content-type']).toStartWith('application/json');

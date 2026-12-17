@@ -16,7 +16,7 @@ import {
 } from './impl';
 import type { PluginServices } from '../plugin-services';
 import type { PluginStorage, SSEEnvelope, PluginConfigValue } from '../plugin.types';
-import type { InterceptResult, PluginPhase } from '@jeffusion/bungee-types';
+import type { InterceptResult, PluginPhase, RedactionCatalog, RedactionHit } from '@jeffusion/bungee-types';
 import type { RawResponseResult } from '../plugin-control/contracts';
 import type { GatewayBodyArguments, GatewayRequestArguments, GatewayForwardArguments, GatewayResponseRuleArguments, GatewayBodyRuleArguments, GatewayQueryRuleArguments, GatewayHeaderRuleArguments, GatewayCorsArguments, GatewayRouteInput, GatewayRouteDecision, GatewayDispatchInput, GatewayDispatchDecision, DispatchRequestInput, DispatchRequestDecision, GatewayAdmissionInput, GatewayAdmissionDecision, GatewayAdmissionSessionInput, GatewayAdmissionPrepareInput, GatewaySelectInput, GatewaySelectDecision, GatewayFailoverInput, GatewayRetryInput } from '../gateway/contracts';
 import type { WorkerRequestAdmission, PreparedAdmissionAttempt } from '../data-admission/worker';
@@ -234,6 +234,10 @@ export interface PluginScopeInfo {
  * 插件初始化上下文
  */
 export interface PluginInitContext {
+  /** Only definitions referenced by this binding, never the logging policy. */
+  readonly redactionCatalog?: RedactionCatalog;
+  /** Only available to bindings with the bodyRedaction capability. */
+  readonly recordRedaction?: (hit?: RedactionHit) => void;
   /**
    * Aborts when the worker runtime shuts down. Long-running initialization must
    * stop waiting cooperatively (pass it to I/O); it is not cleanup evidence.

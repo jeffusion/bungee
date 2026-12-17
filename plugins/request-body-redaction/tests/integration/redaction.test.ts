@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import type { AppConfig } from '@jeffusion/bungee-types';
+import type { AppConfig, RedactionRule } from '@jeffusion/bungee-types';
 import type { ControlHostContext, PluginStorage } from '@jeffusion/bungee-core/plugin';
 import type { PrecompiledHooks, ScopedPluginRegistry } from '../../../../packages/core/src/scoped-plugin-registry';
 import { createDataPlaneRuntime } from '../../../../packages/core/tests/helpers/data-plane-runtime';
@@ -46,11 +46,15 @@ test('redacts compressed JSON on the bound route and records the completed run',
     };
     expect(await readStats()).toEqual({ processedRequests: 0, redactedRequests: 0, replacements: 0, reportingIncomplete: false });
 
-    const plugin = new Redaction({ rules: [{ type: 'literal', pattern: 'case.sensitive' }] });
+    const ruleId = 'cb4eacc4-06c6-43e0-ad86-f445ee29d0cc';
+    const plugin = new Redaction({ actions: [{ ruleId }] });
     let destruction: Promise<void> | undefined;
     const destroyPlugin = () => destruction ??= plugin.onDestroy();
     cleanup.unshift(destroyPlugin);
-    await plugin.init({ config: {}, storage, logger: console });
+    await plugin.init({
+      config: {}, storage, logger: console,
+      redactionCatalog: { rules: [{ id: ruleId, name: '内部代号', type: 'literal', pattern: 'case.sensitive' }], logRuleIds: [] },
+    });
     const hooks = createPluginHooks();
     plugin.register(hooks);
     const emptyPhase: PrecompiledHooks = {
@@ -167,12 +171,16 @@ test('redacts on a service binding and cascades route rules into the service pha
       return response.json();
     };
 
-    const routePlugin = new Redaction({ rules: [{ type: 'literal', pattern: 'route.secret', replacement: 'service.secret' }] });
-    const servicePlugin = new Redaction({ rules: [{ type: 'literal', pattern: 'service.secret', replacement: '[SVC]' }] });
+    // Each binding receives only the definitions it references and carries its own ordered actions.
+    const routeRule: RedactionRule = { id: '3f2a9c14-5b6d-4e7f-9a80-1c2d3e4f5a61', name: 'route', type: 'literal', pattern: 'route.secret' };
+    const serviceRule: RedactionRule = { id: '7b8c9d0e-1f2a-4b3c-8d4e-5f60718293a4', name: 'service', type: 'literal', pattern: 'service.secret' };
+    const routePlugin = new Redaction({ actions: [{ ruleId: routeRule.id, replacement: 'service.secret' }] });
+    const servicePlugin = new Redaction({ actions: [{ ruleId: serviceRule.id, replacement: '[SVC]' }] });
     let destruction: Promise<void[]> | undefined;
     const destroyPlugins = () => destruction ??= Promise.all([routePlugin.onDestroy(), servicePlugin.onDestroy()]);
     cleanup.unshift(destroyPlugins);
-    for (const plugin of [routePlugin, servicePlugin]) await plugin.init({ config: {}, storage, logger: console });
+    await routePlugin.init({ config: {}, storage, logger: console, redactionCatalog: { rules: [routeRule], logRuleIds: [] } });
+    await servicePlugin.init({ config: {}, storage, logger: console, redactionCatalog: { rules: [serviceRule], logRuleIds: [] } });
     const emptyPhase: PrecompiledHooks = {
       handlers: [], hooks: createPluginHooks(), hasStreamCallbacks: false, hasResponseCallbacks: false, hasInterceptCallbacks: false,
       metadata: { createdAt: 0, pluginCount: 0, pluginNames: [], scope: 'route' },

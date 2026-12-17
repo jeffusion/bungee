@@ -72,7 +72,7 @@ test('reads encoded and raw storage IDs while rejecting unsafe log paths', async
   try {
     for (const [route, id, expected] of [
       ['headers', headerId!, headers],
-      ['body', bodyId!, { bodyId, content }],
+      ['body', bodyId!, { bodyId, content, redaction: { hits: [], truncated: false } }],
     ] as const) {
       for (const representation of [encodeURIComponent(id), id]) {
         const path = `/api/logs/${route}/${representation}`;

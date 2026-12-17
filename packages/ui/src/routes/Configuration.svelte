@@ -25,6 +25,7 @@
   import { Download, Upload, RefreshCw, ChevronDown, ArrowUpRight } from 'lucide-svelte';
   import * as DropdownMenu from '$components/ui/dropdown-menu';
   import ConfigurationDiff from '$components/domain/config/ConfigurationDiff.svelte';
+  import { summarizeRedactionImpacts, summarizeRedactionLogOrder } from '$components/domain/config/redaction-impact';
   import { publicationFields, publicationInputs, parsePublicationInputs, publicationServerErrors, maxPublicationSeconds,
     type PublicationInputs, type PublicationErrors, type PublicationField } from '$components/domain/config/publication-policy';
   import { publicationMessage, runtimeHealthFault } from '$components/domain/config/publication-state';
@@ -119,6 +120,14 @@
     return text.trim() !== '' && Number.isFinite(seconds) ? seconds : undefined;
   }
   const diff = $derived(snapshot && candidate ? configurationDiff(snapshot.config, candidate, [$authToken ?? '', nextAuthToken]) : []);
+  const redactionImpacts = $derived(snapshot && candidate && !$isLoading
+    ? summarizeRedactionImpacts(snapshot.config.logical_configuration, candidate.logical_configuration, {
+      logs: $_('redaction.logs'), global: $_('redaction.global'),
+      routes: $_('redaction.routes'), services: $_('redaction.services'), endpoint: $_('redaction.endpoint'),
+    }) : []);
+  const redactionLogOrder = $derived(snapshot && candidate
+    ? summarizeRedactionLogOrder(snapshot.config.logical_configuration, candidate.logical_configuration)
+    : { changed: false, rules: [] });
   const dirty = $derived(diff.length > 0 || websocketInvalid || websocketMessageInvalid || publicationEdited && !parsedPublication.policy || imported !== null);
   const changeCount = $derived($isLoading ? '' : $_('settings.changeCount', { values: { count: diff.length } }));
   const signature = $derived(candidate ? JSON.stringify(candidate) : '');
@@ -698,6 +707,43 @@
       <p class="text-sm text-zinc-300">{changeCount}</p>
       <p class="text-sm text-zinc-400">{t('redactionHelp')}</p>
        <ConfigurationDiff changes={diff} />
+       {#if redactionImpacts.length || redactionLogOrder.changed}
+         <div class="space-y-2 border border-carbon-600 bg-carbon-900 p-3" data-testid="config-redaction-impacts">
+           <h3 class="nx-field-label">{$_('redaction.reviewImpactTitle')} · {redactionImpacts.length + (redactionLogOrder.changed ? 1 : 0)}</h3>
+           <ul class="divide-y divide-carbon-600 text-sm">
+             {#if redactionLogOrder.changed}
+               <li class="space-y-1 py-2 first:pt-0 last:pb-0">
+                 <p class="font-semibold text-zinc-100">{$_('redaction.reviewLogOrderTitle')}</p>
+                 <p class="text-zinc-300">{$_('redaction.reviewLogOrderOnly')}</p>
+                 <p class="font-mono text-xs text-zinc-400">
+                   {redactionLogOrder.rules.length
+                     ? redactionLogOrder.rules.map((r, i) => `${i + 1}. ${r.name}`).join(' → ')
+                     : $_('redaction.noLogRules')}
+                 </p>
+               </li>
+             {/if}
+             {#each redactionImpacts as item (item.id)}
+               <li class="space-y-1 py-2 first:pt-0 last:pb-0">
+                 <p class="font-semibold text-zinc-100">{item.name} · {$_(`settings.diff.${item.action}`)}</p>
+                 {#if item.action === 'changed'}
+                   {#if item.matchChanged}
+                     <p class="text-zinc-300">
+                       {item.references.length
+                         ? $_('redaction.impactMatchRefs', { values: { refs: item.references.map(r => r.label).join('、') } })
+                         : $_('redaction.impactNoTraffic')}
+                     </p>
+                   {/if}
+                   {#if item.nameChanged && !item.matchChanged}
+                     <p class="text-zinc-400">{$_('redaction.impactNameOnly')}</p>
+                   {/if}
+                 {:else if item.references.length}
+                   <p class="text-zinc-400">{$_('redaction.impactRefs', { values: { refs: item.references.map(r => r.label).join('、') } })}</p>
+                 {/if}
+               </li>
+             {/each}
+           </ul>
+         </div>
+       {/if}
        {#if draftInvalid}<p role="alert" class="text-sm text-red-400">{invalidDraftMessage}</p>{/if}
       {#if validating}<LoadingIndicator label={t('validating')} size="sm" centered={false} />
       {:else if validation}<p role="alert" class="text-sm text-red-400">{t(validation)}</p>

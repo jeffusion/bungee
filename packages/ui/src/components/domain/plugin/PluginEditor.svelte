@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { PluginBindingScope } from '@jeffusion/bungee-types';
+  import type { PluginBindingScope, RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import { pluginConfigConstraintSatisfied } from '@jeffusion/bungee-types';
   import { createEventDispatcher, onMount } from 'svelte';
   import { isLoading } from 'svelte-i18n';
@@ -7,6 +7,7 @@
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import Plus from 'lucide-svelte/icons/plus';
   import type { EditorPluginBinding } from '$api/config-adapters';
+  import { outboundBindings, outboundSample, redactionPlugins } from '$api/redaction-commit';
   import { loadPluginBindingCatalog, type Plugin, type PluginBindingCatalog } from '$api/plugins';
   import PluginIcon from '$components/shell/PluginIcon.svelte';
   import { IndustrialDialog, PanelCard, StatusBadge } from '$components/industrial';
@@ -16,6 +17,7 @@
   import { _ } from '$i18n';
   import { getPluginText } from '$utils/plugin-i18n';
   import DynamicPluginForm from './DynamicPluginForm.svelte';
+  import InlineRedactionBinding from './InlineRedactionBinding.svelte';
   import PluginConfigDisplay from './PluginConfigDisplay.svelte';
   import {
     filterSelectablePlugins, getPluginBindingDefaults, getPluginBindingName, getPluginConfigMode,
@@ -26,10 +28,14 @@
   let {
     plugins = $bindable(), scope, scopeId = '', canNavigateToSettings = false,
     settingsBlockedReason = '', title, catalog, loadCatalog = false, protectedBindingIds = [],
+    redactionCatalog, pendingRedactionRules = $bindable<RedactionRule[]>([]),
+    sample = $bindable(outboundSample), saving = false,
   }: {
     plugins?: Array<EditorPluginBinding | string>; scope: PluginBindingScope; scopeId?: string;
     canNavigateToSettings?: boolean; settingsBlockedReason?: string; title?: string;
     catalog?: PluginBindingCatalog | null; loadCatalog?: boolean; protectedBindingIds?: readonly string[];
+    redactionCatalog?: RedactionCatalog; pendingRedactionRules?: RedactionRule[];
+    sample?: string; saving?: boolean;
   } = $props();
 
   const dispatch = createEventDispatcher<{ change: Array<EditorPluginBinding | string> }>();
@@ -78,6 +84,10 @@
     return typeof binding !== 'string' && !!binding._uid && protectedBindingIds.includes(binding._uid);
   }
   function change(next: Array<EditorPluginBinding | string>) {
+    if (pendingRedactionRules.length) {
+      const used = new Set(outboundBindings(next, redactionPlugins(directory)).flatMap(item => item.actions.map(action => action.ruleId)));
+      pendingRedactionRules = pendingRedactionRules.filter(rule => used.has(rule.id));
+    }
     plugins = next;
     dispatch('change', next);
   }
@@ -96,8 +106,9 @@
     const additions = selection.map(plugin => {
       const schema = directory?.schemas[plugin.name];
       const mode = getPluginConfigMode(plugin, schema);
-      const binding: EditorPluginBinding = { _uid: uuidv4(), name: plugin.name, enabled: mode !== 'settings-page' };
-      if (mode === 'inline') binding.options = getPluginBindingDefaults(schema);
+      const redaction = plugin.bodyRedaction || schema?.bodyRedaction;
+      const binding: EditorPluginBinding = { _uid: uuidv4(), name: plugin.name, enabled: !redaction && mode !== 'settings-page' };
+      if (!redaction && mode === 'inline') binding.options = getPluginBindingDefaults(schema);
       return binding;
     });
     change([...(plugins ?? []), ...additions]);
@@ -125,6 +136,9 @@
   function remove(index: number, binding: EditorPluginBinding | string) {
     if (!isProtected(binding)) change((plugins ?? []).filter((_, itemIndex) => itemIndex !== index));
   }
+  function replaceAt(index: number, next: EditorPluginBinding) {
+    change((plugins ?? []).map((item, itemIndex) => itemIndex === index ? next : item));
+  }
 </script>
 
 {#snippet addAction()}
@@ -151,6 +165,8 @@
           {@const disabled = typeof binding !== 'string' && binding.enabled === false}
           {@const href = resolvePluginSettingsHref({ plugin, scope, scopeId, canNavigate: canNavigateToSettings })}
           {@const settingsHint = !href && (settingsBlockedReason || $_('plugin.settingsUnavailable'))}
+          {@const isBodyRedaction = !!(plugin?.bodyRedaction || schema?.bodyRedaction)}
+          {@const inlineRedaction = isBodyRedaction && !!redactionCatalog && (scope === 'route' || scope === 'service') && typeof binding !== 'string'}
           <li class="space-y-2 border border-carbon-600 bg-carbon-950/50 p-3" data-plugin={name}>
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="flex min-w-0 items-start gap-2.5">
@@ -168,21 +184,24 @@
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1">
-                {#if mode === 'inline' && plugin?.enabled}
+                {#if mode === 'inline' && plugin?.enabled && !isBodyRedaction}
                   <Button variant="ghost" size="sm" onclick={() => openEdit(index, binding)} disabled={protectedBinding}>{$_('common.edit')}</Button>
-                {:else if mode === 'settings-page'}
+                {:else if mode === 'settings-page' && !isBodyRedaction}
                   {#if href && !protectedBinding}
                     <Button variant="ghost" size="sm" class="gap-1.5" {href}>{$_('plugin.openPluginSettings')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
                   {:else}
                     <Button variant="ghost" size="sm" disabled>{$_('plugin.openPluginSettings')}</Button>
                   {/if}
                 {/if}
-                <Button variant="destructive" size="sm" onclick={() => remove(index, binding)} disabled={protectedBinding}>{$_('plugin.removePlugin')}</Button>
+                <Button variant="destructive" size="sm" onclick={() => remove(index, binding)} disabled={protectedBinding || saving}>{$_('plugin.removePlugin')}</Button>
               </div>
             </div>
-            {#if mode === 'settings-page' && settingsHint}<p class="text-xs text-zinc-400">{settingsHint}</p>{/if}
-            {#if options && Object.keys(options).length && schema}
-              <PluginConfigDisplay schema={schema.configSchema} pluginName={name} config={options} />
+            {#if mode === 'settings-page' && !isBodyRedaction && settingsHint}<p class="text-xs text-zinc-400">{settingsHint}</p>{/if}
+            {#if inlineRedaction && redactionCatalog && typeof binding !== 'string'}
+              <InlineRedactionBinding {binding} catalog={redactionCatalog} bind:pendingRules={pendingRedactionRules} bind:sample
+                disabled={protectedBinding || saving || !plugin?.enabled} onchange={next => replaceAt(index, next)} />
+            {:else if options && Object.keys(options).length && schema}
+              <PluginConfigDisplay schema={schema.configSchema} pluginName={name} config={options} bodyRedaction={schema.bodyRedaction} />
             {/if}
           </li>
         {/each}
@@ -220,7 +239,7 @@
             <span class="break-words text-sm font-semibold text-zinc-100">{nameOf(plugin)}</span>
             <span class="break-all font-mono text-xs text-zinc-400">{plugin.name}</span>
             <span class="break-words text-xs text-zinc-400">{descriptionOf(plugin)}</span>
-            <span class="mt-1 text-xs text-nexus-300">{$_(mode === 'inline' ? 'plugin.modeInline' : mode === 'settings-page' ? 'plugin.modeSettings' : 'plugin.noConfigurationRequired')}</span>
+            <span class="mt-1 text-xs text-nexus-300">{$_(plugin.bodyRedaction || mode === 'inline' ? 'plugin.modeInline' : mode === 'settings-page' ? 'plugin.modeSettings' : 'plugin.noConfigurationRequired')}</span>
           </span>
           <Checkbox id={checkboxId} class="mt-0.5 cursor-pointer"
             bind:checked={() => selected.includes(plugin.name), (next) => setSelected(plugin.name, next === true)} />

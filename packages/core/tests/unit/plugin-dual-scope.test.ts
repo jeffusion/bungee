@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import type { AppConfig, PluginConfig } from '@jeffusion/bungee-types';
+import type { AppConfig, PluginConfig, RedactionHit } from '@jeffusion/bungee-types';
 import { PluginDependencyGraph } from '../../src/plugin-dependencies';
 import { createRuntimeEligibleConfig } from '../../src/plugin-runtime-config';
 import type { PluginRegistry } from '../../src/plugin-registry';
 import { ScopedPluginRegistry, type PluginClass } from '../../src/scoped-plugin-registry';
+import { outboundRedactionEvidence, withRedactionScope } from '../../src/worker/request/context';
 
 const records = [
   {name: 'adapter', version: '1.0.0', runtimeScope: 'global-and-scoped' as const, mainPath: '/adapter.ts', services: {provides: [{id:'convert',version:1,process:'worker' as const}]}},
@@ -75,6 +76,49 @@ describe('global-and-scoped runtime placement',()=>{
     await old.registry.destroy(10);
     expect(()=>old.handle()!.read()).toThrow('revoked');expect(next.handle()!.read()).toBe(42);
   });
+});
+
+test('a bodyRedaction binding sees and records only the catalog rules its actions reference',async()=>{
+  const registry = new ScopedPluginRegistry(); registries.push(registry); registry.setRetryOptions({retryCount:0});
+  const contexts: Array<{ redactionCatalog?: unknown; recordRedaction?: (hit?: RedactionHit)=>void }> = [];
+  registry.ensurePluginClassLoaded = async (config: PluginConfig | string) => {
+    const name = typeof config === 'string' ? config : config.name;
+    return {name, version:'1.0.0', configSchema:[],
+      async createHandler(config, context) {
+        contexts.push({redactionCatalog: context.redactionCatalog, recordRedaction: context.recordRedaction});
+        return {pluginName:name,config,bodyRequirements(){return {request:'none'};},register(){}};
+      },
+    } satisfies PluginClass;
+  };
+  const firstId = '11111111-1111-4111-8111-111111111111';
+  const secondId = '22222222-2222-4222-8222-222222222222';
+  const logId = '33333333-3333-4333-8333-333333333333';
+  const rules = [
+    {id:firstId, name:'First', type:'literal' as const, pattern:'first'},
+    {id:secondId, name:'Second', type:'literal' as const, pattern:'second'},
+    {id:logId, name:'Log only', type:'literal' as const, pattern:'log'},
+  ];
+  const config = {
+    logging: {redaction: {rules, logRuleIds:[logId]}},
+    routes: [
+      {path:'/first', plugins:[{name:'redactor', options:{actions:[{ruleId:firstId, replacement:'one'}]}}], endpoints:[{target:'http://first'}]},
+      {path:'/second', plugins:[{name:'redactor', options:{actions:[{ruleId:secondId}]}}], endpoints:[{target:'http://second'}]},
+    ],
+  };
+  const graph = new PluginDependencyGraph([{name:'redactor', version:'1.0.0', capabilities:['bodyRedaction']}]);
+  expect(await registry.initializeFromConfig(config, graph)).toEqual({success:2, failed:0});
+  expect(contexts.map(context => context.redactionCatalog)).toEqual([
+    {rules:[rules[0]], logRuleIds:[]},
+    {rules:[rules[1]], logRuleIds:[]},
+  ]);
+  const request = {url:new URL('http://local/'), method:'POST', headers:{}};
+  await withRedactionScope(request, async () => {
+    contexts[0]!.recordRedaction?.({ruleId:secondId, path:'$.text', matches:1, replacements:1});
+    contexts[0]!.recordRedaction?.({ruleId:firstId, path:'$.text', matches:1, replacements:1});
+  });
+  expect(outboundRedactionEvidence(request)?.hits).toEqual([
+    {ruleId:firstId, ruleName:'First', path:'$.text', matches:1, replacements:1},
+  ]);
 });
 
 test.each(['route','upstream'] as const)('legacy %s hot reload validates explicit application fields before creating a replacement',async scope=>{

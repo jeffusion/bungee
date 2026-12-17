@@ -280,4 +280,27 @@ describe('compileRuntimeConfigSnapshot', () => {
     expect(() => compileRuntimeConfigSnapshot(unknownService)).toThrow(RuntimeConfigCompileError);
     expect(() => compileRuntimeConfigSnapshot(unknownService)).toThrow('unknown service');
   });
+
+  test('carries the redaction rule catalog and binding actions into the runtime configuration', () => {
+    const ruleId = 'cb4eacc4-06c6-43e0-ad86-f445ee29d0cc';
+    const redaction = { rules: [{ id: ruleId, name: 'Account', type: 'regex' as const, pattern: 'acct-[0-9]+' }], logRuleIds: [] };
+    const actions = [{ ruleId, replacement: '[ACCOUNT]' }];
+    // A configuration graph may not alias values, so each binding gets its own option copy.
+    const binding = (id: string) => ({ id, name: 'request-body-redaction', options: { actions: structuredClone(actions) } });
+    const output = compileRuntimeConfigSnapshot(snapshot({
+      logical_configuration: {
+        logging: { body: { enabled: true, max_size: 2048, retention_days: 9 }, redaction },
+        services: [],
+        plugins: [],
+        routes: [{ id: ID.routeDirect, path: '/direct', plugins: [binding(ID.routeBinding)],
+          endpoints: [{ id: ID.directUpstream, target: 'https://direct.example', plugins: [binding(ID.upstreamBindingA)] }] }],
+      },
+      plugin_activations: [{ plugin_name: 'request-body-redaction' }],
+    }));
+
+    // Workers read the catalog from the logging policy and resolve their own binding order and replacements from actions.
+    expect(output.config.logging).toEqual({ body: { enabled: true, max_size: 2048, retention_days: 9 }, redaction });
+    expect(output.config.routes[0]!.plugins).toEqual([{ ...binding(ID.routeBinding), enabled: true }]);
+    expect(output.config.routes[0]!.endpoints?.[0]?.plugins).toEqual([{ ...binding(ID.upstreamBindingA), enabled: true }]);
+  });
 });

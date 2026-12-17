@@ -7,14 +7,14 @@ import { buildAgyModelDisplayRows, buildRedactionRuleDisplayRows } from '../../.
 import { agyBindingId } from '../../../../../plugins/agy-router/server/config';
 
 const agy: Plugin = { name: 'agy-router', enabled: true, bindingScopes: ['route'], bindingConfigMode: 'settings-page', metadata: { contributes: { settings: '/settings' } } };
-const redaction: Plugin = { name: 'request-body-redaction', enabled: true, bindingScopes: ['route', 'service'], bindingConfigMode: 'settings-page', metadata: { contributes: { settings: '/settings' } } };
+const redaction: Plugin = { name: 'body-filter', enabled: true, bindingScopes: ['route', 'service'], bodyRedaction: true };
 const navOnly: Plugin = { name: 'request-logs', enabled: true, bindingScopes: ['route'], bindingConfigMode: 'settings-page', metadata: { contributes: { navigation: [{ label: 'Logs', path: '/logs' }] } } };
 
 test('links to a declared binding settings page only for a saved and navigable scope', () => {
   const base = { plugin: agy, scope: 'route', scopeId: 'a+b/&', canNavigate: true } as const;
   expect(resolvePluginSettingsHref(base)).toBe('/#/plugins/agy-router/settings?route=a%2Bb%2F%26');
-  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scopeId: 'route-id' })).toBe('/#/plugins/request-body-redaction/settings?route=route-id');
-  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scope: 'service', scopeId: 'service-id' })).toBe('/#/plugins/request-body-redaction/settings?service=service-id');
+  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scopeId: 'route-id' })).toBeNull();
+  expect(resolvePluginSettingsHref({ ...base, plugin: redaction, scope: 'service', scopeId: 'service-id' })).toBeNull();
   expect(resolvePluginSettingsHref({ ...base, plugin: navOnly })).toBe('/#/extensions/request-logs/logs?route=a%2Bb%2F%26');
   expect(resolvePluginSettingsHref({ ...base, plugin: { ...agy, bindingScopes: ['service'] }, scope: 'service' })).toBe('/#/plugins/agy-router/settings?service=a%2Bb%2F%26');
   expect(resolvePluginSettingsHref({ ...base, scopeId: '' })).toBeNull();
@@ -77,22 +77,14 @@ test('previews model bindings with client identity, destination and roles, witho
   ]);
 });
 
-test('summarizes redaction rules in order without exposing patterns or replacement text', () => {
-  const preview = buildRedactionRuleDisplayRows([
-    { type: 'literal', pattern: 'private-pattern' },
-    { type: 'regex', pattern: 'private-pattern', replacement: '' },
-    { type: 'literal', pattern: 'private-pattern', replacement: 'private-replacement' },
-    { type: 'literal', pattern: 'private-pattern', replacement: { hidden: true } },
-  ], {
-    positionLabel: position => `Rule ${position}`,
-    typeLabel: type => type === 'regex' ? 'Regex' : 'Literal',
-    replacementLabels: { default: 'Default', delete: 'Delete', custom: 'Custom' },
-    invalidLabel: 'Invalid rule',
-  });
+test('summarizes ordered redaction references without exposing invalid values', () => {
+  const id = 'cb4eacc4-06c6-43e0-ad86-f445ee29d0cc';
+  const preview = buildRedactionRuleDisplayRows([{ ruleId: id }, { ruleId: 'private-pattern' },
+    { ruleId: id, replacement: 'private-replacement' }, { replacement: 'private-replacement' }], 'Invalid rule');
   expect(preview).toEqual({ count: 4, overflow: 0, rows: [
-    { tag: 'Literal', primary: 'Rule 1', detail: '→ Default' },
-    { tag: 'Regex', primary: 'Rule 2', detail: '→ Delete' },
-    { tag: 'Literal', primary: 'Rule 3', detail: '→ Custom' },
-    { primary: 'Invalid rule' },
+    { tag: '1', primary: id },
+    { tag: '2', primary: 'Invalid rule' },
+    { tag: '3', primary: id },
+    { tag: '4', primary: 'Invalid rule' },
   ] });
 });

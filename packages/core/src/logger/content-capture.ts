@@ -2,14 +2,14 @@ import { BodyBufferLease, BodyProcessingError } from '../gateway/body-service';
 import { bodyResources } from '../gateway/body-resources';
 import type { ContentAvailability, ContentView, RequestLogContentContribution, RequestLogContentDirection, RequestLogContentSink, RequestLogProjection } from '../gateway/request-log-contracts';
 import type { BodyStorageManager } from './body-storage';
-import { retainedLogContentSize as retainedSize, serializeLogContent } from './body-log-redaction';
+import { retainedLogContentSize as retainedSize, RedactionHits } from './body-log-redaction';
 
 let active = 0;
 type Storage = Pick<BodyStorageManager, 'saveStream'>;
 type Chunk = { text: string; retained: number };
 type TextPart = { type: 'text'; group?: string; text: string };
 
-/** A bounded JSON array spool. Only serialized, redacted copies outlive append(). */
+/** A bounded JSON array spool. Elements are serialized as given; the storage applies the configured log rules when persisting. */
 export class ContentArraySpool {
   private readonly lease = new BodyBufferLease(true, true);
   private readonly controller = new AbortController();
@@ -22,8 +22,13 @@ export class ContentArraySpool {
   private reason?: string;
   private saved?: Promise<string | null>;
   private slot = false;
+  readonly hits = new RedactionHits();
 
-  constructor(private readonly maxBytes: number, private readonly values?: () => Iterable<unknown>) {}
+  constructor(private readonly maxBytes: number, private readonly values?: () => Iterable<unknown>, private readonly canonical = false) {}
+
+  private serialize(value: unknown): string {
+    return JSON.stringify(value);
+  }
 
   append(value: unknown): void {
     if (this.ended || this.reason) return;
@@ -33,7 +38,7 @@ export class ContentArraySpool {
       this.lease.add(retained);
       let text: string;
       try {
-        text = (this.count ? ',' : '[') + serializeLogContent(value);
+        text = (this.count ? ',' : '[') + this.serialize(value);
         if (this.bytes + Buffer.byteLength(text) > this.maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
       } catch (error) { this.lease.release(retained); throw error; }
       this.bytes += Buffer.byteLength(text);
@@ -51,7 +56,8 @@ export class ContentArraySpool {
     if (active >= bodyResources.loggerConsumers) { this.abort('buffer_capacity'); return; }
     active++;
     this.slot = true;
-    this.saved = Promise.resolve().then(() => storage.saveStream(id, this.chunks(), type, this.maxBytes, Promise.resolve(), this.controller.signal))
+    this.saved = Promise.resolve().then(() => storage.saveStream(id, this.chunks(), type, this.maxBytes, Promise.resolve(), this.controller.signal,
+      this.canonical ? 'canonical' : undefined, this.hits))
       .catch(error => { this.abort(error instanceof BodyProcessingError && error.status === 413 ? 'size_limit' : 'storage_failed'); return null; })
       .finally(() => { if (this.slot) { this.slot = false; active--; } this.lease.dispose(); });
   }
@@ -96,7 +102,7 @@ export class ContentArraySpool {
           const retained = retainedSize(value, bodyResources.loggerMemoryBytes);
           this.lease.add(retained);
           try {
-            const text = (this.count ? ',' : '[') + serializeLogContent(value);
+            const text = (this.count ? ',' : '[') + this.serialize(value);
             this.bytes += Buffer.byteLength(text);
             if (this.bytes > this.maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
             this.count++;
@@ -139,7 +145,7 @@ export class CanonicalContentCapture implements RequestLogContentSink {
   private observed = false;
   private ended = false;
   private completion?: Promise<Partial<ContentView>>;
-  constructor(private readonly direction: RequestLogContentDirection, maxBytes: number) { this.spool = new ContentArraySpool(maxBytes, () => this.pending); }
+  constructor(private readonly direction: RequestLogContentDirection, maxBytes: number) { this.spool = new ContentArraySpool(maxBytes, () => this.pending, true); }
   project(direction: RequestLogContentDirection, contributions: readonly RequestLogContentContribution[], projection: RequestLogProjection): void {
     if (direction !== this.direction || this.ended || this.failed) return;
     this.observed = true;
@@ -162,8 +168,6 @@ export class CanonicalContentCapture implements RequestLogContentSink {
         const retained = retainedSize(copied, Math.min(bodyResources.loggerMemoryBytes, bodyResources.observerBacklogBytes - this.retained));
         this.lease.add(retained);
         this.retained += retained;
-        // Match the reader's group identity, including collisions introduced by redaction.
-        if (copiedPart.group !== undefined) copiedPart.group = JSON.parse(serializeLogContent(copiedPart.group));
         if (copiedPart.type === 'text') {
           const previous = this.groups.get(copiedPart.group);
           if (contribution.mode === 'append' && previous) {
@@ -175,7 +179,7 @@ export class CanonicalContentCapture implements RequestLogContentSink {
           }
         } else {
           // Snapshot structured values while the caller still owns them.
-          this.pending.push(JSON.parse(serializeLogContent(copied)));
+          this.pending.push(JSON.parse(JSON.stringify(copied)));
         }
       }
     } catch (error) { this.abort(error instanceof BodyProcessingError ? 'buffer_capacity' : 'capture_failed'); }

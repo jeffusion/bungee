@@ -39,19 +39,19 @@
   }
 </script>
 
-<div class="space-y-4">
+<div class="space-y-3">
   <div class="space-y-1.5">
-    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
-      <label for={`${id}-body`} class="text-sm font-medium text-zinc-100">{$_('logging.bodyRecording')}</label>
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      <label for={`${id}-body`} class="nx-field-label">{$_('logging.bodyRecording')}</label>
       <IndustrialToggle id={`${id}-body`} checked={enabled} {disabled} label={$_('logging.bodyRecording')}
         onchange={bodyEnabled} />
     </div>
     <p class="text-sm text-zinc-400">{$_('logging.bodyRecordingHelp')}</p>
   </div>
   {#if enabled}
-    <div class="grid items-start gap-2 sm:grid-cols-[minmax(0,1fr)_11rem] sm:gap-x-6">
+    <div class="grid items-start gap-2 sm:grid-cols-[minmax(0,1fr)_11rem] sm:gap-x-3">
       <div class="space-y-1">
-        <label class="text-sm font-medium text-zinc-100" for={`${id}-max-size`}>{$_('settings.diff.bodyMax')} <span class="font-mono text-xs text-zinc-400">(KiB)</span></label>
+        <label class="nx-field-label" for={`${id}-max-size`}>{$_('settings.diff.bodyMax')} <span class="font-mono text-xs text-zinc-400">(KiB)</span></label>
         <p id={`${id}-size-help`} class="text-sm text-zinc-400">{$_('settings.bodySizeHelp', { values: { value: bytesToKiB(LOGGING_BODY_DEFAULTS.max_size) } })}</p>
       </div>
       <div class="w-full max-w-44 space-y-1">
@@ -66,9 +66,9 @@
       </div>
     </div>
   {/if}
-  <div class="grid items-start gap-2 border-t border-carbon-600 pt-4 sm:grid-cols-[minmax(0,1fr)_11rem] sm:gap-x-6">
+  <div class="grid items-start gap-2 border-t border-carbon-600 pt-3 sm:grid-cols-[minmax(0,1fr)_11rem] sm:gap-x-3">
     <div class="space-y-1">
-      <label class="text-sm font-medium text-zinc-100" for={`${id}-retention-days`}>{$_('settings.diff.retention')} <span class="text-xs text-zinc-400">({$_('logging.days')})</span></label>
+      <label class="nx-field-label" for={`${id}-retention-days`}>{$_('settings.diff.retention')} <span class="text-xs text-zinc-400">({$_('logging.days')})</span></label>
       <p id={`${id}-retention-help`} class="text-sm text-zinc-400">{$_('logging.retentionDaysHelp', { values: { value: LOGGING_BODY_DEFAULTS.retention_days } })}</p>
     </div>
     <div class="w-full max-w-44">

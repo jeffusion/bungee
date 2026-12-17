@@ -21,6 +21,11 @@
       "import": "./dist/types.js",
       "default": "./dist/types.js"
     },
+    "./redaction": {
+      "types": "./dist/redaction.d.ts",
+      "import": "./dist/redaction.js",
+      "default": "./dist/redaction.js"
+    },
     "./daemon-file": {
       "types": "./dist/daemon-file.d.ts",
       "import": "./dist/daemon-file.js",
@@ -43,6 +48,9 @@
     "directory": "packages/types"
   },
   "license": "MIT",
+  "dependencies": {
+    "re2js": "2.10.0"
+  },
   "devDependencies": {
     "bun-types": "^1.3.2",
     "typescript": "^5.7.2"

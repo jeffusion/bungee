@@ -13,6 +13,7 @@ import {
   ConfigRepository,
   ConfigRepositoryError,
   hashConfigurationContent,
+  hashConfigurationRequest,
 } from '../../src/config-storage';
 import { migrateConfigurationDatabase } from '../../src/config-storage/migrations';
 import { prepareCommitCommand } from '../../src/config-storage/prepared-command';
@@ -352,11 +353,12 @@ describe('publication target migration', () => {
     replaceActiveMaterialization(db, VALUE);
     db.run(`INSERT INTO configuration_revisions(revision,content_hash,kind,created_at) VALUES (2,?,'config',?)`,
       [hashConfigurationContent(VALUE), CREATED_AT]);
+    // A real owner row carries the hash of the request that produced its revision.
     db.run(`INSERT INTO configuration_operations
       (mutation_id,request_hash,expected_revision,committed_revision,kind,target_worker_count,state,
        drain_recovery_generation,last_drain_recovery_previous_generation,created_at,updated_at)
       VALUES ('prior-owner',?,1,2,'config',1,'committed',0,NULL,?,?)`,
-    [`sha256:${'0'.repeat(64)}`, CREATED_AT, CREATED_AT]);
+    [hashConfigurationRequest({ kind: 'config', expected_revision: 1, aggregate: VALUE, target_worker_slots: [0] }), CREATED_AT, CREATED_AT]);
     db.run(`INSERT INTO configuration_operation_workers
       (mutation_id,worker_slot,target_revision,drain_recovery_generation,attempt_no,last_begin_previous_attempt_no,
        last_begin_reason,state,applied_revision,last_error,updated_at)
@@ -1158,7 +1160,7 @@ describe('publication safety barriers', () => {
         source_mutation_id: null, host_boot_id: null, saved_revision: 1, confirmed_at: CREATED_AT, recovery_budget_json: '{"tickets":1}' });
       migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 15));
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
       expect(prepareConfigurationRuntimeCutover(db, stoppedContainerId, CREATED_AT + 1)).toEqual({ runtime_epoch: 1,
         stopped_container_id: stoppedContainerId, saved_revision: 1, confirmed_at: CREATED_AT });
       expect(() => db.run('UPDATE runtime_cutovers SET confirmed_at=confirmed_at+1 WHERE runtime_epoch=1')).toThrow('history is immutable');
@@ -1597,7 +1599,7 @@ describe('in-place publication ledger and commit binding', () => {
 
   test('upgrades from v12 and keeps the ledger row immutable once terminal', () => {
     const db = new Database(':memory:');
-    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 12));
+    migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.filter(migration => migration.version <= 12));
     expect(db.query<{ v: number }, []>('SELECT max(version) AS v FROM schema_migrations').get()!.v).toBe(12);
     migrateConfigurationDatabase(db);
     expect(verifySchemaFingerprint(db, CONFIG_MIGRATIONS.at(-1)!.version, CONFIG_MIGRATIONS)).toBeUndefined();

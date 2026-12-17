@@ -2,9 +2,11 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { get } from 'svelte/store';
   import { location, pop, querystring } from 'svelte-spa-router';
-  import { sortBy } from 'lodash-es';
+  import { isEqual, sortBy } from 'lodash-es';
   import { ServicesAPI, ServiceStaleError, type Service, type ServiceBaseline } from '$api/services';
-  import { ConfigurationStaleError } from '$api/config';
+  import { ConfigurationStaleError, getConfigSnapshot } from '$api/config';
+  import { outboundBindings, outboundSample, redactionPlugins, RedactionRuleConflictError, validBindings } from '$api/redaction-commit';
+  import type { RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import { validateServiceReferences } from '$validation/service-references';
   import { ManagedBindingError } from '$api/config-adapters';
   import { consumeSourceHandoff, prepareSourceHandoff } from '$api/source-handoff';
@@ -34,6 +36,7 @@ import { Textarea } from '$components/ui/textarea';
 import { Button } from '$components/ui/button';
   import { loadPluginBindingCatalog, type PluginBindingCatalog } from '$api/plugins';
   import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
+  import RedactionReviewDialog from '$components/domain/config/RedactionReviewDialog.svelte';
   import { getPluginBindingName, isInlineBindingIncomplete } from '$components/domain/plugin/plugin-binding-model';
   import { getPluginText } from '$utils/plugin-i18n';
 
@@ -93,14 +96,24 @@ let service = $state<Service>({
   }
   let savedSignature = $state('');
   let baselineReady = $state(false);
-  const dirty = $derived(baselineReady && JSON.stringify(service) !== savedSignature);
+  let redactionCatalog = $state<RedactionCatalog>({ rules: [], logRuleIds: [] });
+  let pendingRedactionRules = $state<RedactionRule[]>([]);
+  let redactionReviewOpen = $state(false);
+  let sample = $state(outboundSample);
+  const pluginNames = $derived(redactionPlugins(pluginCatalog));
+  const before = $derived(outboundBindings(baseline?.plugins, pluginNames));
+  const after = $derived(outboundBindings(service.plugins, pluginNames));
+  const redactionChanged = $derived(!isEqual(before, after));
+  const actionsValid = $derived(validBindings({ ...redactionCatalog, rules: [...redactionCatalog.rules, ...pendingRedactionRules] }, after));
+  const draftSignature = $derived(JSON.stringify({ service, pendingRedactionRules }));
+  const dirty = $derived(baselineReady && draftSignature !== savedSignature);
   const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage);
   const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
     : conflictMessage ? $_('plugin.settingsWriteBlocked')
       : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
 
   $effect(() => {
-    if (!loading && !baselineReady) { savedSignature = JSON.stringify(service); baselineReady = true; }
+    if (!loading && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
   });
   $effect(() => { editorDirty.set(dirty); });
 
@@ -157,9 +170,9 @@ let service = $state<Service>({
   }
 
   function autoSaveDraft() {
-    if (!isEditMode && !loading) {
+    if (!isEditMode && !loading && !showConfirmDialog) {
       try {
-        localStorage.setItem('bungee-service-draft', JSON.stringify(service));
+        localStorage.setItem('bungee-service-draft', draftSignature);
         lastAutoSave = Date.now();
       } catch (e) {
         console.error('Failed to auto-save draft:', e);
@@ -213,11 +226,14 @@ let service = $state<Service>({
       health_check: loaded.service.health_check ?? { enabled: false },
       failover: loaded.service.failover ?? { enabled: false },
     };
-    savedSignature = JSON.stringify(service); baselineReady = true;
+    pendingRedactionRules = [];
+    redactionCatalog = loaded.catalog ?? { rules: [], logRuleIds: [] };
+    savedSignature = JSON.stringify({ service, pendingRedactionRules }); baselineReady = true;
     conflictMessage = '';
   }
 
   function requestReload() {
+    if (!isEditMode) { void reloadRules(); return; }
     showConfirm('重新加载服务', '重新加载成功后将丢弃当前未保存的草稿。是否继续？', async () => {
       reloading = true;
       try {
@@ -230,39 +246,68 @@ let service = $state<Service>({
     });
   }
 
-  async function handleSave() {
+  async function reloadRules() {
+    reloading = true;
+    try {
+      const snap = await getConfigSnapshot();
+      redactionCatalog = snap.config.logical_configuration.logging?.redaction ?? { rules: [], logRuleIds: [] };
+      conflictMessage = '';
+    } catch { conflictMessage = $_('outboundRedaction.loadError'); }
+    finally { reloading = false; }
+  }
+
+  async function handleSave(confirmed = false) {
     if (!isValid || saving || loading || reloading || conflictMessage) return;
     if (service.plugins?.some(binding => isInlineBindingIncomplete(binding, pluginCatalog?.schemas[getPluginBindingName(binding)]))) {
       selectSection('plugins');
       toast.show($_('plugin.completeBeforeSave'), 'error');
       return;
     }
-    const beforeSave = JSON.stringify(service);
+    if (!actionsValid || (!pluginCatalog && (service.plugins?.length || baseline?.plugins.length || pendingRedactionRules.length))) {
+      selectSection('plugins');
+      toast.show($_(actionsValid ? 'plugin.catalogUnavailable' : 'outboundRedaction.invalid'), 'error');
+      return;
+    }
+    if (!confirmed && redactionChanged) {
+      await performValidation();
+      if (!isValid) return;
+      redactionReviewOpen = true;
+      return;
+    }
+    redactionReviewOpen = false;
+    const beforeSave = JSON.stringify({ service, pendingRedactionRules: [] });
+    const submitted = draftSignature;
+    const redactionContext = { pluginNames, pendingRules: pendingRedactionRules, baselineRules: redactionCatalog.rules };
     try {
       saving = true;
       await performValidation();
-      if (!isValid) return;
+      if (!isValid || submitted !== draftSignature) return;
       const sortedService = {
         ...service,
         endpoints: sortBy(service.endpoints, [(e: any) => e.priority ?? 1]),
       };
       if (isEditMode) {
         if (!baseline) return;
-        baseline = await ServicesAPI.update(originalName, sortedService, baseline);
+        baseline = await ServicesAPI.update(originalName, sortedService, baseline, redactionContext);
         originalName = sortedService.name;
       } else {
-        baseline = await ServicesAPI.create(sortedService);
+        baseline = await ServicesAPI.create(sortedService, redactionContext);
         originalName = sortedService.name;
         isEditMode = true;
         // Continue editing the persisted entity; a reload keeps the edit route.
         replaceEditorPath(sortedService.name);
         localStorage.removeItem('bungee-service-draft');
       }
+      const used = new Set(outboundBindings(baseline.plugins, pluginNames).flatMap(item => item.actions.map(action => action.ruleId)));
+      redactionCatalog.rules = [...redactionCatalog.rules, ...pendingRedactionRules.filter(rule => used.has(rule.id))];
+      pendingRedactionRules = [];
       savedSignature = beforeSave;
       toast.show($_('editor.saved'), 'success');
     } catch (e: any) {
-      if (e instanceof ServiceStaleError || e instanceof ConfigurationStaleError) {
-        conflictMessage = e instanceof ServiceStaleError ? e.message
+      if (e instanceof ServiceStaleError || e instanceof ConfigurationStaleError || e instanceof RedactionRuleConflictError) {
+        conflictMessage = e instanceof RedactionRuleConflictError
+          ? $_('outboundRedaction.conflict')
+          : e instanceof ServiceStaleError ? e.message
           : '保存期间配置发生变化，本次未保存。未保存的更改已保留，请重新加载配置后再保存。';
         toast.show(conflictMessage, 'error');
         return;
@@ -313,6 +358,7 @@ let service = $state<Service>({
     } catch (e) {
       console.error('Failed to load routes for consumers:', e);
     }
+    if (!params.name) await reloadRules();
 
     if (params.name) {
       isEditMode = true;
@@ -328,7 +374,9 @@ let service = $state<Service>({
       try {
         const draft = localStorage.getItem('bungee-service-draft');
         if (draft) {
-          const parsedDraft = JSON.parse(draft);
+          const parsed = JSON.parse(draft);
+          const { service: parsedDraft, pendingRedactionRules: parsedPending } = parsed;
+          if (!parsedDraft || !Array.isArray(parsedPending)) throw new Error($_('outboundRedaction.badDraft'));
           showConfirm(
             $_('confirmDialog.restoreDraftTitle'),
             $_('confirmDialog.restoreDraftMessage'),
@@ -337,15 +385,16 @@ let service = $state<Service>({
                 ...parsedDraft,
                 load_balancing: parsedDraft.load_balancing,
               };
+              pendingRedactionRules = parsedPending;
             }
           );
         }
       } catch (e) {
-        console.error('Failed to restore draft:', e);
+        toast.show($_('outboundRedaction.badDraft'), 'error');
       }
     }
     // A new-service handoff draft is unsaved: baseline the empty initial draft before applying it.
-    if (!isEditMode && !baselineReady) { savedSignature = JSON.stringify(service); baselineReady = true; }
+    if (!isEditMode && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
     let focusIndex = -1;
     if (consumed.handoff && !conflictMessage && (!isEditMode || baseline)) {
       const before = JSON.stringify(service);
@@ -572,7 +621,8 @@ let service = $state<Service>({
 {:else if activeSection === 'plugins'}
   <PluginEditor bind:plugins={service.plugins} scope="service" title={$_('serviceEditor.builder.plugins')}
     scopeId={baseline?.id ?? ''} canNavigateToSettings={canNavigateToPluginSettings}
-    settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog} />
+    settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog}
+    {redactionCatalog} {saving} bind:sample bind:pendingRedactionRules />
 
 {:else if activeSection === 'review'}
           <div class="space-y-4" data-testid="service-review-summary">
@@ -687,7 +737,7 @@ let service = $state<Service>({
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="service-editor-back">
             {$_('common.back')}
           </Button>
-          <Button variant="default" disabled={!isValid || saving || loading || reloading || !!conflictMessage} onclick={handleSave} data-testid="service-save-button">
+          <Button variant="default" disabled={!isValid || !actionsValid || saving || loading || reloading || !!conflictMessage} onclick={() => void handleSave()} data-testid="service-save-button">
             {#if saving}
               <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}
@@ -695,7 +745,7 @@ let service = $state<Service>({
                 <path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
               </svg>
             {/if}
-            {$_('common.save')}
+            {$_(redactionChanged ? 'outboundRedaction.review' : 'common.save')}
           </Button>
         </div>
       </div>
@@ -726,5 +776,14 @@ let service = $state<Service>({
   confirmVariant="default"
     on:confirm={handleConfirmYes}
     on:cancel={handleConfirmNo}
+  />
+  <RedactionReviewDialog
+    bind:open={redactionReviewOpen}
+    targetLabel={`${$_('outboundRedaction.service')} · ${service.name || originalName}`}
+    {before} {after} {sample} catalog={redactionCatalog}
+    pendingRules={pendingRedactionRules}
+    busy={saving}
+    onconfirm={() => void handleSave(true)}
+    oncancel={() => { redactionReviewOpen = false; }}
   />
 </div>
