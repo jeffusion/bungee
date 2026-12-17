@@ -41,6 +41,7 @@ const config: AppConfig = {
 - `DirectionalModificationRules` - Contains optional `request` and `response` rules, used by `RouteConfig` and `Endpoint`.
 - `PluginConfig` - Plugin configuration
 - `LoggingConfig` - Logging configuration
+- `RedactionCatalog`, `RedactionRule`, `RedactionHit` - Shared rule definitions, ordered log references and content-free match evidence
 
 ## Type Exports
 
@@ -61,6 +62,10 @@ The `./daemon-file` subpath exports runtime helpers for creating, reading, trans
 ```typescript
 import { readDaemonMetadataFile } from '@jeffusion/bungee-types/daemon-file';
 ```
+
+### Redaction runtime
+
+Import `validateRedactionCatalog`, `resolveRedactionRules`, `compileRedactionRules` and `previewRedactionJson` from `@jeffusion/bungee-types/redaction`. This entry uses RE2JS. Resolve references in binding order, not catalog order. See the [rule configuration](../../plugins/request-body-redaction/README.md).
 
 ## Documentation
 

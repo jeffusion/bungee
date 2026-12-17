@@ -11,6 +11,7 @@ import {
   assertCompatibleScopedPluginBindings, findInvalidScopedPluginBindings, formatInvalidScopedPluginBindings,
 } from '../../../src/config-storage/plugin-binding-preflight';
 import { createRuntimeEligibleConfig } from '../../../src/plugin-runtime-config';
+import { PluginDependencyGraph } from '../../../src/plugin-dependencies';
 import type { AppConfig } from '@jeffusion/bungee-types';
 
 declare global {
@@ -650,5 +651,88 @@ describe('parseNormalizeCompile', () => {
     expect(result.value).not.toBe(input);
     expect(result.value.services).not.toBe(input.services);
     expect(result.value.services[0]).not.toBe(input.services[0]);
+  });
+
+  test('validates the redaction rule catalog and binding actions of bodyRedaction plugins', () => {
+    const rule = { id: 'cb4eacc4-06c6-43e0-ad86-f445ee29d0cc', name: 'Account', type: 'literal' as const, pattern: 'acct-' };
+    const regexRule = { id: 'db5fedd5-17d7-44f1-be97-0566ff3ae1dd', name: 'Account number', type: 'regex' as const, pattern: '(acct-)[0-9]+' };
+    const catalog = { rules: [rule, regexRule], logRuleIds: [] };
+    // The manifest owns the option type; the core only checks what an action means.
+    const actionField = [{ name: 'actions', type: 'json' as const, label: 'Redaction actions' }];
+    const options: ConfigurationCompileOptions = {
+      pluginSchemas: new Map([['request-body-redaction', actionField], ['plain', actionField]]),
+      pluginDependencies: new PluginDependencyGraph([
+        { name: 'request-body-redaction', version: '1.0.0', capabilities: ['bodyRedaction'] },
+        { name: 'plain', version: '1.0.0' },
+      ]),
+    };
+    const bindingId = (n: number) => `abcdefab-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    /** One binding per owner scope. A configuration graph may not alias values, so each binding gets its own option copy. */
+    const bindings = (name: string, pluginOptions?: unknown, enabled = true) => {
+      const binding = (n: number) => ({ id: bindingId(n), name, enabled,
+        ...(pluginOptions === undefined ? {} : { options: structuredClone(pluginOptions) }) });
+      return {
+        plugins: [binding(1)],
+        services: [{ id: IDS.service, name: 'primary',
+          endpoints: [{ id: IDS.upstream, target: 'https://example.com', plugins: [binding(2)] }],
+          plugins: [binding(3)] }],
+        routes: [{ id: IDS.route, path: '/v1', plugins: [binding(4)],
+          endpoints: [{ id: '30000000-0000-4000-8000-000000000002', target: 'https://route.example.com', plugins: [binding(5)] }] }],
+      };
+    };
+    const actionPaths = ['plugins[0]', 'services[0].plugins[0]', 'services[0].endpoints[0].plugins[0]', 'routes[0].plugins[0]', 'routes[0].endpoints[0].plugins[0]']
+      .map(path => ({ code: 'invalid_plugin_option', path: `${path}.options.actions` }));
+    const withCatalog = (input: Record<string, unknown>) => errorSummary({ logging: { redaction: catalog }, ...input }, options);
+
+    // The catalog is a global policy, so every parse rejects an invalid one.
+    for (const redaction of [
+      { rules: [{ ...rule, name: '' }], logRuleIds: [] },
+      { rules: [{ ...rule, replacement: '[ACCOUNT]' }], logRuleIds: [] },
+      { rules: [rule], logRuleIds: ['abcdefab-cdef-4abc-8def-abcdefabcdef'] },
+      { rules: [rule] },
+    ]) {
+      expect(errorSummary({ logging: { redaction } })).toEqual([{ code: 'invalid_value', path: 'logging.redaction' }]);
+    }
+    expect(errorSummary({ logging: { redaction: catalog, mystery: true } })).toEqual([{ code: 'unknown_field', path: 'logging.mystery' }]);
+    expect(parseNormalizeCompile({ logging: { redaction: catalog } })).toEqual({ ok: true, value: { logging: { redaction: catalog }, services: [], routes: [], plugins: [] } });
+
+    // Every enabled binding of a capability plugin must carry actions that compose against the catalog, in order.
+    expect(parseNormalizeCompile({ logging: { redaction: catalog },
+      ...bindings('request-body-redaction', { actions: [
+        { ruleId: rule.id },
+        { ruleId: regexRule.id, replacement: '$1[REDACTED]' },
+        { ruleId: rule.id, replacement: '' },
+      ] }) }, options).ok).toBe(true);
+    expect(parseNormalizeCompile(bindings('plain', { actions: [{ ruleId: 'unrelated' }] }), options).ok).toBe(true);
+    for (const pluginOptions of [
+      undefined,
+      {},
+      { actions: [] },
+      { actions: [{ ruleId: rule.id }, { ruleId: 'abcdefab-cdef-4abc-8def-abcdefabcdef' }] },
+      { actions: [{ ruleId: 42 }] },
+      { actions: [{ ruleId: regexRule.id, replacement: '$2' }] },
+      { actions: [{ ruleId: rule.id, replacement: 42 }] },
+    ]) {
+      expect(withCatalog(bindings('request-body-redaction', pluginOptions))).toEqual(actionPaths);
+    }
+    expect(errorSummary(bindings('request-body-redaction', { actions: [{ ruleId: rule.id }] }), options)).toEqual(actionPaths);
+    // The unreleased ruleIds option is not a reference format.
+    expect(errorSummary(bindings('request-body-redaction', { ruleIds: [rule.id] }), options)).toEqual([
+      ...['plugins[0]', 'services[0].endpoints[0].plugins[0]', 'services[0].plugins[0]', 'routes[0].plugins[0]', 'routes[0].endpoints[0].plugins[0]']
+        .map(path => ({ code: 'unknown_field', path: `${path}.options.ruleIds` })),
+      ...actionPaths,
+    ]);
+    const missing = parseNormalizeCompile(bindings('request-body-redaction'), options);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.errors).toHaveLength(5);
+      expect(missing.errors[0]).toEqual({ code: 'invalid_plugin_option', path: 'plugins[0].options.actions', message: 'Required plugin option is missing' });
+    }
+
+    // A disabled binding without actions is attached but pending setup; one that keeps actions is still checked.
+    expect(parseNormalizeCompile(bindings('request-body-redaction', undefined, false), options).ok).toBe(true);
+    expect(parseNormalizeCompile({ logging: { redaction: catalog },
+      ...bindings('request-body-redaction', { actions: [{ ruleId: rule.id }] }, false) }, options).ok).toBe(true);
+    expect(withCatalog(bindings('request-body-redaction', { actions: [{ ruleId: 'abcdefab-cdef-4abc-8def-abcdefabcdef' }] }, false))).toEqual(actionPaths);
   });
 });

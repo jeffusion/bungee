@@ -1,10 +1,11 @@
 import { DEFAULT_PUBLICATION_POLICY, MAX_PUBLICATION_TIMEOUT_MS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES, MAX_WEBSOCKET_MAX_MESSAGE_BYTES, type ConfigurationAggregate } from '@jeffusion/bungee-types';
 import type { ConfigurationImportEnvelope, ConfigurationPublication } from '$api/config';
+import { MAX_REDACTION_CATALOG_RULES } from '@jeffusion/bungee-types/redaction';
 
 export const IMPORT_LIMITS = { bytes: 1024 * 1024, depth: 16, nodes: 12000, items: 500 } as const;
 export type DiffLabel = 'logLevel' | 'requestLimit' | 'websocketMaxConnections' | 'websocketMaxMessageBytes' | 'authEnabled' | 'authTokens' | 'loggingEnabled' | 'bodyMax' | 'retention'
   | 'drain_start_timeout_ms' | 'drain_timeout_ms' | 'worker_exit_timeout_ms' | 'publicationHidden'
-  | 'routes' | 'services' | 'activations' | 'bindings' | 'authHidden' | 'loggingHidden' | 'globalHidden' | 'unknown';
+  | 'routes' | 'services' | 'activations' | 'bindings' | 'authHidden' | 'loggingHidden' | 'redaction' | 'globalHidden' | 'unknown';
 export type ConfigDiff = {
   label: DiffLabel; action: 'added' | 'removed' | 'changed' | 'reordered'; before: string; after: string;
   identity?: string; count?: number; bindings?: [number | null, number | null]; endpoints?: [number | null, number | null];
@@ -18,6 +19,8 @@ const own = (v: unknown, key: string) => Object.hasOwn(record(v), key) ? record(
 
 /** Bound work before inspection. No imported property name is ever a display label or DOM path. */
 export function assertBounded(value: unknown): void {
+  const logical = own(own(value, 'aggregate') ?? value, 'logical_configuration');
+  const catalogRules = own(own(own(logical, 'logging'), 'redaction'), 'rules');
   const stack: Array<[unknown, number]> = [[value, 0]];
   let nodes = 0, chars = 0;
   while (stack.length) {
@@ -26,7 +29,8 @@ export function assertBounded(value: unknown): void {
     if (typeof v === 'string') chars += v.length;
     if (v && typeof v === 'object') {
       const keys = Object.keys(v);
-      if (keys.length > IMPORT_LIMITS.items) throw new Error('snapshot_limit');
+      const limit = v === catalogRules && Array.isArray(v) ? MAX_REDACTION_CATALOG_RULES : IMPORT_LIMITS.items;
+      if (keys.length > limit) throw new Error('snapshot_limit');
       chars += keys.reduce((sum, key) => sum + key.length, 0);
       for (const child of Object.values(v)) stack.push([child, depth + 1]);
     }
@@ -86,7 +90,8 @@ export function configurationDiff(before: unknown, after: unknown, credentials: 
   }
   unknown('authHidden', aa, ba, ['enabled', 'tokens']);
   unknown('loggingHidden', ab, bb, ['enabled', 'max_size', 'retention_days']);
-  unknown('loggingHidden', al, bl, ['body']);
+  field('redaction', own(al, 'redaction'), own(bl, 'redaction'));
+  unknown('loggingHidden', al, bl, ['body', 'redaction']);
   unknown('publicationHidden', ap, bp, ['drain_start_timeout_ms', 'drain_timeout_ms', 'worker_exit_timeout_ms']);
   unknown('globalHidden', a, b, ['log_level', 'body_parser_limit', 'websocket_max_connections', 'websocket_max_message_bytes', 'auth', 'logging', 'publication', 'routes', 'services', 'plugins']);
   unknown('unknown', before, after, ['logical_configuration', 'plugin_activations']);

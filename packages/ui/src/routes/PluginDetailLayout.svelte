@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { querystring, replace } from 'svelte-spa-router';
   import { _ } from '$i18n';
   import { guardedLocation as location } from '$stores/navigation-guard';
@@ -27,6 +28,10 @@
   const activePluginName = $derived(plugin?.name ?? '');
   const activePluginApiBase = $derived(plugin ? `/api/plugins/${encodeURIComponent(plugin.name)}/control` : '');
   const activePluginKey = $derived(plugin ? `${plugin.name}:${activeTabPath}` : '');
+  let headerActions = $state<Snippet>();
+  function setHeaderActions(actions: Snippet | undefined) {
+    headerActions = actions;
+  }
   let loadGeneration = 0;
 
   // The unsaved-changes guard keeps this page mounted while another target is being
@@ -129,11 +134,16 @@
           {getPluginText(plugin.metadata?.description, plugin.name, $_) || $_('plugins.noDescription')}
         </p>
       </div>
+      {#if NativeSettingsComponent && headerActions}
+        <div class="shrink-0 self-end">{@render headerActions()}</div>
+      {/if}
     </div>
 
     <!-- Content panel -->
     {#if NativeSettingsComponent}
-      {#key activePluginKey}<NativeSettingsComponent pluginName={activePluginName} apiBase={activePluginApiBase} />{/key}
+      {#key activePluginKey}
+        <NativeSettingsComponent pluginName={activePluginName} apiBase={activePluginApiBase} {setHeaderActions} />
+      {/key}
     {:else}
       <PanelCard
         title={plugin.name.toUpperCase()}

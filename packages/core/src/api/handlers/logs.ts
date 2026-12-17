@@ -107,6 +107,7 @@ export class LogsHandler {
       if (!log || 'diagnostic' in log) return Response.json({ error: 'Request log not found' }, { status: 404 });
       let view: ContentView = log[direction];
       const parts: ContentPart[] = [];
+      let redaction: unknown;
       if (view.contentRef.state === 'available') {
         const ref = view.contentRef.ref;
         let value: unknown;
@@ -114,11 +115,18 @@ export class LogsHandler {
         if (ref.endsWith('.stream') && this.dependencies.bodyStorage.openStream) {
           const file = await this.dependencies.bodyStorage.openStream(ref);
           exists = file !== null;
-          if (file) value = (await file.json()).content;
+          if (file) {
+            const envelope = await file.json();
+            value = envelope.content;
+            redaction = envelope.redaction;
+          }
         } else {
           const loaded = await this.dependencies.bodyStorage.load(ref);
           exists = loaded.found;
-          if (loaded.found) value = loaded.value;
+          if (loaded.found) {
+            value = loaded.value;
+            redaction = loaded.redaction;
+          }
         }
         if (!exists) {
           view = { ...view, capture: { state: 'unavailable', reason: 'expired' }, contentRef: { state: 'unavailable', reason: 'expired' },
@@ -153,7 +161,7 @@ export class LogsHandler {
           : (await this.dependencies.bodyStorage.load(ref)).found;
         if (!exists) view = { ...view, nativeRef: { state: 'unavailable', reason: 'expired' } };
       }
-      return Response.json({ requestId, direction, view, parts });
+      return Response.json({ requestId, direction, view, parts, redaction });
     } catch (error) {
       return databaseFailure(error) ?? Response.json({ error: 'content_unavailable' }, { status: 503 });
     }
@@ -254,7 +262,7 @@ export class LogsHandler {
         );
       }
 
-      return new Response(JSON.stringify({ bodyId, content: body.value }), {
+      return new Response(JSON.stringify({ bodyId, content: body.value, redaction: body.redaction }), {
         headers: { 'Content-Type': 'application/json' },
       });
     } catch (error) {

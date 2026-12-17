@@ -1,6 +1,10 @@
 import { api } from './client';
 import { getToken } from '$stores/auth';
 import type { RequestLogScope } from '../types';
+import type { RedactionHit } from '@jeffusion/bungee-types';
+
+export type RedactionEvidence = { hits: RedactionHit[]; truncated: boolean; revision?: number };
+export type LoggedBody = { bodyId: string; content: unknown; redaction?: RedactionEvidence };
 
 export type { RequestLogScope };
 
@@ -264,6 +268,7 @@ export async function getContent(
   direction: 'input' | 'output';
   view: ContentView;
   parts: ContentPart[];
+  redaction?: RedactionEvidence;
 }> {
   return api.get(`/logs/${encodeURIComponent(requestId)}/content/${direction}`);
 }
@@ -299,9 +304,8 @@ export async function exportLogs(params: LogQueryParams = {}, format: 'json' | '
 /**
  * 根据 Body ID 加载 body 内容（复用已有授权端点）
  */
-export async function loadBodyById(bodyId: string): Promise<any> {
-  const response = await api.get<{ bodyId: string; content: any }>(`/logs/body/${encodeURIComponent(bodyId)}`);
-  return response.content;
+export async function loadBodyById(bodyId: string): Promise<LoggedBody> {
+  return api.get(`/logs/body/${encodeURIComponent(bodyId)}`);
 }
 
 /**

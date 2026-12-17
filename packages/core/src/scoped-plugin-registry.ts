@@ -1,4 +1,6 @@
 import { declaredDispatchTargets } from './gateway/dispatch-targets';
+import { bindingRedactionRecorder } from './worker/request/context';
+import { redactionRuleName } from './logger/body-log-redaction';
 import { registerGatewayBuiltins, validateGatewayProviders } from './gateway/runtime';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PluginBodyRequirements, PluginBodyRequirementContext } from './plugin.types';
@@ -37,7 +39,7 @@ import type {
 } from './hooks';
 import { createPluginHooks } from './hooks';
 import { SyncBailHook } from './hooks/impl';
-import type { Endpoint, PluginConfig, Service, ServiceReference } from '@jeffusion/bungee-types';
+import type { Endpoint, PluginConfig, RedactionCatalog, Service, ServiceReference } from '@jeffusion/bungee-types';
 import type { PluginStorage, PluginMetadata, PluginConfigField, PluginTranslations } from './plugin.types';
 import { getPluginContextManager, isPluginContextManagerInitialized } from './plugin-context-manager';
 import { validatePluginConfig, applyDefaults } from './utils/config-validator';
@@ -337,6 +339,7 @@ interface ScopedPluginInstance {
  * - 无 acquire/release：长生命周期实例，无请求级开销
  */
 export class ScopedPluginRegistry {
+  private redactionCatalog?: RedactionCatalog;
   /**
    * Canonical worker-process service host. A runtime that has peer
    * communications injects its configured host so worker plugins reach the
@@ -994,7 +997,27 @@ export class ScopedPluginRegistry {
   ): Promise<PluginInitContext> {
     const scopeInfo = scope ? toPluginScopeInfo(scope) : undefined;
     // The signal belongs to this attempt, never to the plugin-name-cached context.
-    const attemptSignal = signal === undefined ? {} : { signal };
+    const bindingContext: Pick<PluginInitContext, 'signal' | 'redactionCatalog' | 'recordRedaction'> = {
+      ...(signal === undefined ? {} : { signal }),
+      ...(this.dependencies?.hasCapability(pluginName, 'bodyRedaction') && this.redactionCatalog && Array.isArray(config.actions) ? (() => {
+        const referenced = new Set<string>();
+        for (const action of config.actions) {
+          if (action !== null && typeof action === 'object' && typeof action.ruleId === 'string') referenced.add(action.ruleId);
+        }
+        // Every bound action authorizes recording; its name comes from this catalog, bound when the handler is
+        // created, never from a plugin or a later configuration, and stays absent when the name is unusable.
+        const bound = this.redactionCatalog.rules.filter(rule => referenced.has(rule.id));
+        const names = new Map<string, string | undefined>();
+        for (const rule of bound) names.set(rule.id, redactionRuleName(rule.name));
+        return {
+          recordRedaction: bindingRedactionRecorder(names),
+          redactionCatalog: {
+            rules: bound.map(rule => ({ ...rule })),
+            logRuleIds: [],
+          },
+        };
+      })() : {}),
+    };
     const dispatchTargets = scope?.type === 'route' ? declaredDispatchTargets(config,this.pluginClasses.get(pluginName)?.configSchema ?? []) : [];
     const services = this.serviceHost.createContext(pluginName, scope ? getScopeKey(scope) : 'global', this.serviceDependencies.get(pluginName) ?? {});
     this.rpcContexts.set(`${pluginName}\0${scope ? getScopeKey(scope) : 'global'}`, services);
@@ -1008,13 +1031,13 @@ export class ScopedPluginRegistry {
           ...existingContext,
           config,
           scope: scopeInfo,
-          services, dispatchTargets, ...attemptSignal,
+          services, dispatchTargets, ...bindingContext,
         };
       }
 
       // 创建新的 context
       const newContext = contextManager.getOrCreateContext(pluginName, '', config);
-      return { ...newContext, scope: scopeInfo, services, dispatchTargets, ...attemptSignal };
+      return { ...newContext, scope: scopeInfo, services, dispatchTargets, ...bindingContext };
     }
 
     // 降级：创建简单的 context
@@ -1023,7 +1046,7 @@ export class ScopedPluginRegistry {
       storage: this.createDummyStorage(),
       logger: this.createPluginLogger(pluginName),
       scope: scopeInfo,
-      services, dispatchTargets, ...attemptSignal,
+      services, dispatchTargets, ...bindingContext,
     };
   }
 
@@ -1631,6 +1654,7 @@ export class ScopedPluginRegistry {
    * @param config 应用配置
    */
   async initializeFromConfig(config: {
+    logging?: { redaction?: RedactionCatalog };
     plugins?: Array<PluginConfig | string>;
     routes?: Array<{
       id?: string;
@@ -1651,6 +1675,7 @@ export class ScopedPluginRegistry {
   }, dependencies?: PluginDependencyGraph, signal?: AbortSignal): Promise<{ success: number; failed: number }> {
     signal?.throwIfAborted();
     this.dependencies = dependencies;
+    this.redactionCatalog = config.logging?.redaction;
     if (dependencies) {
       this.setServiceDependencies(dependencies.declarations());
       this.serviceHost.setDeclarations(dependencies.serviceDeclarations());

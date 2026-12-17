@@ -28,7 +28,7 @@
   onMount(() => { void load(); });
 </script>
 
-<div class="space-y-4 p-5" data-testid="logs-maintenance">
+<div class="space-y-3 p-4" data-testid="logs-maintenance">
   {#if !$isLoading}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -42,14 +42,14 @@
           {/if}
         {:else if !readFailed}<span class="text-sm text-zinc-400">{$_('common.loading')}</span>{/if}
       </div>
-      <Button variant="ghost" disabled={busy} onclick={load}>{$_('settings.refresh')}</Button>
+      <Button class="ml-auto" variant="ghost" disabled={busy} onclick={load}>{$_('settings.refresh')}</Button>
     </div>
-    <div class="flex flex-wrap items-center justify-between gap-3 border-t border-carbon-600 pt-4 sm:flex-nowrap sm:gap-6">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-carbon-600 pt-3 sm:flex-nowrap sm:gap-6">
       <div class="space-y-1">
         <p class="text-sm font-medium text-zinc-100">{$_('logging.manualCleanupTitle')}</p>
         <p class="text-sm text-zinc-400">{$_('settings.cleanupImmediate')}</p>
       </div>
-      <Button class="shrink-0" variant="outline" disabled={busy || !config || ['executed', 'refreshFailed', 'unknown'].includes(outcome)}
+      <Button class="ml-auto shrink-0" variant="destructive" pending={busy} disabled={!config || ['executed', 'refreshFailed', 'unknown'].includes(outcome)}
         onclick={cleanup} data-testid="cleanup-start">{$_('logging.manualCleanup')}</Button>
     </div>
     {#if outcome !== 'idle'}

@@ -26,7 +26,9 @@
    * 3. 使用翻译系统翻译标签和选项
    * 4. 适用于所有插件
    */
-  let { schema = [], config = {}, pluginName = '' }: { schema?: any[]; config?: Record<string, any>; pluginName?: string } = $props();
+  let { schema = [], config = {}, pluginName = '', bodyRedaction = false }: {
+    schema?: any[]; config?: Record<string, any>; pluginName?: string; bodyRedaction?: boolean;
+  } = $props();
   const translate = (label: string) => getPluginText(label, pluginName, $_);
   let targets = $state<CodexGatewayTarget[] | null>(null);
   let targetsFailed = $state(false);
@@ -74,14 +76,9 @@
       });
       return preview ? [{ ...preview, label: translate(schema.find(field => field.name === 'models')?.label || 'models.label') }] : [];
     }
-    if (pluginName === 'request-body-redaction') {
-      const preview = buildRedactionRuleDisplayRows(config.rules, {
-        positionLabel: count => getPluginText('rules.position', pluginName, (id, opts) => $_(id, { ...opts, values: { count } })),
-        typeLabel: type => translate(`rules.${type}`),
-        replacementLabels: { default: translate('rules.default'), delete: translate('rules.delete'), custom: translate('rules.custom') },
-        invalidLabel: translate('rules.invalid'),
-      });
-      return preview ? [{ ...preview, label: translate(schema.find(field => field.name === 'rules')?.label || 'config.rules.label') }] : [];
+    if (bodyRedaction) {
+      const preview = buildRedactionRuleDisplayRows(config.actions, $_('plugin.invalidItem'));
+      return preview ? [{ ...preview, label: $_('outboundRedaction.order') }] : [];
     }
 
     if (!schema || schema.length === 0) return [];
