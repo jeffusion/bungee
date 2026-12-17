@@ -113,13 +113,13 @@ regrouping existing entries. For example, **Request Logs** adds a
 standalone native page at `/#/extensions/request-logs/logs` when its plugin
 is active. Default group titles follow the selected language until renamed.
 
-[Antigravity Router](../../plugins/agy-router/README.md) and
-[Request Redaction](../../plugins/request-body-redaction/README.md) have no
-default top-bar entry. Open their native settings pages at
-`/#/plugins/agy-router/settings` and `/#/plugins/request-body-redaction/settings`
-from Plugin Management. Add and save a binding in the route's or service's
-plugin section, then use **Open settings** to open the plugin page with
-`?route=<ID>` or `?service=<ID>` preselecting that route or service.
+Open [Antigravity Router](../../plugins/agy-router/README.md) from Plugin
+Management at `/#/plugins/agy-router/settings`. Configure outbound
+[Request Redaction](../../plugins/request-body-redaction/README.md) in the
+Route or Service editor. You can choose a rule or create and bind one in the
+same draft. Manage shared match conditions and inspect their references at
+`/#/redaction`. Set replacements separately on each binding. In Request Logs
+settings, select the rules that mask stored copies without changing traffic.
 [Codex Router](../../plugins/codex-router/README.md) has no separate settings
 page; configure its binding in the Responses entry route's plugin section.
 

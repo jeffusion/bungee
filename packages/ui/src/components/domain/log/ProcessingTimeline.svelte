@@ -87,7 +87,7 @@
                 {@const name = stepName(item.step)}
                 {@const category = t(`logs.detail.timelineLegend.${item.category}`)}
                 {@const color = colors[item.category]}
-                {@const badges = detailBadges(item.detail)}
+                {@const badges = detailBadges(item.step === 'outbound_redaction' ? undefined : item.detail)}
                 {@const duration = item.isEvent ? t('logs.detail.timelineEvent') : formatTimelineMs(item.durationMs)}
                 {@const percent = `${item.percentOfTotal.toFixed(1)}%`}
                 <div class="gantt-row group" data-start-ms={item.startMs} data-end-ms={item.endMs}>
@@ -115,7 +115,7 @@
                           <span class="step-chip border-red-500/60 bg-red-500/10 text-red-300" title={badges.error}>{t('logs.detail.timelineLegend.error')}</span>
                         {/if}
                       </div>
-                      {#if item.detail != null}
+                      {#if item.detail != null && item.step !== 'outbound_redaction'}
                         <details class="mt-1.5">
                           <summary class="cursor-pointer text-xs text-zinc-400 hover:text-zinc-200 focus-visible:outline-2 focus-visible:outline-nexus-500">{t('logs.detail.viewStepDetail')}</summary>
                           <pre class="mt-1 whitespace-pre-wrap break-all border border-carbon-600 bg-carbon-950 p-2 font-mono text-xs text-zinc-300">{JSON.stringify(item.detail, null, 2)}</pre>

@@ -4,6 +4,10 @@ import {
   buildFinalUpstreamFinallyContext,
   buildRequestLevelFinallyContext,
   cloneMutableRequestContext,
+  bindingRedactionRecorder,
+  withRedactionScope,
+  outboundRedactionEvidence,
+  recordOutboundRedaction,
   joinPaths,
   rebaseToUpstream,
   type MutableRequestContext,
@@ -11,6 +15,66 @@ import {
 
 describe('phase context utilities', () => {
   describe('cloneMutableRequestContext', () => {
+    it('limits concurrent redaction observations to the active request and the binding’s own rules', async () => {
+      const id = crypto.randomUUID();
+      const record = bindingRedactionRecorder(new Map([[id, 'Payment card']]));
+      const requests = [0, 1].map(() => ({ url: new URL('http://local/'), method: 'POST', headers: {} }));
+      await Promise.all(requests.map((ctx, index) => withRedactionScope(ctx, async () => {
+        await Promise.resolve();
+        const hit = { ruleId: id, path: `$[${index}]`, matches: 1, replacements: 1 };
+        record({ ...hit, ruleId: crypto.randomUUID(), ruleName: 'Payment card' });
+        // A name supplied by the plugin is ignored; the bound catalog names the hit.
+        record({ ...hit, ruleName: 'plugin supplied name' });
+      })));
+      requests.forEach((ctx, index) => {
+        expect(outboundRedactionEvidence(ctx)?.hits).toEqual([{ ruleId: id, ruleName: 'Payment card', path: `$[${index}]`, matches: 1, replacements: 1 }]);
+      });
+    });
+
+    it('keeps no rule name that the binding did not supply as bounded plain text', async () => {
+      const root = { url: new URL('http://local/'), method: 'POST', headers: {} };
+      const id = crypto.randomUUID();
+      const hit = { ruleId: id, ruleName: 'fake', path: '$.text', matches: 1, replacements: 1 };
+      recordOutboundRedaction(root, hit);
+      recordOutboundRedaction(root, { ...hit, path: '$.messages[0].content' }, 'bad\u0007name');
+      expect(outboundRedactionEvidence(root)?.hits).toEqual([
+        { ruleId: id, path: '$.text', matches: 1, replacements: 1 },
+        { ruleId: id, path: '$.messages[0].content', matches: 1, replacements: 1 },
+      ]);
+      const named = { url: new URL('http://local/'), method: 'POST', headers: {} };
+      recordOutboundRedaction(named, hit, 'Email address');
+      expect(outboundRedactionEvidence(named)?.hits).toEqual([{ ruleId: id, ruleName: 'Email address', path: '$.text', matches: 1, replacements: 1 }]);
+
+      // Through the binding recorder a bound rule is recorded with its ID alone when its catalog name is unusable;
+      // a rule ID outside the binding stays unrecorded even when a plugin supplies a name for it.
+      const unnamed = crypto.randomUUID();
+      const unbound = crypto.randomUUID();
+      const record = bindingRedactionRecorder(new Map<string, string | undefined>([[id, 'Email address'], [unnamed, undefined]]));
+      const bound = { url: new URL('http://local/'), method: 'POST', headers: {} };
+      await Promise.all([withRedactionScope(bound, async () => {
+        record({ ruleId: unnamed, ruleName: 'fake', path: '$.text', matches: 1, replacements: 1 });
+        record({ ruleId: unbound, ruleName: 'Email address', path: '$.messages[0].content', matches: 1, replacements: 1 });
+        record({ ...hit, ruleName: 'fake' });
+      })]);
+      expect(outboundRedactionEvidence(bound)?.hits).toEqual([
+        { ruleId: unnamed, path: '$.text', matches: 1, replacements: 1 },
+        { ruleId: id, ruleName: 'Email address', path: '$.text', matches: 1, replacements: 1 },
+      ]);
+    });
+
+    it('inherits only parent redaction evidence and never retains arbitrary keys from a plugin', () => {
+      const root = { url: new URL('http://local/'), method: 'POST', headers: {} };
+      const hit = { ruleId: crypto.randomUUID(), path: '$.messages[0].content', matches: 2, replacements: 1 };
+      expect(outboundRedactionEvidence(root)).toBeUndefined();
+      recordOutboundRedaction(root);
+      expect(outboundRedactionEvidence(root)).toEqual({ hits: [], truncated: false });
+      recordOutboundRedaction(root, hit);
+      const branch = cloneMutableRequestContext(root);
+      recordOutboundRedaction(branch, { ...hit, path: '$.privateCustomerName' });
+      expect(outboundRedactionEvidence(branch)).toEqual({ hits: [hit], truncated: true });
+      expect(outboundRedactionEvidence(cloneMutableRequestContext(root))).toEqual({ hits: [hit], truncated: false });
+    });
+
     it('deep clones independently mutable request context fields', () => {
       const original: MutableRequestContext = {
         url: new URL('http://gateway.local/v1/chat?model=test'),

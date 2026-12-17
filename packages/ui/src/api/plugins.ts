@@ -72,6 +72,7 @@ export interface PluginMetadata {
 
 export interface Plugin {
   name: string;
+  bodyRedaction?: boolean;
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];
   bindingConfigMode?: PluginBindingConfigMode;
@@ -89,6 +90,7 @@ export interface Plugin {
 
 export interface PluginSchema {
   name: string;
+  bodyRedaction?: boolean;
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];
   bindingConfigMode?: PluginBindingConfigMode;

@@ -75,7 +75,7 @@ export type ServingRequestContext = {
 };
 
 export type ProductionResources = {
-  configureBodyStorage(config: AppConfig): void;
+  configureBodyStorage(config: AppConfig, revision: number): void;
   createRuntimeState(config: AppConfig, options?: { readonly startHealthChecks?: boolean }): RuntimeStateStore;
   cleanupRuntimeState(state: RuntimeStateStore): void;
   readonly requestLogging?: RequestLoggerDependencies;
@@ -180,7 +180,7 @@ export function createConfigWorkerLifecycle(
       });
       try {
         shutdownSignal.throwIfAborted();
-        resources.configureBodyStorage(config);
+        resources.configureBodyStorage(config, command.revision);
         const runtimeState = resources.createRuntimeState(config);
         try {
           versionSlots.installActive({ target: command, config, runtimeState });
@@ -459,10 +459,12 @@ export async function loadProductionResources(ownerId: string): Promise<Producti
         fileLogWriter: accessLog.fileAvailable ? { write: accessLog.writeFinalAttempt } : undefined,
         bodyStorage, headerStorage };
     },
-    configureBodyStorage(config) {
+    configureBodyStorage(config, revision) {
       const body = config.logging?.body;
       const current = bodyStorage.getConfig();
       bodyStorage.updateConfig({
+        revision,
+        redaction: config.logging?.redaction,
         enabled: body?.enabled ?? false,
         maxSize: body?.max_size ?? current.maxSize,
         retentionDays: body?.retention_days ?? current.retentionDays,

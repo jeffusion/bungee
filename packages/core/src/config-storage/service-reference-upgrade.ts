@@ -10,21 +10,11 @@ import { readManagementProtection } from './management-protection';
 import { finalizeOfflineOperation } from './operation-store';
 import { ConfigRepositoryError, type ConfigRepositoryOptions } from './repository-types';
 import { verifyRepositoryIntegrity, readRepositorySnapshot } from './repository-snapshot';
+import { requireNoUnfinishedOperations } from './unfinished-operations';
 
 /** Runs inside the schema migration transaction, never as a runtime format fallback. */
 export function convertServiceReferenceRevision(db: Database, options: ConfigRepositoryOptions): void {
-  const unfinished = db.query<{kind:string;identity:string;state:string},[]>(`
-    SELECT 'publication' AS kind,mutation_id AS identity,state FROM configuration_operations
-      WHERE state IN ('committed','publishing','draining')
-    UNION ALL SELECT 'retirement',mutation_id,state FROM configuration_retirements WHERE state<>'released'
-    UNION ALL SELECT 'recovery',recovery_id,state FROM configuration_recoveries
-      WHERE state IN ('scheduled','running') OR (state='stopped'
-        AND target_revision=(SELECT active_revision FROM configuration_state WHERE id=1)
-        AND recovery_sequence=(SELECT max(recovery_sequence) FROM configuration_recoveries
-          WHERE target_revision=(SELECT active_revision FROM configuration_state WHERE id=1)))
-    LIMIT 1`).get();
-  if (unfinished) throw new ConfigRepositoryError('migration_failed',
-    `service reference upgrade cannot resume ${unfinished.kind} ${unfinished.identity} (${unfinished.state}); finish it with the previous executable before upgrading`);
+  requireNoUnfinishedOperations(db, 'service reference upgrade');
 
   verifyRepositoryIntegrity(db);
   const audited = auditConfigurationTables(db);

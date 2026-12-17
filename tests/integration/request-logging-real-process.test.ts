@@ -28,6 +28,8 @@ let expectedRetryJsonlEntries: Array<{ requestId: string; status: number }> | un
 const management = () => `http://127.0.0.1:${lease.base}`;
 const proxy = () => `http://127.0.0.1:${lease.block.ports[1]}`;
 const hostedStreamPlugin = 'request-logging-stream-fixture';
+const outboundRule = randomUUID();
+const logRule = randomUUID();
 const jsonHeaders = { 'content-type': 'application/json' };
 const encoder = new TextEncoder();
 const responseDeltas = Array.from({ length: 512 }, (_, sequence_number) => ({
@@ -99,6 +101,12 @@ async function queryLogs(path: string, groupBy?: 'chain', scope: 'request' | 'co
   const result = await requestJson(`${management()}/api/logs?${query}`, {}, fixture);
   expect(result.response.status).toBe(200);
   return (result.body as LogQueryResult).data;
+}
+
+// The worker fence and ingress close are independent writes. Compare only a settled transport snapshot.
+function ownerExitSettled(row?: LogEntry): boolean {
+  return row?.result.state === 'unconfirmed' && row.transport.transportType === 'websocket'
+    && (row.transport.closeCode !== undefined || row.transport.delivery === 'failed' || row.transport.delivery === 'cancelled');
 }
 
 function storedMainRequestIds(path: string): string[] {
@@ -184,7 +192,7 @@ async function close(socket: WebSocket) {
 beforeAll(async () => {
   fixture = await createGatewayFixture({
     prefix: 'request-logging',
-    plugins: ['codex-router', 'llm-protocol-adapter', 'models-dev', 'request-logs'],
+    plugins: ['codex-router', 'llm-protocol-adapter', 'models-dev', 'request-logs', 'request-body-redaction'],
   });
   const streamPluginPath = join(fixture.pluginsPath, hostedStreamPlugin);
   await mkdir(streamPluginPath);
@@ -350,9 +358,23 @@ beforeAll(async () => {
     const initial = repository.getSnapshot();
     expect(initial.aggregate.plugin_activations).toContainEqual({ plugin_name: 'request-logs' });
     revision = initial.revision + 1;
+    const serviceId = randomUUID();
     const aggregate: ConfigurationAggregate = {
-      plugin_activations: [...initial.aggregate.plugin_activations, ...['models-dev', 'llm-protocol-adapter', 'codex-router', hostedStreamPlugin].map(plugin_name => ({ plugin_name }))],
-      logical_configuration: { routes, plugins: [], services: [], logging: { body: { enabled: true, max_size: 65536, retention_days: 1 } } },
+      plugin_activations: [...initial.aggregate.plugin_activations, ...['models-dev', 'llm-protocol-adapter', 'codex-router', hostedStreamPlugin, 'request-body-redaction'].map(plugin_name => ({ plugin_name }))],
+      logical_configuration: {
+        routes: [...routes, { id: randomUUID(), position: routes.length, path: '/protected/', plugins: [],
+          path_rewrite: { '^/protected': '' },
+          service_references: [{ id: randomUUID(), position: 0, service_id: serviceId, weight: 1, priority: 1, is_disabled: false }] }],
+        plugins: [],
+        services: [{ id: serviceId, name: 'protected', position: 0,
+          plugins: [binding('request-body-redaction', 0, { actions: [{ ruleId: outboundRule, replacement: 'region' }] })],
+          endpoints: [{ id: randomUUID(), position: 0, target: `http://127.0.0.1:${upstream.port}`, weight: 1, priority: 1, is_disabled: false, plugins: [] }] }],
+        logging: { body: { enabled: true, max_size: 65536, retention_days: 1 },
+          redaction: { rules: [
+            { id: outboundRule, name: 'region', type: 'literal', pattern: 'area-east' },
+            { id: logRule, name: 'project', type: 'literal', pattern: 'project-blue' },
+          ], logRuleIds: [outboundRule, logRule] } },
+      },
     };
     expect(repository.commit({ expected_revision: initial.revision, mutation_id: mutation, aggregate,
       kind: 'config', created_at: Date.now(), target_worker_slots: [0, 1] }).kind).toBe('committed');
@@ -402,6 +424,27 @@ afterAll(async () => {
   }
   if (errors.length) throw new AggregateError(errors, 'request logging storage verification or fixture cleanup failed');
 }, 45000);
+
+test('service rewrite and log-only masking are distinguishable on the same HTTP attempt', async () => {
+  const { revision } = await snapshot();
+  const path = '/protected/body/redaction';
+  const response = await fetch(`${proxy()}${path}`, { method: 'POST', headers: jsonHeaders,
+    body: JSON.stringify({ text: 'area-east project-blue' }) });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ text: 'region project-blue' });
+  const [row] = await waitForHttpRecords(path);
+  const [attempt] = (await chainDetail(row!.requestId)).attempts;
+  const evidence = attempt!.processingSteps?.find(step => step.step === 'outbound_redaction')?.detail;
+  expect(evidence).toMatchObject({
+    revision,
+    hits: [{ ruleId: outboundRule, ruleName: 'region', path: '$.text', matches: 1, replacements: 1 }], truncated: false,
+  });
+  const stored = await requestJson(`${management()}/api/logs/body/${attempt!.reqBodyId}`, {}, fixture);
+  expect(stored.body).toMatchObject({ content: { text: 'region [REDACTED]' },
+    redaction: { revision, hits: [{ ruleId: logRule, ruleName: 'project', path: '$.text', matches: 1, replacements: 1 }], truncated: false } });
+  expect(await loadNative(row!, 'input')).toEqual({ text: '[REDACTED] [REDACTED]' });
+  expect(await loadNative(row!, 'output')).toEqual({ text: 'region [REDACTED]' });
+});
 
 test('ordinary HTTP records supported bodies and opaque WebSocket records only its connection and real handshake', async () => {
   const before = await requestJson(`${management()}/api/logs/stats`, {}, fixture);
@@ -1235,7 +1278,7 @@ test('an exact worker exit leaves its nonterminal operation unconfirmed after a 
   evidence.ingressProbe = await probeProcessIdentity(master!.ingress.identity);
   expect(evidence.ingressProbe).toBe('exact');
   evidence.stage = 'owner fence settlement';
-  await waitUntil(async () => (await queryLogs(path))[0]?.result.state === 'unconfirmed', 'owner exit did not settle the request as unconfirmed', 12000);
+  await waitUntil(async () => ownerExitSettled((await queryLogs(path))[0]), 'owner exit or transport did not settle', 12000);
   const ended = (await queryLogs(path))[0]!;
   expect(ended).toMatchObject({ requestId: running!.requestId, accessId: running!.accessId,
     ownerId: running!.ownerId, observationOwnerId: running!.observationOwnerId,
@@ -1319,7 +1362,7 @@ test('master recovery fences the exact WebSocket owner that died while the maste
   evidence.stage = 'master restart readiness';
   await startMaster(previous, waitForManagementHealth);
   evidence.stage = 'owner fence settlement';
-  await waitUntil(async () => (await readLogs())[0]?.result.state === 'unconfirmed', 'recovered exact owner death did not settle the operation', 12000);
+  await waitUntil(async () => ownerExitSettled((await readLogs())[0]), 'recovered exact owner death or transport did not settle', 12000);
   const ended = (await readLogs())[0]!;
   expect(ended).toMatchObject({requestId:running!.requestId,ownerId:running!.ownerId,
     observationOwnerId:running!.observationOwnerId,result:{state:'unconfirmed',reason:'owner_ended'},observation:'lost'});

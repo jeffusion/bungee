@@ -30,7 +30,7 @@ import { analyzeExpressionDependencies, hasBodyModification } from '../utils/exp
 import { collectPluginBodyRequirements } from '../scoped-plugin-registry';
 import { buildRequestContextFromSnapshot } from '../worker/request/context-builder';
 import type { MutableRequestContext as HookMutableRequestContext } from '../hooks';
-import { cloneMutableRequestContext, rebaseToUpstream, type MutableRequestContext } from '../worker/request/context';
+import { cloneMutableRequestContext, outboundRedactionEvidence, withRedactionScope, rebaseToUpstream, type MutableRequestContext } from '../worker/request/context';
 import { deepMergeRules, applyBodyRules } from '../worker/rules/modifier';
 import { prepareResponse, type StreamCompletionState } from '../worker/response/processor';
 import { isStreamingResponse } from '../worker/response/streaming-response';
@@ -750,7 +750,7 @@ export async function executeForward(
     let result: HookMutableRequestContext;
     let beforeRequestEndedAt: number;
     try {
-      result = await upstreamPhase.hooks.onBeforeRequest.promise(ctx);
+      result = await withRedactionScope(attemptContext, () => upstreamPhase.hooks.onBeforeRequest.promise(ctx));
     } finally {
       beforeRequestEndedAt = requestLogNow();
       if (beforeRequestPhase) reqLogger?.endPhase(beforeRequestPhase, beforeRequestEndedAt, {
@@ -1223,6 +1223,9 @@ export async function executeForward(
       attemptContext.body = finalBody;
       attemptContext.url = finalTargetUrl;
       if (reqLogger) {
+        // A repair retry supplies a different body and skips request hooks.
+        const evidence = requestOverride ? undefined : outboundRedactionEvidence(attemptContext);
+        if (evidence) reqLogger.addStep('outbound_redaction', { ...evidence, revision: attemptOptions?.servingRevision });
         reqLogger.setRequestHeaders(headersForLog(fetchHeaders, managedCredential?.policy.allowedHeaderNames));
         fetchOptions.body = reqLogger.observeBody(fetchOptions.body ?? null, 'request', fetchHeaders, config.logging?.body, attemptSignal,undefined,
           {bodyHandle:requestWrite ? undefined:requestSnapshot.bodySource?.handle(),identity:{requestId,attemptId:attemptOptions?.attemptId ?? requestId,direction:'request',stage:'outbound-request',version:requestWrite ? 1:0,contentType:fetchHeaders.get('content-type') ?? '',contentEncoding:fetchHeaders.get('content-encoding') ?? ''},maxBodyBytes:requestSnapshot.bodySource?.maxBytes});

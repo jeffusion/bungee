@@ -23,8 +23,11 @@ test('WS native directions are ordered JSON arrays, first input appears once, ca
   capture.append('output', message({ text: 'answer' }));
   const result = await capture.finish();
   if (result.input.nativeRef?.state !== 'available' || result.output.nativeRef?.state !== 'available') throw new Error('expected native refs');
-  expect(await store.load(result.input.nativeRef.ref)).toEqual({found:true,value:[{ text: 'first', password: '[REDACTED]' }, { text: 'second' }]});
-  expect(await store.load(result.output.nativeRef.ref)).toEqual({found:true,value:[{ text: 'answer' }]});
+  const native = await store.load(result.input.nativeRef.ref);
+  expect(native).toMatchObject({found:true,value:[{ text: 'first', password: '[REDACTED]' }, { text: 'second' }]});
+  if (!native.found || !native.redaction) throw new Error('expected redaction evidence');
+  expect(native.redaction).toEqual({ hits: [{ ruleId: 'builtin:sensitive-field', path: '$[0].<field>', matches: 1, replacements: 1 }], truncated: false });
+  expect(await store.load(result.output.nativeRef.ref)).toMatchObject({found:true,value:[{ text: 'answer' }]});
   expect(result.input.contentRef?.state).toBe('available');
   expect(await capture.finish()).toEqual(result);
 });
@@ -67,6 +70,6 @@ test.each(['native', 'canonical'] as const)('WS %s storage failure does not over
   expect(unavailable).toEqual({ state: 'unavailable', reason: 'storage_failed' });
   expect(available?.state).toBe('available');
   if (available?.state !== 'available') throw new Error('expected independent durable representation');
-  expect(await store.load(available.ref)).toEqual({found:true,value:failed === 'canonical' ? [{ text: 'input' }]
+  expect(await store.load(available.ref)).toMatchObject({found:true,value:failed === 'canonical' ? [{ text: 'input' }]
     : [{ mode: 'replace', part: { type: 'text', text: 'input' } }]});
 });

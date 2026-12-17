@@ -280,6 +280,8 @@ Configuration values may reference environment variables with `{{ env.NAME }}`. 
 
 `logging.body` configures body capture for request logging, not whether the request logs plugin is active. Set `enabled: true` to opt in to body capture; an omitted `enabled` does not enable it. When the object is present, `max_size` (bytes) and `retention_days` (days) are required positive numbers. Without a body policy, cleanup uses a 30-day retention period. Capture can be incomplete or unavailable without changing the proxy result. See the [request logs plugin](../../plugins/request-logs/README.md) and [request statistics](statistics.md).
 
+`logging.redaction.rules` defines shared match conditions (`id`, `name`, `type`, `pattern`). `logging.redaction.logRuleIds` selects up to 32 distinct rule UUIDs in order for all captured bodies. An empty list leaves built-in credential masking active. Each [request redaction](../../plugins/request-body-redaction/README.md) binding has its own ordered `options.actions` array of `{ruleId, replacement?}` entries. Repeated references are allowed. Defining a rule does not by itself change traffic or enable body capture.
+
 `log_level` accepts trace, debug, info, warn, error or fatal. `body_parser_limit` uses canonical lowercase positive integer units: b, kb, mb or gb; leading zeroes, decimals, whitespace, uppercase suffixes and zero are rejected. Ordered objects have stable lowercase UUIDs and explicit positions; runtime bindings reference catalog names, not installation paths.
 
 Initialization and future database upgrades follow the [storage baseline](../architecture/storage.md#数据库基线与升级). Ordinary reads use validated immutable memory projections and do not scan SQL history.

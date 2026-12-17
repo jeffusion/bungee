@@ -15,7 +15,7 @@ test('default groups follow gateway, usage and access tasks independently of cat
   const group = (id: string, pages: string[]) => ({ kind: 'group', id, title: null, visible: true, children: pages.map(page) });
   expect(createDefaultMenuLayout(catalog)).toEqual([
     page('builtin:dashboard'),
-    group('group:gateway', ['builtin:routes', 'builtin:services']),
+    group('group:gateway', ['builtin:routes', 'builtin:services', 'builtin:redaction']),
     group('group:usage', ['plugin:token-stats:%2Fstatistics', 'plugin:token-budget:%2Fsettings', 'plugin:chatgpt-oauth:%2Faccounts']),
     group('group:access', ['plugin:key-access:%2Fsettings', 'plugin:user-auth:%2Fusers']),
     page('plugin:request-logs:%2Flogs'),
@@ -59,6 +59,6 @@ test('default layouts never add unavailable plugin pages', () => {
   const enabled = { ...disabled, id: 'plugin:enabled:%2Fpage', available: true };
   const layout = createDefaultMenuLayout([...BUILTIN_MENU_PAGES, disabled, enabled]);
   expect(layout.flatMap(node => node.kind === 'page' ? [node.pageId] : node.children.map(child => child.pageId))).toEqual([
-    'builtin:dashboard', 'builtin:routes', 'builtin:services', 'builtin:configuration', 'builtin:plugins', 'builtin:menus', enabled.id,
+    'builtin:dashboard', 'builtin:routes', 'builtin:services', 'builtin:redaction', 'builtin:configuration', 'builtin:plugins', 'builtin:menus', enabled.id,
   ]);
 });

@@ -2,6 +2,8 @@ import type { Database } from 'bun:sqlite';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import { parseNormalizeCompileAggregate } from './aggregate';
 import { canonicalJson, hashConfigurationContent } from './content-hash';
+import { isHistoricalRedactionBinding } from './inline-redaction-rules';
+import { pluginBindings } from './plugin-bindings';
 import { validateDigest } from './repository-validation';
 import type { RepositorySnapshot, ServingSnapshotKey } from './repository-types';
 import { ConfigRepositoryError } from './repository-types';
@@ -21,7 +23,7 @@ function corrupt(message: string): never {
   throw new ConfigRepositoryError('serving_snapshot_corrupt', message);
 }
 
-function canonicalAggregate(
+export function canonicalServingAggregate(
   aggregate: unknown,
 ): { readonly aggregateJson: string; readonly contentHash: string } {
   const result = parseNormalizeCompileAggregate(aggregate, undefined);
@@ -45,7 +47,7 @@ export function writeServingSnapshot(
       !validateDigest(pluginCatalogHash)) {
     invalid('serving snapshot identity is invalid');
   }
-  const normalized = canonicalAggregate(snapshot.aggregate);
+  const normalized = canonicalServingAggregate(snapshot.aggregate);
   if (normalized.contentHash !== snapshot.content_hash) {
     invalid('configuration aggregate content hash does not match');
   }
@@ -132,6 +134,10 @@ export function getServingSnapshot(
           'historical serving snapshot does not use the current configuration schema and cannot be loaded');
       }
       corrupt('configuration serving snapshot aggregate is invalid');
+    }
+    if (pluginBindings(normalized.value.logical_configuration).some(([binding]) => isHistoricalRedactionBinding(binding))) {
+      throw new ConfigRepositoryError('invalid_configuration',
+        'historical serving snapshot does not use the current configuration schema and cannot be loaded');
     }
     if (canonicalJson(normalized.value) !== row.aggregate_json) {
       corrupt('configuration serving snapshot aggregate normalization drifted');

@@ -13,7 +13,7 @@
   import { BSelect as Select } from '$components/industrial';
   import { toast } from '$stores/toast';
   import * as Sheet from '$components/ui/sheet';
-  import { ChevronDown, Download, Menu, RefreshCw, Search, SlidersHorizontal } from 'lucide-svelte';
+  import { ChevronDown, Download, Menu, RefreshCw, Search, Settings, SlidersHorizontal } from 'lucide-svelte';
 
   // ---- Select option arrays (i18n-safe, constructed in reactive blocks) ----
 import { isLoading } from 'svelte-i18n';
@@ -432,7 +432,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
   });
 </script>
 
-<div class="nx-page py-5 space-y-5" data-testid="page-logs">
+<div class="nx-page py-4 space-y-3" data-testid="page-logs">
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex items-center gap-3">
       <span class="nx-stripe" aria-hidden="true"></span>
@@ -441,48 +441,50 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em]">{$_('logs.title')}</h1>
       </div>
     </div>
-    <div class="hidden shrink-0 items-center gap-2 md:flex">
-      <BDropdownAction width="w-64" align="end" triggerVariant="ghost">
-        {#snippet trigger()}
-          <span class={autoRefreshEnabled ? 'nx-dot-accent' : 'nx-dot-idle'} aria-hidden="true"></span>
-          <span>{$_('logs.autoRefreshShort')}</span>
-          {#if autoRefreshEnabled}<span class="tabular-nums text-nexus-300">{refreshInterval}</span>{/if}
-        {/snippet}
-        <div class="space-y-3 p-3">
-          <BSwitch bind:checked={autoRefreshEnabled} label={$_('logs.autoRefresh')} class="w-full" />
-          {#if autoRefreshEnabled}
-            <div class="space-y-1">
-              <span class="nx-field-label block">{$_('logs.refreshInterval')}</span>
-              <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} />
-            </div>
-          {/if}
-          {#if lastRefreshTime > 0}
-            <div class="text-center text-xs text-zinc-500">
-              {$_('logs.lastRefreshed')}: {new Date(lastRefreshTime).toLocaleTimeString()}
-            </div>
-          {/if}
-        </div>
-      </BDropdownAction>
-      <Button variant="ghost" onclick={manualRefresh} disabled={loading}>
-        {#if loading}
-          <LoadingIndicator label="" size="xs" tone="light" centered={false} />
-        {:else}
-          <RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
-        {/if}
-        <span>{$_('common.refresh')}</span>
+    <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+      <div class="hidden items-center gap-2 border-r border-carbon-600 pr-3 md:flex">
+        <BDropdownAction width="w-64" align="end" triggerVariant="ghost">
+          {#snippet trigger()}
+            <span class={autoRefreshEnabled ? 'nx-dot-accent' : 'nx-dot-idle'} aria-hidden="true"></span>
+            <span>{$_('logs.autoRefreshShort')}</span>
+            {#if autoRefreshEnabled}<span class="tabular-nums text-nexus-300">{refreshInterval}</span>{/if}
+          {/snippet}
+          <div class="space-y-3 p-3">
+            <BSwitch bind:checked={autoRefreshEnabled} label={$_('logs.autoRefresh')} class="w-full" />
+            {#if autoRefreshEnabled}
+              <div class="space-y-1">
+                <span class="nx-field-label block">{$_('logs.refreshInterval')}</span>
+                <Select options={refreshIntervalOptions} bind:value={refreshInterval} placeholder="30s" ariaLabel={$_('logs.refreshInterval')} />
+              </div>
+            {/if}
+            {#if lastRefreshTime > 0}
+              <div class="text-center text-xs text-zinc-500">
+                {$_('logs.lastRefreshed')}: {new Date(lastRefreshTime).toLocaleTimeString()}
+              </div>
+            {/if}
+          </div>
+        </BDropdownAction>
+        <Button variant="secondary" onclick={manualRefresh} pending={loading}>
+          {#snippet icon()}<RefreshCw class="size-3.5" aria-hidden="true" />{/snippet}
+          {$_('common.refresh')}
+        </Button>
+        <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerVariant="ghost">
+          {#snippet trigger()}
+            <Download class="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{$_('logs.export')}</span>
+          {/snippet}
+        </BDropdownAction>
+      </div>
+      <Button href={`/#/plugins/${pluginName}/settings`} variant="ghost" data-testid="request-logs-settings-link">
+        <Settings class="size-3.5" aria-hidden="true" />
+        {$isLoading ? '' : $_('redaction.logSettings')}
       </Button>
-      <BDropdownAction items={exportItems} width="w-32" onselect={onExportSelect} triggerVariant="ghost">
-        {#snippet trigger()}
-          <Download class="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{$_('logs.export')}</span>
-        {/snippet}
-      </BDropdownAction>
     </div>
   </header>
 
   <div class="space-y-2.5">
-    <div class="flex flex-col gap-2 lg:flex-row lg:items-center" role="group" aria-label={$_('logs.filters')}>
-      <div class="flex min-w-0 items-center gap-2 lg:flex-1">
+    <div class="flex flex-wrap items-center gap-2" role="group" aria-label={$_('logs.filters')}>
+      <div class="flex min-w-0 flex-[1_1_18rem] items-center gap-2">
         <div class="relative min-w-0 flex-1">
           <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
           <Input type="text" bind:ref={searchInput} bind:value={searchTerm} aria-label={$_('logs.searchTerm')}
@@ -496,7 +498,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
               {#if activeFiltersCount > 0}<span class="font-mono text-2xs tabular-nums text-nexus-300">({activeFiltersCount})</span>{/if}
             </Sheet.Trigger>
             <Sheet.Content side="bottom" class="!max-h-[90dvh] !gap-0 !p-0 flex flex-col overflow-hidden" aria-describedby={undefined}
-              closeLabel={$_('common.close')} closeClass="!right-2 !top-2 flex h-10 w-10 items-center justify-center"
+              closeLabel={$_('common.close')} closeClass="!right-2 !top-2 flex h-control-touch w-control-touch items-center justify-center"
               data-testid="logs-mobile-actions">
               <Sheet.Title class="shrink-0 border-b border-carbon-600 px-4 py-4 pr-14 font-mono text-sm font-semibold text-zinc-100">{$_('logs.actions')}</Sheet.Title>
               <div class="min-h-0 overflow-y-auto overscroll-contain px-4 py-3" data-testid="logs-mobile-actions-scroll">
@@ -570,8 +572,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                   {#if activeFiltersCount > 0}
                     <Button variant="ghost" class="w-full" onclick={clearAllFilters}>{$_('logs.resetFilters')}</Button>
                   {/if}
-                  <Button class={cn('w-full', activeFiltersCount === 0 && 'col-span-2')} onclick={manualRefresh} disabled={loading}>
-                    {#if loading}<LoadingIndicator label="" size="xs" tone="dark" centered={false} />{/if}
+                  <Button class={cn('w-full', activeFiltersCount === 0 && 'col-span-2')} onclick={manualRefresh} pending={loading}>
                     {$_('common.refresh')}
                   </Button>
                   <Button variant="ghost" class="w-full" onclick={() => handleExport('json')}>JSON</Button>
@@ -583,7 +584,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         </div>
       </div>
 
-      <div class="hidden md:flex md:flex-wrap md:items-center md:gap-2 lg:shrink-0 lg:flex-nowrap">
+      <div class="hidden min-w-0 flex-wrap items-center gap-2 md:flex">
         <div class="inline-flex shrink-0" data-testid="logs-filter-scope-select">
           <Select options={scopeOptions} value={scopeSelectValue} onchange={onScopeChange} placeholder={$_('logs.scope.all')}
             ariaLabel={$_('logs.scopeTitle')} autoWidth class={scopeFilter ? 'ring-1 ring-nexus-500' : ''} />
@@ -651,9 +652,6 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             </div>
           </div>
         </BDropdownAction>
-        {#if activeFiltersCount > 0}
-          <Button variant="ghost" class="shrink-0" onclick={clearAllFilters}>{$_('common.reset')}</Button>
-        {/if}
       </div>
     </div>
 
@@ -661,7 +659,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
     {#if activeFiltersCount > 0}
       <section aria-label={$_('logs.filters')} class="flex items-center gap-2 flex-wrap">
         {#if scopeFilter !== undefined}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.scopeTitle')}:</span>
             <span class="font-medium">{$_(`logs.scope.${scopeFilter}`)}</span>
             <button
@@ -677,7 +675,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if searchTerm.trim()}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 font-mono text-label tracking-command text-zinc-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-carbon-500 bg-carbon-900 px-2 font-mono text-label tracking-command text-zinc-300">
             <span class="shrink-0 text-xs uppercase opacity-70">{$_('logs.searchTerm')}:</span>
             <span class="truncate font-medium normal-case" title={searchTerm}>{searchTerm}</span>
             <button
@@ -694,7 +692,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if transportTypeFilter}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.transportType')}:</span>
             <span class="font-medium">{transportTypeLabel(transportTypeFilter)}</span>
             <button
@@ -710,7 +708,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
         {#if method}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.method')}:</span>
             <span class="font-medium">{method}</span>
             <button
@@ -727,7 +725,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if statusFilter}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.status')}:</span>
             <span class="truncate font-medium" title={statusFilter}>{statusFilter}</span>
             <button
@@ -744,7 +742,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if resultStateFilter !== undefined}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.result')}:</span>
             <span class="font-medium">{$_(`logs.resultStates.${resultStateFilter}`)}</span>
             <button
@@ -761,7 +759,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if requestTypeFilter}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.requestType')}:</span>
             <span class="font-medium">{$_(`logs.requestType_${requestTypeFilter}`)}</span>
             <button
@@ -778,7 +776,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if hasRetryFilter !== undefined}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.chain.onlyRetries')}:</span>
             <span class="font-medium">{hasRetryFilter ? $_('common.yes') : $_('common.no')}</span>
             <button
@@ -794,17 +792,15 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
           </div>
         {/if}
 
-        <button
-          type="button"
-          class="inline-flex h-6 max-w-full items-center gap-1.5 border px-2 font-mono text-label uppercase tracking-command transition-colors {hasRetryFilter === true ? 'border-amber-500/60 bg-amber-500/10 text-amber-300' : 'border-carbon-500 bg-carbon-800 text-zinc-400 hover:text-zinc-200'}"
+        <Button size="sm" variant={hasRetryFilter === true ? 'warn' : 'ghost'}
           aria-pressed={hasRetryFilter === true}
           onclick={() => hasRetryFilter = hasRetryFilter === true ? undefined : true}
         >
           {$_('logs.chain.onlyRetries')}
-        </button>
+        </Button>
 
         {#if timeRangeType === 'recent' && recentHours !== 1}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.recentTime')} {recentHours}h</span>
             <button
@@ -821,7 +817,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'custom'}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.customTime')}</span>
             <button
@@ -838,7 +834,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if timeRangeType === 'all'}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.timeRange')}:</span>
             <span class="font-medium">{$_('logs.allTime')}</span>
             <button
@@ -855,7 +851,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
         {/if}
 
         {#if sortBy !== 'timestamp' || sortOrder !== 'desc'}
-          <div class="inline-flex h-6 max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
+          <div class="inline-flex min-h-control-sm max-w-full items-center gap-1.5 border border-nexus-500/60 bg-nexus-500/10 px-2 font-mono text-label uppercase tracking-command text-nexus-300">
             <span class="shrink-0 text-xs opacity-70">{$_('logs.sortBy')}:</span>
             <span class="font-medium">{$_(`logs.sortBy${sortBy.charAt(0).toUpperCase() + sortBy.slice(1)}`)} {sortOrder === 'asc' ? '↑' : '↓'}</span>
             <button
@@ -870,6 +866,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             </button>
           </div>
         {/if}
+        <Button variant="ghost" size="sm" class="ml-auto hidden md:inline-flex" onclick={clearAllFilters}>{$_('common.reset')}</Button>
       </section>
     {/if}
   </div>

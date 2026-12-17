@@ -67,7 +67,7 @@ export const MENU_MANAGEMENT_ID = 'builtin:menus';
 export const SYSTEM_MENU_GROUP_ID = 'group:system';
 export const DEFAULT_MENU_GROUPS = [
   { id: 'group:gateway', label: 'menus.groups.gateway', icon: 'lucide:network',
-    pages: ['builtin:routes', 'builtin:services'] },
+    pages: ['builtin:routes', 'builtin:services', 'builtin:redaction'] },
   { id: 'group:usage', label: 'menus.groups.usage', icon: 'lucide:chart-no-axes-combined',
     pages: ['plugin:token-stats:%2Fstatistics', 'plugin:token-budget:%2Fsettings', 'plugin:chatgpt-oauth:%2Faccounts'] },
   { id: 'group:access', label: 'menus.groups.access', icon: 'lucide:shield-check',
@@ -83,6 +83,7 @@ export const BUILTIN_MENU_PAGES: readonly MenuPage[] = [
   { id: 'builtin:dashboard', label: 'nav.dashboard', href: '/#/', source: 'builtin', defaultIcon: 'lucide:layout-dashboard', available: true },
   { id: 'builtin:routes', label: 'nav.routes', href: '/#/routes', source: 'builtin', defaultIcon: 'lucide:route', available: true },
   { id: 'builtin:services', label: 'nav.services', href: '/#/services', source: 'builtin', defaultIcon: 'lucide:server', available: true },
+  { id: 'builtin:redaction', label: 'redaction.title', href: '/#/redaction', source: 'builtin', defaultIcon: 'lucide:shield', available: true },
   { id: 'builtin:configuration', label: 'nav.configuration', href: '/#/config', source: 'builtin', defaultIcon: 'lucide:sliders-horizontal', available: true },
   { id: 'builtin:plugins', label: 'nav.plugins', href: '/#/plugins', source: 'builtin', defaultIcon: 'lucide:blocks', available: true },
   { id: MENU_MANAGEMENT_ID, label: 'nav.menus', href: '/#/menus', source: 'builtin', defaultIcon: 'lucide:list-tree', available: true },

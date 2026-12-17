@@ -40,6 +40,7 @@ import { gatewayHooks, requireGatewayResult } from './runtime';
 import {
   buildRequestLevelFinallyContext,
   cloneMutableRequestContext,
+  withRedactionScope,
   rebaseToUpstream,
   type MutableRequestContext,
 } from '../worker/request/context';
@@ -317,7 +318,7 @@ async function executePreFailoverPhase(
   }
 
   if (phase.hooks.onBeforeRequest.hasCallbacks()) {
-    const result = await phase.hooks.onBeforeRequest.promise(ctx as HookMutableRequestContext);
+    const result = await withRedactionScope(ctx, () => phase.hooks.onBeforeRequest.promise(ctx as HookMutableRequestContext));
     ctx.url = result.url;
     ctx.headers = { ...result.headers };
     ctx.body = result.body;

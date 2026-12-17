@@ -2,17 +2,24 @@ import { randomUUID } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
+import type { RedactionCatalog } from '@jeffusion/bungee-types';
+import { compileRedactionRules, DEFAULT_REDACTION_REPLACEMENT, resolveRedactionRules, type CompiledRedactionRule } from '@jeffusion/bungee-types/redaction';
 import { logger } from '../logger';
 import { cleanupDatedLogFiles, LOG_RETENTION_DAY_MS } from './dated-log-files';
 import { BodyBufferLease, BodyProcessingError } from '../gateway/body-service';
 import type { JsonValue } from '../gateway/request-log-contracts';
 import { bodyResources } from '../gateway/body-resources';
-import { isLogJson, redactBodyStream, retainedLogContentSize, serializeLogContent } from './body-log-redaction';
+import { isLogJson, redactBodyStream, RedactionHits, redactionRuleName, retainedLogContentSize, serializeLogContent } from './body-log-redaction';
+import type { LogRedactionEvidence } from './body-log-redaction';
 
 export interface BodyStorageConfig {
   enabled: boolean;
   maxSize: number;      // 最大大小（字节）
   retentionDays: number; // 保留天数
+  /** Global catalog; only the rules referenced by logRuleIds redact persisted bodies. */
+  redaction?: RedactionCatalog;
+  /** Configuration revision stored with each body's redaction evidence. */
+  revision?: number;
 }
 
 const BODY_TYPES = ['original-request', 'request', 'response'] as const;
@@ -35,6 +42,9 @@ const DEFAULT_CONFIG: BodyStorageConfig = {
 export class BodyStorageManager {
   private config: BodyStorageConfig;
   private readonly bodiesDir: string;
+  /** Rules, their catalog names and the revision in effect together; a stream keeps the binding it started with. */
+  private logBinding: { rules: CompiledRedactionRule[] | null; names: ReadonlyMap<string, string>; revision?: number; invalid: boolean } =
+    { rules: null, names: new Map(), invalid: false };
 
   constructor(
     config: Partial<BodyStorageConfig> = {},
@@ -42,6 +52,23 @@ export class BodyStorageManager {
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.bodiesDir = bodiesDir;
+    this.compileLogRules();
+  }
+
+  /** Log rules never apply a configured replacement: a fixed mask cannot echo matched content. */
+  private compileLogRules(): void {
+    const catalog = this.config.redaction;
+    const selected = catalog && resolveRedactionRules(catalog, catalog.logRuleIds);
+    const rules = selected ? compileRedactionRules(selected.map(rule => ({ ...rule, replacement: DEFAULT_REDACTION_REPLACEMENT }))) : null;
+    const names = new Map<string, string>();
+    for (const rule of selected ?? []) {
+      const name = redactionRuleName(rule.name);
+      if (name !== undefined) names.set(rule.id, name);
+    }
+    // Referenced rules that cannot be resolved or compiled suspend body logging: built-in masking alone must never store a body.
+    const invalid = !!catalog && (!Array.isArray(catalog.logRuleIds) || catalog.logRuleIds.length > 0) && !rules;
+    this.logBinding = { rules, names, ...(this.config.revision === undefined ? {} : { revision: this.config.revision }), invalid };
+    if (invalid) logger.error({ rules: catalog!.logRuleIds?.length }, 'Log redaction rules cannot be compiled; body logging is suspended');
   }
 
   /**
@@ -66,53 +93,36 @@ export class BodyStorageManager {
     try {
       if (typeof body === 'string') lease.add(body.length * 4 + 64);
       else lease.add(retainedLogContentSize(body, bodyResources.loggerMemoryBytes));
-      const raw = typeof body === 'string' ? body : serializeLogContent(body);
-
-      // 检查大小（错误响应不受大小限制）
-      if (!isErrorResponse && Buffer.byteLength(raw) > this.config.maxSize) {
+      // Object values have their sensitive fields masked here, before the streaming writer tokenizes them.
+      const evidence = new RedactionHits(typeof body !== 'string');
+      const raw = typeof body === 'string' ? body : serializeLogContent(body, evidence.record.bind(evidence));
+      const format = raw !== '' && typeof body === 'string' && !await isLogJson(body) ? 'text' : undefined;
+      try {
+        // An empty value is stored as the empty JSON string; an empty stream still stores nothing.
+        return await this.saveStream(requestId, [raw === '' ? '""' : raw], type, isErrorResponse ? Number.MAX_SAFE_INTEGER : this.config.maxSize,
+          Promise.resolve(), new AbortController().signal, format, evidence);
+      } catch (error) {
+        // A body beyond the configured size is skipped; error responses are not size limited.
+        if (isErrorResponse || !(error instanceof BodyProcessingError) || error.status !== 413) throw error;
         logger.debug(
           { requestId, size: raw.length, maxSize: this.config.maxSize },
           'Body exceeds max size, skipping storage'
         );
         return null;
       }
-      const format = typeof body === 'string' && !await isLogJson(body) ? 'text' : undefined;
-      const parts: string[] = [];
-      let length = 0;
-      const maxBytes = isErrorResponse ? Number.MAX_SAFE_INTEGER : this.config.maxSize;
-      for await (const part of redactBodyStream([raw], maxBytes, new AbortController().signal, format)) {
-        lease.add(part.length * 2 + 64);
-        parts.push(part);
-        length += part.length;
-      }
-      lease.add(length * 2 + 64);
-      const bodyStr = parts.join('');
-      if (!isErrorResponse && Buffer.byteLength(bodyStr) > this.config.maxSize) return null;
-
-      // 生成 body ID
-      const dateStr = this.getDateString();
-      const bodyId = `${dateStr}/${type}-${requestId}`;
-      const filePath = this.getBodyFilePath(bodyId);
-      if (filePath === null) return null;
-
-      // 确保日期目录存在
-      const dateDir = path.dirname(filePath);
-      if (!this.ensureSafeDirectory(dateDir) || !this.isSafeRegularFile(filePath)) return null;
-
-      // 写入文件
-      await fs.promises.writeFile(filePath, bodyStr, 'utf-8');
-
-      return bodyId;
     } catch {
       logger.error({ requestId }, 'Failed to save body');
       return null;
     } finally { lease.dispose(); }
   }
 
-  /** Persist an JSON or text value without retaining it in memory. */
+  /** Persist a JSON or text value in an envelope that carries its bounded redaction evidence. */
   async saveStream(requestId: string, chunks: AsyncIterable<string> | Iterable<string>, type: BodyType,
-    maxBytes: number, completed: Promise<void>, signal: AbortSignal, format?: 'text'): Promise<string | null> {
+    maxBytes: number, completed: Promise<void>, signal: AbortSignal, format?: 'text' | 'canonical',
+    evidence = new RedactionHits()): Promise<string | null> {
     if (!this.config.enabled) return null;
+    const binding = this.logBinding;
+    if (binding.invalid) throw new Error('body_log_redaction_rules_invalid');
     const bodyId = `${this.getDateString()}/${type}-${requestId}.stream`;
     const filePath = this.getBodyFilePath(bodyId);
     if (!filePath) throw new Error('body_log_storage_failed');
@@ -128,7 +138,8 @@ export class BodyStorageManager {
       catch { throw new Error('body_log_storage_failed'); }
     };
     try {
-      for await (const chunk of redactBodyStream(chunks, maxBytes, signal, format)) {
+      for await (const chunk of redactBodyStream(chunks, maxBytes, signal, format,
+        { rules: binding.rules ?? undefined, evidence, canonical: format === 'canonical' })) {
         signal.throwIfAborted();
         bytes += Buffer.byteLength(chunk);
         if (bytes > maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
@@ -150,7 +161,7 @@ export class BodyStorageManager {
       if (!file) return null;
       await completed;
       signal.throwIfAborted();
-      await write(buffered + (format === 'text' ? '"}' : '}'));
+      await write(buffered + (format === 'text' ? '"' : '') + `,"redaction":${JSON.stringify(evidence.snapshot(binding.revision, binding.names))}}`);
       try {
         await file.close();
         file = undefined;
@@ -181,7 +192,7 @@ export class BodyStorageManager {
   /**
    * 读取 body 内容
    */
-  async load(bodyId: string): Promise<{ found: true; value: JsonValue } | { found: false }> {
+  async load(bodyId: string): Promise<{ found: true; value: JsonValue; redaction?: LogRedactionEvidence } | { found: false }> {
     try {
       const filePath = this.getBodyFilePath(bodyId);
       if (filePath === null || !(await this.isSafePath(filePath))) return { found: false };
@@ -194,7 +205,11 @@ export class BodyStorageManager {
       if (bodyId.endsWith('.stream')) {
         const envelope=JSON.parse(content);
         if (!envelope || !Object.hasOwn(envelope,'content')) throw new Error('body_storage_content_missing');
-        return { found: true, value: envelope.content };
+        const { redaction } = envelope;
+        if (redaction !== undefined && (typeof redaction !== 'object' || redaction === null
+          || !Array.isArray(redaction.hits) || typeof redaction.truncated !== 'boolean'
+          || redaction.revision !== undefined && typeof redaction.revision !== 'number')) throw new Error('body_storage_redaction_invalid');
+        return { found: true, value: envelope.content, ...(redaction === undefined ? {} : { redaction }) };
       }
 
       // 尝试解析为 JSON
@@ -222,6 +237,7 @@ export class BodyStorageManager {
    */
   updateConfig(config: Partial<BodyStorageConfig>): void {
     this.config = { ...this.config, ...config };
+    this.compileLogRules();
   }
 
   /**

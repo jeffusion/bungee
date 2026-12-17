@@ -19,6 +19,7 @@
   import { pluginList } from '$stores/plugins';
   import Dashboard from './routes/Dashboard.svelte';
   const loadConfiguration = () => import('./routes/Configuration.svelte');
+  const loadRedaction = () => import('./components/domain/config/RedactionCenter.svelte');
   import RoutesIndex from './routes/RoutesIndex.svelte';
   const loadRouteEditor = () => import('./routes/RouteEditor.svelte');
   import ServicesIndex from './routes/ServicesIndex.svelte';
@@ -236,6 +237,8 @@
       {#if $menus.error}<div role="status" class="border-b border-amber-500/40 bg-carbon-900 px-4 py-2 text-sm text-amber-400">{$_('menus.loadFailed')}</div>{/if}
       {#if $location === '/' || ($location === '/login' && $authMode?.mode === 'anonymous')}
         <Dashboard />
+      {:else if $location === '/redaction'}
+        <LazyPage load={loadRedaction} props={{}} />
       {:else if $location === '/routes'}
         <RoutesIndex />
       {:else if $location.startsWith('/routes/edit/')}

@@ -2,14 +2,15 @@ import { BodyBufferLease, BodyProcessingError } from '../gateway/body-service';
 import { bodyResources } from '../gateway/body-resources';
 import type { ContentAvailability, ContentView, RequestLogContentContribution, RequestLogContentDirection, RequestLogContentSink, RequestLogProjection } from '../gateway/request-log-contracts';
 import type { BodyStorageManager } from './body-storage';
-import { retainedLogContentSize as retainedSize, serializeLogContent } from './body-log-redaction';
+import { redactionChildPath } from '@jeffusion/bungee-types/redaction';
+import { redactLogText, retainedLogContentSize as retainedSize, serializeLogContent, RedactionHits, type HitRecorder } from './body-log-redaction';
 
 let active = 0;
 type Storage = Pick<BodyStorageManager, 'saveStream'>;
 type Chunk = { text: string; retained: number };
 type TextPart = { type: 'text'; group?: string; text: string };
 
-/** A bounded JSON array spool. Only serialized, redacted copies outlive append(). */
+/** A bounded JSON array spool. Copies outliving append() have their sensitive fields masked; text credentials are masked when persisted. */
 export class ContentArraySpool {
   private readonly lease = new BodyBufferLease(true, true);
   private readonly controller = new AbortController();
@@ -22,8 +23,15 @@ export class ContentArraySpool {
   private reason?: string;
   private saved?: Promise<string | null>;
   private slot = false;
+  /** Every element is serialized with its sensitive fields masked before it is retained. */
+  readonly hits = new RedactionHits(true);
 
-  constructor(private readonly maxBytes: number, private readonly values?: () => Iterable<unknown>) {}
+  constructor(private readonly maxBytes: number, private readonly values?: () => Iterable<unknown>, private readonly canonical = false) {}
+
+  /** Element indices are final when an element is serialized, so each hit carries its place in the saved array. */
+  private serialize(value: unknown): string {
+    return serializeLogContent(value, this.hits.record.bind(this.hits), redactionChildPath('$', true, String(this.count)));
+  }
 
   append(value: unknown): void {
     if (this.ended || this.reason) return;
@@ -33,7 +41,7 @@ export class ContentArraySpool {
       this.lease.add(retained);
       let text: string;
       try {
-        text = (this.count ? ',' : '[') + serializeLogContent(value);
+        text = (this.count ? ',' : '[') + this.serialize(value);
         if (this.bytes + Buffer.byteLength(text) > this.maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
       } catch (error) { this.lease.release(retained); throw error; }
       this.bytes += Buffer.byteLength(text);
@@ -51,7 +59,8 @@ export class ContentArraySpool {
     if (active >= bodyResources.loggerConsumers) { this.abort('buffer_capacity'); return; }
     active++;
     this.slot = true;
-    this.saved = Promise.resolve().then(() => storage.saveStream(id, this.chunks(), type, this.maxBytes, Promise.resolve(), this.controller.signal))
+    this.saved = Promise.resolve().then(() => storage.saveStream(id, this.chunks(), type, this.maxBytes, Promise.resolve(), this.controller.signal,
+      this.canonical ? 'canonical' : undefined, this.hits))
       .catch(error => { this.abort(error instanceof BodyProcessingError && error.status === 413 ? 'size_limit' : 'storage_failed'); return null; })
       .finally(() => { if (this.slot) { this.slot = false; active--; } this.lease.dispose(); });
   }
@@ -96,7 +105,7 @@ export class ContentArraySpool {
           const retained = retainedSize(value, bodyResources.loggerMemoryBytes);
           this.lease.add(retained);
           try {
-            const text = (this.count ? ',' : '[') + serializeLogContent(value);
+            const text = (this.count ? ',' : '[') + this.serialize(value);
             this.bytes += Buffer.byteLength(text);
             if (this.bytes > this.maxBytes) throw new BodyProcessingError(413, 'body_log_too_large');
             this.count++;
@@ -139,7 +148,7 @@ export class CanonicalContentCapture implements RequestLogContentSink {
   private observed = false;
   private ended = false;
   private completion?: Promise<Partial<ContentView>>;
-  constructor(private readonly direction: RequestLogContentDirection, maxBytes: number) { this.spool = new ContentArraySpool(maxBytes, () => this.pending); }
+  constructor(private readonly direction: RequestLogContentDirection, maxBytes: number) { this.spool = new ContentArraySpool(maxBytes, () => this.pending, true); }
   project(direction: RequestLogContentDirection, contributions: readonly RequestLogContentContribution[], projection: RequestLogProjection): void {
     if (direction !== this.direction || this.ended || this.failed) return;
     this.observed = true;
@@ -162,20 +171,30 @@ export class CanonicalContentCapture implements RequestLogContentSink {
         const retained = retainedSize(copied, Math.min(bodyResources.loggerMemoryBytes, bodyResources.observerBacklogBytes - this.retained));
         this.lease.add(retained);
         this.retained += retained;
+        // Pending indices are final: a new contribution becomes the next element of the saved array.
+        const rootPath = redactionChildPath('$', true, String(this.pending.length));
+        const groupPath = redactionChildPath(redactionChildPath(rootPath, false, 'part'), false, 'group');
+        const record: HitRecorder = this.spool.hits.record.bind(this.spool.hits);
         // Match the reader's group identity, including collisions introduced by redaction.
-        if (copiedPart.group !== undefined) copiedPart.group = JSON.parse(serializeLogContent(copiedPart.group));
+        const groupHits: [ruleId: string, matches: number, replacements: number][] = [];
+        if (copiedPart.group !== undefined) copiedPart.group = redactLogText(copiedPart.group,
+          (ruleId, _path, matches, replacements) => groupHits.push([ruleId, matches, replacements]), groupPath);
+        const recordGroup = () => { for (const [ruleId, matches, replacements] of groupHits) record(ruleId, groupPath, matches, replacements); };
         if (copiedPart.type === 'text') {
           const previous = this.groups.get(copiedPart.group);
           if (contribution.mode === 'append' && previous) {
+            // The text joins a part that already carries the evidence of this group.
             this.fragments.get(previous)!.push(copiedPart.text);
           } else {
+            recordGroup();
             this.fragments.set(copiedPart, [copiedPart.text]);
             this.groups.set(copiedPart.group, copiedPart);
             this.pending.push(copied as RequestLogContentContribution);
           }
         } else {
           // Snapshot structured values while the caller still owns them.
-          this.pending.push(JSON.parse(serializeLogContent(copied)));
+          recordGroup();
+          this.pending.push(JSON.parse(serializeLogContent(copied, record, rootPath)));
         }
       }
     } catch (error) { this.abort(error instanceof BodyProcessingError ? 'buffer_capacity' : 'capture_failed'); }

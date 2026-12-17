@@ -128,6 +128,12 @@ worker 初始化的 `PluginInitContext.signal?` 传递宿主关闭／候选取�
 
 URL 可改 pathname、search、hash，不能改 protocol、host 或 port。Headers 在请求上下文中为普通记录，不是 Headers 实例。对冻结 JSON／事件进行转换时创建新对象，不能修改共享视图。
 
+## 正文脱敏
+
+声明 `bodyRedaction` 能力的插件通过绑定选项 `actions` 引用[共享规则库](../../plugins/request-body-redaction/README.md)。每个动作的 `ruleId` 指定匹配条件，可选的 `replacement` 只属于该动作。`PluginInitContext.redactionCatalog` 只提供当前绑定引用的定义，不提供实例的日志选择。按 `actions` 的顺序执行，而不是按规则库中的排列顺序执行。
+
+保存 `PluginInitContext.recordRedaction`，在 `onBeforeRequest` 中调用 `recordRedaction?.({ ruleId, path, matches, replacements })` 报告本绑定的出站命中。`path` 仅允许安全的结构路径，不含任意字段名、匹配文本或替换值。已执行但未命中时调用 `recordRedaction?.()`。宿主按分支隔离命中记录，在上游尝试中记录 `outbound_redaction`；它描述插件处理，不证明最终发送、交付或日志副本的状态。
+
 ## 内部请求注解
 
 `MutableRequestContext.annotations?: Record<string, PluginConfigValue>` 为插件拥有的内部 JSON 元数据。核心只负责传递、复制和冻结，不解释键或模型语义。dispatch 到最终 route/service、返回新上下文的请求 hook 和上游 hook 均传递注解。

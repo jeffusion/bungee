@@ -14,10 +14,13 @@ type BindingManifest = {
   bindingConfigMode?: PluginBindingConfigMode;
 };
 
-export function pluginBindingCapabilities(manifest: BindingManifest): Required<Omit<BindingManifest, 'runtimeScope'>> {
+export function pluginBindingCapabilities(manifest: BindingManifest & { capabilities?: readonly string[] }):
+  Required<Omit<BindingManifest, 'runtimeScope'>> & { bodyRedaction?: true } {
+  const bodyRedaction = manifest.capabilities?.includes('bodyRedaction');
   return {
     bindingScopes: manifest.bindingScopes ?? (manifest.runtimeScope === 'global' ? [] : BINDING_SCOPES),
-    bindingConfigMode: manifest.bindingConfigMode ?? 'inline',
+    bindingConfigMode: bodyRedaction ? 'settings-page' : manifest.bindingConfigMode ?? 'inline',
+    ...(bodyRedaction ? { bodyRedaction: true } : {}),
   };
 }
 

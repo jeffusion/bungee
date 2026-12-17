@@ -1,7 +1,8 @@
 import { pluginConfigConstraintSatisfied } from '@jeffusion/bungee-types';
+import { resolveRedactionActions, validateRedactionCatalog } from '@jeffusion/bungee-types/redaction';
 import { validateGatewayTargets } from './gateway-target-validation';
 import type {
-  LogicalConfiguration, ServiceReference, PluginBinding, ConfigurationRoute, ConfigurationService, UpstreamManagedBy, ConfigurationUpstream,
+  LogicalConfiguration, ServiceReference, PluginBinding, ConfigurationRoute, ConfigurationService, UpstreamManagedBy, ConfigurationUpstream, RedactionCatalog,
 } from '@jeffusion/bungee-types';
 import {
   validateRouteDomain, validateServiceDomain, validateUpstreamDomain,
@@ -9,6 +10,7 @@ import {
 import { validateGlobalPolicies } from './global-validation';
 import { preflightJsonGraph } from './json-preflight';
 import { findInvalidScopedPluginBindings } from './plugin-binding-preflight';
+import { pluginBindings } from './plugin-bindings';
 import { isPluginName } from './plugin-name';
 import {
   type ConfigurationCompileOptions,
@@ -289,6 +291,15 @@ function parseRoutes(
   });
   return routes.sort((left, right) => left.position - right.position);
 }
+function readRedactionCatalog(root: JsonObject, context: ValidationContext): RedactionCatalog | undefined {
+  if (!isObject(root.logging) || root.logging.redaction === undefined) return undefined;
+  if (!validateRedactionCatalog(root.logging.redaction)) {
+    context.add('invalid_value', 'logging.redaction', 'Invalid redaction rule catalog');
+    return undefined;
+  }
+  return root.logging.redaction as unknown as RedactionCatalog;
+}
+
 export function parseNormalizeCompile(
   input: unknown,
   options?: ConfigurationCompileOptions,
@@ -306,6 +317,7 @@ export function parseNormalizeCompile(
   rejectUnknownFields(root, ROOT_FIELDS, '', context);
   const policies = copyKnown(root, GLOBAL_KEYS, '', context);
   validateGlobalPolicies(root, context);
+  const redaction = readRedactionCatalog(root, context);
   const catalog = options?.availablePlugins === undefined
     ? options?.pluginSchemas
     : new Map([...options.pluginSchemas].filter(([name]) => options.availablePlugins?.has(name)));
@@ -343,6 +355,19 @@ export function parseNormalizeCompile(
       ? 'Global provider plugins cannot be bound to route, service, or upstream scopes'
       : `Plugin ${issue.plugin} cannot be bound to ${issue.scope} scope`;
     context.add('invalid_value', `${issue.path}.name`, message);
+  }
+  if (options?.pluginDependencies) {
+    const dependencies = options.pluginDependencies;
+    for (const [binding, path] of pluginBindings(value)) {
+      if (!dependencies.hasCapability(binding.name, 'bodyRedaction')) continue;
+      const actions = binding.options?.actions;
+      if (actions === undefined) {
+        // A disabled binding without actions is attached but still pending setup.
+        if (binding.enabled) context.add('invalid_plugin_option', `${path}.options.actions`, 'Required plugin option is missing');
+      } else if (resolveRedactionActions(redaction, actions) === null) {
+        context.add('invalid_plugin_option', `${path}.options.actions`, 'Plugin option must reference defined redaction rules');
+      }
+    }
   }
   return context.errors.length ? { ok: false, errors: context.errors } : { ok: true, value };
 }

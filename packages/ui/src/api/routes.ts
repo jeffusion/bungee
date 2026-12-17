@@ -1,4 +1,5 @@
 import { saveLogicalConfiguration, saveRouteCopy } from './configuration-save';
+import { mergeRedactionForCommit, type RedactionCommitContext } from './redaction-commit';
 import type {
   FailoverConfig,
   LoadBalancingConfig,
@@ -6,6 +7,7 @@ import type {
   PluginConfigValue,
   RouteTimeoutsConfig,
   ConfigurationRoute,
+  RedactionCatalog,
 } from '@jeffusion/bungee-types';
 import { getConfigSnapshot, validateConfig } from './config';
 import { cloneDeep, isEqual } from 'lodash-es';
@@ -101,32 +103,35 @@ export class RoutesAPI {
     return (await this.list()).find((route) => route.path === path) ?? null;
   }
 
-  static async getForEdit(path: string, id?: string): Promise<{ route: Route; baseline: RouteBaseline } | null> {
+  static async getForEdit(path: string, id?: string): Promise<{ route: Route; baseline: RouteBaseline; catalog?: RedactionCatalog } | null> {
     const logical = (await getConfigSnapshot()).config.logical_configuration;
     const existing = logical.routes.find((route) => id === undefined ? route.path === path : route.id === id);
     if (existing === undefined) return null;
-    return { route: toEditorRoute(existing, logical.services), baseline: structuredClone(persistedRoute(existing, logical)) };
+    return { route: toEditorRoute(existing, logical.services), baseline: structuredClone(persistedRoute(existing, logical)), catalog: logical.logging?.redaction };
   }
 
-  static async create(route: Route): Promise<RouteBaseline> {
+  static async create(route: Route, redaction?: RedactionCommitContext): Promise<RouteBaseline> {
     // Snapshot reactive drafts before the first await.
     route = cloneDeep(route);
+    redaction = redaction ? cloneDeep(redaction) : undefined;
     const snapshot = await getConfigSnapshot();
     const logical = snapshot.config.logical_configuration;
     if (logical.routes.some((candidate) => candidate.path === route.path)) throw new RouteConflictError(route.path);
     const position = logical.routes.reduce((maximum, candidate) => Math.max(maximum, candidate.position), -1) + 1;
     const created = toV2Route(route, logical, undefined, position);
+    const merged = mergeRedactionForCommit(logical, created.plugins, redaction);
     await saveLogicalConfiguration(snapshot, {
-      ...logical,
+      ...merged,
       routes: [...logical.routes, created],
     });
     return created;
   }
 
-  static async update(originalPath: string, updatedRoute: Route, baseline?: RouteBaseline): Promise<RouteBaseline> {
+  static async update(originalPath: string, updatedRoute: Route, baseline?: RouteBaseline, redaction?: RedactionCommitContext): Promise<RouteBaseline> {
     // Snapshot reactive drafts before the first await.
     updatedRoute = cloneDeep(updatedRoute);
     baseline = cloneDeep(baseline);
+    redaction = redaction ? cloneDeep(redaction) : undefined;
     const snapshot = await getConfigSnapshot();
     const logical = snapshot.config.logical_configuration;
     const existing = baseline === undefined
@@ -143,8 +148,9 @@ export class RoutesAPI {
       throw new RouteConflictError(updatedRoute.path);
     }
     const replacement = toV2Route(updatedRoute, logical, existing, existing.position);
+    const merged = mergeRedactionForCommit(logical, replacement.plugins, redaction);
     await saveLogicalConfiguration(snapshot, {
-      ...logical,
+      ...merged,
       routes: logical.routes.map((route) => route.id === existing.id ? replacement : route),
     });
     return replacement;

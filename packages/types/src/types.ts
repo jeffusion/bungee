@@ -285,7 +285,35 @@ export interface RouteConfig extends DirectionalModificationRules {
 
 export const DEFAULT_BODY_LOG_MAX_BYTES = 64 * 1024;
 
+export interface RedactionRule {
+  id: string;
+  name: string;
+  type: 'literal' | 'regex';
+  pattern: string;
+}
+
+export interface RedactionAction {
+  ruleId: string;
+  replacement?: string;
+}
+
+export interface RedactionCatalog {
+  rules: RedactionRule[];
+  logRuleIds: string[];
+}
+
+/** Only bounded, non-content metadata may cross the request log boundary. `ruleName` is the administrator's
+ *  catalog name of the rule when it ran; it is absent for built-in rules and for rules whose name is unusable. */
+export interface RedactionHit {
+  ruleId: string;
+  ruleName?: string;
+  path: string;
+  matches: number;
+  replacements: number;
+}
+
 export interface LoggingConfig {
+  redaction?: RedactionCatalog;
   body?: {
     enabled: boolean;
     max_size: number;      // 最大大小（字节）

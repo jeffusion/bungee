@@ -37,7 +37,7 @@ export function validateGlobalPolicies(object: JsonObject, context: ValidationCo
       context.add(code, path, error.message);
     }
   }
-  const logging = objectField(object.logging, 'logging', ['body'], context);
+  const logging = objectField(object.logging, 'logging', ['body', 'redaction'], context);
   if (!logging || logging.body === undefined) return;
   const body = objectField(logging.body, 'logging.body', ['enabled', 'max_size', 'retention_days'], context);
   if (!body) return;

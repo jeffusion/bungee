@@ -6,7 +6,8 @@
     transportExplanation,
   } from './outcomes';
   import JsonBodyViewer from './JsonBodyViewer.svelte';
-  import type { ContentPart, ContentView, LogDiagnosticEntry, LogEntry, TransportType } from '$api/logs';
+  import RedactionEvidence from './RedactionEvidence.svelte';
+  import type { ContentPart, LoggedBody, LogDiagnosticEntry, LogEntry, TransportType } from '$api/logs';
   import { getContent, loadBodyById, loadHeaderById } from '$api/logs';
   import { LoadingIndicator, SegmentedControl } from '$components/industrial';
   import { Button } from '$components/ui/button';
@@ -60,8 +61,9 @@
   let respBodySeq = 0;
 
   // Canonical Content state (main records only)
-  let inputContent = $state<{ view: ContentView; parts: ContentPart[] } | null>(null);
-  let outputContent = $state<{ view: ContentView; parts: ContentPart[] } | null>(null);
+  type Content = Awaited<ReturnType<typeof getContent>>;
+  let inputContent = $state<Content | null>(null);
+  let outputContent = $state<Content | null>(null);
   let loadingInputContent = $state(false);
   let loadingOutputContent = $state(false);
   let inputContentError = $state<string | null>(null);
@@ -72,25 +74,25 @@
   let showOutputNative = $state(false);
   let inputNativeLoaded = $state(false);
   let outputNativeLoaded = $state(false);
-  let inputNativeRaw = $state<unknown>(undefined);
-  let outputNativeRaw = $state<unknown>(undefined);
+  let inputNativeRaw = $state<LoggedBody>();
+  let outputNativeRaw = $state<LoggedBody>();
   let loadingInputNative = $state(false);
   let loadingOutputNative = $state(false);
   let inputNativeError = $state<string | null>(null);
   let outputNativeError = $state<string | null>(null);
 
   // Direct Raw Bodies state (for diagnostic attempts or canonical absence)
-  let originalRawBody = $state<unknown>(undefined);
+  let originalRawBody = $state<LoggedBody>();
   let originalBodyLoaded = $state(false);
   let loadingOriginalBody = $state(false);
   let originalBodyError = $state<string | null>(null);
 
-  let sentRawBody = $state<unknown>(undefined);
+  let sentRawBody = $state<LoggedBody>();
   let sentBodyLoaded = $state(false);
   let loadingSentBody = $state(false);
   let sentBodyError = $state<string | null>(null);
 
-  let responseRawBody = $state<unknown>(undefined);
+  let responseRawBody = $state<LoggedBody>();
   let responseBodyLoaded = $state(false);
   let loadingResponseBody = $state(false);
   let responseBodyError = $state<string | null>(null);
@@ -513,12 +515,12 @@
 
 {#snippet canonicalContentView(
   direction: 'input' | 'output',
-  content: { view: ContentView; parts: ContentPart[] } | null,
+  content: Content | null,
   loading: boolean,
   error: string | null,
   showNative: boolean,
   nativeLoaded: boolean,
-  nativeRaw: unknown,
+  nativeRaw: LoggedBody | undefined,
   loadingNative: boolean,
   nativeError: string | null
 )}
@@ -558,6 +560,7 @@
       {@const singleJson = content.parts.length === 1 && part?.type === 'json' && !part.group ? part : undefined}
       {@const sameAsNative = view.contentRef.state === 'available' && view.nativeRef.state === 'available' && view.contentRef.ref === view.nativeRef.ref}
       {@const isRunning = 'result' in log && log.result?.state === 'running'}
+      <RedactionEvidence evidence={content.redaction} />
       {#if singleJson && sameAsNative && view.capture.state === 'available' && view.projection === 'complete' && !isRunning}
         <JsonBodyViewer
           value={singleJson.value}
@@ -639,8 +642,9 @@
               {t('common.close')}
             </Button>
           </div>
+          <RedactionEvidence evidence={nativeRaw?.redaction} />
           <JsonBodyViewer
-            value={nativeRaw}
+            value={nativeRaw?.content}
             emptyText={t('logs.content.emptyNotice')}
             copyText={t('common.copy')}
             copiedText={t('common.copied')}
@@ -935,8 +939,9 @@
                 <span class="text-sm">{originalBodyError}</span>
               </div>
             {:else if originalBodyLoaded && originalRawBody !== undefined}
+              <RedactionEvidence evidence={originalRawBody.redaction} />
               <JsonBodyViewer
-                value={getDisplayBody(originalRawBody, originalRequestHeaders)}
+                value={getDisplayBody(originalRawBody.content, originalRequestHeaders)}
                 emptyText={t('logs.detail.noBody')}
                 copyText={t('common.copy')}
                 copiedText={t('common.copied')}
@@ -948,11 +953,13 @@
                 defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
               />
             {:else}
+              <RedactionEvidence />
               <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
             {/if}
           </div>
         </div>
       {:else if activeTab === 'sent'}
+        {@const outboundStep = (log.processingSteps ?? []).find(step => step.step === 'outbound_redaction')}
         <div class="space-y-6">
           <!-- Headers Section -->
           <div>
@@ -984,7 +991,14 @@
 
           <!-- Body Section -->
           <div>
-            <div class="text-sm font-semibold mb-2 text-zinc-200 font-mono">{t('logs.detail.upstreamRequestBody')}</div>
+            <RedactionEvidence
+              dual
+              title={t('redaction.upstreamBodyLogCopy')}
+              note={t('redaction.upstreamBodyLogCopyNote')}
+              outboundEvidence={outboundStep?.detail}
+              evidence={sentBodyLoaded ? sentRawBody?.redaction : undefined}
+              logLoading={loadingSentBody}
+            />
             {#if loadingSentBody}
               <div class="flex items-center gap-2 text-sm text-zinc-300 py-4">
                 <LoadingIndicator label="" size="sm" centered={false} />
@@ -996,7 +1010,7 @@
               </div>
             {:else if sentBodyLoaded && sentRawBody !== undefined}
               <JsonBodyViewer
-                value={getDisplayBody(sentRawBody, requestHeaders)}
+                value={getDisplayBody(sentRawBody.content, requestHeaders)}
                 emptyText={t('logs.detail.noBody')}
                 copyText={t('common.copy')}
                 copiedText={t('common.copied')}
@@ -1067,9 +1081,10 @@
                 <span class="text-sm">{responseBodyError}</span>
               </div>
             {:else if responseBodyLoaded && responseRawBody !== undefined}
+              <RedactionEvidence evidence={responseRawBody.redaction} />
               <JsonBodyViewer
                 value={getDisplayBody(
-                  responseRawBody,
+                  responseRawBody.content,
                   responseHeaders,
                   isDiagnostic ? requestHeaders : originalRequestHeaders
                 )}
@@ -1084,6 +1099,7 @@
                 defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
               />
             {:else}
+              <RedactionEvidence />
               <div class="text-sm font-mono text-zinc-500 py-4 text-center">{t('logs.detail.noBody')}</div>
             {/if}
           </div>

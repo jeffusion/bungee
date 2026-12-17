@@ -1,11 +1,15 @@
 import { afterEach, expect, test } from 'bun:test';
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
+import type { RedactionHit } from '@jeffusion/bungee-types';
+import { isSafeRedactionPath } from '@jeffusion/bungee-types/redaction';
 import { makeCanonicalTempDir } from '../../../../../tests/helpers/canonical-temp';
 import { BodyStorageManager } from '../../../src/logger/body-storage';
 import { CanonicalContentCapture } from '../../../src/logger/content-capture';
 import { captureBody } from '../../../src/logger/body-capture';
 import { bodyResources, snapshotBodyResources } from '../../../src/gateway/body-resources';
 
+// Record order is no contract: hits compare by location, then by rule.
+const byLocation = (hits: RedactionHit[]) => [...hits].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.ruleId < b.ruleId ? -1 : 1);
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
 async function storage() {
@@ -26,7 +30,7 @@ test('canonical spool saves redacted contributions and partial never returns to 
   expect(result.projection).toBe('partial');
   expect(result.contentRef?.state).toBe('available');
   if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
-  expect(await store.load(result.contentRef.ref)).toEqual({found:true,value:[
+  expect(await store.load(result.contentRef.ref)).toMatchObject({found:true,value:[
     { mode: 'append', part: { type: 'json', group: 'tool', value: { password: '[REDACTED]', token: 'Bearer [REDACTED]' } } },
     { mode: 'append', part: { type: 'text', group: 'answer', text: '你' } },
     { mode: 'replace', part: { type: 'text', group: 'answer', text: '你好' } },
@@ -106,7 +110,7 @@ test.each(['rejected', 'storage-failed'] as const)('native %s leaves later canon
   expect(cleaned).toBe(true);
   expect(result.projection).toBe('complete');
   if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
-  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: [
+  expect(await store.load(result.contentRef.ref)).toMatchObject({ found: true, value: [
     { mode: 'append', part: { type: 'text', text: 'wire' } },
   ] });
   expect(snapshotBodyResources().loggerBytes).toBe(before);
@@ -143,7 +147,7 @@ test('canonical storage redacts credentials across every text split and replace 
   const result = await capture.finish();
   if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
   const loaded = await store.load(result.contentRef.ref);
-  expect(loaded).toEqual({ found: true, value: expected });
+  expect(loaded).toMatchObject({ found: true, value: expected });
   expect(JSON.stringify(loaded)).not.toContain('secret');
   expect(snapshotBodyResources().loggerBytes).toBe(before);
 });
@@ -193,7 +197,7 @@ test('attached canonical text and retained parts exceed the backlog count withou
   }
   const result = await capture.finish();
   if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
-  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: expected });
+  expect(await store.load(result.contentRef.ref)).toMatchObject({ found: true, value: expected });
   expect(snapshotBodyResources().loggerBytes).toBe(before);
   const cancelled = new CanonicalContentCapture('input', 65536);
   cancelled.attach('pending-cancel', store);
@@ -217,11 +221,79 @@ test('canonical text uses the stored redacted group identity before merging and 
   ], 'complete');
   const result = await capture.finish();
   if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
-  expect(await store.load(result.contentRef.ref)).toEqual({ found: true, value: [
+  const loaded = await store.load(result.contentRef.ref);
+  expect(loaded).toMatchObject({ found: true, value: [
     { mode: 'append', part: { type: 'text', group: 'Bearer [REDACTED]', text: 'Bearer [REDACTED]' } },
     { mode: 'append', part: { type: 'json', group: 'other', value: { password: '[REDACTED]' } } },
     { mode: 'replace', part: { type: 'text', group: 'Bearer [REDACTED]', text: 'api_key=[REDACTED]' } },
   ] });
+  // Each group is evidenced by the part that carries it; later appends to that part add no second hit.
+  if (!loaded.found || !loaded.redaction) throw new Error('expected redaction evidence');
+  expect(byLocation(loaded.redaction.hits)).toEqual([
+    { ruleId: 'builtin:authorization', path: '$[0].part.group', matches: 1, replacements: 1 },
+    { ruleId: 'builtin:authorization', path: '$[0].part.text', matches: 1, replacements: 1 },
+    { ruleId: 'builtin:sensitive-field', path: '$[1].part.value.<field>', matches: 1, replacements: 1 },
+    { ruleId: 'builtin:authorization', path: '$[2].part.group', matches: 1, replacements: 1 },
+    { ruleId: 'builtin:api-key', path: '$[2].part.text', matches: 1, replacements: 1 },
+  ]);
+  expect(loaded.redaction.truncated).toBe(false);
+  expect(snapshotBodyResources().loggerBytes).toBe(before);
+});
+
+test('log rules that cannot be resolved drop native and canonical bodies without touching forwarding', async () => {
+  const directory = makeCanonicalTempDir('bungee-content');
+  directories.push(directory);
+  const store = new BodyStorageManager({ maxSize: 65536, redaction: { rules: [], logRuleIds: ['11111111-1111-4111-8111-111111111111'] } }, directory);
+  const canonical = new CanonicalContentCapture('output', 65536);
+  canonical.attach('suspended', store);
+  const reasons: string[] = [];
+  const nativeReasons: string[] = [];
+  const capture = captureBody(new Response('wire').body!, 65536, '', {
+    async *stream(body) {
+      body.project('output', [{ mode: 'append', part: { type: 'text', text: 'wire' } }], 'complete');
+      yield* body.textChunks();
+    },
+  }, async () => { throw new Error('stream parser must not call save'); }, reason => reasons.push(reason),
+  undefined, { content: canonical, nativeUnavailable: reason => nativeReasons.push(reason) },
+  async (chunks, completed, signal) => { await store.saveStream('suspended-native', chunks, 'response', 65536, completed, signal); });
+  expect(await new Response(capture.body).text()).toBe('wire');
+  await capture.completion;
+  expect(reasons).toEqual([]);
+  expect(nativeReasons).toEqual(['storage_failed']);
+  expect((await canonical.finish()).contentRef).toEqual({ state: 'unavailable', reason: 'storage_failed' });
+  expect(await readdir(directory, { recursive: true })).toEqual([]);
+});
+
+test('canonical log rules keep reader control fields and count each masking once', async () => {
+  const directory = makeCanonicalTempDir('bungee-content');
+  directories.push(directory);
+  const append = { id: '55555555-5555-4555-8555-555555555555', name: 'append', type: 'literal' as const, pattern: 'append' };
+  const secret = { id: '66666666-6666-4666-8666-666666666666', name: 'secret', type: 'literal' as const, pattern: 'secret' };
+  const store = new BodyStorageManager({ maxSize: 65536, redaction: { rules: [append, secret], logRuleIds: [append.id, secret.id] } }, directory);
+  const before = snapshotBodyResources().loggerBytes;
+  const capture = new CanonicalContentCapture('output', 65536);
+  capture.attach('control-fields', store);
+  capture.project('output', [
+    { mode: 'append', part: { type: 'json', group: 'append', value: { mode: 'append', type: 'text', text: 'secret', password: 'hunter2' } } },
+    { mode: 'replace', part: { type: 'text', group: 'append', text: 'secret append' } },
+  ], 'complete');
+  const result = await capture.finish();
+  if (result.contentRef?.state !== 'available') throw new Error('expected canonical content');
+  const loaded = await store.load(result.contentRef.ref);
+  expect(loaded).toMatchObject({ found: true, value: [
+    { mode: 'append', part: { type: 'json', group: 'append', value: { mode: '[REDACTED]', type: 'text', text: '[REDACTED]', password: '[REDACTED]' } } },
+    { mode: 'replace', part: { type: 'text', group: 'append', text: '[REDACTED] [REDACTED]' } },
+  ] });
+  if (!loaded.found || !loaded.redaction) throw new Error('expected redaction evidence');
+  expect(byLocation(loaded.redaction.hits)).toEqual([
+    { ruleId: 'builtin:sensitive-field', path: '$[0].part.value.<field>', matches: 1, replacements: 1 },
+    { ruleId: append.id, ruleName: 'append', path: '$[0].part.value.mode', matches: 1, replacements: 1 },
+    { ruleId: secret.id, ruleName: 'secret', path: '$[0].part.value.text', matches: 1, replacements: 1 },
+    { ruleId: append.id, ruleName: 'append', path: '$[1].part.text', matches: 1, replacements: 1 },
+    { ruleId: secret.id, ruleName: 'secret', path: '$[1].part.text', matches: 1, replacements: 1 },
+  ]);
+  for (const hit of loaded.redaction.hits) expect(isSafeRedactionPath(hit.path)).toBe(true);
+  expect(loaded.redaction.truncated).toBe(false);
   expect(snapshotBodyResources().loggerBytes).toBe(before);
 });
 

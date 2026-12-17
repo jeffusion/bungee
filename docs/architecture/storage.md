@@ -114,6 +114,8 @@ HTTP 访问主记录使用 `scope='request'`、`main_request=1`，关联的执�
 
 配置库迁移 13（`in_place_publication_ledger`）添加原地发布账本 `configuration_in_place_publications`。每次原地热切换写入一行不可变记录：前一个 revision 与内容 hash、catalog hash、ingress 实例与 boot nonce、前后两份 admission、各 worker 的准备证明，以及状态。状态只能按 `cutover_pending` → `cutover_confirmed` → `sealed` → `released` 推进，或在切流被证明未发生时进入 `aborted`；`released` 与 `aborted` 为终态。触发器禁止删除行、修改绑定身份字段和改写终态行。仅支持迁移 12 的可执行程序不会打开已迁移到 13 的数据库。
 
+配置库迁移 14（`redaction_rule_catalog`）在同一事务内将已有[请求脱敏](../../plugins/request-body-redaction/README.md)内联规则中的匹配条件按出现顺序写入 `logging.redaction.rules`，将引用和替换文本写入各绑定的 `options.actions`，保留重复项、启用状态及待配置绑定，不自动选入日志。需要转换时生成一次新修订，历史快照保持原样。转换失败整笔回滚；升级前应完成发布和恢复并备份数据库。旧程序不能打开升级后的库。
+
 原地发布不 fork 进程，但配置提交事务仍按发布约束为每个 slot 写入尝试记录。同一事务内立即把这些记录围栏为“未启动”，因此原地发布不欠下它无法产生的物理退出债务；这些尝试直接记录为已收敛到目标 revision。活跃的原地账本（处于非终态且属于当前运行 epoch）与未完成的替换发布互斥：在线保存返回 `active_publication_in_progress`，重启后由原地恢复优先接管。
 
 `configuration_state.schema_version=4` 是内部状态记录格式，不是数据库迁移编号。配置 revision、监督 epoch 和插件记录版本分别标识不同对象。

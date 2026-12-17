@@ -3,11 +3,12 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { get } from 'svelte/store';
   import { location, pop, querystring } from 'svelte-spa-router';
-  import { sortBy } from 'lodash-es';
+  import { isEqual, sortBy } from 'lodash-es';
   import { RoutesAPI, RouteStaleError } from '$api/routes';
-  import { ConfigurationStaleError } from '$api/config';
+  import { ConfigurationStaleError, getConfigSnapshot } from '$api/config';
+  import { outboundBindings, outboundSample, redactionPlugins, RedactionRuleConflictError, validBindings } from '$api/redaction-commit';
   import { consumeRouteSourceHandoff, prepareRouteSourceHandoff, RouteSourceHandoffError, type RouteSourceHandoffErrorCode } from '$api/source-handoff';
-  import type { ConfigurationRoute } from '@jeffusion/bungee-types';
+  import type { ConfigurationRoute, RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import type { Route, Service } from '$api/routes';
   import { ServicesAPI } from '$api/services';
   import { validateRoute, validateWeights, type ValidationError } from '$validation';
@@ -15,6 +16,7 @@
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import { loadPluginBindingCatalog, type PluginBindingCatalog } from '$api/plugins';
   import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
+  import RedactionReviewDialog from '$components/domain/config/RedactionReviewDialog.svelte';
   import { getPluginBindingName, isInlineBindingIncomplete } from '$components/domain/plugin/plugin-binding-model';
   import EditorNavigation from '$components/shell/EditorNavigation.svelte';
   import BasicInfoSection from '$components/domain/route/sections/BasicInfoSection.svelte';
@@ -50,7 +52,7 @@
     return handoffText(code ? handoffErrorKeys[code] : 'ui.routeDraftError');
   };
   const lifetime = new AbortController();
-  let baseline: ConfigurationRoute | null = $state.raw(null);
+  let baseline = $state.raw<ConfigurationRoute | null>(null);
   let conflictMessage = $state(''), handoffMessage = $state('');
   let handoffError = $state.raw<unknown>(null);
   let reloading = $state(false);
@@ -111,14 +113,24 @@
     response: {},
     plugins: [],
   }));
-  let pendingRestore = $state.raw<{ draft: Route; initialRoute: string } | null>(null);
-  const dirty = $derived(baselineReady && JSON.stringify(route) !== savedSignature);
+  let redactionCatalog = $state<RedactionCatalog>({ rules: [], logRuleIds: [] });
+  let pendingRedactionRules = $state<RedactionRule[]>([]);
+  let redactionReviewOpen = $state(false);
+  let sample = $state(outboundSample);
+  const pluginNames = $derived(redactionPlugins(pluginCatalog));
+  const before = $derived(outboundBindings(baseline?.plugins, pluginNames));
+  const after = $derived(outboundBindings(route.plugins, pluginNames));
+  const redactionChanged = $derived(!isEqual(before, after));
+  const actionsValid = $derived(validBindings({ ...redactionCatalog, rules: [...redactionCatalog.rules, ...pendingRedactionRules] }, after));
+  let pendingRestore = $state.raw<{ draft: Route; pendingRules: RedactionRule[]; initialRoute: string } | null>(null);
+  const draftSignature = $derived(JSON.stringify({ route, pendingRedactionRules }));
+  const dirty = $derived(baselineReady && draftSignature !== savedSignature);
   const canNavigateToPluginSettings = $derived(!!baseline?.id && !dirty && !saving && !loading && !reloading && !conflictMessage);
   const pluginSettingsBlockedReason = $derived($isLoading || canNavigateToPluginSettings ? ''
     : conflictMessage ? $_('plugin.settingsWriteBlocked')
       : saving || loading || reloading ? $_('plugin.settingsBusy') : $_('plugin.settingsSaveFirst'));
   $effect(() => {
-    if (!loading && !baselineReady) { savedSignature = JSON.stringify(route); baselineReady = true; }
+    if (!loading && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
   });
   $effect(() => { editorDirty.set(dirty); });
 
@@ -137,6 +149,7 @@
       () => {
         if (currentEditor() && !isEditMode && !handoffDraft && JSON.stringify(route) === pending.initialRoute) {
           route = normalizeRoute(pending.draft);
+          pendingRedactionRules = pending.pendingRules;
         }
       }
     );
@@ -192,7 +205,7 @@
   function autoSaveDraft() {
     if (!isEditMode && !loading && !pendingRestore && !showConfirmDialog && currentEditor()) {
       try {
-        localStorage.setItem('bungee-route-draft', JSON.stringify(route));
+        localStorage.setItem('bungee-route-draft', draftSignature);
         lastAutoSave = Date.now();
       } catch (e) {
         console.error('Failed to auto-save draft:', e);
@@ -228,7 +241,7 @@
     return () => clearTimeout(timer);
   });
 
-  async function handleSave() {
+  async function handleSave(confirmed = false) {
     if (!isValid || saving || loading || reloading || conflictMessage || !currentEditor()) {
       toast.show($_('routeEditor.saveFailed', { values: { error: $_('common.error') } }), 'error');
       return;
@@ -239,7 +252,20 @@
       toast.show($_('plugin.completeBeforeSave'), 'error');
       return;
     }
-    const beforeSave = JSON.stringify(route);
+    if (!actionsValid || (!pluginCatalog && (route.plugins?.length || baseline?.plugins.length || pendingRedactionRules.length))) {
+      selectSection('plugins');
+      toast.show($_(actionsValid ? 'plugin.catalogUnavailable' : 'outboundRedaction.invalid'), 'error');
+      return;
+    }
+    if (!confirmed && redactionChanged) {
+      await performValidation();
+      if (!isValid) return;
+      redactionReviewOpen = true;
+      return;
+    }
+    redactionReviewOpen = false;
+    const submitted = draftSignature;
+    const beforeSave = JSON.stringify({ route, pendingRedactionRules: [] });
     try {
       saving = true;
       // Debounced form validation may not have run for the latest keystroke.
@@ -248,6 +274,7 @@
         if (allErrors.some((error) => error.field.startsWith('timeouts.'))) selectSection('forward');
         return;
       }
+      if (submitted !== draftSignature || !currentEditor()) return;
       const hasDirectResponse = route.direct_response?.enabled || route.redirect?.enabled;
       const sortedRoute = {
         ...route,
@@ -258,23 +285,30 @@
       };
       if (!sortedRoute.endpoints) delete sortedRoute.endpoints;
 
+      const redactionContext = { pluginNames, pendingRules: pendingRedactionRules, baselineRules: redactionCatalog.rules };
       if (isEditMode) {
         if (!baseline) throw new Error($_('routeEditor.routeStale'));
-        baseline = await RoutesAPI.update(originalPath, sortedRoute, baseline);
+        baseline = await RoutesAPI.update(originalPath, sortedRoute, baseline, redactionContext);
         originalPath = sortedRoute.path;
       } else {
-        baseline = await RoutesAPI.create(sortedRoute);
+        baseline = await RoutesAPI.create(sortedRoute, redactionContext);
         originalPath = sortedRoute.path;
         isEditMode = true;
         localStorage.removeItem('bungee-route-draft');
       }
+      const used = new Set(outboundBindings(baseline.plugins, pluginNames).flatMap(item => item.actions.map(action => action.ruleId)));
+      redactionCatalog.rules = [...redactionCatalog.rules, ...pendingRedactionRules.filter(rule => used.has(rule.id))];
+      pendingRedactionRules = [];
       // Keep reloads on the persisted path, including after a rename.
       if (currentEditor()) replaceEditorPath(sortedRoute.path);
       savedSignature = beforeSave;
       toast.show($_('editor.saved'), 'success');
     } catch (e: any) {
-      if (e instanceof RouteStaleError || e instanceof ConfigurationStaleError) {
-        if (isEditMode) {
+      if (e instanceof RouteStaleError || e instanceof ConfigurationStaleError || e instanceof RedactionRuleConflictError) {
+        if (e instanceof RedactionRuleConflictError) {
+          conflictMessage = $_('outboundRedaction.conflict');
+          toast.show(conflictMessage, 'error');
+        } else if (isEditMode) {
           conflictMessage = $_('routeEditor.routeStale');
           toast.show(conflictMessage, 'error');
         } else {
@@ -326,11 +360,24 @@
     baseline = loaded.baseline;
     originalPath = loaded.route.path;
     route = normalizeRoute(loaded.route);
-    savedSignature = JSON.stringify(route); baselineReady = true;
+    pendingRedactionRules = [];
+    redactionCatalog = loaded.catalog ?? { rules: [], logRuleIds: [] };
+    savedSignature = JSON.stringify({ route, pendingRedactionRules }); baselineReady = true;
     conflictMessage = ''; handoffMessage = '';
   }
 
+  async function reloadRules() {
+    reloading = true;
+    try {
+      const snap = await getConfigSnapshot();
+      redactionCatalog = snap.config.logical_configuration.logging?.redaction ?? { rules: [], logRuleIds: [] };
+      conflictMessage = '';
+    } catch { conflictMessage = $_('outboundRedaction.loadError'); }
+    finally { reloading = false; }
+  }
+
   function requestReload() {
+    if (!isEditMode) { void reloadRules(); return; }
     showConfirm($_('routeEditor.reloadTitle'), $_('routeEditor.reloadConfirm'), async () => {
       reloading = true;
       try { await loadExistingRoute(); }
@@ -379,6 +426,7 @@
     catch { if (currentEditor()) toast.show('无法加载服务，请刷新后重试。', 'error'); }
     if (!currentEditor()) return;
 
+    if (!params.path) await reloadRules();
     if (params.path) {
       isEditMode = true;
       originalPath = decodeURIComponent(params.path);
@@ -394,15 +442,21 @@
       try {
         const draft = localStorage.getItem('bungee-route-draft');
         if (draft) {
-          const parsedDraft = JSON.parse(draft);
-          pendingRestore = { draft: parsedDraft, initialRoute: JSON.stringify(route) };
+          const parsed = JSON.parse(draft);
+          const { route: parsedDraft, pendingRedactionRules: parsedPending } = parsed;
+          if (!parsedDraft || !Array.isArray(parsedPending)) throw new Error($_('outboundRedaction.badDraft'));
+          pendingRestore = {
+            draft: parsedDraft,
+            pendingRules: parsedPending,
+            initialRoute: JSON.stringify(route),
+          };
         }
       } catch (e) {
         toast.show(e instanceof Error ? e.message : '无法加载路由配置。', 'error');
       }
     }
     // A new-route handoff draft is unsaved: baseline the empty initial draft before applying it.
-    if (!isEditMode && !baselineReady) { savedSignature = JSON.stringify(route); baselineReady = true; }
+    if (!isEditMode && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
     let focusIndex = -1;
     if (consumed.handoff && (!isEditMode || baseline) && currentEditor()) {
       const before = JSON.stringify(route);
@@ -622,7 +676,8 @@
         {:else if activeSection === 'plugins'}
           <PluginEditor bind:plugins={route.plugins} scope="route" title={$_('routeEditor.builder.plugins')}
             scopeId={baseline?.id ?? ''} canNavigateToSettings={canNavigateToPluginSettings}
-            settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog} />
+            settingsBlockedReason={pluginSettingsBlockedReason} catalog={pluginCatalog}
+            {redactionCatalog} {saving} bind:sample bind:pendingRedactionRules />
 
         {:else if activeSection === 'review'}
           <div data-testid="section-review" class="space-y-4">
@@ -792,7 +847,7 @@
           <Button variant="ghost" onclick={handleCancel} disabled={saving} data-testid="route-editor-back">
             {$_('common.back')}
           </Button>
-          <Button disabled={!isValid || saving || loading || reloading || !!conflictMessage} onclick={handleSave} data-testid="route-save-button">
+          <Button disabled={!isValid || !actionsValid || saving || loading || reloading || !!conflictMessage} onclick={() => void handleSave()} data-testid="route-save-button">
             {#if saving}
               <LoadingIndicator label="" size="xs" tone="dark" centered={false} />
             {:else}
@@ -800,7 +855,7 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
               </svg>
             {/if}
-            {$_('common.save')}
+            {$_(redactionChanged ? 'outboundRedaction.review' : 'common.save')}
           </Button>
         </div>
       </div>
@@ -837,4 +892,13 @@
       on:cancel={handleConfirmNo}
     />
   {/if}
+  <RedactionReviewDialog
+    bind:open={redactionReviewOpen}
+    targetLabel={`${$_('outboundRedaction.route')} · ${route.path || originalPath}`}
+    {before} {after} {sample} catalog={redactionCatalog}
+    pendingRules={pendingRedactionRules}
+    busy={saving}
+    onconfirm={() => void handleSave(true)}
+    oncancel={() => { redactionReviewOpen = false; }}
+  />
 </div>

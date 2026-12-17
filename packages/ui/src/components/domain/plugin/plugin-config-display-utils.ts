@@ -1,3 +1,5 @@
+import { isRedactionRuleId } from '@jeffusion/bungee-types/redaction';
+
 type ShowIfCondition =
   | {
     field: string;
@@ -125,21 +127,10 @@ export function buildAgyModelDisplayRows(value: unknown, {
   });
 }
 
-export function buildRedactionRuleDisplayRows(value: unknown, {
-  positionLabel, typeLabel, replacementLabels, invalidLabel, limit = DEFAULT_CONFIG_PREVIEW_LIMIT,
-}: {
-  positionLabel: (position: number) => string;
-  typeLabel: (type: 'literal' | 'regex') => string;
-  replacementLabels: { default: string; delete: string; custom: string };
-  invalidLabel: string;
-  limit?: number;
-}): StructuredDisplayResult | null {
-  return buildDisplayRows(value, limit, (rule, index) => {
-    if (!isRecord(rule) || (rule.type !== 'literal' && rule.type !== 'regex') || typeof rule.pattern !== 'string'
-      || (rule.replacement !== undefined && typeof rule.replacement !== 'string')) return { primary: invalidLabel };
-    const mode = rule.replacement === undefined ? 'default' : rule.replacement === '' ? 'delete' : 'custom';
-    return { tag: typeLabel(rule.type), primary: positionLabel(index + 1), detail: `→ ${replacementLabels[mode]}` };
-  });
+export function buildRedactionRuleDisplayRows(value: unknown, invalidLabel: string): StructuredDisplayResult | null {
+  return buildDisplayRows(value, DEFAULT_CONFIG_PREVIEW_LIMIT, (action, index) => ({
+    tag: String(index + 1), primary: isRecord(action) && typeof action.ruleId === 'string' && isRedactionRuleId(action.ruleId) ? action.ruleId : invalidLabel,
+  }));
 }
 
 export function displayModelBindings(value: unknown, displayTarget: (target: { type: 'route' | 'service'; id: string }) => string, modeLabel: (mode: 'add' | 'replace') => string): string {
