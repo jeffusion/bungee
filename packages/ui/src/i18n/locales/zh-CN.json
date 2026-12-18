@@ -782,6 +782,7 @@
       "drain_timeout_ms": { "label": "请求完成等待时间（秒）", "help": "等待已有请求开始响应和等待请求结束分别使用此时限。超过请求结束时限可能中断请求。默认 300 秒。" },
       "worker_exit_timeout_ms": { "label": "更新完成等待时间（秒）", "help": "请求等待结束后，完成更新并释放不再使用的资源的最长等待时间。默认 10 秒。" },
       "increase": "增加等待时间", "decrease": "减少等待时间",
+      "stepUnit": "秒", "pipelineLabel": "阶段时限",
       "errors": { "required": "请输入期限，不能为空。", "positiveInteger": "请输入正整数秒，不接受 0、负数或小数。", "maximum": "期限不能超过 {max} 秒（安全计时器上限）。", "server": "服务端拒绝此设置，请检查输入后重试。" }
     },
     "control_recovering": "系统暂时无法保存配置。配置未保存，未保存的更改已保留；请稍后重试。",
@@ -801,6 +802,8 @@
     "localEdits": "未保存的更改", "changeCount": "{count} 项更改", "clean": "无未保存的更改",
     "defaultLogLevel": "默认（Info）", "sectionNav": { "general": "一般设置", "publication": "配置更新", "access": "访问认证", "logging": "日志采集" }, "importRoutes": "路由", "importServices": "服务",
     "currentServing": "配置状态", "details": "查看配置", "refresh": "刷新状态",
+    "revision": "配置版本", "workers": "工作进程", "modified": "已修改", "defaultBadge": "默认 {value}",
+    "subsections": { "runtime": "运行与请求负载", "websocket": "WebSocket 传输限制" },
     "state": { "none": "暂无保存记录", "pending": "保存成功", "superseded": "保存成功，已有后续更改", "unknown": "暂时无法读取状态", "committed": "保存成功", "publishing": "保存成功", "draining": "保存成功", "converged": "保存成功", "degraded": "配置已保存，但系统报告了问题。请查看系统状态。" },
     "serving": { "confirmed": "已生效", "unconfirmed": "暂时无法确认是否生效", "unknown": "暂时无法读取状态" },
     "servingNotice": "暂时无法确认配置是否生效，请稍后刷新状态。",

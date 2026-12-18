@@ -782,6 +782,7 @@
       "drain_timeout_ms": { "label": "Request completion wait (seconds)", "help": "This limit applies separately to waiting for existing responses to begin and waiting for requests to finish. Requests may be interrupted if the completion limit expires. Default: 300 seconds." },
       "worker_exit_timeout_ms": { "label": "Update completion wait (seconds)", "help": "After the request wait ends, how long to wait for the update to finish and release resources no longer in use. Default: 10 seconds." },
       "increase": "Increase the wait time", "decrease": "Decrease the wait time",
+      "stepUnit": "sec", "pipelineLabel": "Stage limits",
       "errors": { "required": "Enter a timeout; this field cannot be empty.", "positiveInteger": "Enter positive whole seconds, not zero, a negative number or a fraction.", "maximum": "The timeout cannot exceed {max} seconds (the safe timer limit).", "server": "The server rejected this setting. Check the input and try again." }
     },
     "control_recovering": "The system cannot save configuration right now. Configuration was not saved; your unsaved changes are kept. Try again later.",
@@ -801,6 +802,8 @@
     "localEdits": "Unsaved changes", "changeCount": "{count, plural, one {# change} other {# changes}}", "clean": "No unsaved changes",
     "defaultLogLevel": "Default (Info)", "sectionNav": { "general": "General", "publication": "Configuration update", "access": "Access", "logging": "Logging" }, "importRoutes": "Routes", "importServices": "Services",
     "currentServing": "Configuration status", "details": "Open configuration", "refresh": "Refresh status",
+    "revision": "Revision", "workers": "Workers", "modified": "Modified", "defaultBadge": "Default {value}",
+    "subsections": { "runtime": "Runtime & HTTP payload", "websocket": "WebSocket transport limits" },
     "state": { "none": "No saved record", "pending": "Saved successfully", "superseded": "Saved successfully; updated by later changes", "unknown": "Status unavailable", "committed": "Saved successfully", "publishing": "Saved successfully", "draining": "Saved successfully", "converged": "Saved successfully", "degraded": "Configuration saved, but the system reported a problem. Check system status." },
     "serving": { "confirmed": "Active", "unconfirmed": "Unable to confirm whether changes are active", "unknown": "Status unavailable" },
     "servingNotice": "Unable to confirm whether changes are active. Refresh the status later.",
