@@ -83,6 +83,9 @@
     "unknown": "正在确认更新状态，请稍候…",
     "refreshHint": "升级已完成，保存当前修改后刷新页面即可生效。",
     "downtime": "下载期间不影响当前服务运行，安装重启前会再次确认。",
+    "later": "稍后",
+    "newVersionFound": "发现新版本",
+    "upToDate": "当前已是最新",
     "status": {
       "available": "可升级",
       "ready": "待确认安装",
@@ -308,7 +311,17 @@
     "description": "切换页面和菜单分组。",
     "navigation": "页面导航",
     "language": "语言",
-    "management": "系统管理"
+    "management": "系统管理",
+    "switchToRail": "切换为左侧图标轨",
+    "switchToTopbar": "切换为顶部键帽栏",
+    "pinSubmenu": "固定子菜单",
+    "unpinSubmenu": "取消固定子菜单",
+    "railHintAuto": "移出自动收起 · 点图钉固定",
+    "railHintPinned": "已固定 · 点击图钉恢复自动收起",
+    "runtimeOnline": "ONLINE",
+    "runtimeDegraded": "DEGRADED",
+    "runtimeSyncing": "SYNCING",
+    "runtimeWorkers": "{count} 个工作进程"
   },
   "nav": {
     "menus": "菜单管理",

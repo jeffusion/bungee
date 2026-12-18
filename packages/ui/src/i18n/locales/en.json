@@ -83,6 +83,9 @@
     "unknown": "Confirming update status, please wait…",
     "refreshHint": "Update complete. Refresh the page after saving any changes.",
     "downtime": "Downloading keeps the service running. A second confirmation is required before restarting.",
+    "later": "Later",
+    "newVersionFound": "New version available",
+    "upToDate": "Up to date",
     "status": {
       "available": "Update available",
       "ready": "Ready to install",
@@ -308,7 +311,17 @@
     "description": "Navigate between pages and menu groups.",
     "navigation": "Pages",
     "language": "Language",
-    "management": "System"
+    "management": "System",
+    "switchToRail": "Switch to icon rail",
+    "switchToTopbar": "Switch to top bar",
+    "pinSubmenu": "Pin submenu",
+    "unpinSubmenu": "Unpin submenu",
+    "railHintAuto": "Auto-hides on leave · Pin to dock",
+    "railHintPinned": "Pinned · Click the pin to auto-collapse",
+    "runtimeOnline": "ONLINE",
+    "runtimeDegraded": "DEGRADED",
+    "runtimeSyncing": "SYNCING",
+    "runtimeWorkers": "{count} workers"
   },
   "nav": {
     "menus": "Menu Management",
