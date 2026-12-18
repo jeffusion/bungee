@@ -2,6 +2,7 @@
   import { Button } from '$components/ui/button';
   import type { Route, Service } from '$api/routes';
   import { _ } from '$i18n';
+  import { copyToClipboard } from '$utils/clipboard';
   import { PanelCard, StatusBadge } from '$components/industrial';
   import ServiceTargets from '$components/domain/service/ServiceTargets.svelte';
   import { groupTargets } from './upstream-groups';
@@ -72,7 +73,7 @@
     {#if showJson}
       <div class="mt-4 border border-carbon-600 bg-carbon-950 p-3 font-mono text-xs whitespace-pre overflow-auto">{jsonConfig}</div>
       <div class="mt-4 flex justify-end">
-        <Button variant="outline" size="sm" onclick={() => { navigator.clipboard.writeText(jsonConfig); alert($_('common.copied')); }}>{$_('common.copy')}</Button>
+        <Button variant="outline" size="sm" onclick={async () => { const copied = await copyToClipboard(jsonConfig); alert($_(copied ? 'common.copied' : 'common.copyFailed')); }}>{$_('common.copy')}</Button>
       </div>
     {/if}
   </PanelCard>

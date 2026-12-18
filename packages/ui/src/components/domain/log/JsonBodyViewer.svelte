@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
+  import { copyToClipboard } from '$utils/clipboard';
   import { onDestroy } from 'svelte';
   import { JSONEditor, expandAll as expandAllNodes, getSelectionPaths, Mode } from 'svelte-jsoneditor';
   import type { Content, JSONEditorSelection, JSONSelection } from 'svelte-jsoneditor';
@@ -62,27 +63,11 @@
   }
 
   async function writeTextToClipboard(text: string): Promise<void> {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.setAttribute('readonly', 'true');
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
-
-      copyFeedback = true;
-      copyFailed = false;
-    } catch (error) {
-      copyFeedback = false;
-      copyFailed = true;
-      console.error('Failed to copy body content:', error);
+    const copied = await copyToClipboard(text, viewerRoot);
+    copyFeedback = copied;
+    copyFailed = !copied;
+    if (!copied) {
+      console.error('Failed to copy body content');
     }
 
     resetCopyFeedbackTimer();

@@ -11,6 +11,7 @@
   import { getContent, loadBodyById, loadHeaderById } from '$api/logs';
   import { LoadingIndicator, SegmentedControl } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import { copyToClipboard } from '$utils/clipboard';
   import { formatSSELog } from '@jeffusion/bungee-types';
 
   let {
@@ -489,16 +490,17 @@
 
   async function copyTextToClipboard(text: string, key?: string) {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      if (key) {
-        copyCandidateFeedback = { ...copyCandidateFeedback, [key]: true };
-        setTimeout(() => {
-          copyCandidateFeedback = { ...copyCandidateFeedback, [key]: false };
-        }, 2000);
-      }
-    } catch (err) {
-      console.error('Failed to copy text:', err);
+    const copied = await copyToClipboard(text);
+    if (!copied) {
+      console.error('Failed to copy text');
+      return;
+    }
+
+    if (key) {
+      copyCandidateFeedback = { ...copyCandidateFeedback, [key]: true };
+      setTimeout(() => {
+        copyCandidateFeedback = { ...copyCandidateFeedback, [key]: false };
+      }, 2000);
     }
   }
 
@@ -567,6 +569,7 @@
           emptyText={t('logs.content.emptyNotice')}
           copyText={t('common.copy')}
           copiedText={t('common.copied')}
+          copyFailedText={t('common.copyFailed')}
           expandAllText={t('common.expandAll')}
           collapseAllText={t('common.collapseAll')}
           defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
@@ -648,6 +651,7 @@
             emptyText={t('logs.content.emptyNotice')}
             copyText={t('common.copy')}
             copiedText={t('common.copied')}
+            copyFailedText={t('common.copyFailed')}
             expandAllText={t('common.expandAll')}
             collapseAllText={t('common.collapseAll')}
             defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}
@@ -704,6 +708,7 @@
                         emptyText={t('logs.content.emptyNotice')}
                         copyText={t('common.copy')}
                         copiedText={t('common.copied')}
+                        copyFailedText={t('common.copyFailed')}
                         expandAllText={t('common.expandAll')}
                         collapseAllText={t('common.collapseAll')}
                         defaultExpandDepth={BODY_VIEWER_DEFAULT_EXPAND_DEPTH}

@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import { isLoading, _, locale } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
+  import { copyToClipboard } from '$utils/clipboard';
   import { requestPluginControl, ApiError } from '$api/client';
   import { getConfigSnapshot } from '$api/config';
   import { PluginsAPI } from '$api/plugins';
@@ -145,7 +146,7 @@
     try { const result = await keysApi.remove(target.id); status = message(publicationMessage(result)); deleteOpen = false; await refresh(); }
     catch(e) { failure(e); } finally { busy = false; }
   }
-  async function copySecret(value=secret) { try { await navigator.clipboard.writeText(value); copied = true; } catch { secretStatus = secretStatus ? { ...secretStatus, append: message('ui.clipboardUnavailable') } : message('ui.clipboardUnavailable'); } }
+  async function copySecret(value=secret) { if (await copyToClipboard(value)) { copied = true; } else { secretStatus = secretStatus ? { ...secretStatus, append: message('ui.clipboardUnavailable') } : message('ui.clipboardUnavailable'); } }
 </script>
 <div class="space-y-4" data-testid="access-control-settings">
   <div class="flex flex-wrap items-center justify-between gap-3"><SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => void refresh()} ariaLabel={t('ui.settings')} /><Button variant="ghost" disabled={busy || loading} onclick={refresh}>{t('ui.refresh')}</Button></div>
