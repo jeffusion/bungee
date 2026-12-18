@@ -3,7 +3,7 @@
   import { get } from 'svelte/store';
   import { _ } from '$i18n';
   import { isLoading } from 'svelte-i18n';
-  import { DEFAULT_WEBSOCKET_MAX_CONNECTIONS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES, MAX_WEBSOCKET_MAX_MESSAGE_BYTES, type ConfigurationAggregate, type LogicalConfiguration } from '@jeffusion/bungee-types';
+  import { DEFAULT_PUBLICATION_POLICY, DEFAULT_WEBSOCKET_MAX_CONNECTIONS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES, MAX_WEBSOCKET_MAX_MESSAGE_BYTES, type ConfigurationAggregate, type LogicalConfiguration } from '@jeffusion/bungee-types';
   import { ApiError } from '$api/client';
   import { getToken } from '$stores/auth';
   import { publicationRecovery } from '$stores/runtime';
@@ -19,10 +19,10 @@
   import { PanelCard, StatusBadge, SystemAlertBar, IndustrialDialog, LoadingIndicator, IndustrialToggle } from '$components/industrial';
   import { NumberInput } from '$components/ui/number-input';
   import { Input } from '$components/ui/input';
-  import { Button } from '$components/ui/button';
+  import { Button, buttonVariants } from '$components/ui/button';
   import * as Select from '$components/ui/select';
   import { Label } from '$components/ui/label';
-  import { Download, Upload, RefreshCw, ChevronDown, ArrowUpRight } from 'lucide-svelte';
+  import { Download, Upload, RefreshCw, ChevronDown, ArrowUpRight, TriangleAlert } from 'lucide-svelte';
   import * as DropdownMenu from '$components/ui/dropdown-menu';
   import ConfigurationDiff from '$components/domain/config/ConfigurationDiff.svelte';
   import { summarizeRedactionImpacts, summarizeRedactionLogOrder } from '$components/domain/config/redaction-impact';
@@ -130,6 +130,12 @@
     : { changed: false, rules: [] });
   const dirty = $derived(diff.length > 0 || websocketInvalid || websocketMessageInvalid || publicationEdited && !parsedPublication.policy || imported !== null);
   const changeCount = $derived($isLoading ? '' : $_('settings.changeCount', { values: { count: diff.length } }));
+  // Visual indicators only; never feed back into the draft or the diff.
+  const changedLabels = $derived(new Set(diff.map(item => item.label)));
+  const generalChangedCount = $derived((['logLevel', 'requestLimit', 'websocketMaxMessageBytes', 'websocketMaxConnections'] as const)
+    .filter(key => changedLabels.has(key)).length);
+  const publicationChangedCount = $derived(publicationFields.filter(field => changedLabels.has(field)).length);
+  const pipelinePreview = $derived(publicationFields.map((field, index) => ({ step: `0${index + 1}`, value: publicationDisplay[field]?.trim() || '—' })));
   const signature = $derived(candidate ? JSON.stringify(candidate) : '');
   const nextAuthRequired = false;
   // Our own accepted revision is not a foreign CAS conflict while its outcome is being followed.
@@ -412,10 +418,6 @@
       setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch { if (!disposed) notice = 'exportError'; }
   }
-  function jumpTo(section: string) {
-    const target = document.getElementById(`settings-${section}`);
-    target?.focus({ preventScroll: true }); target?.scrollIntoView();
-  }
   function globalField(key: 'log_level' | 'body_parser_limit', value: string) {
     if (!draft) return;
     if (value === '') { const next = { ...draft }; delete next[key]; draft = next; }
@@ -485,27 +487,27 @@
   onDestroy(() => { disposed = true; reviewGeneration++; inspectGeneration++; importGeneration++; settingsDirty.set(false); });
 </script>
 
-<div class="nx-page settings-workspace py-5 space-y-5" data-testid="page-config" data-submission-phase={phase}>
+<div class={`nx-page space-y-5 py-5 ${dirty || submitting ? 'pb-24' : 'pb-8'}`} data-testid="page-config" data-submission-phase={phase}>
   <header class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
     <div class="flex min-w-0 items-center gap-3">
       <span class="nx-stripe shrink-0" aria-hidden="true"></span>
       <div class="min-w-0 space-y-1">
-        <p class="nx-label">// {t('general')}</p>
+        <p class="nx-label">// {$_('header.management')}</p>
         <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em]">{$_('configuration.title')}</h1>
         <p class="text-sm text-zinc-400">{t('responsibility')}</p>
       </div>
     </div>
     <div class="flex shrink-0">
       {#if loading || busy}
-        <button type="button" disabled class="inline-flex items-center gap-2 border border-carbon-600 px-3 text-xs text-zinc-300 opacity-50">{t('snapshotActions')}<ChevronDown class="h-4 w-4" aria-hidden="true" /></button>
+        <Button variant="secondary" disabled>{t('snapshotActions')}<ChevronDown class="h-3.5 w-3.5" aria-hidden="true" /></Button>
       {:else}
         <DropdownMenu.Root>
-          <DropdownMenu.Trigger class="inline-flex items-center gap-2 border border-carbon-600 px-3 text-xs text-zinc-300 transition-colors hover:border-carbon-500 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500">
-            {t('snapshotActions')}<ChevronDown class="h-4 w-4" aria-hidden="true" />
+          <DropdownMenu.Trigger class={buttonVariants({ variant: 'secondary', size: 'default' })}>
+            {t('snapshotActions')}<ChevronDown class="h-3.5 w-3.5" aria-hidden="true" />
           </DropdownMenu.Trigger>
-          <DropdownMenu.Content align="end" class="w-44">
-            <DropdownMenu.Item class="settings-menu-item gap-2" onclick={exportSnapshot}><Download class="h-4 w-4" aria-hidden="true" />{t('export')}</DropdownMenu.Item>
-            <DropdownMenu.Item disabled={!snapshot || editingLocked} class="settings-menu-item gap-2" onclick={() => fileInput.click()}><Upload class="h-4 w-4" aria-hidden="true" />{t('import')}</DropdownMenu.Item>
+          <DropdownMenu.Content align="end" class="z-[60] w-48 border-carbon-600 bg-carbon-900 p-1.5 text-zinc-200 shadow-industrial-lg">
+            <DropdownMenu.Item class="min-h-control-md gap-2 px-2.5 py-1.5 font-mono text-sm" onclick={exportSnapshot}><Download class="h-4 w-4" aria-hidden="true" />{t('export')}</DropdownMenu.Item>
+            <DropdownMenu.Item disabled={!snapshot || editingLocked} class="min-h-control-md gap-2 px-2.5 py-1.5 font-mono text-sm" onclick={() => fileInput.click()}><Upload class="h-4 w-4" aria-hidden="true" />{t('import')}</DropdownMenu.Item>
           </DropdownMenu.Content>
         </DropdownMenu.Root>
       {/if}
@@ -513,18 +515,40 @@
     </div>
   </header>
 
-  <section class="grid gap-3 border-y border-carbon-600 py-3 sm:grid-cols-2" aria-label={t('threeFacts')}>
-    <div data-testid="settings-draft-state">
-      <p class="nx-field-label">{t('localEdits')}</p>
-      <p class="mt-1 text-sm text-zinc-200">{draftInvalid ? invalidDraftMessage : diff.length ? changeCount : t('clean')}</p>
+  <section class="grid grid-cols-2 divide-y divide-carbon-600 border border-carbon-600 bg-carbon-900 lg:grid-cols-4 lg:divide-x lg:divide-y-0" aria-label={t('threeFacts')}>
+    <div class="flex flex-col justify-between gap-1.5 px-4 py-3 max-lg:border-r max-lg:border-carbon-600" data-testid="settings-serving-state">
+      <div class="flex items-center justify-between gap-2">
+        <p class="nx-label">{t('currentServing')}</p>
+        <Button variant="ghost" size="icon-sm" onclick={() => publicationRecovery.refresh()} disabled={submitting} aria-label={t('refresh')} title={t('refresh')}>
+          <RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />
+        </Button>
+      </div>
+      <StatusBadge variant={serving === 'confirmed' ? 'active' : serving === 'unconfirmed' ? 'standby' : 'muted'} dot class="self-start">{t(`serving.${serving}`)}</StatusBadge>
     </div>
-    <div data-testid="settings-serving-state">
-      <p class="nx-field-label">{t('currentServing')}</p>
-      <div class="mt-1 flex flex-wrap items-center gap-2">
-        <StatusBadge variant={serving === 'confirmed' ? 'active' : serving === 'unconfirmed' ? 'standby' : 'muted'}>
-          {t(`serving.${serving}`)}
-        </StatusBadge>
-        <button type="button" class="settings-text-action inline-flex items-center gap-1 border-0 bg-transparent px-0.5 text-left text-sm text-zinc-400 hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500 disabled:cursor-not-allowed disabled:opacity-50" onclick={() => publicationRecovery.refresh()} disabled={submitting}><RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{t('refresh')}</button>
+    <div class="flex flex-col justify-between gap-1.5 px-4 py-3">
+      <p class="nx-label">{t('revision')}</p>
+      <p class="nx-display text-base text-zinc-100 tabular-nums">{snapshot ? `R${snapshot.revision}` : '—'}</p>
+    </div>
+    <div class="flex flex-col justify-between gap-1.5 px-4 py-3 max-lg:border-r max-lg:border-carbon-600">
+      <p class="nx-label">{t('workers')}</p>
+      <div class="flex items-center gap-2">
+        <span class={`h-1.5 w-1.5 shrink-0 ${runtime?.workers?.length ? 'bg-emerald-400 shadow-glow-emerald' : 'bg-zinc-600'}`} aria-hidden="true"></span>
+        <span class="nx-display text-base text-zinc-100 tabular-nums">{runtime?.workers ? runtime.workers.length : '—'}</span>
+      </div>
+    </div>
+    <div class="flex flex-col justify-between gap-1.5 px-4 py-3" data-testid="settings-draft-state">
+      <p class="nx-label">{t('localEdits')}</p>
+      <div class="flex items-center gap-2 text-sm">
+        {#if draftInvalid}
+          <span class="h-1.5 w-1.5 shrink-0 bg-red-400" aria-hidden="true"></span>
+          <span class="text-red-300">{invalidDraftMessage}</span>
+        {:else if diff.length}
+          <span class="h-1.5 w-1.5 shrink-0 bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>
+          <span class="font-mono font-semibold text-nexus-300 tabular-nums">{changeCount}</span>
+        {:else}
+          <span class="h-1.5 w-1.5 shrink-0 bg-zinc-600" aria-hidden="true"></span>
+          <span class="text-zinc-400">{t('clean')}</span>
+        {/if}
       </div>
     </div>
   </section>
@@ -561,34 +585,38 @@
 
   {#if loading}<LoadingIndicator label={t('loading')} />{:else if draft && snapshot}
     {#if imported && importCounts}
-      <PanelCard title={t('importPreview')} stripe="amber">
-        <div class="space-y-3" data-testid="import-preview">
+      <PanelCard title={t('importPreview')} stripe="amber" tag={`R${imported.source_revision}`}>
+        <div class="space-y-4" data-testid="import-preview">
           <p class="text-sm text-zinc-300">{t('snapshotWarning')}</p>
-          <p class="text-sm text-zinc-300">{t('sourceRevision')}: r{imported.source_revision}</p>
-          <p class="break-all font-mono text-xs text-zinc-400">{imported.content_hash}</p>
-          <p class="text-sm text-zinc-300">{t('importRoutes')} {importCounts.routes} · {t('importServices')} {importCounts.services} · {t('activations')} {importCounts.activations} · {t('globalBindings')} {importCounts.bindings}</p>
+          <div class="grid grid-cols-2 divide-carbon-600 border border-carbon-600 bg-carbon-950/70 sm:grid-cols-4 sm:divide-x">
+            <div class="px-4 py-3"><p class="nx-label">{t('importRoutes')}</p><p class="nx-display text-lg text-zinc-100 tabular-nums">{importCounts.routes}</p></div>
+            <div class="px-4 py-3 max-sm:border-l max-sm:border-carbon-600 sm:border-l"><p class="nx-label">{t('importServices')}</p><p class="nx-display text-lg text-zinc-100 tabular-nums">{importCounts.services}</p></div>
+            <div class="px-4 py-3 max-sm:border-t max-sm:border-carbon-600"><p class="nx-label">{t('activations')}</p><p class="nx-display text-lg text-zinc-100 tabular-nums">{importCounts.activations}</p></div>
+            <div class="px-4 py-3 border-l border-t border-carbon-600 sm:border-t-0"><p class="nx-label">{t('globalBindings')}</p><p class="nx-display text-lg text-zinc-100 tabular-nums">{importCounts.bindings}</p></div>
+          </div>
+          <div class="space-y-1 border border-carbon-700/80 bg-carbon-900 px-3 py-2 font-mono text-xs">
+            <p class="text-zinc-400">{t('sourceRevision')}: <span class="text-zinc-200">r{imported.source_revision}</span></p>
+            <p class="break-all text-zinc-500">{imported.content_hash}</p>
+          </div>
           <p class="text-sm text-zinc-400">{t('importImpact')}</p>
           <ConfigurationDiff changes={diff} testId="import-diff" />
           <Button variant="outline" onclick={cancelImport} disabled={submitting}>{t('cancelImport')}</Button>
         </div>
       </PanelCard>
     {/if}
-    <nav class="flex flex-wrap gap-x-4 gap-y-0" aria-label={t('sections')}>
-      {#each ['general', 'publication'] as section, index}
-        <button type="button" style="transition-property: color" class="group inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent px-0.5 text-left text-sm text-zinc-300 duration-150 hover:text-nexus-300 focus-visible:text-nexus-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500" onclick={() => jumpTo(section)}>
-          <span aria-hidden="true" class="nx-display text-sm text-zinc-500 transition-[color] duration-150 group-hover:text-nexus-400 group-focus-visible:text-nexus-400">0{index + 1}</span>
-          <span aria-hidden="true" class="font-mono text-2xs text-zinc-600 transition-[color] duration-150 group-hover:text-nexus-400 group-focus-visible:text-nexus-400">//</span>
-          {t(`sectionNav.${section}`)}
-        </button>
-      {/each}
-    </nav>
     <section id="settings-general" tabindex="-1" aria-label={t('general')} class="scroll-mt-20">
-      <PanelCard title={t('general')} tag="GLOBAL">
-        <fieldset disabled={editingLocked} class="space-y-5">
-          <div class="grid gap-x-6 gap-y-1.5 md:grid-cols-2">
-            <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]" data-testid="config-log-level-select">
-              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
-                <Label for="config-log-level">{$_('configuration.logLevel')}</Label>
+      <PanelCard title={t('general')} tag={generalChangedCount ? `${generalChangedCount} MOD` : 'GLOBAL'} flush>
+        <fieldset disabled={editingLocked} class="min-w-0">
+          <div class="border-b border-carbon-600 bg-carbon-950/70 px-4 py-2 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">// {t('subsections.runtime')}</div>
+          <div class="divide-y divide-carbon-600/70">
+            <div data-testid="config-log-level-select" class={`grid gap-3 border-l-2 px-4 py-4 md:grid-cols-[minmax(0,1fr)_17rem] md:items-start md:gap-8 ${changedLabels.has('logLevel') ? 'border-l-nexus-500 bg-nexus-500/[0.03]' : 'border-l-transparent'}`}>
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Label for="config-log-level">{$_('configuration.logLevel')}</Label>
+                  <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-2xs text-zinc-500">Info</span>
+                  {#if changedLabels.has('logLevel')}<span class="border border-nexus-500/50 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-2xs text-nexus-300">{t('modified')}</span>{/if}
+                </div>
+                <p id="config-log-level-help" class="max-w-2xl text-sm leading-relaxed text-zinc-400">{t('logLevelHelp')}</p>
               </div>
               {#key draft.log_level}
               <Select.Root selected={logLevels.find(option => option.value === (draft?.log_level ?? ''))}
@@ -597,52 +625,70 @@
                 <Select.Trigger id="config-log-level" class="focus-visible:border-nexus-500" data-value={draft.log_level ?? ''} aria-describedby="config-log-level-help">
                   <Select.Value />
                 </Select.Trigger>
-                <Select.Content class="settings-select-list">
+                <Select.Content class="border-carbon-600 bg-carbon-900">
                   {#each logLevels as option}<Select.Item value={option.value} label={option.label} />{/each}
                 </Select.Content>
               </Select.Root>
               {/key}
-              <p id="config-log-level-help" class="text-sm text-zinc-400">{t('logLevelHelp')}</p>
             </div>
 
-            <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
-                <label class="nx-field-label" id="config-request-limit-label" for="config-request-limit">{$_('configuration.bodyParserLimit')}</label>
+            <div class={`grid gap-3 border-l-2 px-4 py-4 md:grid-cols-[minmax(0,1fr)_17rem] md:items-start md:gap-8 ${changedLabels.has('requestLimit') ? 'border-l-nexus-500 bg-nexus-500/[0.03]' : 'border-l-transparent'}`}>
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="nx-field-label" id="config-request-limit-label" for="config-request-limit">{$_('configuration.bodyParserLimit')}</label>
+                  <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-2xs text-zinc-500">50mb</span>
+                  {#if changedLabels.has('requestLimit')}<span class="border border-nexus-500/50 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-2xs text-nexus-300">{t('modified')}</span>{/if}
+                </div>
+                <p id="config-request-limit-help" class="max-w-2xl text-sm leading-relaxed text-zinc-400">{t('requestLimitHelp')} {t('defaultHelp')}</p>
               </div>
               <Input id="config-request-limit" aria-labelledby="config-request-limit-label" class="focus-visible:border-nexus-500" value={draft.body_parser_limit ?? ''} placeholder={`${t('useDefault')} (50mb)`} aria-describedby="config-request-limit-help"
                 oninput={(e) => globalField('body_parser_limit', e.currentTarget.value)} />
-              <p id="config-request-limit-help" class="text-sm text-zinc-400">{t('requestLimitHelp')} {t('defaultHelp')}</p>
             </div>
           </div>
 
-          <div class="grid gap-x-6 gap-y-1.5 md:grid-cols-2">
-            <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-control-touch items-center sm:min-h-control-lg">
-                <Label for="config-websocket-max-message">{t('websocket.messageLabel')} <span class="normal-case">(MiB)</span></Label>
+          <div class="border-y border-carbon-600 bg-carbon-950/70 px-4 py-2 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">// {t('subsections.websocket')}</div>
+          <div class="divide-y divide-carbon-600/70">
+            <div class={`grid gap-3 border-l-2 px-4 py-4 md:grid-cols-[minmax(0,1fr)_17rem] md:items-start md:gap-8 ${websocketMessageInvalid ? 'border-l-red-500 bg-red-500/[0.03]' : changedLabels.has('websocketMaxMessageBytes') ? 'border-l-nexus-500 bg-nexus-500/[0.03]' : 'border-l-transparent'}`}>
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Label for="config-websocket-max-message">{t('websocket.messageLabel')}</Label>
+                  <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-2xs text-zinc-500">16 MiB</span>
+                  {#if changedLabels.has('websocketMaxMessageBytes')}<span class="border border-nexus-500/50 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-2xs text-nexus-300">{t('modified')}</span>{/if}
+                </div>
+                <p id="config-websocket-message-help" class="max-w-2xl text-sm leading-relaxed text-zinc-400">{t('websocket.messageHelp')}</p>
               </div>
-              <NumberInput id="config-websocket-max-message" step="any"
-                min={1 / 1024 / 1024} max={MAX_WEBSOCKET_MAX_MESSAGE_BYTES / 1024 / 1024}
-                bind:value={() => websocketMessageMiB(), websocketMessageChanged}
-                invalid={websocketMessageInvalid}
-                increaseLabel={t('websocket.messageIncrease')} decreaseLabel={t('websocket.messageDecrease')}
-                invalidMessage={t('websocket.messageInvalid')}
-                aria-describedby={`config-websocket-message-help${websocketMessageInvalid ? ' config-websocket-message-error' : ''}`} />
-              <div class="space-y-1">
-                <p id="config-websocket-message-help" class="text-sm text-zinc-400">{t('websocket.messageHelp')}</p>
+              <div class="space-y-1.5">
+                <div class="flex items-stretch">
+                  <div class="min-w-0 flex-1">
+                    <NumberInput id="config-websocket-max-message" step="any"
+                      min={1 / 1024 / 1024} max={MAX_WEBSOCKET_MAX_MESSAGE_BYTES / 1024 / 1024}
+                      bind:value={() => websocketMessageMiB(), websocketMessageChanged}
+                      invalid={websocketMessageInvalid}
+                      increaseLabel={t('websocket.messageIncrease')} decreaseLabel={t('websocket.messageDecrease')}
+                      invalidMessage={t('websocket.messageInvalid')}
+                      aria-describedby={`config-websocket-message-help${websocketMessageInvalid ? ' config-websocket-message-error' : ''}`} />
+                  </div>
+                  <span class="inline-flex h-control-md shrink-0 items-center border border-l-0 border-carbon-500 bg-carbon-950 px-2.5 font-mono text-xs text-zinc-400">MiB</span>
+                </div>
                 {#if websocketMessageInvalid}<p id="config-websocket-message-error" role="alert" class="text-sm text-red-400">{t('websocket.messageInvalid')}</p>{/if}
               </div>
             </div>
 
-            <div class="row-span-3 grid min-w-0 [grid-template-rows:subgrid]">
-              <div class="flex min-h-control-touch flex-wrap items-center gap-3 sm:min-h-control-lg">
-                <Label for="config-websocket-max-connections">{t('websocket.label')}</Label>
-                <span class="inline-flex items-center gap-2">
-                  <span class="font-mono text-sm text-zinc-400">{t('websocket.noLimitShort')}</span>
+            <div class={`grid gap-3 border-l-2 px-4 py-4 md:grid-cols-[minmax(0,1fr)_17rem] md:items-start md:gap-8 ${websocketInvalid ? 'border-l-red-500 bg-red-500/[0.03]' : changedLabels.has('websocketMaxConnections') ? 'border-l-nexus-500 bg-nexus-500/[0.03]' : 'border-l-transparent'}`}>
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <Label for="config-websocket-max-connections">{t('websocket.label')}</Label>
+                  <span class="border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 font-mono text-2xs text-zinc-500">512</span>
+                  {#if changedLabels.has('websocketMaxConnections')}<span class="border border-nexus-500/50 bg-nexus-500/10 px-1.5 py-0.5 font-mono text-2xs text-nexus-300">{t('modified')}</span>{/if}
+                </div>
+                <p id="config-websocket-help" class="max-w-2xl text-sm leading-relaxed text-zinc-400">{t('websocket.help')}</p>
+              </div>
+              <div class="space-y-2">
+                <div class="flex items-center justify-between gap-2 border border-carbon-600 bg-carbon-950/70 pl-2.5 pr-0.5 py-0">
+                  <span class="font-mono text-xs text-zinc-300">{t('websocket.noLimitShort')}</span>
                   <IndustrialToggle id="config-websocket-unlimited" checked={websocketUnlimited}
                     disabled={editingLocked} label={t('websocket.unlimited')} onchange={websocketLimitDisabled} />
-                </span>
-              </div>
-              <div class="min-w-0">
+                </div>
                 <NumberInput id="config-websocket-max-connections" min={1} max={2147483647}
                   required={!websocketUnlimited}
                   bind:value={() => websocketUnlimited ? undefined : websocketDisplay, websocketField}
@@ -651,9 +697,6 @@
                   placeholder={websocketUnlimited ? t('websocket.noLimitShort') : undefined}
                   increaseLabel={t('websocket.increase')} decreaseLabel={t('websocket.decrease')} invalidMessage={t('websocket.invalid')}
                   aria-describedby={`config-websocket-help${websocketInvalid ? ' config-websocket-error' : ''}`} />
-              </div>
-              <div class="space-y-1">
-                <p id="config-websocket-help" class="text-sm text-zinc-400">{t('websocket.help')}</p>
                 {#if websocketInvalid}<p id="config-websocket-error" role="alert" class="text-sm text-red-400">{t('websocket.invalid')}</p>{/if}
               </div>
             </div>
@@ -662,36 +705,67 @@
       </PanelCard>
     </section>
     <section id="settings-publication" tabindex="-1" aria-label={t('publication.title')} class="scroll-mt-20">
-      <PanelCard title={t('publication.title')} tag="CONFIG">
-        <div class="space-y-5">
-          <p class="text-sm text-zinc-300">{t('publication.scope')}</p>
-          <fieldset disabled={editingLocked} class="space-y-5">
-            {#each publicationFields as field}
-              <div class="space-y-1.5" data-testid={`publication-field-${field}`}>
-                <Label for={`config-${field}`}>{t(`publication.${field}.label`)}</Label>
-                <div class="max-w-sm">
-                  <NumberInput id={`config-${field}`} min={1} max={maxPublicationSeconds} required
-                    invalid={!!publicationErrors[field]}
-                    bind:value={() => publicationSeconds(field),
-                      (seconds) => publicationField(field, seconds === undefined ? '' : String(seconds))}
-                    increaseLabel={t('publication.increase')} decreaseLabel={t('publication.decrease')}
-                    invalidMessage={t('publication.errors.positiveInteger')}
-                    aria-describedby={`config-${field}-help${publicationErrors[field] ? ` config-${field}-error` : ''}`} />
+      <PanelCard title={t('publication.title')} tag={publicationChangedCount ? `${publicationChangedCount} MOD` : 'DRAIN PIPELINE'}>
+        <div class="space-y-4">
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+            <p class="max-w-2xl text-sm leading-relaxed text-zinc-300">{t('publication.scope')}</p>
+            <div class="inline-flex shrink-0 flex-wrap items-center gap-2 self-start border border-carbon-600 bg-carbon-950 px-3 py-1.5 font-mono text-xs tabular-nums text-zinc-300 lg:self-auto">
+              <span class="text-2xs uppercase tracking-chiseled text-zinc-500">{t('publication.pipelineLabel')}</span>
+              {#each pipelinePreview as stage, index}
+                {#if index > 0}<span class="text-nexus-400" aria-hidden="true">→</span>{/if}
+                <span class="inline-flex items-baseline gap-1"><span class="text-zinc-500">{stage.step}</span> <span class="text-zinc-100">{stage.value}{t('publication.stepUnit')}</span></span>
+              {/each}
+            </div>
+          </div>
+          <fieldset disabled={editingLocked} class="grid min-w-0 gap-4 lg:grid-cols-3">
+            {#each publicationFields as field, index}
+              {@const defaultSec = DEFAULT_PUBLICATION_POLICY[field] / 1000}
+              {@const isModified = changedLabels.has(field)}
+              {@const hasError = !!publicationErrors[field]}
+              <div data-testid={`publication-field-${field}`}
+                class={`flex min-w-0 flex-col justify-between gap-3.5 border bg-carbon-950/70 p-4 transition-colors ${hasError ? 'border-red-500/70 border-t-2 border-t-red-500' : isModified ? 'border-carbon-500 border-t-2 border-t-nexus-500' : 'border-carbon-600'}`}>
+                <div class="space-y-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="inline-flex items-center gap-1.5">
+                      <span class="inline-flex items-center border border-carbon-600 bg-carbon-900 px-1.5 py-0.5 nx-display text-2xs text-nexus-400">0{index + 1}</span>
+                      {#if isModified}<span class="h-1.5 w-1.5 shrink-0 bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>{/if}
+                    </span>
+                    <span class="font-mono text-2xs text-zinc-500">{t('defaultBadge', { value: `${defaultSec}${t('publication.stepUnit')}` })}</span>
+                  </div>
+                  <Label for={`config-${field}`} class="block leading-snug">{t(`publication.${field}.label`)}</Label>
+                  <div class="flex items-stretch">
+                    <div class="min-w-0 flex-1">
+                      <NumberInput id={`config-${field}`} min={1} max={maxPublicationSeconds} required
+                        invalid={!!publicationErrors[field]}
+                        bind:value={() => publicationSeconds(field),
+                          (seconds) => publicationField(field, seconds === undefined ? '' : String(seconds))}
+                        increaseLabel={t('publication.increase')} decreaseLabel={t('publication.decrease')}
+                        invalidMessage={t('publication.errors.positiveInteger')}
+                        aria-describedby={`config-${field}-help${publicationErrors[field] ? ` config-${field}-error` : ''}`} />
+                    </div>
+                    <span class="inline-flex h-control-md shrink-0 items-center border border-l-0 border-carbon-500 bg-carbon-900 px-2.5 font-mono text-xs uppercase text-zinc-400">{t('publication.stepUnit')}</span>
+                  </div>
+                  {#if publicationErrors[field]}<p id={`config-${field}-error`} role="alert" class="text-sm text-red-400">{$_(`settings.publication.errors.${publicationErrors[field]}`, { values: { max: maxPublicationSeconds } })}</p>{/if}
                 </div>
-                <p id={`config-${field}-help`} class="text-sm text-zinc-400">{t(`publication.${field}.help`)}</p>
-                {#if publicationErrors[field]}<p id={`config-${field}-error`} role="alert" class="text-sm text-red-400">{$_(`settings.publication.errors.${publicationErrors[field]}`, { values: { max: maxPublicationSeconds } })}</p>{/if}
+                <p id={`config-${field}-help`} class="border-t border-carbon-700/70 pt-3 text-sm leading-relaxed text-zinc-400">{t(`publication.${field}.help`)}</p>
               </div>
             {/each}
           </fieldset>
-          <SystemAlertBar tone="warn"><p class="text-sm text-zinc-300">{t('publication.resourceWarning')}</p></SystemAlertBar>
+          <div class="flex items-start gap-2.5 border border-amber-500/30 border-l-2 border-l-amber-500 bg-amber-500/5 px-3.5 py-2.5 text-sm text-zinc-300">
+            <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+            <p class="leading-relaxed">{t('publication.resourceWarning')}</p>
+          </div>
         </div>
       </PanelCard>
     </section>
     {#if dirty || submitting}
-    <footer class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 border-2 border-carbon-500 bg-carbon-900 p-3" data-testid="settings-change-bar">
-       <p class="text-sm text-zinc-300" id="publication-review-disabled-reason">{submitReason}</p>
+    <footer class="sticky bottom-3 z-20 flex flex-col gap-3 border border-nexus-500/60 border-l-2 border-l-nexus-500 bg-carbon-900/95 px-4 py-3 shadow-industrial-lg sm:flex-row sm:items-center sm:justify-between" data-testid="settings-change-bar">
+       <div class="flex min-w-0 items-center gap-2.5">
+         <span class={`h-1.5 w-1.5 shrink-0 ${draftInvalid ? 'bg-red-400' : submitting ? 'bg-amber-400' : 'bg-nexus-500 shadow-glow-orange'}`} aria-hidden="true"></span>
+         <p class="text-sm text-zinc-200" id="publication-review-disabled-reason">{submitReason}</p>
+       </div>
       <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-        <Button variant="outline" disabled={!dirty || submitting} onclick={discard}>{t('discard')}</Button>
+        <Button variant="ghost" disabled={!dirty || submitting} onclick={discard}>{t('discard')}</Button>
         <Button disabled={!diff.length || submitting || draftInvalid || baselinePending || conflict || runtimeConflict}
           aria-describedby="publication-review-disabled-reason" onclick={review} data-testid="config-save-button">{t('reviewPublish')}</Button>
       </div>
@@ -768,26 +842,3 @@
   {/snippet}
 </IndustrialDialog>
 
-<style>
-  :global(html:has([data-testid="page-config"])) { scroll-padding-bottom: 2rem; }
-  :global(html:has([data-testid="settings-change-bar"])) { scroll-padding-bottom: 10rem; }
-  .settings-workspace :global(button), .settings-workspace :global(a), .settings-workspace :global(input:not([type="file"])) {
-    min-height: 44px;
-    transition-property: color, background-color, border-color, box-shadow, transform;
-    transition-duration: 150ms;
-  }
-  :global(.settings-menu-item) { min-height: 44px; }
-  .settings-workspace :global(button), .settings-workspace :global(a) { white-space: normal; }
-  .settings-workspace :global(button:not([role="switch"])), .settings-workspace :global(a) { gap: 0.5rem; }
-  .settings-workspace :global(input), .settings-workspace :global([data-select-trigger]) { min-width: 0; }
-  .settings-workspace :global(section), .settings-workspace :global(fieldset) { min-width: 0; }
-  :global(html:has([data-testid="page-config"]) [data-dialog-overlay]) { backdrop-filter: none; }
-  :global(html:has([data-testid="page-config"]) [role="dialog"] button) { min-height: 44px; min-width: 44px; }
-  :global(html:has([data-testid="page-config"]) [role="dialog"] > header) { padding-right: 76px; }
-  :global(.settings-select-list [role="option"]) { min-height: 44px; }
-  @media (min-width: 640px) {
-    .settings-workspace :global(button), .settings-workspace :global(a), .settings-workspace :global(input:not([type="file"])), :global(.settings-select-list [role="option"]) { min-height: 40px; }
-    :global(html:has([data-testid="page-config"]) [role="dialog"] button) { min-height: 40px; min-width: 40px; }
-    :global(.settings-menu-item) { min-height: 40px; }
-  }
-</style>
