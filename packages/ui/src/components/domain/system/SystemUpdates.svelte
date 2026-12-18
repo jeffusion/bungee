@@ -21,7 +21,6 @@
   import Loader2 from 'lucide-svelte/icons/loader-2';
   import RotateCw from 'lucide-svelte/icons/rotate-cw';
   import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
-  import X from 'lucide-svelte/icons/x';
   import { version } from '../../../../../../package.json';
 
   let { mode = 'brand', returnFocus }: {
@@ -316,14 +315,7 @@
               <span class="truncate font-mono text-label font-semibold uppercase tracking-command text-zinc-100">{$_('updates.title')}</span>
             {/if}
           </div>
-          <div class="flex shrink-0 items-center gap-1.5">
-            <StatusBadge variant={dialogStatus.variant} dot class="shrink-0">{$_(`updates.status.${dialogStatus.key}`)}</StatusBadge>
-            <button type="button" aria-label={$_('common.close')} title={$_('common.close')}
-              onclick={() => { open = false; }}
-              class="inline-flex h-control-sm w-control-sm shrink-0 items-center justify-center border border-transparent text-zinc-500 transition-colors hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500">
-              <X class="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
+          <StatusBadge variant={dialogStatus.variant} dot class="shrink-0">{$_(`updates.status.${dialogStatus.key}`)}</StatusBadge>
         </div>
 
         <div data-testid="system-updates-dialog-body" class="space-y-3 p-3.5">

@@ -18,7 +18,7 @@
   import SystemUpdates from '$components/domain/system/SystemUpdates.svelte';
   import type { EffectiveMenu, EffectivePage } from '$components/domain/menu/menu-model';
 
-  const moreControlWidth = 104;
+  const moreControlWidth = 120;
   let {
     items, showLogout, logoutBusy = false, onLogout, onSwitchToRail,
   }: {
@@ -33,9 +33,7 @@
   let desktop = $state(false);
   let moreOpen = $state(false);
   let visibleCount = $state(Infinity);
-  let slotContainer = $state<HTMLElement | null>(null);
-  let leftColWidth = $state(0);
-  let rightColWidth = $state(0);
+  let navViewport = $state<HTMLElement | null>(null);
   let mirrorList = $state<HTMLUListElement | null>(null);
   let measureTick = $state(0);
   const overflowItems = $derived(items.slice(visibleCount));
@@ -63,24 +61,21 @@
   });
   $effect(() => { if (!overflowItems.length) moreOpen = false; });
 
-  // Keeps the keycap slot tightly wrapped: only keycaps that fit are rendered, plus the More keycap.
+  // Keeps the nav bar tightly fitted: only tabs that fit are rendered, plus the More tab.
   let overflowIdentity = '';
   function measureNavigation() {
-    if (!slotContainer || !mirrorList) return;
-    const inner = slotContainer.clientWidth;
-    if (!inner) return;
+    if (!navViewport || !mirrorList) return;
+    const available = navViewport.clientWidth;
+    if (!available) return;
     const entries = Array.from(mirrorList.children) as HTMLElement[];
-    const widths = entries.map(entry => entry.getBoundingClientRect().width);
-    const gap = 4;
-    // Grid gaps (12px x 2) plus the slot's own border and padding (1px + 2px each side).
-    const available = Math.max(0, inner - leftColWidth - rightColWidth - 24 - 6);
+    const widths = entries.map(entry => Math.ceil(entry.getBoundingClientRect().width));
     let count = widths.length;
-    const total = widths.reduce((sum, width) => sum + width, 0) + Math.max(0, widths.length - 1) * gap;
+    const total = widths.reduce((sum, width) => sum + width, 0);
     if (total > available) {
       let used = moreControlWidth;
       count = 0;
       for (const width of widths) {
-        const nextUsed = used + (count > 0 ? gap : 0) + width;
+        const nextUsed = used + width;
         if (nextUsed > available) break;
         used = nextUsed; count++;
       }
@@ -95,7 +90,7 @@
     });
   }
   $effect(() => {
-    void [items, leftColWidth, rightColWidth, measureTick, mirrorList, slotContainer];
+    void [items, measureTick, mirrorList, navViewport];
     untrack(() => measureNavigation());
   });
   function observeMeasure(node: HTMLElement) {
@@ -104,7 +99,32 @@
     return { destroy() { observer.disconnect(); } };
   }
   function moreLifecycle(node: HTMLElement) {
+    const panel = node.parentElement;
+    const trigger = document.getElementById('header-more-trigger');
+    const syncGeometry = () => {
+      if (!panel || !trigger) return;
+      const tr = trigger.getBoundingClientRect();
+      const nextMinWidth = `${tr.width}px`;
+      if (panel.style.minWidth !== nextMinWidth) panel.style.minWidth = nextMinWidth;
+      if (getComputedStyle(panel).transform !== 'none') return;
+      const currentMargin = parseFloat(panel.style.marginLeft) || 0;
+      const baseRight = panel.getBoundingClientRect().right - currentMargin;
+      const delta = tr.right - baseRight;
+      const nextMarginLeft = Math.abs(delta) <= 2 ? `${delta}px` : '';
+      if (panel.style.marginLeft !== nextMarginLeft) panel.style.marginLeft = nextMarginLeft;
+    };
+    syncGeometry();
+    const resizeObserver = trigger ? new ResizeObserver(syncGeometry) : null;
+    if (trigger && resizeObserver) resizeObserver.observe(trigger);
+    const styleObserver = panel ? new MutationObserver(syncGeometry) : null;
+    if (panel && styleObserver) styleObserver.observe(panel, { attributes: true, attributeFilter: ['style'] });
     return { destroy() {
+      resizeObserver?.disconnect();
+      styleObserver?.disconnect();
+      if (panel) {
+        panel.style.minWidth = '';
+        panel.style.marginLeft = '';
+      }
       if ($confirmation?.opener && node.contains($confirmation.opener)) confirmation.update(value => value ? {
         ...value, opener: document.getElementById('header-more-trigger') ?? brand,
       } : value);
@@ -128,10 +148,10 @@
   function showTipNow() { clearTipTimer(); tipOpen = true; }
   function hideTip() { clearTipTimer(); tipOpen = false; }
   const headerUtilityClass = 'header-action header-utility inline-flex h-control-md w-control-md shrink-0 items-center justify-center border border-transparent font-mono text-2xs text-zinc-500 transition-colors hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500';
-  const keycapBaseClass = 'header-keycap group inline-flex h-full shrink-0 items-center justify-center gap-2 whitespace-nowrap border px-3.5 font-mono text-sm font-semibold uppercase tracking-industrial leading-none transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 focus-visible:outline-nexus-500';
-  const keycapActiveClass = 'border-carbon-500 border-t-zinc-500/50 bg-carbon-700 text-zinc-50 shadow-[0_1px_2px_rgba(0,0,0,0.45)]';
-  const keycapOpenClass = 'border-carbon-600 bg-carbon-800 text-zinc-100';
-  const keycapIdleClass = 'border-transparent bg-transparent text-zinc-400 hover:bg-carbon-800/70 hover:text-zinc-200';
+  const navTabBaseClass = 'header-nav-tab group relative inline-flex h-full shrink-0 items-center justify-center gap-2 whitespace-nowrap border-x border-transparent px-5 font-mono text-sm font-semibold uppercase tracking-industrial leading-none transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500';
+  const navTabActiveClass = 'bg-carbon-900/60 text-zinc-50 after:pointer-events-none after:absolute after:inset-x-5 after:-bottom-px after:z-10 after:h-[2px] after:bg-nexus-500';
+  const navTabOpenClass = 'border-x-carbon-600 bg-carbon-900 text-zinc-50';
+  const navTabIdleClass = 'text-zinc-400 hover:bg-carbon-900/75 hover:text-zinc-100';
 </script>
 {#snippet navigationLink(item: EffectivePage)}
   <Button href={item.href} variant="ghost" aria-current={item.active ? 'page' : undefined} onclick={selectNavigation}
@@ -150,10 +170,9 @@
   style="padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right)">
   <div class="h-px w-full shrink-0 bg-gradient-to-r from-transparent via-nexus-500 to-transparent" aria-hidden="true"></div>
   <header class="flex h-[48px] w-full min-w-0 border-b border-carbon-600 bg-carbon-950">
-  <div bind:this={slotContainer} use:observeMeasure class="nx-page flex h-full min-w-0 items-center gap-2.5 md:grid md:grid-cols-[minmax(max-content,1fr)_minmax(0,auto)_minmax(max-content,1fr)] md:items-center md:gap-3">
-    <!-- Left column -->
-    <div class="min-w-0 shrink-0 md:justify-self-start">
-    <div bind:offsetWidth={leftColWidth} class="flex items-center gap-2.5">
+  <div class="nx-page flex h-full min-w-0 items-stretch">
+    <!-- Brand and mobile drawer -->
+    <div class="flex h-full shrink-0 items-center gap-2.5">
       <div class="flex shrink-0 items-center md:hidden">
         <Sheet.Root bind:open={menuOpen} preventScroll closeFocus={() => $confirmation ? null : desktop ? brand : document.getElementById('header-menu-trigger')}>
           <Sheet.Trigger id="header-menu-trigger" aria-label={$_('header.menu')} title={$_('header.menu')} class={headerUtilityClass}>
@@ -195,8 +214,8 @@
         </Sheet.Root>
       </div>
 
-      <div class="brand-lockup group relative flex shrink-0 items-center gap-2.5">
-        <a bind:this={brand} href="/#/" aria-label="BUNGEE" class="brand-link relative flex h-[32px] w-[32px] shrink-0 items-center justify-center border border-nexus-500/50 bg-carbon-900 transition-colors group-hover:border-nexus-500 group-hover:bg-carbon-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
+      <div class="brand-lockup group relative flex h-full shrink-0 items-center gap-2.5 md:pr-4">
+        <a bind:this={brand} href="/#/" aria-label="BUNGEE" class="brand-link flex h-[32px] w-[32px] shrink-0 items-center justify-center border border-nexus-500/50 bg-carbon-900 transition-colors group-hover:border-nexus-500 group-hover:bg-carbon-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
           <svg aria-hidden="true" viewBox="0 0 24 24" class="h-[18px] w-[18px] text-nexus-500" fill="none" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M13 3L5 13h6l-1 8l8-11h-6l1-7z" /></svg>
         </a>
         <div class="flex min-w-0 flex-col justify-center gap-[2px] leading-none">
@@ -207,40 +226,35 @@
         </div>
       </div>
     </div>
-    </div>
 
-    <!-- Center column: recessed keycap slot -->
-    <nav aria-label={$_('header.navigation')} class="hidden min-w-0 items-center justify-center md:flex" data-testid="header-top-menu">
-      <div class="header-keycap-slot inline-flex h-[36px] max-w-full items-stretch gap-1 border border-carbon-600 bg-carbon-950 p-0.5 shadow-[inset_0_1px_2px_rgba(0,0,0,0.65)]">
+    <!-- Left-aligned flat navigation bar -->
+    <nav aria-label={$_('header.navigation')} class="hidden min-w-0 flex-1 items-stretch border-l border-carbon-700/80 md:flex" data-testid="header-top-menu">
+      <div bind:this={navViewport} use:observeMeasure class="flex h-full min-w-0 flex-1 items-stretch overflow-x-clip overflow-y-visible">
         {#each items.slice(0, visibleCount) as item, index (item.id)}
-          <div class="header-nav-slot relative flex shrink-0 items-stretch" data-active={item.active}>
-            {#if item.kind === 'page'}
-              <a href={item.href} aria-current={item.active ? 'page' : undefined} data-active={item.active}
-                class={`${keycapBaseClass} ${item.active ? keycapActiveClass : keycapIdleClass}`}>
-                <span class={`inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center ${item.active ? 'text-nexus-500' : ''}`} aria-hidden="true"><MenuIcon icon={item.icon} /></span>
-                <span>{item.label}</span>
-              </a>
-            {:else}
-              <MenuGroup {item} baseClass={keycapBaseClass} activeClass={keycapActiveClass} openClass={keycapOpenClass} idleClass={keycapIdleClass} visible={index < visibleCount} />
-            {/if}
-          </div>
+          {#if item.kind === 'page'}
+            <a href={item.href} aria-current={item.active ? 'page' : undefined} data-active={item.active}
+              class={`${navTabBaseClass} ${item.active ? navTabActiveClass : navTabIdleClass}`}>
+              <span class={`inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center ${item.active ? 'text-nexus-500' : ''}`} aria-hidden="true"><MenuIcon icon={item.icon} /></span>
+              <span>{item.label}</span>
+            </a>
+          {:else}
+            <MenuGroup {item} baseClass={navTabBaseClass} activeClass={navTabActiveClass} openClass={navTabOpenClass} idleClass={navTabIdleClass} visible={index < visibleCount} />
+          {/if}
         {/each}
         {#if overflowItems.length}
           <DropdownMenu.Root bind:open={moreOpen} closeFocus={() => $confirmation ? null : document.getElementById('header-more-trigger') ?? brand}>
-            <div class="header-nav-slot relative flex shrink-0 items-stretch" data-active={overflowActive}>
-              <DropdownMenu.Trigger id="header-more-trigger" style={`width: ${moreControlWidth}px`}
-                class={`${keycapBaseClass} ${overflowActive ? keycapActiveClass : moreOpen ? keycapOpenClass : keycapIdleClass}`}
-                data-active={overflowActive}>
-                <span class={`inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center ${overflowActive ? 'text-nexus-500' : ''}`} aria-hidden="true"><LayoutGrid class="h-[15px] w-[15px] shrink-0" /></span><span>{$_('header.more')}</span><ChevronDown class="h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform duration-150 group-data-[state=open]:rotate-180 group-data-[state=open]:text-zinc-200" aria-hidden="true" />
-              </DropdownMenu.Trigger>
-            </div>
-            <DropdownMenu.Content data-testid="header-more-menu" align="end" sideOffset={5} class="z-[60] w-max min-w-[160px] !max-w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-64px)] overflow-y-auto border-carbon-500 bg-carbon-900 p-1 text-zinc-200 shadow-industrial-lg">
+            <DropdownMenu.Trigger id="header-more-trigger" style={`width: ${moreControlWidth}px`}
+              class={`${navTabBaseClass} ${moreOpen ? navTabOpenClass : overflowActive ? navTabActiveClass : navTabIdleClass}`}
+              data-active={overflowActive}>
+              <span class={`inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center ${overflowActive ? 'text-nexus-500' : ''}`} aria-hidden="true"><LayoutGrid class="h-[15px] w-[15px] shrink-0" /></span><span>{$_('header.more')}</span><ChevronDown class="h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform duration-150 group-data-[state=open]:rotate-180 group-data-[state=open]:text-zinc-200" aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content data-testid="header-more-menu" align="end" sideOffset={0} class="z-[60] w-max min-w-0 !max-w-[min(320px,calc(100vw-24px))] max-h-[calc(100dvh-64px)] overflow-y-auto border-carbon-600 bg-carbon-900 p-1.5 text-zinc-200 shadow-industrial-lg">
               <div use:moreLifecycle class="space-y-0.5">
                 {#each overflowItems as item, index (item.id)}
                   {#if item.kind === 'group'}
-                    {#if index > 0}<DropdownMenu.Separator class="bg-carbon-600" />{/if}
+                    {#if index > 0}<DropdownMenu.Separator class="my-1 bg-carbon-700/70" />{/if}
                     <DropdownMenu.Group class="space-y-0.5">
-                      <DropdownMenu.Label class="font-mono text-label font-normal text-zinc-400"><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span></DropdownMenu.Label>
+                      <DropdownMenu.Label class="px-2.5 pb-1 pt-1.5 font-mono text-2xs font-normal uppercase tracking-[0.08em] text-zinc-500"><span class="min-w-0 break-words [overflow-wrap:anywhere]">{item.label}</span></DropdownMenu.Label>
                       {#each item.children as page (page.id)}{@render overflowLink(page, true)}{/each}
                     </DropdownMenu.Group>
                   {:else}{@render overflowLink(item)}{/if}
@@ -250,10 +264,10 @@
           </DropdownMenu.Root>
         {/if}
       </div>
-      <!-- Hidden mirror for exact keycap width measurement -->
-      <ul bind:this={mirrorList} use:observeMeasure aria-hidden="true" inert class="pointer-events-none invisible fixed left-0 top-0 flex w-max -translate-y-[9999px] items-center gap-1">
+      <!-- Hidden mirror for exact nav tab width measurement -->
+      <ul bind:this={mirrorList} use:observeMeasure aria-hidden="true" inert class="pointer-events-none invisible fixed left-0 top-0 flex w-max -translate-y-[9999px] items-stretch">
         {#each items as item (item.id)}
-          <li class="header-keycap inline-flex h-[36px] shrink-0 items-center gap-2 whitespace-nowrap border px-3.5 font-mono text-sm font-semibold uppercase tracking-industrial leading-none">
+          <li class="header-nav-tab inline-flex h-[47px] shrink-0 items-center justify-center gap-2 whitespace-nowrap border-x border-transparent px-5 font-mono text-sm font-semibold uppercase tracking-industrial leading-none">
             <span class="inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center" aria-hidden="true"></span><span>{item.label}</span>
             {#if item.kind === 'group'}<ChevronDown class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{/if}
           </li>
@@ -261,9 +275,8 @@
       </ul>
     </nav>
 
-    <!-- Right column -->
-    <div class="ml-auto min-w-0 shrink-0 md:justify-self-end">
-    <div bind:offsetWidth={rightColWidth} class="flex min-w-0 items-center justify-end gap-1.5 md:gap-2">
+    <!-- Right utilities -->
+    <div class="ml-auto flex shrink-0 items-center justify-end gap-1.5 pl-3 md:gap-2">
       <div class="hidden shrink-0 items-center lg:flex"><HudClock size="compact" dateLocale={$locale || undefined} /></div>
       <span class="hidden h-4 w-px shrink-0 bg-carbon-700 lg:block" aria-hidden="true"></span>
       <div class="flex shrink-0 items-center gap-0.5">
@@ -285,7 +298,6 @@
         {#if showLogout}<button id="header-logout-button" type="button" aria-label={$_('login.logout')} title={$_('login.logout')} disabled={logoutBusy} aria-busy={logoutBusy} onclick={event => { void onLogout(event.currentTarget); }} class={`${headerUtilityClass} disabled:cursor-not-allowed disabled:opacity-50`}><LogOut aria-hidden="true" class="h-4 w-4" /></button>{/if}
       </div>
     </div>
-    </div>
   </div>
   </header>
 </div>
@@ -296,8 +308,10 @@
 {/if}
 
 {#snippet overflowLink(page: EffectivePage, nested = false)}
-  <DropdownMenu.Item href={page.href} aria-current={page.active ? 'page' : undefined} class={`min-h-control-md gap-2 px-2.5 py-1.5 text-label data-[highlighted]:bg-carbon-700 ${nested ? 'pl-4' : ''} ${page.active ? 'bg-nexus-500/10 text-nexus-300 data-[highlighted]:text-nexus-300' : 'data-[highlighted]:text-zinc-100'}`}>
-    <span class={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${page.active ? 'text-nexus-500' : ''}`} aria-hidden="true"><MenuIcon icon={page.icon} /></span><span class="min-w-0 break-words [overflow-wrap:anywhere]">{page.label}</span>
+  <DropdownMenu.Item href={page.href} aria-current={page.active ? 'page' : undefined} class={`min-h-control-md gap-2 border py-1.5 pr-2.5 font-mono text-sm transition-colors ${nested ? 'pl-4' : 'pl-2.5'} ${page.active ? 'border-nexus-500/25 bg-nexus-500/10 text-zinc-50 data-[highlighted]:bg-nexus-500/15 data-[highlighted]:text-zinc-50' : 'border-transparent text-zinc-200 data-[highlighted]:bg-carbon-800 data-[highlighted]:text-zinc-50'}`}>
+    <span class={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${page.active ? 'text-nexus-500' : ''}`} aria-hidden="true"><MenuIcon icon={page.icon} /></span>
+    <span class="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{page.label}</span>
+    {#if page.active}<span class="h-1 w-1 shrink-0 bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>{/if}
   </DropdownMenu.Item>
 {/snippet}
 
@@ -305,5 +319,5 @@
   .brand-link::after { content: ''; position: absolute; inset: 0; z-index: 10; }
   .drawer-section :global([data-menu-icon]), .drawer-page :global([data-menu-icon]) { width: 16px; height: 16px; flex-shrink: 0; }
   :global(.header-top-menu) :global([data-menu-icon]),
-  .header-keycap :global([data-menu-icon]) { width: 15px; height: 15px; flex-shrink: 0; }
+  .header-nav-tab :global([data-menu-icon]) { width: 15px; height: 15px; flex-shrink: 0; }
 </style>

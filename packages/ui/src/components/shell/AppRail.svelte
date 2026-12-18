@@ -85,7 +85,21 @@
     let active = true;
     const stop = autoUpdate(anchor, overlayPanel, () => {
       void computePosition(anchor, overlayPanel!, {
-        placement: 'right-start', strategy: 'fixed', middleware: [offset({ mainAxis: 18, crossAxis: -41 }), shift({ padding: 8 })],
+        placement: 'right-start', strategy: 'fixed',
+        middleware: [
+          offset(({ rects, elements }) => {
+            const firstItem = elements.floating.querySelector<HTMLElement>('nav > a');
+            if (!firstItem) return { mainAxis: 18, crossAxis: -38 };
+            const floatingRect = elements.floating.getBoundingClientRect();
+            const itemRect = firstItem.getBoundingClientRect();
+            const itemTop = itemRect.top - floatingRect.top;
+            return {
+              mainAxis: 18,
+              crossAxis: -(itemTop + (itemRect.height - rects.reference.height) / 2),
+            };
+          }),
+          shift({ padding: 8 }),
+        ],
       }).then(({ x, y }) => {
         if (active) overlayCoords = { x: Math.round(x), y: Math.round(y), ready: true };
       });
@@ -165,28 +179,27 @@
 
 {#snippet subpanelBody(floating: boolean)}
   {#if activeGroup}
-    <div class={`flex items-center justify-between gap-2 border-b border-carbon-600 px-3 ${floating ? 'bg-carbon-950/80 py-2' : 'py-2.5'}`}>
-      <div class="flex min-w-0 items-center gap-2">
-        <MenuIcon icon={activeGroup.icon} />
-        <span class="truncate font-mono text-label font-semibold uppercase tracking-command text-zinc-200">{activeGroup.label}</span>
+    <div class={`flex items-center justify-between gap-2 border-b border-carbon-700/70 px-3 ${floating ? 'h-[32px]' : 'h-[36px]'}`}>
+      <div class="flex min-w-0 items-center">
+        <span class="truncate font-mono text-2xs font-normal uppercase tracking-[0.08em] text-zinc-500">{activeGroup.label}</span>
       </div>
       <button type="button" data-testid="rail-pin-button" aria-pressed={$railPinned}
         aria-label={$railPinned ? $_('header.unpinSubmenu') : $_('header.pinSubmenu')}
         onclick={() => { hideTip(); togglePin(); }}
         onpointerenter={event => showTipNow(event.currentTarget, $railPinned ? $_('header.railHintPinned') : $_('header.railHintAuto'), 'bottom', 8)}
         onpointerleave={hideTip} onfocus={event => showTipNow(event.currentTarget, $railPinned ? $_('header.railHintPinned') : $_('header.railHintAuto'), 'bottom', 8)} onblur={hideTip}
-        class={`flex h-6 w-6 shrink-0 items-center justify-center border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-nexus-500 ${$railPinned
+        class={`flex h-5 w-5 shrink-0 items-center justify-center border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-nexus-500 ${$railPinned
           ? 'border-nexus-500/40 bg-nexus-500/15 text-nexus-300'
-          : 'border-transparent text-zinc-500 hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-200'}`}>
+          : 'border-transparent text-zinc-500/80 hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-200'}`}>
         {#if $railPinned}<PinOff class="h-3 w-3" aria-hidden="true" />{:else}<Pin class="h-3 w-3" aria-hidden="true" />{/if}
       </button>
     </div>
     <nav aria-label={activeGroup.label} class={`min-h-0 flex-1 space-y-0.5 overflow-y-auto ${floating ? 'p-1.5' : 'p-2'}`}>
       {#each activeGroup.children as page (page.id)}
         <a href={page.href} aria-current={page.active ? 'page' : undefined} onclick={selectPage}
-          class={`flex min-h-control-md items-center gap-2 border px-2.5 py-1.5 font-mono text-label transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500 ${page.active
+          class={`flex min-h-control-md items-center gap-2 border px-2.5 py-1.5 font-mono text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500 ${page.active
             ? 'border-nexus-500/25 bg-nexus-500/10 text-zinc-50'
-            : 'border-transparent text-zinc-300 hover:bg-carbon-800 hover:text-zinc-50'}`}>
+            : 'border-transparent text-zinc-200 hover:bg-carbon-800 hover:text-zinc-50'}`}>
           <MenuIcon icon={page.icon} />
           <span class="min-w-0 flex-1 truncate">{page.label}</span>
           {#if page.active}<span class="h-1 w-1 shrink-0 bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>{/if}
