@@ -22,7 +22,9 @@
   let activeTabPath = $state('');
   const navigation = $derived(plugin && resolveNativeNavigation(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap));
   let settings = $derived(plugin ? (navigation
-    ?? (params.path !== undefined ? { kind: 'sandbox' as const } : resolveNativeSettings(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap))) : null);
+    ?? (params.path !== undefined
+      ? (plugin.uiExtensionMode === 'native-static' ? { kind: 'none' as const } : { kind: 'sandbox' as const })
+      : resolveNativeSettings(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap))) : null);
   const StandaloneComponent = $derived(!loading && plugin && params.path !== undefined && navigation?.kind === 'native' && navigation.layout === 'standalone' ? navigation.component : null);
   const NativeSettingsComponent = $derived(settings?.kind === 'native' ? settings.component : null);
   const activePluginName = $derived(plugin?.name ?? '');
@@ -154,6 +156,21 @@
           <p role="status" class="p-4 text-sm text-zinc-400">{$_('plugins.disabled')}</p>
         {:else if settings?.kind === 'error'}
           <p role="alert" class="p-4 text-sm text-red-300">{settings.message}</p>
+        {:else if settings?.kind === 'none'}
+          <div class="space-y-4 p-6" data-testid="plugin-no-settings">
+            {#if plugin.bodyRedaction}
+              <p class="text-sm text-zinc-300">{$_('plugins.noSettingsRedaction')}</p>
+              <div class="flex flex-wrap gap-2">
+                <Button href="/#/redaction">{$_('redaction.title')}</Button>
+                <Button variant="ghost" href="/#/plugins">{$_('plugins.backToPlugins')}</Button>
+              </div>
+            {:else}
+              <p class="text-sm text-zinc-300">{$_('plugins.noSettingsPage')}</p>
+              <div class="flex flex-wrap gap-2">
+                <Button variant="ghost" href="/#/plugins">{$_('plugins.backToPlugins')}</Button>
+              </div>
+            {/if}
+          </div>
         {:else if plugin.name === 'model-mapping' && activeTabPath === '/catalog'}
           <ModelMappingCatalogManager />
         {:else if settings?.kind === 'sandbox' && activeTabPath}

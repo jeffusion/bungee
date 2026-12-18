@@ -2,6 +2,8 @@
   import type { RedactionAction, RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import { MAX_REDACTION_FIELD_LENGTH, resolveRedactionActions } from '@jeffusion/bungee-types/redaction';
   import { _, isLoading } from '$i18n';
+  import ChevronRight from 'lucide-svelte/icons/chevron-right';
+  import FlaskConical from 'lucide-svelte/icons/flask-conical';
   import type { EditorPluginBinding } from '$api/config-adapters';
   import { bindingActions, outboundSample, withBindingActions } from '$api/redaction-commit';
   import { BSelect, IndustrialToggle } from '$components/industrial';
@@ -15,6 +17,7 @@
   } = $props();
   const t = (key: string) => $isLoading ? '' : $_(`outboundRedaction.${key}`);
   let escapedEdit = $state<{ index: number; text: string }>();
+  let previewOpen = $state(false);
   const merged = $derived({ ...catalog, rules: [...catalog.rules, ...pendingRules] });
   const actions = $derived(bindingActions(binding));
   // A text input strips actual CR/LF. Escape only multiline values, leaving ordinary
@@ -36,11 +39,14 @@
   }
 </script>
 
-<div class="space-y-3 border-t border-carbon-600 pt-3" data-testid="inline-redaction-binding">
+<div class="space-y-3" data-testid="inline-redaction-binding">
   <RedactionBindingEditor mode="outbound" {catalog} {actions} bind:pendingRules {sample} {disabled} onchange={update}>
     {#snippet header()}
       {#if actions.length}
-        <IndustrialToggle checked={binding.enabled !== false} label={t('enabled')} {disabled} onchange={value => update(actions, value)} />
+        <div class="inline-flex items-center gap-1.5">
+          <span class="text-xs text-zinc-400">{t('enabled')}</span>
+          <IndustrialToggle checked={binding.enabled !== false} label={t('enabled')} {disabled} onchange={value => update(actions, value)} />
+        </div>
       {/if}
     {/snippet}
     {#snippet fields(action, i, name)}
@@ -72,5 +78,20 @@
     {/snippet}
   </RedactionBindingEditor>
   <p class="text-sm text-zinc-400">{t('capture')}</p>
-  <RedactionPreviewPanel catalog={merged} {actions} enabled={binding.enabled !== false} bind:sample />
+  <div class="border-t border-carbon-600 pt-3">
+    <button type="button" data-testid="outbound-preview-toggle" aria-expanded={previewOpen} onclick={() => { previewOpen = !previewOpen; }}
+      class="flex w-full cursor-pointer items-center justify-between gap-3 border border-carbon-600 bg-carbon-900 px-3 py-2 text-left transition-colors hover:border-nexus-500/70 hover:bg-carbon-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
+      <span class="inline-flex min-w-0 items-center gap-2">
+        <ChevronRight class={`h-3.5 w-3.5 shrink-0 transition-transform ${previewOpen ? 'rotate-90 text-nexus-400' : 'text-zinc-500'}`} aria-hidden="true" />
+        <FlaskConical class="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
+        <span class="text-sm font-medium text-zinc-200">{t('preview')}</span>
+      </span>
+      <span class="shrink-0 font-mono text-2xs uppercase tracking-command text-zinc-400">{previewOpen ? $_('plugin.collapse') : $_('plugin.expand')}</span>
+    </button>
+    {#if previewOpen}
+      <div class="mt-3" data-testid="outbound-preview-panel">
+        <RedactionPreviewPanel catalog={merged} {actions} enabled={binding.enabled !== false} bind:sample hideHeader />
+      </div>
+    {/if}
+  </div>
 </div>

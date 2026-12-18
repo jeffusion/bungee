@@ -148,11 +148,32 @@
           <div class="px-3 py-2.5 font-mono text-xs text-zinc-400">{t('noHits')}</div>
         {/if}
       {:else}
-        <div class="max-h-56 overflow-auto">
-          <table class="w-full table-fixed text-left text-xs">
+        <ul class="max-h-80 divide-y divide-carbon-600/80 overflow-y-auto sm:hidden">
+          {#each recorded.hits as hit}
+            {@const name = ruleDisplayName(hit)}
+            <li class="space-y-1 px-3 py-2">
+              <div class="min-w-0 break-all">
+                {#if name}
+                  <span class="block font-sans text-xs font-semibold text-zinc-100">{name}</span>
+                  <span class="block font-mono text-2xs text-zinc-400">{hit.ruleId}</span>
+                {:else}
+                  <span class="font-mono text-xs text-zinc-200">{hit.ruleId}</span>
+                {/if}
+              </div>
+              <code class="block break-all font-mono text-xs text-zinc-200">{hit.path}</code>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-2xs tabular-nums text-zinc-400">
+                <span>{Number.isSafeInteger(recorded.revision) ? `r${recorded.revision}` : '—'}</span>
+                <span>{t('matches')} {hit.matches}</span>
+                <span>{t('changes')} {hit.replacements}</span>
+              </div>
+            </li>
+          {/each}
+        </ul>
+        <div class="hidden max-h-80 overflow-auto sm:block">
+          <table class="w-full min-w-[36rem] table-fixed text-left text-xs">
             <thead>
               <tr class="border-b border-carbon-600 font-mono text-2xs uppercase tracking-command text-zinc-400">
-                <th class="w-1/3 px-3 py-1.5">{t('ruleNameOrId')}</th>
+                <th class="w-[34%] px-3 py-1.5">{t('ruleNameOrId')}</th>
                 <th class="px-3 py-1.5">{t('path')}</th>
                 <th class="w-16 px-3 py-1.5 text-right">{t('revision')}</th>
                 <th class="w-16 px-3 py-1.5 text-right">{t('matches')}</th>

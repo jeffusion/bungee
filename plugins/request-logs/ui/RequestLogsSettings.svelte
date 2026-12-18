@@ -8,6 +8,7 @@
   import { configurationWrite } from "$stores/configuration-write";
   import type { RedactionCatalog, RedactionRule } from "@jeffusion/bungee-types/redaction";
   import RedactionComparison from "$components/domain/config/RedactionComparison.svelte";
+  import RedactionPreviewPanel from "$components/domain/config/RedactionPreviewPanel.svelte";
   import LoggingEditor from "$components/domain/config/LoggingEditor.svelte";
   import LogMaintenance from "$components/domain/log/LogMaintenance.svelte";
   import { resolveLoggingBody, type LoggingValue } from "$components/domain/config/logging-body";
@@ -149,8 +150,8 @@
               </div>
               <section class="space-y-2 p-4" data-testid="redaction-log-settings">
                 <RedactionBindingEditor mode="log" {catalog} {actions} bind:pendingRules {sample} disabled={saving}
-                  onchange={items => selected = items.map(item => item.ruleId)}>
-                </RedactionBindingEditor>
+                  onchange={items => selected = items.map(item => item.ruleId)} />
+                <RedactionPreviewPanel mode="log" catalog={next} {actions} enabled={true} bind:sample />
               </section>
             </PanelCard>
           {/if}

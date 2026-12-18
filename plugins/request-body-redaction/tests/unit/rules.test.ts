@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { DataAdmissionError, type PluginHooks, type PluginInitContext } from '@jeffusion/bungee-core/plugin';
 import type { RedactionAction, RedactionCatalog, RedactionHit, RedactionRule } from '@jeffusion/bungee-types';
 import {
-  applyRedactionRulesInPlace, compileRedactionRules, isRedactionRuleId, isSafeRedactionPath, MAX_REDACTION_CATALOG_RULES,
+  applyRedactionRulesInPlace, compileRedactionRules, findRedactionMatches, isRedactionRuleId, isSafeRedactionPath, MAX_REDACTION_CATALOG_RULES,
   MAX_REDACTION_FIELD_LENGTH, MAX_REDACTION_RULE_NAME_LENGTH, MAX_REDACTION_RULES, previewRedactionJson, redactionChildPath,
   resolveRedactionActions, resolveRedactionRules, testRedactionMatch, validateRedactionCatalog, validateRedactionRule,
 } from '@jeffusion/bungee-types/redaction';
@@ -81,6 +81,21 @@ describe('request-body-redaction rules & plugin', () => {
     expect(testRedactionMatch(resolved(rule(1, { type: 'regex', pattern: '(acct)-[0-9]+' }), '$1'), 'acct-1')).toBe(1);
     expect(testRedactionMatch(resolved(rule(1, { type: 'regex', pattern: 'acct-[0-9]+' }), '$1'), 'acct-1')).toBeNull();
     expect(testRedactionMatch(rule(1, { type: 'regex', pattern: '(' }), 'a')).toBeNull();
+
+    expect(findRedactionMatches(rule(1, { pattern: 'secret' }), 'xsecret-secret')).toEqual({
+      total: 2, truncated: false,
+      matches: [{ start: 1, end: 7, groups: [] }, { start: 8, end: 14, groups: [] }],
+    });
+    expect(findRedactionMatches(rule(1, { type: 'regex', pattern: '(acct)-(?:[0-9]+)(-x)?' }), 'acct-42')).toEqual({
+      total: 1, truncated: false,
+      matches: [{ start: 0, end: 7, groups: ['acct', null] }],
+    });
+    expect(findRedactionMatches(rule(1, { pattern: 'a' }), 'aaaa', 2)).toEqual({
+      total: 4, truncated: true,
+      matches: [{ start: 0, end: 1, groups: [] }, { start: 1, end: 2, groups: [] }],
+    });
+    expect(findRedactionMatches(rule(1, { pattern: 'a' }), 'a', 0)).toBeNull();
+    expect(findRedactionMatches(rule(1, { type: 'regex', pattern: '(' }), 'a')).toBeNull();
   });
 
   test('validates the catalog and resolves ordered rules and actions without dangling or invalid references', () => {

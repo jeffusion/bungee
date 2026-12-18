@@ -184,6 +184,18 @@ export function compileRedactionRules(input: unknown): CompiledRedactionRule[] |
 
 /** Counts matches of a rule or resolved action in one scalar with the real matcher; null when the rule or its
  *  replacement is invalid. */
+export interface RedactionMatchSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly groups: readonly (string | null)[];
+}
+
+export interface RedactionMatchResult {
+  readonly total: number;
+  readonly truncated: boolean;
+  readonly matches: readonly RedactionMatchSpan[];
+}
+
 export function testRedactionMatch(rule: unknown, text: string): number | null {
   if (typeof text !== 'string' || !isRecord(rule)) return null;
   const replacement = rule.replacement === undefined ? DEFAULT_REDACTION_REPLACEMENT : rule.replacement;
@@ -193,6 +205,34 @@ export function testRedactionMatch(rule: unknown, text: string): number | null {
   let matches = 0;
   while (matcher.find()) matches++;
   return matches;
+}
+
+/** Locates bounded matches (and capture groups for regex rules) in one scalar with the real matcher;
+ *  null when the rule or its replacement is invalid. */
+export function findRedactionMatches(rule: unknown, text: string, maxMatches = 64): RedactionMatchResult | null {
+  if (typeof text !== 'string' || !isRecord(rule) || !Number.isSafeInteger(maxMatches) || maxMatches <= 0) return null;
+  const replacement = rule.replacement === undefined ? DEFAULT_REDACTION_REPLACEMENT : rule.replacement;
+  const compiled = compileMatch(rule, replacement, RESOLVED_RULE_KEYS);
+  if (typeof compiled === 'string') return null;
+  const matcher = compiled.matcher.matcher(text);
+  const matches: RedactionMatchSpan[] = [];
+  let total = 0;
+  let truncated = false;
+  while (matcher.find()) {
+    total++;
+    if (matches.length < maxMatches) {
+      const groups: Array<string | null> = [];
+      const groupCount = matcher.groupCount();
+      for (let i = 1; i <= groupCount; i++) {
+        const start = matcher.start(i);
+        groups.push(start >= 0 ? text.slice(start, matcher.end(i)) : null);
+      }
+      matches.push({ start: matcher.start(), end: matcher.end(), groups });
+    } else {
+      truncated = true;
+    }
+  }
+  return { total, truncated, matches };
 }
 
 // Hit paths reach logs: only protocol field names and array indices are kept, every other key becomes <field>.

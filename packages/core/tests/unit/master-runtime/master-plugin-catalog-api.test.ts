@@ -109,10 +109,12 @@ test('scope filtering uses binding declarations without changing the global or u
     if (scope === 'route') expect(schemas['agy-router']).toMatchObject({ bindingScopes: ['route'], bindingConfigMode: 'settings-page' });
   }
   const all = await catalog.handle(new Request('http://test/api/plugins'), state);
-  expect(await all.json()).toEqual(expect.arrayContaining([
+  const plugins = await all.json();
+  expect(plugins).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: 'global-plugin', runtimeScope: 'global', enabled: true, bindingScopes: [] }),
     expect.objectContaining({ name: 'agy-router', bindingScopes: ['route'], bindingConfigMode: 'settings-page' }),
   ]));
+  expect(plugins.find((p: { name: string }) => p.name === 'sandbox-plugin').uiExtensionMode).toBe('sandbox-iframe');
   for (const query of ['', '?scope=global']) {
     const settings = await catalog.handle(new Request(`http://test/api/plugins/schemas${query}`), state);
     expect(Object.keys(await settings.json()).sort()).toEqual(['agy-router', 'chatgpt-oauth', 'global-plugin', 'sandbox-plugin']);

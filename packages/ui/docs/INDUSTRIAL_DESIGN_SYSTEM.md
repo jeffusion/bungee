@@ -636,8 +636,9 @@ Pass `href` for navigation. Buttons with `form="…"` or inside a `<form>`
 need `type="submit"` explicitly; everything else defaults to `button`.
 Primitives that render their own trigger (`Dialog.Close`, `Sheet.Close`,
 `Sheet.Trigger`, `DropdownMenu.Trigger`) take `buttonVariants({ variant, size })`
-so they share the same shell. Never override a control height with `h-[Npx]`
-or `h-7…h-10`; use `size`, or `h-control-touch sm:h-control-sm` for touch targets.
+so they share the same shell. Never override a control height with `h-[Npx]`,
+`h-7`…`h-10`, or responsive viewport-based height overrides; keep Button height
+consistent across viewport widths via the `size` prop.
 
 Set `pending` on an action button while its own operation is in progress.
 Put the normal icon in the `icon` snippet and the normal label in the default

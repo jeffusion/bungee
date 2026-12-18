@@ -87,6 +87,7 @@ function pluginResponse(record: PluginManifestRecord, enabled: boolean, options:
     description: isTranslationKey(manifest.description ?? manifest.metadata?.description)
       ? `plugins.${record.name}.${manifest.description ?? manifest.metadata?.description}`
       : manifest.description ?? manifest.metadata?.description ?? '',
+    ...(manifest.uiExtensionMode === undefined ? {} : { uiExtensionMode: manifest.uiExtensionMode }),
     metadata: metadata(record),
     enabled,
     dependencies: manifest.dependencies ?? {},
