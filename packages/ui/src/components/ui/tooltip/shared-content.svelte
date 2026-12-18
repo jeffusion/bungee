@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { autoUpdate, computePosition, flip, hide, offset, shift, type VirtualElement } from '@floating-ui/dom';
+  import { autoUpdate, computePosition, flip, hide, offset, shift, type Placement, type VirtualElement } from '@floating-ui/dom';
   import type { Snippet } from 'svelte';
   import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
@@ -7,7 +7,7 @@
   import { cn } from '$utils';
 
   let {
-    anchor, open, id, children, onclose, interactive = true,
+    anchor, open, id, children, onclose, interactive = true, placement = 'top', sideOffset = 6,
     class: className, onpointerenter, onpointerleave, ...restProps
   }: HTMLAttributes<HTMLDivElement> & {
     anchor: HTMLElement | VirtualElement | null;
@@ -16,6 +16,8 @@
     children: Snippet;
     onclose: () => void;
     interactive?: boolean;
+    placement?: Placement;
+    sideOffset?: number;
     class?: string;
     onpointerenter?: (event: PointerEvent) => void;
     onpointerleave?: (event: PointerEvent) => void;
@@ -28,7 +30,11 @@
   let movementReady = $state(false);
   function tooltipMotion(node: Element) {
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    return fly(node, { y: reducedMotion ? 0 : 4, duration: reducedMotion ? 0 : 140, easing: cubicOut });
+    const axis = placement.startsWith('right') ? { x: -4, y: 0 }
+      : placement.startsWith('left') ? { x: 4, y: 0 }
+      : placement.startsWith('bottom') ? { x: 0, y: -4 }
+      : { x: 0, y: 4 };
+    return fly(node, { ...(reducedMotion ? { x: 0, y: 0 } : axis), duration: reducedMotion ? 0 : 140, easing: cubicOut });
   }
 
   function portal(node: HTMLElement) {
@@ -57,8 +63,8 @@
     const update = async () => {
       const current = ++generation;
       const position = await computePosition(reference, floating, {
-        strategy: 'fixed', placement: 'top',
-        middleware: [offset(6), flip({ padding: 12 }), shift({ padding: 12, crossAxis: true }), hide()],
+        strategy: 'fixed', placement,
+        middleware: [offset(sideOffset), flip({ padding: 12 }), shift({ padding: 12, crossAxis: true }), hide()],
       });
       // A pending calculation for the previous anchor must not move the shared tooltip.
       if (!active || current !== generation) return;

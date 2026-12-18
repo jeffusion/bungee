@@ -6,12 +6,14 @@
   import { toast } from '$stores/toast';
   import ConfirmationHost from '$components/shell/ConfirmationHost.svelte';
   import AppHeader from '$components/shell/AppHeader.svelte';
+  import AppRail from '$components/shell/AppRail.svelte';
   import LazyPage from '$components/shell/LazyPage.svelte';
   import { isLoading } from 'svelte-i18n';
   import { _ } from '$i18n';
   import { loadPluginTranslations } from '$i18n/plugin-translations';
   import { isAuthenticated, authMode, subject, getAuthStateRevision, isAuthenticationStateCurrent } from '$stores/auth';
-  import { publicationRecovery } from '$stores/runtime';
+  import { publicationRecovery, publicationInProgress, unresolvedPublication } from '$stores/runtime';
+  import { shellNavLayout, type RuntimeStatus } from '$stores/shell-layout';
   import { configurationWrite } from '$stores/configuration-write';
   import { isTerminal } from '$components/domain/config/publication-state';
   import { restoreManagementSession, endSession } from '$api/auth';
@@ -44,6 +46,9 @@
   let protectedInitialized = $state(false);
   let initializationError = $state('');
   let loginPageActive = $state(false);
+  let desktop = $state(false);
+  let railExpanded = $state(false);
+  let runtimeStatus = $state<RuntimeStatus>({ state: 'syncing', workers: null });
   let protectedIdentity = $state('');
   let initializationGeneration = 0;
   let protectedGeneration = 0;
@@ -60,11 +65,14 @@
   });
   // Once the tracked write is terminal, no page needs its pending identity anymore.
   $effect(() => {
-    if (!applicationReady || !$isAuthenticated) return;
+    if (!applicationReady || !$isAuthenticated) { runtimeStatus = { state: 'syncing', workers: null }; return; }
     const settle = () => {
       const pending = get(configurationWrite).pending;
       const recovery = get(publicationRecovery);
       const operation = recovery.publication?.operation;
+      const workers = recovery.runtime?.workers.length ?? null;
+      runtimeStatus = { state: recovery.readStatus === 'loading' || recovery.readStatus === 'paused' || publicationInProgress(recovery.publication) ? 'syncing'
+        : !recovery.fresh || unresolvedPublication(recovery.publication) ? 'degraded' : 'online', workers };
       if (!pending || !recovery.fresh || !operation) return;
       if (operation.operation_id === pending.mutationId && isTerminal(operation.state)) configurationWrite.clear();
     };
@@ -209,6 +217,16 @@
     page => page.source === 'plugin' ? getPluginText(page.label, page.pluginName ?? '', $_) : $_(page.label), key => $_(key)));
 
   const isOnLogin = $derived($location === '/login');
+  const isRailActive = $derived(desktop && $shellNavLayout === 'rail');
+  $effect(() => { if (!isRailActive) railExpanded = false; });
+
+  onMount(() => {
+    const breakpoint = window.matchMedia('(min-width: 768px)');
+    const sync = () => { desktop = breakpoint.matches; };
+    sync();
+    breakpoint.addEventListener('change', sync);
+    return () => breakpoint.removeEventListener('change', sync);
+  });
 </script>
 
 {#if $isLoading || !authInitialized}
@@ -223,17 +241,22 @@
 {:else if !modeReady || !$isAuthenticated || !protectedInitialized}
   <div class="min-h-screen flex items-center justify-center p-4 bg-carbon-950"><p role="alert" class="text-sm text-red-400">{$_(initializationError || 'management.stateUnavailable')}</p></div>
 {:else}
-  <div class="min-h-screen bg-carbon-950 text-zinc-200 flex flex-col" style="--app-header-height: calc(48px + env(safe-area-inset-top))">
+  <div class="app-shell min-h-screen bg-carbon-950 text-zinc-200 flex flex-col" class:md:flex-row={isRailActive}
+    data-nav-layout={isRailActive ? 'rail' : 'topbar'} data-rail-expanded={isRailActive && railExpanded ? 'true' : 'false'}>
     {#if !isOnLogin}
-      <!-- Top accent hairline -->
-      <div class="h-px bg-gradient-to-r from-transparent via-nexus-500 to-transparent"></div>
-
-      <AppHeader items={menuItems}
-        showLogout={$authMode?.mode === 'plugin' && $isAuthenticated} {logoutBusy} onLogout={handleLogout} />
+      {#if isRailActive}
+        <AppRail items={menuItems} {runtimeStatus}
+          showLogout={$authMode?.mode === 'plugin' && $isAuthenticated} {logoutBusy} onLogout={handleLogout}
+          onSwitchToTopbar={() => shellNavLayout.set('topbar')} onExpandedChange={value => { railExpanded = value; }} />
+      {:else}
+        <AppHeader items={menuItems}
+          showLogout={$authMode?.mode === 'plugin' && $isAuthenticated} {logoutBusy} onLogout={handleLogout}
+          onSwitchToRail={() => shellNavLayout.set('rail')} />
+      {/if}
     {/if}
 
     <!-- ===== Routed content ============================================ -->
-    <main class="flex-1 flex flex-col">
+    <main class="flex-1 min-w-0 flex flex-col">
       {#if $menus.error}<div role="status" class="border-b border-amber-500/40 bg-carbon-900 px-4 py-2 text-sm text-amber-400">{$_('menus.loadFailed')}</div>{/if}
       {#if $location === '/' || ($location === '/login' && $authMode?.mode === 'anonymous')}
         <Dashboard />
@@ -280,6 +303,14 @@
     </main>
   </div>
 {/if}
+
+<style>
+  .app-shell { --app-header-height: calc(48px + env(safe-area-inset-top)); --app-sidebar-width: 0px; }
+  @media (min-width: 768px) {
+    .app-shell[data-nav-layout="rail"] { --app-header-height: env(safe-area-inset-top); --app-sidebar-width: 56px; }
+    .app-shell[data-nav-layout="rail"][data-rail-expanded="true"] { --app-sidebar-width: 252px; }
+  }
+</style>
 
 <svelte:window onfocus={() => { if (applicationReady && $isAuthenticated) void refreshMenus(); }} />
 <ToastContainer />

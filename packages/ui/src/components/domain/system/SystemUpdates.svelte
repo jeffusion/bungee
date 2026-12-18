@@ -1,12 +1,18 @@
+<script lang="ts" module>
+  import type { SystemUpdateStatus } from '@jeffusion/bungee-types';
+  let cachedStatus: SystemUpdateStatus | null = null;
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { SystemUpdateStatus } from '@jeffusion/bungee-types';
   import { api, ApiError } from '$api/client';
   import { _, isLoading } from '$i18n';
   import { confirmAction } from '$stores/confirmation';
   import { getAuthStateRevision, isAuthenticationStateCurrent } from '$stores/auth';
-  import { IndustrialDialog, StatusBadge } from '$components/industrial';
+  import { StatusBadge } from '$components/industrial';
   import { Button } from '$components/ui/button';
+  import * as Popover from '$components/ui/popover';
+  import * as Tooltip from '$components/ui/tooltip';
   import ArrowRight from 'lucide-svelte/icons/arrow-right';
   import ArrowUp from 'lucide-svelte/icons/arrow-up';
   import CheckCircle2 from 'lucide-svelte/icons/check-circle-2';
@@ -15,14 +21,21 @@
   import Loader2 from 'lucide-svelte/icons/loader-2';
   import RotateCw from 'lucide-svelte/icons/rotate-cw';
   import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
+  import X from 'lucide-svelte/icons/x';
   import { version } from '../../../../../../package.json';
 
-  let { returnFocus }: { returnFocus?: HTMLElement | null } = $props();
+  let { mode = 'brand', returnFocus }: {
+    mode?: 'brand' | 'rail';
+    returnFocus?: HTMLElement | null;
+  } = $props();
+  const tipId = $props.id();
   const pendingKey = 'bungee.system-update.pending';
   const reloadKey = 'bungee.system-update.reload';
-  let status = $state<SystemUpdateStatus | null>(null);
+  let status = $state<SystemUpdateStatus | null>(cachedStatus);
   let open = $state(false);
   let trigger = $state<HTMLButtonElement | null>(null);
+  let tipOpen = $state(false);
+  let tipTimer: ReturnType<typeof setTimeout> | undefined;
   let loading = $state(false);
   let checkingRelease = $state(false);
   let submitting = $state(false);
@@ -59,17 +72,6 @@
     : operationFailed || actionError ? 'attention'
     : unavailableRelease ? 'unavailable'
     : 'idle');
-  const triggerPillClass = $derived(triggerState === 'available'
-    ? 'border-nexus-500/60 bg-nexus-500/10 text-nexus-300 group-hover:border-nexus-400 group-hover:bg-nexus-500/20 group-hover:text-nexus-200'
-    : triggerState === 'progress'
-      ? 'border-nexus-500/50 bg-nexus-500/10 text-nexus-300 group-hover:border-nexus-400 group-hover:bg-nexus-500/20'
-      : triggerState === 'checking' || triggerState === 'reading'
-        ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 group-hover:border-sky-400 group-hover:bg-sky-500/20'
-        : triggerState === 'attention'
-          ? 'border-red-500/60 bg-red-500/10 text-red-300 group-hover:border-red-400 group-hover:bg-red-500/20'
-          : triggerState === 'pending' || triggerState === 'unavailable'
-            ? 'border-amber-500/50 bg-amber-500/10 text-amber-300 group-hover:border-amber-400 group-hover:bg-amber-500/20'
-            : 'border-carbon-500 bg-carbon-900 text-zinc-300 group-hover:border-nexus-500/60 group-hover:text-nexus-300');
   const dialogStatus = $derived.by((): { variant: 'active' | 'standby' | 'online' | 'fault' | 'muted' | 'info'; key: string } => {
     if (ready) return { variant: 'online', key: 'ready' };
     if (active || reloadIntent) return { variant: 'online', key: 'inProgress' };
@@ -88,9 +90,44 @@
     if (phase === 'cancelled') return 'border-l-amber-500';
     return 'border-l-nexus-500';
   });
+  const openLabel = $derived.by(() => {
+    if ($isLoading) return '';
+    return triggerState === 'available'
+      ? $_('updates.available', { values: { version: status?.latest?.version ?? '' } })
+      : `${$_('updates.title')} · v${runningVersion}`;
+  });
+  // The brand-mode trigger shares the two-line brand stack: version at rest, upgrade accent when attention is needed.
+  const brandTriggerClass = $derived(
+    triggerState === 'available'
+      ? 'border-nexus-500/50 bg-nexus-500/15 px-1.5 text-nexus-300 hover:border-nexus-400 hover:bg-nexus-500/20 hover:text-nexus-200'
+    : triggerState === 'progress'
+      ? 'border-nexus-500/45 bg-nexus-500/10 px-1.5 text-nexus-300 hover:border-nexus-400 hover:bg-nexus-500/20'
+    : triggerState === 'checking' || triggerState === 'reading'
+      ? 'border-sky-500/45 bg-sky-500/10 px-1.5 text-sky-300 hover:border-sky-400 hover:bg-sky-500/20'
+    : triggerState === 'attention'
+      ? 'border-red-500/50 bg-red-500/10 px-1.5 text-red-300 hover:border-red-400 hover:bg-red-500/20'
+    : triggerState === 'pending' || triggerState === 'unavailable'
+      ? 'border-amber-500/40 bg-amber-500/10 px-1.5 text-amber-300/90 hover:border-amber-400/70 hover:bg-amber-500/15'
+    : open
+      ? 'border-carbon-500 bg-carbon-800 px-1.5 text-zinc-100'
+      : 'border-transparent bg-transparent px-0 text-zinc-400 hover:text-zinc-200'
+  );
+  const railDotClass = $derived(
+    triggerState === 'available' || triggerState === 'progress' ? 'bg-nexus-500 shadow-glow-orange'
+    : triggerState === 'checking' || triggerState === 'reading' ? 'bg-sky-400 shadow-[0_0_5px_rgba(56,189,248,0.8)]'
+    : triggerState === 'attention' ? 'bg-red-500 shadow-glow-red'
+    : triggerState === 'pending' || triggerState === 'unavailable' ? 'bg-amber-500 shadow-glow-amber'
+    : ''
+  );
   $effect.pre(() => {
     if (!needsAttention && !open && trigger && document.activeElement === trigger) returnFocus?.focus({ preventScroll: true });
   });
+  function clearTipTimer() { if (tipTimer !== undefined) { clearTimeout(tipTimer); tipTimer = undefined; } }
+  function showTip() {
+    clearTipTimer();
+    tipTimer = setTimeout(() => { tipOpen = true; tipTimer = undefined; }, 140);
+  }
+  function hideTip() { clearTipTimer(); tipOpen = false; }
   function formatTimestamp(value: string | number | null | undefined): string {
     if (!value) return '—';
     return new Date(value).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
@@ -114,18 +151,9 @@
       : errorContext === 'operation' ? 'operation' : fallback;
     return reason(code, contextFallback);
   }
-  function triggerLabel() {
-    if (triggerState === 'available') return $_('updates.trigger.available', { values: { version: status?.latest?.version ?? '' } });
-    if (triggerState === 'checking') return $_('updates.trigger.checking');
-    if (triggerState === 'reading') return $_('updates.trigger.reading');
-    if (triggerState === 'progress') return $_('updates.trigger.progress');
-    if (triggerState === 'pending') return $_('updates.trigger.pending');
-    if (triggerState === 'attention') return $_('updates.trigger.attention');
-    if (triggerState === 'unavailable') return $_('updates.trigger.unavailable');
-    return $_('updates.title');
-  }
   function apply(value: SystemUpdateStatus) {
     status = value;
+    cachedStatus = value;
     if (pendingId && value.operation?.id === pendingId) {
       pendingId = null;
       sessionStorage.removeItem(pendingKey);
@@ -226,166 +254,221 @@
 
 {#if !$isLoading}
   <div class="flex shrink-0 items-center">
-    {#if needsAttention || open}
-      <button type="button" bind:this={trigger} data-testid="system-updates-trigger" aria-label={triggerLabel()} title={triggerLabel()}
-        onclick={() => { open = true; void read(); }}
-        class="group flex min-h-control-touch min-w-control-touch shrink-0 items-center justify-center sm:min-h-[18px] sm:min-w-0 sm:justify-start focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-nexus-500">
-        <span class={`inline-flex h-[22px] items-center gap-1 border px-1.5 font-mono text-2xs leading-none tracking-[0.03em] tabular-nums transition-colors sm:h-[17px] sm:px-1.5 sm:text-2xs ${triggerPillClass}`}>
-          {#if triggerState === 'available'}
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-500 shadow-[0_0_6px_rgba(249,115,22,0.85)]" aria-hidden="true"></span>
-            <span>v{runningVersion}</span>
-            <ArrowUp class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-          {:else if triggerState === 'checking' || triggerState === 'reading' || triggerState === 'progress' || triggerState === 'pending'}
-            <Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin" aria-hidden="true" />
-            <span>v{runningVersion}</span>
-          {:else if triggerState === 'attention' || triggerState === 'unavailable'}
-            <TriangleAlert class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-            <span>v{runningVersion}</span>
-          {:else}
-            <span>v{runningVersion}</span>
-          {/if}
-        </span>
-      </button>
-    {:else}
-      <span class="pointer-events-none select-none font-mono text-2xs leading-none tracking-[0.04em] text-zinc-500 tabular-nums">v{runningVersion}</span>
-    {/if}
-  </div>
-  <IndustrialDialog bind:open busy={confirming} returnFocus={needsAttention ? undefined : returnFocus} title={$_('updates.title')}
-    description="" closeLabel={$_('common.close')} scrollBody width="32rem">
-    {#snippet body()}
-      <div data-testid="system-updates-dialog" class="space-y-3">
-        <section class="border border-carbon-600 bg-carbon-900">
-          <div class="flex items-start justify-between gap-4 px-4 py-3.5">
-            <dl class="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2">
-              <div class="min-w-0">
-                <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.current')}</dt>
-                <dd class="nx-display mt-1 text-lg text-zinc-100 tabular-nums">
-                  {status?.running_version ? `v${status.running_version}` : '—'}
-                </dd>
-              </div>
-              <ArrowRight class={`mt-4 h-3.5 w-3.5 shrink-0 ${newerRelease ? 'text-nexus-400' : 'text-zinc-600'}`} aria-hidden="true" />
-              <div class="min-w-0">
-                <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.target')}</dt>
-                <dd class={`nx-display mt-1 text-lg tabular-nums ${newerRelease ? 'text-nexus-400' : status?.latest?.version ? 'text-emerald-400' : 'text-zinc-500'}`}>
-                  {status?.latest?.version ? `v${status.latest.version}` : '—'}
-                </dd>
-              </div>
-            </dl>
-            {#if !status?.operation}
-              <StatusBadge variant={dialogStatus.variant} dot class="shrink-0">{$_(`updates.status.${dialogStatus.key}`)}</StatusBadge>
-            {/if}
-          </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-carbon-600/80 bg-carbon-950/60 px-4 py-2 text-label text-zinc-400">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
-              {#if status?.latest?.published_at}
-                <span>{$_('updates.published')} <span class="text-zinc-300">{formatTimestamp(status.latest.published_at)}</span></span>
-              {/if}
-              <span>{$_('updates.checked')} <span class="text-zinc-300">{formatTimestamp(status?.checked_at)}</span></span>
-            </div>
-            {#if releaseUrl}
-              <a href={releaseUrl} target="_blank" rel="noopener noreferrer"
-                class="inline-flex shrink-0 items-center gap-1 font-mono text-label text-nexus-300 transition-colors hover:text-nexus-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
-                <span>{$_('updates.releaseNotes')}</span>
-                <ExternalLink class="h-3 w-3 shrink-0" aria-hidden="true" />
-              </a>
-            {/if}
-          </div>
-
-          {#if status?.selected_version && status.selected_version !== status.running_version}
-            <div class="flex items-center justify-between border-t border-carbon-600/80 px-4 py-1.5 text-xs">
-              <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.selected')}</span>
-              <span class="font-mono text-zinc-200 tabular-nums">v{status.selected_version}</span>
-            </div>
-          {/if}
-        </section>
-
-        {#if checkingRelease || status?.checking}
-          <p role="status" data-testid="updates-checking" class="flex items-center gap-2 text-xs text-zinc-400">
-            <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" aria-hidden="true" />
-            <span>{$_('updates.checking')}</span>
-          </p>
-        {:else if loading}
-          <p role="status" data-testid="updates-reading" class="flex items-center gap-2 text-xs text-zinc-400">
-            <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" aria-hidden="true" />
-            <span>{$_('updates.reading')}</span>
-          </p>
-        {/if}
-
-        {#if status?.operation}
-          {@const operation = status.operation}
-          <div role="status" data-testid="update-operation" data-phase={operation.phase}
-            class={`space-y-1.5 border border-carbon-600 border-l-2 bg-carbon-900 px-3.5 py-2.5 ${operationAccent}`}>
-            <div class="flex items-center gap-2 text-xs font-medium text-zinc-200">
-              {#if operation.phase === 'succeeded'}
-                <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-              {:else if operation.phase === 'failed' || operation.phase === 'cancelled'}
-                <TriangleAlert class={`h-3.5 w-3.5 shrink-0 ${operation.phase === 'failed' ? 'text-red-400' : 'text-amber-400'}`} aria-hidden="true" />
-              {:else if operation.phase === 'awaiting_confirmation'}
-                <span class="nx-dot-accent shrink-0" aria-hidden="true"></span>
+    <Popover.Root bind:open closeOnOutsideClick={!confirming} closeOnEscape={!confirming} onOpenChange={next => { if (next) void read(); }}>
+      <Popover.Trigger asChild let:builder>
+        <button {...builder} use:builder.action bind:this={trigger}
+          type="button" data-testid="system-updates-trigger"
+          aria-label={openLabel} aria-expanded={open}
+          onpointerenter={showTip} onpointerleave={hideTip} onfocus={showTip} onblur={hideTip}
+          onclick={() => hideTip()}
+          class={`group shrink-0 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-nexus-500 ${mode === 'brand'
+            ? `inline-flex h-[17px] max-w-full items-center gap-1 border font-mono text-label leading-none tracking-[0.03em] tabular-nums ${brandTriggerClass}`
+            : `relative flex h-9 w-9 items-center justify-center border ${open
+              ? 'border-nexus-500/45 bg-nexus-500/15 text-nexus-300'
+              : triggerState === 'available'
+                ? 'border-transparent text-nexus-400 hover:border-nexus-500/35 hover:bg-nexus-500/10 hover:text-nexus-300'
+                : 'border-transparent text-zinc-400 hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-100'}`}`}>
+              {#if mode === 'brand'}
+                {#if triggerState === 'available'}
+                  <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>
+                  <span>v{runningVersion}</span>
+                  <ArrowUp class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  {#if status?.latest?.version}<span>v{status.latest.version}</span>{/if}
+                {:else if triggerState === 'checking' || triggerState === 'reading' || triggerState === 'progress' || triggerState === 'pending'}
+                  <Loader2 class="h-2.5 w-2.5 shrink-0 animate-spin" aria-hidden="true" />
+                  <span>v{runningVersion}</span>
+                {:else if triggerState === 'attention' || triggerState === 'unavailable'}
+                  <TriangleAlert class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>v{runningVersion}</span>
+                {:else}
+                  <span>v{runningVersion}</span>
+                {/if}
               {:else}
-                <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-nexus-400" aria-hidden="true" />
+                {#if triggerState === 'checking' || triggerState === 'reading' || triggerState === 'progress' || triggerState === 'pending'}
+                  <Loader2 class="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                {:else if triggerState === 'attention' || triggerState === 'unavailable'}
+                  <TriangleAlert class="h-4 w-4 shrink-0" aria-hidden="true" />
+                {:else}
+                  <ArrowUp class="h-4 w-4 shrink-0" aria-hidden="true" />
+                {/if}
+                {#if railDotClass}
+                  <span class={`pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${railDotClass}`} aria-hidden="true"></span>
+                {/if}
               {/if}
-              <span>{$_(`updates.phases.${operation.phase}`)}</span>
-            </div>
-            {#if operation.error}
-              <p class="text-xs text-red-400">{reason(operation.error, 'operation')}</p>
-            {/if}
-            {#if operation.phase === 'succeeded' && !reloadIntent}
-              <p class="text-xs text-emerald-400">{$_('updates.refreshHint')}</p>
+            </button>
+          </Popover.Trigger>
+
+      <Popover.Content data-testid="system-updates-dialog"
+        side={mode === 'rail' ? 'right' : 'bottom'}
+        align={mode === 'brand' ? 'start' : 'end'}
+        sideOffset={mode === 'rail' ? 18 : 8}
+        class="z-[60] w-80 max-w-[calc(100vw-24px)] border border-carbon-500 bg-carbon-900 p-0 text-zinc-200 shadow-industrial-lg focus:outline-none">
+        <div class="flex items-center justify-between gap-2 border-b border-carbon-600 bg-carbon-950/80 px-3 py-2.5">
+          <div class="flex min-w-0 items-center gap-2">
+            {#if triggerState === 'available'}
+              <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-500 shadow-glow-orange" aria-hidden="true"></span>
+              <span class="truncate font-mono text-label font-semibold uppercase tracking-command text-zinc-100">
+                {$_('updates.newVersionFound')}
+                {#if status?.latest?.version}<span class="ml-1 text-nexus-300">v{status.latest.version}</span>{/if}
+              </span>
+            {:else}
+              <ArrowUp class="h-3.5 w-3.5 shrink-0 text-zinc-400" aria-hidden="true" />
+              <span class="truncate font-mono text-label font-semibold uppercase tracking-command text-zinc-100">{$_('updates.title')}</span>
             {/if}
           </div>
-        {/if}
+          <div class="flex shrink-0 items-center gap-1.5">
+            <StatusBadge variant={dialogStatus.variant} dot class="shrink-0">{$_(`updates.status.${dialogStatus.key}`)}</StatusBadge>
+            <button type="button" aria-label={$_('common.close')} title={$_('common.close')}
+              onclick={() => { open = false; }}
+              class="inline-flex h-control-sm w-control-sm shrink-0 items-center justify-center border border-transparent text-zinc-500 transition-colors hover:border-carbon-600 hover:bg-carbon-800 hover:text-zinc-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500">
+              <X class="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
 
-        {#if reloadIntent}
-          <p role="status" data-testid="update-countdown" class="flex items-center gap-2 px-0.5 text-xs text-zinc-400 tabular-nums">
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-400" aria-hidden="true"></span>
-            <span>{$_('updates.countdown', { values: { seconds } })}</span>
-          </p>
-        {/if}
+        <div data-testid="system-updates-dialog-body" class="space-y-3 p-3.5">
+          <section class="border border-carbon-600 bg-carbon-950/60">
+            <div class="flex items-start justify-between gap-3 px-3 py-3">
+              <dl class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+                <div class="min-w-0">
+                  <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.current')}</dt>
+                  <dd class="nx-display mt-1 text-base text-zinc-100 tabular-nums">
+                    {status?.running_version ? `v${status.running_version}` : `v${runningVersion}`}
+                  </dd>
+                </div>
+                <ArrowRight class={`mt-4 h-3.5 w-3.5 shrink-0 ${newerRelease ? 'text-nexus-400' : 'text-zinc-600'}`} aria-hidden="true" />
+                <div class="min-w-0">
+                  <dt class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.target')}</dt>
+                  <dd class={`nx-display mt-1 text-base tabular-nums ${newerRelease ? 'text-nexus-400' : status?.latest?.version ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                    {status?.latest?.version ? `v${status.latest.version}` : '—'}
+                  </dd>
+                </div>
+              </dl>
+            </div>
 
-        {#if error || status?.check_error}
-          <p role="alert" class="border-l-2 border-red-500 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-            {error ? requestReason(error) : requestReason(status!.check_error!, 'check')}
-          </p>
-        {/if}
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-carbon-600/80 bg-carbon-900/70 px-3 py-2 text-label text-zinc-400">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-2xs tabular-nums">
+                {#if status?.latest?.published_at}
+                  <span>{$_('updates.published')} <span class="text-zinc-300">{formatTimestamp(status.latest.published_at)}</span></span>
+                {/if}
+                <span>{$_('updates.checked')} <span class="text-zinc-300">{formatTimestamp(status?.checked_at)}</span></span>
+              </div>
+              {#if releaseUrl}
+                <a href={releaseUrl} target="_blank" rel="noopener noreferrer"
+                  class="inline-flex shrink-0 items-center gap-1 font-mono text-label text-nexus-300 transition-colors hover:text-nexus-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-nexus-500">
+                  <span>{$_('updates.releaseNotes')}</span>
+                  <ExternalLink class="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+              {/if}
+            </div>
 
-        {#if pendingId || (reloadIntent && ready)}
-          <p role="status" data-testid="update-unknown" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-            {$_('updates.unknown')}
-          </p>
-        {/if}
+            {#if status?.selected_version && status.selected_version !== status.running_version}
+              <div class="flex items-center justify-between border-t border-carbon-600/80 px-3 py-1.5 text-xs">
+                <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{$_('updates.selected')}</span>
+                <span class="font-mono text-zinc-200 tabular-nums">v{status.selected_version}</span>
+              </div>
+            {/if}
+          </section>
 
-        {#if status?.unavailable_reason}
-          <p role="status" data-testid="updates-unavailable" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-            {reason(status.unavailable_reason, 'capability')}
-          </p>
-        {:else if unavailableRelease && status && !status.operation}
-          <p role="status" data-testid="updates-unavailable" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-            {$_('updates.notInstallable')}
-          </p>
-        {/if}
+          {#if checkingRelease || status?.checking}
+            <p role="status" data-testid="updates-checking" class="flex items-center gap-2 text-xs text-zinc-400">
+              <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" aria-hidden="true" />
+              <span>{$_('updates.checking')}</span>
+            </p>
+          {:else if loading}
+            <p role="status" data-testid="updates-reading" class="flex items-center gap-2 text-xs text-zinc-400">
+              <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" aria-hidden="true" />
+              <span>{$_('updates.reading')}</span>
+            </p>
+          {/if}
 
-        {#if downloadAction && !active && !reloadIntent && !operationFailed}
-          <p data-testid="updates-downtime" class="text-xs text-zinc-500">{$_('updates.downtime')}</p>
-        {/if}
-      </div>
-    {/snippet}
-    {#snippet footer()}
-      <Button variant="ghost" disabled={loading || submitting || confirming} onclick={() => void read(true)} data-testid="updates-check">
-        {$_('updates.check')}
-      </Button>
-      {#if ready}
-        <Button class="gap-1.5" disabled={submitting || confirming || !!pendingId || !!reloadIntent} onclick={event => void install(event.currentTarget as HTMLElement)} data-testid="updates-install">
-          <RotateCw class="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{$_('updates.install')}</span>
-        </Button>
-      {:else if downloadAction}
-        <Button class="gap-1.5" disabled={blocked || loading || checkingRelease || !!status?.checking} onclick={event => void upgrade(event.currentTarget as HTMLElement)} data-testid="updates-upgrade">
-          <Download class="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{$_('updates.download')}</span>
-        </Button>
-      {/if}
-    {/snippet}
-  </IndustrialDialog>
+          {#if status?.operation}
+            {@const operation = status.operation}
+            <div role="status" data-testid="update-operation" data-phase={operation.phase}
+              class={`space-y-1.5 border border-carbon-600 border-l-2 bg-carbon-900 px-3 py-2.5 ${operationAccent}`}>
+              <div class="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                {#if operation.phase === 'succeeded'}
+                  <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                {:else if operation.phase === 'failed' || operation.phase === 'cancelled'}
+                  <TriangleAlert class={`h-3.5 w-3.5 shrink-0 ${operation.phase === 'failed' ? 'text-red-400' : 'text-amber-400'}`} aria-hidden="true" />
+                {:else if operation.phase === 'awaiting_confirmation'}
+                  <span class="nx-dot-accent shrink-0" aria-hidden="true"></span>
+                {:else}
+                  <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-nexus-400" aria-hidden="true" />
+                {/if}
+                <span>{$_(`updates.phases.${operation.phase}`)}</span>
+              </div>
+              {#if operation.error}
+                <p class="text-xs text-red-400">{reason(operation.error, 'operation')}</p>
+              {/if}
+              {#if operation.phase === 'succeeded' && !reloadIntent}
+                <p class="text-xs text-emerald-400">{$_('updates.refreshHint')}</p>
+              {/if}
+            </div>
+          {/if}
+
+          {#if reloadIntent}
+            <p role="status" data-testid="update-countdown" class="flex items-center gap-2 px-0.5 text-xs text-zinc-400 tabular-nums">
+              <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-nexus-400" aria-hidden="true"></span>
+              <span>{$_('updates.countdown', { values: { seconds } })}</span>
+            </p>
+          {/if}
+
+          {#if error || status?.check_error}
+            <p role="alert" class="border-l-2 border-red-500 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+              {error ? requestReason(error) : requestReason(status!.check_error!, 'check')}
+            </p>
+          {/if}
+
+          {#if pendingId || (reloadIntent && ready)}
+            <p role="status" data-testid="update-unknown" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              {$_('updates.unknown')}
+            </p>
+          {/if}
+
+          {#if status?.unavailable_reason}
+            <p role="status" data-testid="updates-unavailable" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              {reason(status.unavailable_reason, 'capability')}
+            </p>
+          {:else if unavailableRelease && status && !status.operation}
+            <p role="status" data-testid="updates-unavailable" class="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              {$_('updates.notInstallable')}
+            </p>
+          {/if}
+
+          {#if downloadAction && !active && !reloadIntent && !operationFailed}
+            <p data-testid="updates-downtime" class="text-xs text-zinc-500">{$_('updates.downtime')}</p>
+          {/if}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-carbon-600 bg-carbon-950/60 px-3 py-2.5">
+          <Button variant="ghost" size="sm" disabled={loading || submitting || confirming} onclick={() => void read(true)} data-testid="updates-check">
+            {#if loading || checkingRelease || status?.checking}<Loader2 class="h-3 w-3 animate-spin" aria-hidden="true" />{/if}
+            {$_('updates.check')}
+          </Button>
+          <div class="flex items-center gap-2">
+            {#if ready}
+              <Button size="sm" disabled={submitting || confirming || !!pendingId || !!reloadIntent} onclick={event => void install(event.currentTarget as HTMLElement)} data-testid="updates-install">
+                <RotateCw class="h-3 w-3" aria-hidden="true" />
+                <span>{$_('updates.install')}</span>
+              </Button>
+            {:else if downloadAction}
+              <Button size="sm" disabled={blocked || loading || checkingRelease || !!status?.checking} onclick={event => void upgrade(event.currentTarget as HTMLElement)} data-testid="updates-upgrade">
+                <Download class="h-3 w-3" aria-hidden="true" />
+                <span>{$_('updates.download')}</span>
+              </Button>
+            {/if}
+            <Button variant="ghost" size="sm" disabled={confirming} onclick={() => { open = false; }}>
+              {$_('updates.later')}
+            </Button>
+          </div>
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  </div>
+  <Tooltip.SharedContent anchor={tipOpen && !open ? trigger : null} open={tipOpen && !open} id={tipId}
+    placement={mode === 'rail' ? 'right' : 'bottom'} sideOffset={mode === 'rail' ? 16 : 8} interactive={false} onclose={hideTip}
+    class="z-[70] whitespace-nowrap border border-carbon-500 bg-carbon-800 px-2.5 py-1 font-mono text-label text-zinc-100 shadow-industrial">
+    {openLabel}
+  </Tooltip.SharedContent>
 {/if}

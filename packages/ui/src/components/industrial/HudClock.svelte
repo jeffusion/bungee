@@ -11,6 +11,9 @@
   /** Locale to format the date in. Defaults to user agent locale. */
   export let dateLocale: string | undefined = undefined;
 
+  /** Visual density: `default` for hero HUDs, `compact` for the 48px shell header. */
+  export let size: 'default' | 'compact' = 'default';
+
   let now = new Date();
   let timer: any;
 
@@ -37,9 +40,10 @@
     .toUpperCase();
 
   $: timeClass = tone === 'accent' ? 'text-nexus-500' : 'text-zinc-100';
+  $: compact = size === 'compact';
 </script>
 
 <div class="flex flex-col items-end leading-none">
-  <span class="nx-display text-xl leading-none tabular-nums {timeClass}">{timeText}</span>
-  <span class="mt-1 font-mono text-2xs leading-none uppercase tracking-chiseled text-zinc-500">{dateText}</span>
+  <span class={`nx-display leading-none tabular-nums ${compact ? 'text-base' : 'text-xl'} ${timeClass}`}>{timeText}</span>
+  <span class={compact ? 'mt-[2px] font-mono text-2xs leading-none uppercase tracking-[0.12em] text-zinc-500' : 'mt-1 font-mono text-2xs leading-none uppercase tracking-chiseled text-zinc-500'}>{dateText}</span>
 </div>
