@@ -2,6 +2,7 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import { _, isLoading } from 'svelte-i18n';
   import { requestPluginControl } from '$api/client';
+  import { copyToClipboard } from '$utils/clipboard';
   import { BSelect, IndustrialDialog, IndustrialToggle } from '$components/industrial';
   import { Input } from '$components/ui/input';
   import { Button } from '$components/ui/button';
@@ -70,8 +71,8 @@
     finally { if (version === requestVersion) { discovering = false; activeRequest = undefined; } }
   }
   async function copyCallback() {
-    try { await navigator.clipboard.writeText(callback); copied = true; }
-    catch { localError = t('connections.copyFailed'); }
+    if (await copyToClipboard(callback)) { copied = true; }
+    else { localError = t('connections.copyFailed'); }
   }
   async function save(event: SubmitEvent) {
     event.preventDefault(); if (busy || !canSave || !provider) return;

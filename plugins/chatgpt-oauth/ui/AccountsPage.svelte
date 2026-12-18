@@ -31,6 +31,7 @@
   import { _, locale } from '$i18n';
   import { isLoading } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
+  import { copyToClipboard } from '$utils/clipboard';
   import { Button } from '$components/ui/button';
   import { Input } from '$components/ui/input';
   import * as DropdownMenu from '$components/ui/dropdown-menu';
@@ -319,8 +320,7 @@
     finally { callbackUrl = ''; submitting = false; }
   }
   async function copy(value: string) {
-    try { await navigator.clipboard.writeText(value); loginNotice = 'ui.copied'; }
-    catch { loginNotice = 'ui.copyFailed'; }
+    loginNotice = (await copyToClipboard(value)) ? 'ui.copied' : 'ui.copyFailed';
   }
   async function openAction(value: string, account: Account) {
     if (actionBusy) return;
