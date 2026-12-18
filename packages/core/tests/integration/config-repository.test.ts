@@ -29,6 +29,7 @@ import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/confi
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 import { settleWorkerLaunch } from '../helpers/worker-launch';
+import { recordRuntimeCutover } from '../../src/config-storage/runtime-cutover';
 
 setDefaultTimeout(STATEFUL_INTEGRATION_TEST_TIMEOUT_MS);
 
@@ -805,6 +806,33 @@ describe('ConfigRepository initialization and migration', () => {
       expect(() => migrateConfigurationDatabase(db)).toThrow('publication inline-redaction (committed)');
       expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
       expect(readRepositorySnapshot(db).revision).toBe(3);
+    } finally { db.close(true); }
+  });
+
+  test('ignores frozen unfinished operations from prior runtime epochs during rule catalog upgrade', () => {
+    // A stopped Docker cutover freezes the unfinished publication and retirement of the previous
+    // runtime as audit history; they must never block the catalog upgrade of the current runtime.
+    const { db, beforeUpgrade } = inlineRedactionFixture({ owner: 'current' });
+    try {
+      // The cutover froze rev 2 mid-drain: its workers had converged, the retirement stayed pending.
+      db.run("UPDATE configuration_operation_workers SET state='converged',applied_revision=2,attempt_no=1,last_begin_previous_attempt_no=0,last_begin_reason='initial' WHERE mutation_id='claimed-before'");
+      db.run("UPDATE configuration_operations SET state='draining' WHERE mutation_id='claimed-before'");
+      db.run(`INSERT INTO configuration_retirements(mutation_id,generation,members_json,state,updated_at)
+        VALUES ('claimed-before',0,'[]','pending',?)`, [beforeUpgrade.revision]);
+      const cutover = db.transaction(() => recordRuntimeCutover(db, 'a'.repeat(64), 10)).immediate();
+      expect(cutover.runtime_epoch).toBe(1);
+      const frozen = db.query(`SELECT state,runtime_epoch FROM configuration_operations WHERE mutation_id='claimed-before'`).get();
+      const retirement = db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get();
+      migrateConfigurationDatabase(db);
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      const upgraded = readRepositorySnapshot(db);
+      expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
+      expect(upgraded.aggregate.logical_configuration.logging!.redaction!.rules).toHaveLength(7);
+      // Prior-epoch records stay untouched as audit history.
+      expect(db.query(`SELECT state,runtime_epoch FROM configuration_operations WHERE mutation_id='claimed-before'`).get()).toEqual(frozen);
+      expect(db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get()).toEqual(retirement);
+      expect(frozen).toEqual({ state: 'draining', runtime_epoch: 0 });
+      verifyRepositoryIntegrity(db);
     } finally { db.close(true); }
   });
 
