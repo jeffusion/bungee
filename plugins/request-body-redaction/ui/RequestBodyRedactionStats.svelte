@@ -7,6 +7,7 @@
   import * as Popover from '$components/ui/popover';
   import { getPluginText } from '$utils/plugin-i18n';
 
+  let { refreshKey = 0, hideRefresh = false }: { refreshKey?: number; hideRefresh?: boolean } = $props();
   const pluginName = 'request-body-redaction';
   const uid = $props.id();
   const aboutId = `${uid}-about`;
@@ -32,6 +33,7 @@
   $effect(() => {
     const name = pluginName;
     void revision;
+    void refreshKey;
     const controller = new AbortController();
     loading = true;
     failed = false;
@@ -63,7 +65,7 @@
 
 <section aria-labelledby={`${uid}-title`} class="min-w-0 space-y-2" data-testid="request-body-redaction-stats">
   <PanelCard headless corners={false} variant="raised" flush>
-    <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-3.5 py-2.5 sm:px-4 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-5">
+    <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-3.5 py-2.5 sm:px-4 {hideRefresh ? 'lg:grid-cols-[auto_minmax(0,1fr)]' : 'lg:grid-cols-[auto_minmax(0,1fr)_auto]'} lg:gap-x-5">
       <div class="order-1 flex min-w-0 items-center gap-2 lg:border-r lg:border-carbon-600 lg:pr-4">
         <span class="nx-stripe shrink-0" aria-hidden="true"></span>
         <h2 id={`${uid}-title`} class="text-sm font-bold uppercase tracking-command text-zinc-100">{t('stats.title')}</h2>
@@ -80,9 +82,11 @@
         </Popover.Root>
       </div>
 
-      <div class="order-2 shrink-0 lg:order-3 lg:border-l lg:border-carbon-600 lg:pl-4">
-        <Button variant="ghost" size="sm" pending={loading} onclick={triggerRefresh}>{$_('common.refresh')}</Button>
-      </div>
+      {#if !hideRefresh}
+        <div class="order-2 shrink-0 lg:order-3 lg:border-l lg:border-carbon-600 lg:pl-4">
+          <Button variant="ghost" size="sm" pending={loading} onclick={triggerRefresh}>{$_('common.refresh')}</Button>
+        </div>
+      {/if}
 
       <div class="order-3 col-span-2 flex min-w-0 flex-col gap-2.5 border-t border-carbon-600/80 pt-2.5 lg:order-2 lg:col-span-1 lg:flex-row lg:items-center lg:justify-between lg:gap-5 lg:border-t-0 lg:pt-0">
         <dl aria-busy={loading} class="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 sm:flex sm:flex-wrap sm:items-baseline sm:gap-x-6 sm:gap-y-1.5">

@@ -72,6 +72,7 @@ export interface PluginMetadata {
 
 export interface Plugin {
   name: string;
+  uiExtensionMode?: 'none' | 'native-static' | 'sandbox-iframe';
   bodyRedaction?: boolean;
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];

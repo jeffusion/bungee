@@ -4,11 +4,13 @@
   import { _, isLoading } from '$i18n';
   import { Textarea } from '$components/ui/textarea';
 
-  let { catalog, actions, enabled, sample = $bindable(''), outputOnly = false }: {
-    catalog: RedactionCatalog; actions: RedactionAction[]; enabled: boolean; sample: string; outputOnly?: boolean;
+  let { catalog, actions, enabled, sample = $bindable(''), outputOnly = false, mode = 'outbound', hideHeader = false }: {
+    catalog: RedactionCatalog; actions: RedactionAction[]; enabled: boolean; sample: string; outputOnly?: boolean; mode?: 'outbound' | 'log'; hideHeader?: boolean;
   } = $props();
   const uid = $props.id();
   const t = (key: string) => $isLoading ? '' : $_(`outboundRedaction.${key}`);
+  const heading = $derived(mode === 'log' ? ($isLoading ? '' : $_('redaction.logPreviewTitle')) : t('preview'));
+  const hint = $derived(mode === 'log' ? ($isLoading ? '' : $_('redaction.logPreviewHint')) : t('sampleHint'));
   const result = $derived.by(() => {
     if (!enabled || !actions.length) return { ok: true, output: sample } as const;
     const rules = resolveRedactionActions(catalog, actions);
@@ -29,8 +31,8 @@
 {#if outputOnly}
   {@render output()}
 {:else}
-  <section class="space-y-2 border-t border-carbon-600 pt-3">
-    <h4 class="nx-field-label">{t('preview')}</h4>
+  <section class={hideHeader ? 'space-y-2' : 'space-y-2 border-t border-carbon-600 pt-3'}>
+    {#if !hideHeader}<h4 class="nx-field-label">{heading}</h4>{/if}
     <div class="grid gap-3 sm:grid-cols-2">
       <div class="min-w-0 space-y-2">
         <label for={uid} class="nx-field-label block">{t('input')}</label>
@@ -41,6 +43,6 @@
         {@render output()}
       </div>
     </div>
-    <p class="text-sm text-zinc-400">{t('sampleHint')}</p>
+    <p class="text-sm text-zinc-400">{hint}</p>
   </section>
 {/if}

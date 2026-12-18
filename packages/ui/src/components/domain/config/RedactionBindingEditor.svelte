@@ -30,6 +30,11 @@
   const merged = $derived({ ...catalog, rules: [...catalog.rules, ...pendingRules] });
   const byId = $derived(new Map(merged.rules.map(rule => [rule.id, rule])));
   const selected = $derived(new Set(actions.map(action => action.ruleId)));
+  const selectedCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const action of actions) counts.set(action.ruleId, (counts.get(action.ruleId) ?? 0) + 1);
+    return counts;
+  });
   const choices = $derived(logs ? merged.rules.filter(rule => !selected.has(rule.id)) : merged.rules);
   const full = $derived(actions.length >= MAX_REDACTION_RULES);
   const hint = $derived(t(logs ? 'redaction.logHint' : 'outboundRedaction.scope'));
@@ -67,8 +72,8 @@
       {@render header?.()}
     </div>
     <div class="ml-auto flex flex-wrap justify-end gap-2">
-      <RedactionRulePicker rules={choices} disabled={disabled || full} onpick={append} description={logs ? hint : undefined} />
-      <Button size="sm" class="h-control-touch sm:h-control-sm" variant="ghost" disabled={disabled || full || merged.rules.length >= MAX_REDACTION_CATALOG_RULES}
+      <RedactionRulePicker rules={choices} disabled={disabled || full} onpick={append} description={logs ? hint : undefined} selectedCounts={logs ? undefined : selectedCounts} />
+      <Button size="sm" variant="ghost" disabled={disabled || full || merged.rules.length >= MAX_REDACTION_CATALOG_RULES}
         data-testid="redaction-create-bind" onclick={() => { creating = { id: uuid(), name: '', type: 'literal', pattern: '' }; }}>
         <Plus class="h-3.5 w-3.5" aria-hidden="true" />{t('redaction.create')}
       </Button>

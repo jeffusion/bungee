@@ -313,6 +313,10 @@
                   <PluginIcon icon="settings" sizeClass="h-3 w-3" />
                   {$_('plugins.settings')}
                 </Button>
+              {:else if plugin.enabled && plugin.bodyRedaction}
+                <Button href="/#/redaction" variant="ghost" size="sm">
+                  {$_('redaction.title')}
+                </Button>
               {/if}
             </div>
           </div>

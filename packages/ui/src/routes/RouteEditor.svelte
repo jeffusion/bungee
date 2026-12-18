@@ -814,7 +814,7 @@
   {/if}
 
   <!-- ===== Bottom action bar ==================================== -->
-  <div class="fixed bottom-0 left-0 right-0 bg-carbon-950 border-t border-carbon-600 shadow-industrial-lg z-40" bind:offsetHeight={actionsHeight}>
+  <div class="fixed bottom-0 right-0 left-[var(--app-sidebar-width,0px)] bg-carbon-950 border-t border-carbon-600 shadow-industrial-lg z-40" bind:offsetHeight={actionsHeight}>
     <div class="nx-page py-3">
       <div class="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <div class="flex items-center gap-4 min-w-0">
@@ -895,7 +895,7 @@
   <RedactionReviewDialog
     bind:open={redactionReviewOpen}
     targetLabel={`${$_('outboundRedaction.route')} · ${route.path || originalPath}`}
-    {before} {after} {sample} catalog={redactionCatalog}
+    {before} {after} bind:sample catalog={redactionCatalog}
     pendingRules={pendingRedactionRules}
     busy={saving}
     onconfirm={() => void handleSave(true)}

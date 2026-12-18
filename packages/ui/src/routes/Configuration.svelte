@@ -762,7 +762,7 @@
     </div>
   {/snippet}
   {#snippet footer()}
-    <Button size="lg" class="h-control-touch sm:h-control-lg" onclick={publish} disabled={!canPublish}
+    <Button size="lg" onclick={publish} disabled={!canPublish}
       aria-describedby={reviewOutcome || pendingId ? 'config-review-outcome' : undefined}
       data-testid="config-confirm-publish">{t(submitting ? 'tracking' : 'publish')}</Button>
   {/snippet}

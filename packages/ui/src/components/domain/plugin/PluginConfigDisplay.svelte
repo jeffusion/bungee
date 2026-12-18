@@ -26,8 +26,8 @@
    * 3. 使用翻译系统翻译标签和选项
    * 4. 适用于所有插件
    */
-  let { schema = [], config = {}, pluginName = '', bodyRedaction = false }: {
-    schema?: any[]; config?: Record<string, any>; pluginName?: string; bodyRedaction?: boolean;
+  let { schema = [], config = {}, pluginName = '', bodyRedaction = false, compact = false }: {
+    schema?: any[]; config?: Record<string, any>; pluginName?: string; bodyRedaction?: boolean; compact?: boolean;
   } = $props();
   const translate = (label: string) => getPluginText(label, pluginName, $_);
   let targets = $state<CodexGatewayTarget[] | null>(null);
@@ -214,6 +214,33 @@
 </script>
 
 {#if displayItems.length > 0}
+  {#if compact}
+    <div class="flex min-w-0 flex-wrap items-center gap-1.5" data-testid="plugin-config-compact-summary">
+      {#each displayItems.slice(0, 3) as item}
+        {#if item.rows}
+          <span class="inline-flex shrink-0 items-center border border-carbon-600 bg-carbon-800/80 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-zinc-200">
+            {item.label} · {item.count}
+          </span>
+          {#each item.rows.slice(0, 2) as row}
+            <span class="inline-flex max-w-[14rem] items-center gap-1 border border-carbon-600 bg-carbon-900 px-2 py-0.5 font-mono text-2xs text-zinc-300">
+              {#if row.tag}<span class="shrink-0 text-zinc-500">{row.tag}</span>{/if}
+              <span class="truncate" title={row.primary}>{row.primary}</span>
+            </span>
+          {/each}
+          {#if item.count > 2}
+            <span class="inline-flex shrink-0 items-center border border-carbon-500 bg-carbon-800 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-nexus-300">+{item.count - 2}</span>
+          {/if}
+        {:else}
+          <span class="inline-flex max-w-[18rem] items-center truncate border border-carbon-600 bg-carbon-900 px-2 py-0.5 font-mono text-2xs text-zinc-300" title={`${item.label}: ${item.value}`}>
+            {item.label}: {item.value}
+          </span>
+        {/if}
+      {/each}
+      {#if displayItems.length > 3}
+        <span class="inline-flex shrink-0 items-center border border-carbon-500 bg-carbon-800 px-2 py-0.5 font-mono text-2xs font-semibold tabular-nums text-nexus-300">+{displayItems.length - 3}</span>
+      {/if}
+    </div>
+  {:else}
   <div class="space-y-1.5" data-testid="plugin-config-summary">
     {#each displayItems as item}
       {#if item.rows}
@@ -251,4 +278,5 @@
       {/if}
     {/each}
   </div>
+  {/if}
 {/if}
