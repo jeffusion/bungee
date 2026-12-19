@@ -145,6 +145,7 @@ test('TPS host migration preserves unknown hosts, rolls back atomically and pers
   ]);
   const reopened=await adapter.queryStats({range:'1h',asOfMs:now});
   expect(reopened.total.sampleCount).toBe(2);expect(reopened.models[0]?.sampleCount).toBe(2);
-  expect(reopened.endpoints).toMatchObject([{routeId:'route',upstreamHost:'[2001:db8::1]:8443',sampleCount:1,tps:50}]);
+  expect(reopened.endpoints).toMatchObject([{upstreamHost:'[2001:db8::1]:8443',sampleCount:1,tps:50}]);
+  expect(reopened.routes).toMatchObject([{routeId:'route',sampleCount:2}]);
  }finally{db?.close();await rm(root,{recursive:true,force:true});}
 });

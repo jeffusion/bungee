@@ -9,37 +9,41 @@ afterEach(async () => { for (const plugin of plugins.splice(0)) await plugin.onD
 function store() { const value = createStorage(); stores.push(value); return value; }
 function plugin() { const value = new LlmTpsPlugin(); plugins.push(value); return value; }
 
-describe('route-bound TPS reporting', () => {
-  test.each([undefined, { type: 'global' }, { type: 'service', routeId: 'route-a' }, { type: 'upstream', routeId: 'route-a' }, { type: 'route' }] as Array<PluginScopeInfo | undefined>)('rejects unsupported binding %j', async scope => {
+describe('global TPS reporting', () => {
+  test.each([{ type: 'service', routeId: 'route-a' }, { type: 'upstream', routeId: 'route-a' }, { type: 'route', routeId: 'route-a' }, { type: 'route' }] as Array<PluginScopeInfo>)('rejects non-global binding %j', async scope => {
     const { storage } = store(); const fixture = meteringContext(storage); fixture.context.scope = scope;
-    await expect(plugin().init(fixture.context)).rejects.toThrow('requires a route binding');
+    await expect(plugin().init(fixture.context)).rejects.toThrow('requires global scope');
     expect(fixture.subscriptions.size).toBe(0);
+  });
+  test('accepts an absent or explicit global scope', async () => {
+    for (const scope of [undefined, { type: 'global' }] as Array<PluginScopeInfo | undefined>) {
+      const { storage } = store(); const fixture = meteringContext(storage, scope); const instance = plugin();
+      await instance.init(fixture.context);
+      expect(fixture.subscriptions.size).toBe(1);
+      await instance.onDestroy();
+    }
   });
   test('fails explicitly without observation capability', async () => {
     const fixture = meteringContext({} as PluginStorage);
     await expect(plugin().init(fixture.context)).rejects.toThrow('observation storage is unavailable');
   });
-  test('filters actual route, excludes non-streaming, hashes URL endpoints, and drains on destroy', async () => {
+  test('records every route, excludes non-streaming, hashes URL endpoints, and drains on destroy', async () => {
     const { storage, adapter, access } = store(); const fixture = meteringContext(storage), instance = plugin(); const now = Date.now();
     await instance.init(fixture.context);
-    fixture.emit(result({ routeId: 'other', attemptId: 'other' }));
+    fixture.emit(result({ routeId: 'route-b', attemptId: 'b', finishedAtMs: now }));
     fixture.emit(result({ generationDurationMs: undefined, attemptId: 'non-stream' }));
-    fixture.emit(result({ upstreamId: 'https://user:secret@example.test/v1', upstreamHost: 'actual.example:8443', finishedAtMs: now }));
+    fixture.emit(result({ routeId: 'route-c', upstreamId: 'https://user:secret@example.test/v1', upstreamHost: 'actual.example:8443', finishedAtMs: now }));
     await instance.onDestroy();
     expect(fixture.subscriptions.size).toBe(0);
     const stats = await adapter.queryStats({ range: '24h', asOfMs: now });
-    expect(stats.total.sampleCount).toBe(1);
+    expect(stats.total.sampleCount).toBe(2);
+    expect(stats.routes.map(row => [row.routeId, row.sampleCount])).toEqual([['route-b', 1], ['route-c', 1]]);
     expect(stats.endpoints[0]!.upstreamHost).toBe('actual.example:8443');
-    expect(access.query('SELECT endpoint_id FROM llm_tps_samples').get()).toEqual({ endpoint_id: 'endpoint-5faca2ba8e7b52bc' });
+    expect(access.query('SELECT endpoint_id FROM llm_tps_samples ORDER BY endpoint_id').all()).toEqual([
+      { endpoint_id: 'endpoint-5faca2ba8e7b52bc' }, { endpoint_id: 'endpoint-a' },
+    ]);
     expect(JSON.stringify(stats)).not.toContain('secret');
     fixture.emit(result({ attemptId: 'after-destroy' }));
-    expect((await adapter.queryStats({ range: '24h', asOfMs: Date.now() })).total.sampleCount).toBe(1);
-  });
-  test('two route instances share storage without cross-route duplication', async () => {
-    const { storage, adapter } = store(); const a = meteringContext(storage), b = meteringContext(storage, { type: 'route', routeId: 'route-b' });
-    const first = plugin(), second = plugin(); await first.init(a.context); await second.init(b.context);
-    for (const fixture of [a, b]) { fixture.emit(result()); fixture.emit(result({ routeId: 'route-b', attemptId: 'attempt-b' })); }
-    await first.onDestroy(); await second.onDestroy();
     expect((await adapter.queryStats({ range: '24h', asOfMs: Date.now() })).total.sampleCount).toBe(2);
   });
   test('service disposal stops later callbacks while accepted writes drain', async () => {
@@ -56,18 +60,14 @@ describe('route-bound TPS reporting', () => {
     expect(() => fixture.emit(result())).not.toThrow(); await instance.onDestroy();
     expect(await storage.get<boolean>('reporting:incomplete')).toBe(true);
   });
-  test('observation failures affect only the bound route', async () => {
+  test('observation failures on any route mark incomplete state', async () => {
     const { storage } = store(); const fixture = meteringContext(storage), instance = plugin(); await instance.init(fixture.context);
-    fixture.fail(result({ routeId: 'other' })); await Promise.resolve();
-    expect(await storage.get('reporting:incomplete')).toBeNull();
-    fixture.fail(result()); await instance.onDestroy(); expect(await storage.get<boolean>('reporting:incomplete')).toBe(true);
+    fixture.fail(result({ routeId: 'other' })); await instance.onDestroy();
+    expect(await storage.get<boolean>('reporting:incomplete')).toBe(true);
   });
-  test('real incomplete observation results mark the route without a subscription failure', async () => {
+  test('real incomplete observation results mark incomplete state without a subscription failure', async () => {
     const { storage } = store(); const fixture = meteringContext(storage), instance = plugin(); await instance.init(fixture.context);
     fixture.emit(result({ routeId: 'other', observationIncomplete: true, generationDurationMs: undefined }));
-    await Promise.resolve();
-    expect(await storage.get('reporting:incomplete')).toBeNull();
-    fixture.emit(result({ observationIncomplete: true, generationDurationMs: undefined }));
     await instance.onDestroy();
     expect(await storage.get('reporting:incomplete')).toBe(true);
   });

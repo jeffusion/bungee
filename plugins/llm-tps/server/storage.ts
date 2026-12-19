@@ -50,8 +50,8 @@ export function createObservationAdapter(observation: PluginObservationStorage):
       return observation.withDatabase(db => db.transaction(() => {
         const where = 'WHERE finished_at_ms >= ? AND finished_at_ms <= ?';
         const totalRow = db.query<Record<string, unknown>, [number, number]>(`SELECT ${metrics} FROM llm_tps_samples ${where}`).get(start, input.asOfMs)!;
-        const rows = db.query<Record<string, unknown>, [number, number]>(`SELECT route_id AS routeId, upstream_host AS upstreamHost, ${metrics}
-          FROM llm_tps_samples ${where} AND upstream_host IS NOT NULL GROUP BY route_id, upstream_host`).all(start, input.asOfMs);
+        const rows = db.query<Record<string, unknown>, [number, number]>(`SELECT upstream_host AS upstreamHost, ${metrics}
+          FROM llm_tps_samples ${where} AND upstream_host IS NOT NULL GROUP BY upstream_host`).all(start, input.asOfMs);
         const checked = (row: Record<string, unknown>) => {
           if (safeCount(row.invalidSamples, 'invalid sample count') !== 0) throw new RangeError('invalid persisted llm-tps sample');
           return aggregate(row);
@@ -69,15 +69,20 @@ export function createObservationAdapter(observation: PluginObservationStorage):
           ...(buckets.get(firstBucket + index) ?? { tps: null, outputTokens: 0, generationDurationMs: 0, sampleCount: 0, estimatedSampleCount: 0 }),
         }));
         const endpoints = rows.map(row => {
-          identifier(row.routeId, 'routeId'); validateUpstreamHost(row.upstreamHost);
-          return { routeId: row.routeId, upstreamHost: row.upstreamHost, ...checked(row) };
-        }).sort((a, b) => (b.tps! - a.tps!) || compare(a.routeId, b.routeId) || compare(a.upstreamHost, b.upstreamHost));
-        const models = db.query<Record<string, unknown>, [number, number]>(`SELECT route_id AS routeId, model, ${metrics}
-          FROM llm_tps_samples ${where} AND model IS NOT NULL GROUP BY route_id, model`).all(start, input.asOfMs).map(row => {
-          identifier(row.routeId, 'routeId'); identifier(row.model, 'model');
-          return { routeId: row.routeId, model: row.model, ...checked(row) };
-        }).sort((a, b) => (b.tps! - a.tps!) || compare(a.routeId, b.routeId) || compare(a.model, b.model));
-        return { range: input.range, asOfMs: input.asOfMs, total, endpoints, models, history, reportingIncomplete: false };
+          validateUpstreamHost(row.upstreamHost);
+          return { upstreamHost: row.upstreamHost, ...checked(row) };
+        }).sort((a, b) => (b.tps! - a.tps!) || compare(a.upstreamHost, b.upstreamHost));
+        const models = db.query<Record<string, unknown>, [number, number]>(`SELECT model, ${metrics}
+          FROM llm_tps_samples ${where} AND model IS NOT NULL GROUP BY model`).all(start, input.asOfMs).map(row => {
+          identifier(row.model, 'model');
+          return { model: row.model, ...checked(row) };
+        }).sort((a, b) => (b.tps! - a.tps!) || compare(a.model, b.model));
+        const routes = db.query<Record<string, unknown>, [number, number]>(`SELECT route_id AS routeId, ${metrics}
+          FROM llm_tps_samples ${where} GROUP BY route_id`).all(start, input.asOfMs).map(row => {
+          identifier(row.routeId, 'routeId');
+          return { routeId: row.routeId, ...checked(row) };
+        }).sort((a, b) => (b.tps! - a.tps!) || compare(a.routeId, b.routeId));
+        return { range: input.range, asOfMs: input.asOfMs, total, endpoints, models, routes, history, reportingIncomplete: false };
       })());
     },
   });

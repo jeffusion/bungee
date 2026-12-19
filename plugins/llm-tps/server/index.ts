@@ -20,12 +20,11 @@ export const LlmTpsPlugin = definePlugin(class implements Plugin {
   register(_hooks: PluginHooks): void {}
 
   async init(context: PluginInitContext): Promise<void> {
-    if (context.scope?.type !== 'route' || !context.scope.routeId?.trim()) throw new Error('llm-tps requires a route binding');
+    if (context.scope && context.scope.type !== 'global') throw new Error('llm-tps requires global scope');
     if (!context.services) throw new Error('llm-tps requires token-metering service');
     const client = observationClient(context.storage);
     const storage = context.storage.uncached?.() ?? context.storage;
     const metering = context.services.consume<TokenMeteringService>('token-metering', TOKEN_METERING_SERVICE_ID, TOKEN_METERING_CONTRACT_VERSION);
-    const routeId = context.scope.routeId;
     const incomplete = () => {
       if (this.reportingPersisted || this.reportingWrite) return;
       this.reportingWrite = Promise.resolve().then(() => storage.set(TPS_REPORTING_INCOMPLETE_KEY, true)).then(() => {
@@ -37,17 +36,17 @@ export const LlmTpsPlugin = definePlugin(class implements Plugin {
     this.accepting = true;
     this.unsubscribe = metering.subscribe({
       onResult: result => {
-        if (!this.accepting || result.routeId !== routeId) return;
+        if (!this.accepting) return;
         try {
           if (result.observationIncomplete && result.generationDurationMs === undefined) incomplete();
-          const sample = sampleFromResult(result, routeId);
+          const sample = sampleFromResult(result);
           if (!sample) return;
           if (this.pending >= MAX_PENDING) { incomplete(); return; }
           this.pending++;
           this.writes = this.writes.then(() => client.recordSample(sample)).catch(incomplete).finally(() => { this.pending--; });
         } catch { incomplete(); }
       },
-      onFailure: (_error, result) => { if (this.accepting && result.routeId === routeId) incomplete(); },
+      onFailure: () => { if (this.accepting) incomplete(); },
     });
     context.services.onDispose(() => this.stopAccepting());
   }

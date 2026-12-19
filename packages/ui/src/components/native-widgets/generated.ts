@@ -14,6 +14,7 @@ import KeyRateLimitKeyPolicy from '@plugins/key-rate-limit/ui/KeyPolicy.svelte';
 import TpsOverview from '@plugins/llm-tps/ui/TpsOverview.svelte';
 import TpsEndpoints from '@plugins/llm-tps/ui/TpsEndpoints.svelte';
 import TpsModels from '@plugins/llm-tps/ui/TpsModels.svelte';
+import TpsRoutes from '@plugins/llm-tps/ui/TpsRoutes.svelte';
 import ModelsDevSettings from '@plugins/models-dev/ui/ModelsDevSettings.svelte';
 import RequestBodyRedactionStats from '@plugins/request-body-redaction/ui/RequestBodyRedactionStats.svelte';
 import RequestLogsPage from '@plugins/request-logs/ui/RequestLogsPage.svelte';
@@ -38,6 +39,7 @@ export const generatedWidgetRegistry: Record<string, ComponentType<SvelteCompone
   TpsOverview,
   TpsEndpoints,
   TpsModels,
+  TpsRoutes,
   ModelsDevSettings,
   RequestBodyRedactionStats,
   RequestLogsPage,
@@ -63,6 +65,7 @@ export const componentSourceMap: Record<string, string> = {
   TpsOverview: 'llm-tps',
   TpsEndpoints: 'llm-tps',
   TpsModels: 'llm-tps',
+  TpsRoutes: 'llm-tps',
   ModelsDevSettings: 'models-dev',
   RequestBodyRedactionStats: 'request-body-redaction',
   RequestLogsPage: 'request-logs',
