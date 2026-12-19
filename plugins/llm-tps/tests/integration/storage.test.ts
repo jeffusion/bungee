@@ -17,7 +17,7 @@ function sample(patch: Partial<TpsSample> = {}): TpsSample {
 }
 
 describe('TPS observation storage', () => {
-  test('groups actual hosts across endpoints, separates routes and changed hosts, and omits unknown hosts', async () => {
+  test('groups actual hosts across endpoints and routes, separates changed hosts, and omits unknown hosts', async () => {
     const { adapter } = store(); const now = Date.now();
     await adapter.recordSample(sample({ attemptId: 'a', endpointId: 'first', upstreamHost: 'same.test:8443', finishedAtMs: now }));
     await adapter.recordSample(sample({ attemptId: 'b', endpointId: 'second', upstreamHost: 'same.test:8443', outputTokens: 300, generationDurationMs: 9000, finishedAtMs: now }));
@@ -25,9 +25,11 @@ describe('TPS observation storage', () => {
     await adapter.recordSample(sample({ attemptId: 'd', routeId: 'other', upstreamHost: 'same.test:8443', finishedAtMs: now }));
     await adapter.recordSample(sample({ attemptId: 'unknown', upstreamHost: null, finishedAtMs: now }));
     const stats = await adapter.queryStats({ range: '1h', asOfMs: now });
-    expect(stats.endpoints.map(row => [row.routeId, row.upstreamHost, row.tps, row.sampleCount])).toEqual([
-      ['other', 'same.test:8443', 100, 1], ['route', '[2001:db8::1]:9443', 50, 1], ['route', 'same.test:8443', 40, 2],
+    expect(stats.endpoints.map(row => [row.upstreamHost, row.sampleCount])).toEqual([
+      ['[2001:db8::1]:9443', 1], ['same.test:8443', 3],
     ]);
+    expect(stats.endpoints[0]!.tps).toBe(50);
+    expect(stats.endpoints[1]!.tps!).toBeCloseTo(500 / 11, 10);
     expect(stats.total.sampleCount).toBe(5);
     expect(stats.models.reduce((sum, row) => sum + row.sampleCount, 0)).toBe(5);
     expect(JSON.stringify(stats.endpoints)).not.toMatch(/endpointId|first|second/);
@@ -53,8 +55,11 @@ describe('TPS observation storage', () => {
     const stats = await adapter.queryStats({ range: '24h', asOfMs: now });
     expect(stats.total).toMatchObject({ outputTokens: 700, generationDurationMs: 13000, sampleCount: 5, estimatedSampleCount: 1 });
     expect(stats.total.tps!).toBeCloseTo(700 / 13, 10);
-    expect(stats.endpoints.map(row => [row.routeId, row.upstreamHost, row.tps])).toEqual([
-      ['aaa', 'fast.test', 100], ['route', 'alpha.test', 100], ['route', 'fast.test', 100], ['route', 'slow.test', 40],
+    expect(stats.endpoints.map(row => [row.upstreamHost, row.tps, row.sampleCount])).toEqual([
+      ['alpha.test', 100, 1], ['fast.test', 100, 2], ['slow.test', 40, 2],
+    ]);
+    expect(stats.routes.map(row => [row.routeId, row.tps, row.sampleCount])).toEqual([
+      ['aaa', 100, 1], ['route', 50, 4],
     ]);
   });
   test.each(['1h', '12h', '24h'] as const)('uses inclusive %s boundaries and excludes future samples', async range => {
@@ -128,31 +133,41 @@ describe('TPS observation storage', () => {
     finally { access.run('PRAGMA ignore_check_constraints = OFF'); }
     await expect(adapter.queryStats({ range: '24h', asOfMs: now })).rejects.toThrow();
   });
-  test('models weight across endpoints, isolate routes, omit unknown identities and preserve attempt deduplication', async () => {
+  test('models weight across endpoints and routes, omit unknown identities and preserve attempt deduplication', async () => {
     const { adapter, access } = store(); const now = Date.now();
     await adapter.recordSample(sample({ attemptId: 'a', endpointId: 'first', finishedAtMs: now }));
     await adapter.recordSample(sample({ attemptId: 'b', endpointId: 'second', outputTokens: 300, generationDurationMs: 9000, outputSource: 'estimated', finishedAtMs: now }));
     await adapter.recordSample(sample({ attemptId: 'c', routeId: 'other', outputTokens: 90, finishedAtMs: now }));
     await adapter.recordSample(sample({ attemptId: 'd', model: 'model-fast', outputTokens: 150, finishedAtMs: now }));
-    // An existing row without model or host remains in total only.
+    // An existing row without model or host remains in total and route only.
     access.run('INSERT INTO llm_tps_samples (attempt_id,request_id,route_id,endpoint_id,finished_at_ms,output_tokens,generation_duration_ms,output_source) VALUES (?,?,?,?,?,?,?,?)',
       ['unknown', 'request', 'route', 'endpoint', now, 999, 1000, 'official']);
     await adapter.recordSample(sample({ attemptId: 'a', model: 'different', outputTokens: 999, finishedAtMs: now }));
     const stats = await adapter.queryStats({ range: '1h', asOfMs: now });
-    expect(stats.models.map(row => [row.routeId, row.model, row.tps, row.sampleCount, row.estimatedSampleCount])).toEqual([
-      ['route', 'model-fast', 150, 1, 0], ['other', 'model-shared', 90, 1, 0], ['route', 'model-shared', 40, 2, 1],
+    expect(stats.models.map(row => [row.model, row.sampleCount, row.estimatedSampleCount])).toEqual([
+      ['model-fast', 1, 0], ['model-shared', 3, 1],
     ]);
+    expect(stats.models[0]!.tps).toBe(150);
+    expect(stats.models[1]!.tps!).toBeCloseTo(490 / 11, 10);
+    expect(stats.routes.map(row => [row.routeId, row.sampleCount])).toEqual([
+      ['route', 4], ['other', 1],
+    ]);
+    expect(stats.routes[0]!.tps!).toBeCloseTo(1549 / 12, 10);
+    expect(stats.routes[1]!.tps).toBe(90);
     expect(stats.total.sampleCount).toBe(5);
     expect(stats.endpoints.reduce((sum, row) => sum + row.sampleCount, 0)).toBe(4);
   });
-  test('models retain zero speeds, sort ties deterministically and reject invalid model names', async () => {
+  test('models and routes retain zero speeds, sort ties deterministically and reject invalid model names', async () => {
     const { adapter } = store(); const now = Date.now();
     for (const [attemptId, routeId, model, outputTokens] of [
       ['a', 'a', 'beta', 100], ['b', 'a', 'alpha', 100], ['c', 'b', 'alpha', 100], ['z', 'a', 'zero', 0],
     ] as const) await adapter.recordSample(sample({ attemptId, routeId, model, outputTokens, finishedAtMs: now }));
-    expect((await adapter.queryStats({ range: '1h', asOfMs: now })).models.map(row => [row.routeId, row.model, row.tps])).toEqual([
-      ['a', 'alpha', 100], ['a', 'beta', 100], ['b', 'alpha', 100], ['a', 'zero', 0],
+    const stats = await adapter.queryStats({ range: '1h', asOfMs: now });
+    expect(stats.models.map(row => [row.model, row.tps, row.sampleCount])).toEqual([
+      ['alpha', 100, 2], ['beta', 100, 1], ['zero', 0, 1],
     ]);
+    expect(stats.routes.map(row => [row.routeId, row.sampleCount])).toEqual([['b', 1], ['a', 3]]);
+    expect(stats.routes[1]!.tps!).toBeCloseTo(200 / 3, 10);
     await expect(adapter.recordSample(sample({ model: ' ' }))).rejects.toThrow();
   });
 });

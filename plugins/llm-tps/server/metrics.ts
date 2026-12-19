@@ -39,9 +39,10 @@ export function validateSample(sample: TpsSample): void {
 }
 
 /** Unknown input usage does not invalidate observable output usage. */
-export function sampleFromResult(result: TokenMeteringResult, routeId: string): TpsSample | null {
+export function sampleFromResult(result: TokenMeteringResult): TpsSample | null {
   const output = result.generationOutput;
-  if (result.routeId !== routeId || !output
+  if (typeof result.routeId !== 'string' || !result.routeId.trim()
+    || !output
     || (output.source !== 'official' && output.source !== 'estimated')
     || !Number.isSafeInteger(output.tokens) || output.tokens < 0
     || !Number.isFinite(result.generationDurationMs) || result.generationDurationMs! <= 0) return null;

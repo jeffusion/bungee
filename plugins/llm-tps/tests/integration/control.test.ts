@@ -26,8 +26,9 @@ describe('TPS control API', () => {
     const response = await invoke(control, host);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ range: '24h', total: { tps: 200, sampleCount: 1, estimatedSampleCount: 1 },
-      endpoints: [{ routeId: 'route', upstreamHost: 'api.test:8443', tps: 200, sampleCount: 1 }],
-      models: [{ routeId: 'route', model: 'model', tps: 200, sampleCount: 1, estimatedSampleCount: 1 }], reportingIncomplete: true });
+      endpoints: [{ upstreamHost: 'api.test:8443', tps: 200, sampleCount: 1 }],
+      models: [{ model: 'model', tps: 200, sampleCount: 1, estimatedSampleCount: 1 }],
+      routes: [{ routeId: 'route', tps: 200, sampleCount: 1 }], reportingIncomplete: true });
   });
   test.each(['?range=2h', '?range=', '?range=1h&range=1h', '?range=1h&range=24h', '?unknown=1'])('rejects invalid query %s', async query => {
     const { control, host } = setup(); expect((await invoke(control, host, query)).status).toBe(400);

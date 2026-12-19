@@ -1,4 +1,4 @@
-import type { TpsEndpointStats, TpsModelStats } from '../contract';
+import type { TpsEndpointStats, TpsModelStats, TpsRouteStats } from '../contract';
 
 export function formatTps(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
@@ -7,10 +7,15 @@ export function formatTps(value: number | null | undefined): string {
 
 export function rankedEndpoints(rows: readonly TpsEndpointStats[]): TpsEndpointStats[] {
   return [...rows].sort((a, b) => (b.tps ?? -1) - (a.tps ?? -1)
-    || a.routeId.localeCompare(b.routeId) || a.upstreamHost.localeCompare(b.upstreamHost));
+    || a.upstreamHost.localeCompare(b.upstreamHost));
 }
 
 export function rankedModels(rows: readonly TpsModelStats[]): TpsModelStats[] {
   return [...rows].sort((a, b) => (b.tps ?? -1) - (a.tps ?? -1)
-    || a.routeId.localeCompare(b.routeId) || a.model.localeCompare(b.model));
+    || a.model.localeCompare(b.model));
+}
+
+export function rankedRoutes(rows: readonly TpsRouteStats[]): TpsRouteStats[] {
+  return [...rows].sort((a, b) => (b.tps ?? -1) - (a.tps ?? -1)
+    || a.routeId.localeCompare(b.routeId));
 }

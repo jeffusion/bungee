@@ -24,13 +24,15 @@ export interface TpsAggregate {
 }
 
 export interface TpsEndpointStats extends TpsAggregate {
-  readonly routeId: string;
   readonly upstreamHost: string;
 }
 
 export interface TpsModelStats extends TpsAggregate {
-  readonly routeId: string;
   readonly model: string;
+}
+
+export interface TpsRouteStats extends TpsAggregate {
+  readonly routeId: string;
 }
 
 export interface TpsHistoryPoint extends TpsAggregate {
@@ -43,6 +45,7 @@ export interface TpsStatsResponse {
   readonly total: TpsAggregate;
   readonly endpoints: readonly TpsEndpointStats[];
   readonly models: readonly TpsModelStats[];
+  readonly routes: readonly TpsRouteStats[];
   readonly history: readonly TpsHistoryPoint[];
   readonly reportingIncomplete: boolean;
 }

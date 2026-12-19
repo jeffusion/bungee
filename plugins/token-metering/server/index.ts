@@ -30,6 +30,7 @@ interface AttemptState {
   responseFailed: boolean;
   observationIncomplete: boolean;
   generationObservationIncomplete: boolean;
+  incompleteReason?: Extract<AttemptObservationEvent, { phase: 'incomplete' }>['reason'];
   incompleteReasonLogged: boolean;
   latestEvent?: CanonicalEvent;
   timing: GenerationTiming;
@@ -115,6 +116,13 @@ function ensureSession(attempt: AttemptState, provider: SupportedProvider): void
 }
 
 function markSent(attempt: AttemptState): void { attempt.sent = true; }
+
+/** Only a classified LLM attempt is worth an operator warning; ordinary APIs stay quiet. */
+function logIncompleteIfLlm(attempt: AttemptState, logger: PluginLogger): void {
+  if (!attempt.llm || !attempt.incompleteReason || attempt.incompleteReasonLogged) return;
+  attempt.incompleteReasonLogged = true;
+  logger.warn('Token metering attempt observation incomplete', { attemptId: attempt.attemptId, reason: attempt.incompleteReason });
+}
 
 function mergeOfficialUsage(current: CanonicalEvent, previous?: CanonicalEvent): CanonicalEvent {
   if (!previous) return current;
@@ -328,6 +336,7 @@ export const TokenMeteringPlugin = definePlugin(
     private dropAttempt(attempt: AttemptState): void {
       this.droppedAttempts.set(attempt.attemptId, attempt.requestId);
       if (!attempt.sent) return;
+      logIncompleteIfLlm(attempt, this.logger);
       this.deliver(finalizeAttempt({ ...attempt, session: undefined, observedEvent: attempt.latestEvent ? { ...attempt.latestEvent } : undefined,
         finishedAtMs: Date.now(), endOutcome: 'failed', observationIncomplete: true }), !attempt.llm);
     }
@@ -454,10 +463,7 @@ export const TokenMeteringPlugin = definePlugin(
         if (!settlement.accountingUsageIncomplete) attempt.generationObservationIncomplete = true;
         if (!attempt.observationIncomplete) {
           attempt.observationIncomplete = true;
-          if (!attempt.incompleteReasonLogged) {
-            attempt.incompleteReasonLogged = true;
-            this.logger.warn('Token metering attempt observation incomplete', { attemptId: event.attemptId, reason: event.reason });
-          }
+          attempt.incompleteReason ??= event.reason;
           if (attempt.latestEvent) attempt.latestEvent = officialOnly(attempt.latestEvent);
         }
         return;
@@ -471,6 +477,7 @@ export const TokenMeteringPlugin = definePlugin(
         }
         this.attempts.delete(event.attemptId);
         if (!attempt.sent) return;
+        logIncompleteIfLlm(attempt, this.logger);
         const taskInput: FinalizationTaskInput = {
           attemptId: attempt.attemptId,
           requestId: attempt.requestId,

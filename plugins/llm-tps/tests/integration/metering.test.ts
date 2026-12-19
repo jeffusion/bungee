@@ -6,7 +6,7 @@ import TokenMeteringPlugin from '../../../token-metering/server';
 import LlmTpsPlugin from '../../server';
 import { createStorage } from '../helpers/context';
 
-test('HTTP and WebSocket generation reach TPS storage without requiring complete accounting usage', async () => {
+test('HTTP and WebSocket generation from multiple routes reach TPS storage globally without requiring complete accounting usage', async () => {
   const store = createStorage();
   const host = new PluginServiceHost();
   const logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -15,20 +15,26 @@ test('HTTP and WebSocket generation reach TPS storage without requiring complete
   try {
     await provider.init({ config: {}, storage: store.storage, logger, services: host.createContext('token-metering') });
     host.markReady('token-metering');
-    await tps.init({ config: {}, storage: store.storage, logger, scope: { type: 'route', routeId: 'route-a' },
-      services: host.createContext('llm-tps', 'route:route-a', { 'token-metering': '^1.0.0' }) });
-    host.markReady('llm-tps', 'route:route-a');
+    await tps.init({ config: {}, storage: store.storage, logger, scope: { type: 'global' },
+      services: host.createContext('llm-tps', 'global', { 'token-metering': '^1.0.0' }) });
+    host.markReady('llm-tps');
     const hooks = createPluginHooks();
     provider.register(hooks);
-    const identity = { requestId: 'http-request', attemptId: 'http-attempt', routeId: 'route-a', upstreamId: 'http-endpoint', isActive: () => true };
-    const http = (phase: Record<string, unknown>) => hooks.onAttemptObservation.promise({ ...identity, ...phase } as AttemptObservationEvent);
-    await http({ phase: 'selected' });
-    await http({ phase: 'request', upstreamHost: 'http.actual.test:8443', url: '/v1/chat/completions', body: { model: 'gpt-4o', stream: true, messages: [{ role: 'user', content: 'answer' }] } });
-    await http({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 100, body: { choices: [{ index: 0, delta: { content: 'answer' } }] } });
-    await http({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 600,
-      body: { choices: [{ index: 0, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 100 } } });
-    await http({ phase: 'end', sent: true, outcome: 'completed', observedAtMonotonicMs: 700 });
-    await http({ phase: 'request-end' });
+    const attempt = (routeId: string, id: string) => {
+      const identity = { requestId: id, attemptId: `${id}-attempt`, routeId, upstreamId: `${id}-endpoint`, isActive: () => true };
+      const http = (phase: Record<string, unknown>) => hooks.onAttemptObservation.promise({ ...identity, ...phase } as AttemptObservationEvent);
+      return { http, async stream(host: string, tokens: number, duration: number) {
+        await http({ phase: 'selected' });
+        await http({ phase: 'request', upstreamHost: host, url: '/v1/chat/completions', body: { model: 'gpt-4o', stream: true, messages: [{ role: 'user', content: 'answer' }] } });
+        await http({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 100, body: { choices: [{ index: 0, delta: { content: 'answer' } }] } });
+        await http({ phase: 'response', status: 200, protocol: 'sse', observedAtMonotonicMs: 100 + duration,
+          body: { choices: [{ index: 0, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: tokens } } });
+        await http({ phase: 'end', sent: true, outcome: 'completed', observedAtMonotonicMs: 100 + duration });
+        await http({ phase: 'request-end' });
+      } };
+    };
+    await attempt('route-a', 'http-request').stream('shared.actual.test:8443', 100, 500);
+    await attempt('route-b', 'http-request-b').stream('shared.actual.test:8443', 300, 500);
 
     const connection = { connectionId: 'ws', routeId: 'route-a', upstreamId: 'ws-endpoint',
       upstreamUrl: 'https://user:secret@ws.actual.test:9443/v1/responses?key=private#fragment', isActive: () => true };
@@ -46,16 +52,14 @@ test('HTTP and WebSocket generation reach TPS storage without requiring complete
     await provider.onDestroy();
     await tps.onDestroy();
     const stats = await store.adapter.queryStats({ range: '1h', asOfMs: Date.now() });
-    expect(stats.total.sampleCount).toBe(3);
+    expect(stats.total.sampleCount).toBe(4);
     expect(stats.total.estimatedSampleCount).toBe(1);
-    expect(stats.total.generationDurationMs).toBe(1500);
-    expect(stats.total.outputTokens).toBeGreaterThan(110);
-    expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'http.actual.test:8443')).toMatchObject({ sampleCount: 1, tps: 200 });
+    expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'shared.actual.test:8443')).toMatchObject({ sampleCount: 2, tps: 400, outputTokens: 400, generationDurationMs: 1000 });
     expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'ws.actual.test:9443')).toMatchObject({ sampleCount: 2 });
-    expect(JSON.stringify(stats)).not.toMatch(/secret|private|fragment|http-endpoint|ws-endpoint/);
+    expect(JSON.stringify(stats)).not.toMatch(/secret|private|fragment|http-endpoint|ws-endpoint|http-request/);
     expect(stats.models).toHaveLength(1);
-    expect(stats.models[0]).toMatchObject({ routeId: 'route-a', model: 'gpt-4o', sampleCount: 3, estimatedSampleCount: 1,
-      outputTokens: stats.total.outputTokens, generationDurationMs: stats.total.generationDurationMs });
+    expect(stats.models[0]).toMatchObject({ model: 'gpt-4o', sampleCount: 4, estimatedSampleCount: 1 });
+    expect(stats.routes.map(row => [row.routeId, row.sampleCount])).toEqual([['route-b', 1], ['route-a', 3]]);
     expect(await store.storage.get('reporting:incomplete')).toBeNull();
   } finally {
     await provider.onDestroy(); await tps.onDestroy(); store.close();
@@ -71,9 +75,9 @@ test('Gemini v1internal relay streams produce TPS samples keyed by wrapped model
   try {
     await provider.init({ config: {}, storage: store.storage, logger, services: host.createContext('token-metering') });
     host.markReady('token-metering');
-    await tps.init({ config: {}, storage: store.storage, logger, scope: { type: 'route', routeId: 'route-gemini' },
-      services: host.createContext('llm-tps', 'route:route-gemini', { 'token-metering': '^1.0.0' }) });
-    host.markReady('llm-tps', 'route:route-gemini');
+    await tps.init({ config: {}, storage: store.storage, logger, scope: { type: 'global' },
+      services: host.createContext('llm-tps', 'global', { 'token-metering': '^1.0.0' }) });
+    host.markReady('llm-tps');
     const hooks = createPluginHooks();
     provider.register(hooks);
     const identity = { requestId: 'gemini-request', attemptId: 'gemini-attempt', routeId: 'route-gemini', upstreamId: 'gemini-endpoint', isActive: () => true };
@@ -93,7 +97,8 @@ test('Gemini v1internal relay streams produce TPS samples keyed by wrapped model
     const stats = await store.adapter.queryStats({ range: '1h', asOfMs: Date.now() });
     expect(stats.total).toMatchObject({ sampleCount: 1, estimatedSampleCount: 0, generationDurationMs: 500, outputTokens: 50 });
     expect(stats.endpoints).toEqual([expect.objectContaining({ upstreamHost: 'cloudcode-pa.googleapis.com:443', sampleCount: 1, tps: 100 })]);
-    expect(stats.models).toEqual([expect.objectContaining({ routeId: 'route-gemini', model: 'gemini-4-neon-high', sampleCount: 1, outputTokens: 50, generationDurationMs: 500 })]);
+    expect(stats.models).toEqual([expect.objectContaining({ model: 'gemini-4-neon-high', sampleCount: 1, outputTokens: 50, generationDurationMs: 500 })]);
+    expect(stats.routes).toEqual([expect.objectContaining({ routeId: 'route-gemini', sampleCount: 1, outputTokens: 50, generationDurationMs: 500, tps: 100 })]);
   } finally {
     await provider.onDestroy(); await tps.onDestroy(); store.close();
   }

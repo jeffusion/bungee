@@ -6,7 +6,8 @@ import { PluginServiceHost, type TokenMeteringService, type TokenMeteringResult,
 
 async function fixture() {
   const host = new PluginServiceHost(); const provider = new TokenMeteringPlugin();
-  await provider.init({ config: {}, storage: {} as PluginStorage, logger: { debug() {}, info() {}, warn() {}, error() {} }, services: host.createContext('token-metering') });
+  const warns: Array<{ message: string; meta?: unknown }> = [];
+  await provider.init({ config: {}, storage: {} as PluginStorage, logger: { debug() {}, info() {}, warn(message, meta) { warns.push({ message, meta }); }, error() {} }, services: host.createContext('token-metering') });
   host.markReady('token-metering');
   const hooks = createPluginHooks(); provider.register(hooks);
   const contexts = new Map<string, PluginServices>();
@@ -19,7 +20,7 @@ async function fixture() {
     await send({ phase: 'selected' }, id);
     await send({ phase: 'request', url: 'https://api.openai.com/v1/chat/completions', body: { model: 'gpt-4o-mini', stream: true, messages: [{ role: 'user', content: 'hello' }] } }, id);
   };
-  return { host, provider, consumer, contexts, send, start };
+  return { host, provider, consumer, contexts, send, start, warns };
 }
 
 describe('shared token metering provider', () => {
@@ -32,6 +33,7 @@ describe('shared token metering provider', () => {
     await f.send({phase:'incomplete',direction:'response',reason:'decode-error'});
     await f.send({phase:'end',sent:true,outcome:'completed'});
     expect(stats).toHaveLength(0);expect(required).toHaveLength(1);expect(required[0]).toMatchObject({provider:'unknown',observationIncomplete:true});
+    expect(f.warns).toHaveLength(0);
     await f.provider.onDestroy();
   });
   test('request observation failure still permits official response usage', async () => {
@@ -42,6 +44,7 @@ describe('shared token metering provider', () => {
     await f.send({phase:'response',status:200,protocol:'json',body:{model:'gpt-4o-mini',choices:[{message:{role:'assistant',content:'answer'}}],usage:{prompt_tokens:11,completion_tokens:3}}});
     await f.send({phase:'end',sent:true,outcome:'completed'});
     expect(results[0]).toMatchObject({inputTokens:11,outputTokens:3,inputSource:'official',outputSource:'official',observationIncomplete:true});
+    expect(f.warns).toEqual([{ message: 'Token metering attempt observation incomplete', meta: { attemptId: 'request:attempt', reason: 'buffer-limit' } }]);
     await f.provider.onDestroy();
   });
   test('trusted keyId propagates while absent identity stays null; prepared pricingProvider follows final URL', async () => {

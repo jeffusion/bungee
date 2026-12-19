@@ -5,8 +5,7 @@
   "builtin": true,
   "schemaVersion": 3,
   "artifactKind": "runtime-plugin",
-  "bindingScopes": ["route"],
-  "runtimeScope": "scoped",
+  "runtimeScope": "global",
   "main": "server/index.ts",
   "control": { "entry": "server/control.ts", "rpc": [] },
   "capabilities": ["hooks", "api", "nativeWidgetsStatic", "dynamicRuntimeLoad", "controlPlane"],
@@ -21,7 +20,8 @@
     "components": [
       { "name": "TpsOverview", "entry": "ui/TpsOverview.svelte" },
       { "name": "TpsEndpoints", "entry": "ui/TpsEndpoints.svelte" },
-      { "name": "TpsModels", "entry": "ui/TpsModels.svelte" }
+      { "name": "TpsModels", "entry": "ui/TpsModels.svelte" },
+      { "name": "TpsRoutes", "entry": "ui/TpsRoutes.svelte" }
     ]
   },
   "configSchema": [],
@@ -30,16 +30,18 @@
     "nativeWidgets": [
       { "id": "llm-tps-overview", "title": "widgets.overview.title", "size": "medium", "component": "TpsOverview", "presentation": "kpi" },
       { "id": "llm-tps-endpoints", "title": "widgets.endpoints.title", "size": "full", "component": "TpsEndpoints" },
-      { "id": "llm-tps-models", "title": "widgets.models.title", "size": "full", "component": "TpsModels" }
+      { "id": "llm-tps-models", "title": "widgets.models.title", "size": "full", "component": "TpsModels" },
+      { "id": "llm-tps-routes", "title": "widgets.routes.title", "size": "full", "component": "TpsRoutes" }
     ]
   },
   "translations": {
     "en": {
       "metadata.name": "LLM Generation Speed",
-      "plugin.description": "Measure streamed output generation speed for routes with this plugin bound.",
+      "plugin.description": "Measure streamed LLM output generation speed globally.",
       "widgets.overview.title": "LLM Generation Speed",
       "widgets.endpoints.title": "Endpoint Generation Speed",
       "widgets.models.title": "Model Generation Speed",
+      "widgets.routes.title": "Route Generation Speed",
       "ui.refresh": "Refresh",
       "ui.loading": "Loading generation speed",
       "ui.loadFailed": "Unable to load generation speed. Refresh to retry.",
@@ -47,15 +49,17 @@
       "ui.sampleCount": "Samples",
       "ui.estimatedCount": "Estimated",
       "ui.samples": "Valid samples: {count} · estimated: {estimated}",
-      "ui.ranking": "Generation speed by route and endpoint, fastest first",
-      "ui.modelRanking": "Generation speed by route and model, fastest first"
+      "ui.ranking": "Generation speed by endpoint, fastest first",
+      "ui.modelRanking": "Generation speed by model, fastest first",
+      "ui.routeRanking": "Generation speed by route, fastest first"
     },
     "zh-CN": {
       "metadata.name": "LLM 生成速度",
-      "plugin.description": "统计绑定此插件的路由上的流式输出生成速度。",
+      "plugin.description": "全局统计 LLM 流式输出生成速度。",
       "widgets.overview.title": "LLM 生成速度",
       "widgets.endpoints.title": "端点生成速度",
       "widgets.models.title": "模型生成速度",
+      "widgets.routes.title": "路由生成速度",
       "ui.refresh": "刷新",
       "ui.loading": "正在加载生成速度",
       "ui.loadFailed": "生成速度加载失败，请刷新重试。",
@@ -63,8 +67,9 @@
       "ui.sampleCount": "样本",
       "ui.estimatedCount": "估算",
       "ui.samples": "有效样本：{count} · 其中估算：{estimated}",
-      "ui.ranking": "按路由与端点统计生成速度，由高到低排列",
-      "ui.modelRanking": "按路由与模型统计生成速度，由高到低排列"
+      "ui.ranking": "按端点统计生成速度，由高到低排列",
+      "ui.modelRanking": "按模型统计生成速度，由高到低排列",
+      "ui.routeRanking": "按路由统计生成速度，由高到低排列"
     }
   }
 }

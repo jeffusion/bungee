@@ -34,7 +34,7 @@
 - **[Antigravity Router（AGY）](plugins/agy-router/README.md)。** Antigravity CLI 的 Google 账号模式通过 `CLOUD_CODE_URL` 接入。从插件管理或已保存路由绑定旁的「前往设置」进入 `/#/plugins/agy-router/settings`，可新增 `agy-ext-*` 模型或替换原生 ID。目录绑定按模型能力发布思考档位；加入规划者或执行者列表需要 Google 账号已开启 Orchestrator 模型选择。目标使用各自的凭据，支持 Chat Completions、Gemini GenerateContent 和基于 HTTP SSE 的 Responses；未绑定的原生模型请求和账号、额度请求仍发往 Cloud Code。插件依赖 `models-dev` 与 `llm-protocol-adapter`。
 - **[ChatGPT OAuth](plugins/chatgpt-oauth/README.md)。** 将 ChatGPT 账号作为托管上游，与仪表板管理登录分离。「使用 ChatGPT 登录」（`chatgpt-siwc`，`api.openai.com`）和 Codex OAuth（`chatgpt`，`chatgpt.com`）的凭据不可互换。插件负责加密保存令牌、到期刷新、适配请求路径，并在仪表板提供额度卡片。
 - **模型目录与映射。** [models.dev](plugins/models-dev/README.md) 共享模型能力、上下文窗口和参考价格；[模型映射](plugins/model-mapping/README.md) 在配置的作用域内改写模型名，并可声明供计量和协议适配使用的目录身份。
-- **用量、预算与生成速度。** [Token 计量](plugins/token-metering/manifest.json) 提供全局共享的用量解析服务；[Token 统计](plugins/token-stats/README.md) 按时间、模型和 Key 展示用量，费用是估算值而非提供商账单。[Token 预算](plugins/token-budget/INTEGRATION.md) 为受保护路由上的 Key 执行 Token 或 USD 限额，可按 UTC 日、周、月计算，也可设累计限额。[LLM 生成速度](plugins/llm-tps/README.md) 提供总览、端点和模型三张流式生成速度卡片。
+- **用量、预算与生成速度。** [Token 计量](plugins/token-metering/manifest.json) 提供全局共享的用量解析服务；[Token 统计](plugins/token-stats/README.md) 按时间、模型和 Key 展示用量，费用是估算值而非提供商账单。[Token 预算](plugins/token-budget/INTEGRATION.md) 为受保护路由上的 Key 执行 Token 或 USD 限额，可按 UTC 日、周、月计算，也可设累计限额。[LLM 生成速度](plugins/llm-tps/README.md) 提供总览、端点、模型和路由四张流式生成速度卡片。
 - **访问、脱敏与日志。** [管理认证](plugins/user-auth/README.md) 与数据面的 [API Key 和路由保护](plugins/key-access/manifest.json)、[按 Key 限速](plugins/key-rate-limit/manifest.json) 分开。[请求脱敏](plugins/request-body-redaction/README.md) 在转发前替换匹配的 JSON 字符串并提供本地预览，不保证清除原始请求日志中的内容。[请求日志](plugins/request-logs/README.md) 插件可用时默认启用，展示请求与上游重试时间线。
 
 ## 快速开始

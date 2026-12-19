@@ -7,12 +7,12 @@
   import type { TpsRange } from '../contract';
   import type { TpsResource, TpsState } from './stats-resource';
   import { getTpsResource } from './stats';
-  import { formatTps, rankedEndpoints, rankedModels } from './presentation';
+  import { formatTps, rankedEndpoints, rankedModels, rankedRoutes } from './presentation';
   import Sparkline from '$components/dashboard/Sparkline.svelte';
   import { BKpiMetric } from '$components/industrial';
 
   let { pluginName, selectedRange, onHeaderChange, mode }:
-    { pluginName: string; selectedRange: TimeRange; onHeaderChange?: NativeWidgetHeaderChange; mode: 'overview' | 'endpoints' | 'models' } = $props();
+    { pluginName: string; selectedRange: TimeRange; onHeaderChange?: NativeWidgetHeaderChange; mode: 'overview' | 'endpoints' | 'models' | 'routes' } = $props();
   let state: TpsState = $state({ data: null, busy: true, error: false });
   let resource: TpsResource | undefined = $state();
   const range: TpsRange = $derived(selectedRange === '1h' || selectedRange === '12h' ? selectedRange : '24h');
@@ -23,7 +23,9 @@
   const trendValues = $derived((state.data?.history ?? []).map(point => point.tps ?? 0));
   const rows = $derived(mode === 'models'
     ? rankedModels(state.data?.models ?? []).map(row => ({ ...row, key: row.model, label: row.model }))
-    : rankedEndpoints(state.data?.endpoints ?? []).map(row => ({ ...row, key: row.upstreamHost, label: row.upstreamHost })));
+    : mode === 'routes'
+      ? rankedRoutes(state.data?.routes ?? []).map(row => ({ ...row, key: row.routeId, label: row.routeId }))
+      : rankedEndpoints(state.data?.endpoints ?? []).map(row => ({ ...row, key: row.upstreamHost, label: row.upstreamHost })));
   const maximum = $derived(rows.reduce((max, row) => Math.max(max, row.tps ?? 0), 0));
   $effect(() => {
     const next = getTpsResource(pluginName, range);
@@ -76,15 +78,14 @@
         <p class="text-sm text-zinc-400" data-testid="tps-empty">{t('ui.noData')}</p>
       {:else if mode !== 'overview'}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (A scrolling region needs keyboard focus so every endpoint remains reachable.) -->
-        <div class="ranking-list" role="region" aria-label={t(mode === 'models' ? 'ui.modelRanking' : 'ui.ranking')} data-testid={mode === 'models' ? 'tps-model-list' : 'tps-endpoint-list'} tabindex="0">
+        <div class="ranking-list" role="region" aria-label={t(mode === 'models' ? 'ui.modelRanking' : mode === 'routes' ? 'ui.routeRanking' : 'ui.ranking')} data-testid={mode === 'models' ? 'tps-model-list' : mode === 'routes' ? 'tps-route-list' : 'tps-endpoint-list'} tabindex="0">
         <ol class="ranking-items">
-          {#each rows as row, index (JSON.stringify([row.routeId, row.key]))}
-            <li class="ranking-row" data-testid={mode === 'models' ? 'tps-model-row' : 'tps-endpoint-row'} data-route-id={row.routeId}
-              data-upstream-host={mode === 'endpoints' ? row.key : undefined} data-model={mode === 'models' ? row.key : undefined}>
+          {#each rows as row, index (row.key)}
+            <li class="ranking-row" data-testid={mode === 'models' ? 'tps-model-row' : mode === 'routes' ? 'tps-route-row' : 'tps-endpoint-row'}
+              data-route-id={mode === 'routes' ? row.key : undefined} data-upstream-host={mode === 'endpoints' ? row.key : undefined} data-model={mode === 'models' ? row.key : undefined}>
               <span class="ranking-position nx-display" aria-hidden="true">{index + 1}</span>
               <div class="ranking-identity">
                 <p class="ranking-name">{row.label}</p>
-                <p class="ranking-route">{row.routeId}</p>
               </div>
               <span class="ranking-value nx-display" title={`${formatTps(row.sampleCount ? row.tps : null)} TOKENS/S · ${t('ui.samples', { count: row.sampleCount, estimated: row.estimatedSampleCount })}`}>{formatCompactNumber(row.sampleCount ? row.tps : null)}</span>
               <div class="ranking-track" aria-hidden="true"><span class="ranking-bar" style:width={`${maximum > 0 ? (row.tps ?? 0) / maximum * 100 : 0}%`}></span></div>
@@ -113,7 +114,6 @@
   .ranking-position { grid-column: 1; grid-row: 1 / 3; color: var(--nx-text-dim); font-size: 12px; font-variant-numeric: tabular-nums; }
   .ranking-identity { min-width: 0; }
   .ranking-name { margin: 0; font-size: 14px; font-weight: 500; line-height: 1.4; color: var(--nx-text); overflow-wrap: anywhere; }
-  .ranking-route { margin: 3px 0 0; font: 12px/1.4 var(--font-mono, 'DM Mono', monospace); color: var(--nx-text-dim); overflow-wrap: anywhere; }
   .ranking-value { grid-column: 3; grid-row: 1 / 3; text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; color: var(--nx-text); }
   .ranking-track { grid-column: 2; height: 6px; }
   .ranking-bar { display: block; height: 100%; background: var(--nx-accent); }

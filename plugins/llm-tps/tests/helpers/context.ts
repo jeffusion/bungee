@@ -19,7 +19,7 @@ export function createStorage(access = new Database(':memory:'), state = new Dat
   return { access, state, adapter, storage, close() { access.close(); state.close(); } };
 }
 
-export function meteringContext(storage: PluginStorage, scope: PluginScopeInfo | undefined = { type: 'route', routeId: 'route-a' }) {
+export function meteringContext(storage: PluginStorage, scope: PluginScopeInfo | undefined = { type: 'global' }) {
   const subscriptions = new Set<TokenMeteringSubscription>();
   const cleanups: Array<() => void> = [];
   const context = {
