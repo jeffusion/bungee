@@ -1,3 +1,18 @@
+# [6.34.0](https://github.com/jeffusion/bungee/compare/v6.33.1...v6.34.0) (2026-12-19)
+
+
+### Bug Fixes
+
+* **core:** 限定配置升级未完成操作检查至当前运行纪元 ([7ac7491](https://github.com/jeffusion/bungee/commit/7ac74915edffc59ff0139fa908b664bb96b70e72))
+* **ui:** 统一剪贴板复制实现以适配非安全上下文与弹窗焦点陷阱 ([bf027cc](https://github.com/jeffusion/bungee/commit/bf027cc847c6386742e8f82148211705faa66e08))
+
+
+### Features
+
+* **redaction,ui:** 完善脱敏规则中心、插件绑定交互与配置页编辑体验 ([57ddce2](https://github.com/jeffusion/bungee/commit/57ddce29b91537687c0215b8999814bb4624de38))
+* **redaction:** 统一正文脱敏规则、绑定与日志证据 ([7711f02](https://github.com/jeffusion/bungee/commit/7711f02f15da0d7204d372c14ce358a166db78b6))
+* **ui:** 新增顶部键帽栏与左侧图标轨双导航切换并优化壳层布局 ([94489b0](https://github.com/jeffusion/bungee/commit/94489b06c35b00e4cf0ebe1824e5a0c0d8d7ce0a))
+
 ## [6.33.1](https://github.com/jeffusion/bungee/compare/v6.33.0...v6.33.1) (2026-12-16)
 
 
