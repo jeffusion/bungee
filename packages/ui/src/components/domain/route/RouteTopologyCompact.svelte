@@ -1,79 +1,11 @@
 <script module lang="ts">
   import type { TopologyEdge, TopologyEndpoint, TopologyRoute, TopologyService } from '$utils/route-topology';
+  import { layoutCompactTopology } from '$utils/topology-routing';
 
   type CompactNode = TopologyRoute | TopologyService | TopologyEndpoint;
   const railY = 32;
-  const rowGap = 160;
 
-  export function compactLayout(routes: readonly TopologyRoute[], services: readonly TopologyService[], endpoints: readonly TopologyEndpoint[], edges: readonly TopologyEdge[]) {
-    const rows: (readonly CompactNode[])[] = [routes];
-    for (const depth of [...new Set(services.map(node => node.depth))].sort((a, b) => a - b)) {
-      rows.push(services.filter(node => node.depth === depth));
-    }
-    const width = Math.max(310, routes.length * 62, endpoints.length * 100, ...rows.slice(1).map(row => row.length * 84)) + 12;
-    const nodes = rows.flatMap((row, index) => place(row, index));
-    function place(row: readonly CompactNode[], index: number) {
-      const pitch = (width - 12) / row.length;
-      return row.map((node, column) => ({
-        node, x: 6 + (column + 0.5) * pitch, y: 124 + index * rowGap, labelWidth: Math.min(150, pitch - 4),
-      }));
-    }
-    const positions = new Map(nodes.map(item => [item.node.id, item]));
-    const incoming = new Map<string, TopologyEdge[]>(), outgoing = new Map<string, TopologyEdge[]>();
-    const recent = new Set<string>();
-    for (const edge of edges) {
-      if (edge.kind === 'client_route') continue;
-      if (!incoming.has(edge.toId)) incoming.set(edge.toId, []);
-      if (!outgoing.has(edge.fromId)) outgoing.set(edge.fromId, []);
-      incoming.get(edge.toId)!.push(edge);
-      outgoing.get(edge.fromId)!.push(edge);
-      if (edge.recent) { recent.add(edge.fromId); recent.add(edge.toId); }
-    }
-    // Order shared endpoints by the centre of their actual visible sources.
-    const centres = new Map(endpoints.map(node => {
-      const sources = incoming.get(node.id) ?? [];
-      return [node.id, sources.reduce((sum, edge) => sum + positions.get(edge.fromId)!.x, 0) / sources.length];
-    }));
-    const sorted = endpoints.toSorted((a, b) => centres.get(a.id)! - centres.get(b.id)!);
-    for (const item of place(sorted, rows.length)) {
-      nodes.push(item);
-      positions.set(item.node.id, item);
-    }
-    for (const group of incoming.values()) group.sort((a, b) => positions.get(a.fromId)!.x - positions.get(b.fromId)!.x);
-    for (const group of outgoing.values()) group.sort((a, b) => positions.get(a.toId)!.x - positions.get(b.toId)!.x);
-    function port(group: TopologyEdge[], edge: TopologyEdge) {
-      return (group.indexOf(edge) - (group.length - 1) / 2) * Math.min(9, 24 / Math.max(1, group.length - 1));
-    }
-    const lanes = new Map<number, number>();
-    function lane(row: number) {
-      const index = lanes.get(row) ?? 0;
-      lanes.set(row, index + 1);
-      return index;
-    }
-    const paths = [];
-    for (const edge of edges) {
-      const a = positions.get(edge.fromId), b = positions.get(edge.toId);
-      if (!a || !b) continue;
-      if (a.y === b.y) {
-        const sign = b.x >= a.x ? 1 : -1;
-        const track = lane(-a.y);
-        const d = `M ${a.x + sign * 18} ${a.y} H ${a.x + sign * 30} V ${a.y - 28 - 4 * (track % 3)} H ${b.x - sign * 11} V ${b.y - 14}`;
-        paths.push({ edge, d });
-        continue;
-      }
-      const dx = port(outgoing.get(a.node.id)!, edge), tx = port(incoming.get(b.node.id)!, edge);
-      const out = a.y + 68 + (lane(a.y) % 7) * 7;
-      let d = `M ${a.x + dx} ${a.y + Math.sqrt(324 - dx * dx)} V ${out}`;
-      if (b.y !== a.y + rowGap) {
-        const left = a.x + b.x < width;
-        const gutter = 2 + 4 * lane(left ? 0 : 1);
-        d += ` H ${left ? gutter : width - gutter} V ${b.y - 34 - (lane(b.y - 1) % 4) * 6}`;
-      }
-      d += ` H ${b.x + tx} V ${b.y - Math.sqrt(324 - tx * tx)}`;
-      paths.push({ edge, d });
-    }
-    return { nodes, paths, recent, width, height: nodes.at(-1)!.y + 74 };
-  }
+  export const compactLayout = layoutCompactTopology;
 </script>
 
 <script lang="ts">
