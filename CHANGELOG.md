@@ -1,3 +1,10 @@
+# [6.35.0](https://github.com/jeffusion/bungee/compare/v6.34.0...v6.35.0) (2026-12-19)
+
+
+### Features
+
+* **ui:** 优化流量拓扑连线规划算法并固定三列自然排序 ([3d47020](https://github.com/jeffusion/bungee/commit/3d470203863fd24b8dbc47f824f001f312ca7ae7))
+
 # [6.34.0](https://github.com/jeffusion/bungee/compare/v6.33.1...v6.34.0) (2026-12-19)
 
 
