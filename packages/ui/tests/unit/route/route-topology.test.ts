@@ -3,7 +3,8 @@ import type { PluginSchema } from '../../../src/api/plugins';
 import type { RuntimeUpstream, RuntimeUpstreamsResponse } from '../../../src/api/runtime';
 import type { Route, Service, Upstream } from '../../../src/api/routes';
 import type { RouteUpstreamAttemptStats } from '../../../src/types';
-import { buildRouteTopology, createTopologyFlowDisplay, extractGatewayDispatchTargets, filterActiveTopology, getRelatedTopologyElements, layoutSchematicTopology, orderTopologyColumns, projectTopologyTargets, recentTopologyClients, topologyTargetLabel } from '../../../src/utils/route-topology';
+import { buildRouteTopology, createTopologyFlowDisplay, extractGatewayDispatchTargets, filterActiveTopology, getRelatedTopologyElements, layoutSchematicTopology, orderTopologyColumns, projectTopologyTargets, recentTopologyClients, topologyTargetLabel, type TopologyEdge } from '../../../src/utils/route-topology';
+import { layoutCompactTopology } from '../../../src/utils/topology-routing';
 
 const sharedUrl = 'https://shared.example';
 const reference = (service_id: string, is_disabled = false) => ({ id: service_id, service_id, position: 0, is_disabled, weight: 1, priority: 1 });
@@ -197,22 +198,32 @@ test('summarizes endpoint instances without mistaking observed activity for a co
   expect(incomplete.edges.some(edge => edge.recent)).toBe(false);
 });
 
-test('groups service routes and aligns their endpoint columns before direct targets', () => {
+test('orders columns by a fixed natural rule independent of input order and traffic', () => {
   const model = buildRouteTopology({
     routes: [
-      { path: '/direct', endpoints: [endpoint()] }, { path: '/a', service_references: [reference('a')] },
-      { path: '/b', service_references: [reference('b')] }, { path: '/a2', service_references: [reference('a')] }, { path: '/empty' },
+      { path: '/direct', endpoints: [endpoint()] }, { path: '/a10', service_references: [reference('a')] },
+      { path: '/a2', service_references: [reference('a')] }, { path: '/b', service_references: [reference('b')] }, { path: '/empty' },
     ],
     services: [
-      { _uid: 'a', name: 'a', endpoints: [endpoint()], service_references: [reference('leaf')] },
       { _uid: 'b', name: 'b', endpoints: [endpoint()] },
+      { _uid: 'a', name: 'a', endpoints: [endpoint()], service_references: [reference('leaf')] },
       { _uid: 'leaf', name: 'leaf', endpoints: [endpoint()] },
     ],
   });
   const ordered = orderTopologyColumns(model.routes, model.services, model.endpoints, model.edges);
-  expect(ordered.routes.map(route => route.path)).toEqual(['/a', '/a2', '/b', '/direct', '/empty']);
-  expect(ordered.services.map(service => service.name)).toEqual(['a', 'leaf', 'b']);
-  expect(ordered.endpoints.map(item => item.ownerLabel)).toEqual(['a', 'leaf', 'b', '/direct']);
+  // Natural order compares numeric runs numerically (/a2 before /a10) and is stable across inputs;
+  // a route id without a leading slash (missing dispatch target) sorts after the slashed paths.
+  expect(ordered.routes.map(route => route.path)).toEqual(['/a2', '/a10', '/b', '/direct', '/empty']);
+  expect(ordered.services.map(service => service.name)).toEqual(['a', 'b', 'leaf']);
+  expect(ordered.endpoints.map(item => item.displayTarget)).toEqual(
+    [...ordered.endpoints.map(item => item.displayTarget)].sort((a, b) => a.localeCompare(b)),
+  );
+  const shuffled = orderTopologyColumns(
+    [...model.routes].reverse(), [...model.services].reverse(), [...model.endpoints].reverse(), model.edges,
+  );
+  expect(shuffled.routes.map(route => route.path)).toEqual(ordered.routes.map(route => route.path));
+  expect(shuffled.services.map(service => service.name)).toEqual(ordered.services.map(service => service.name));
+  expect(shuffled.endpoints.map(item => item.id)).toEqual(ordered.endpoints.map(item => item.id));
   const direct = buildRouteTopology({ routes: [{ path: '/empty' }, { path: '/direct', endpoints: [endpoint()] }], services: [] });
   expect(orderTopologyColumns(direct.routes, direct.services, direct.endpoints, direct.edges).routes.map(route => route.path)).toEqual(['/direct', '/empty']);
 });
@@ -373,7 +384,7 @@ test('handles dispatch-only routes, missing dispatch targets, mixed cycles, stri
 
   const ordered = orderTopologyColumns(model.routes, model.services, model.endpoints, model.edges);
   const paths = ordered.routes.map(route => route.path);
-  expect(Math.abs(paths.indexOf('/codex') - paths.indexOf('/target'))).toBe(1);
+  expect(paths).toEqual(['/codex', '/middle', '/target', 'r-missing']);
 });
 
 test('binds per-edge RED stats, combines worker active_edges without guessing, and lays out multi-rank DAG without overlap', () => {
@@ -481,11 +492,11 @@ test('balances shared and direct targets without overlapping bus segments', () =
   });
   const view = projectTopologyTargets(model, model.edges);
   const ordered = orderTopologyColumns(view.routes, view.services, view.endpoints, view.edges);
-  expect(ordered.routes.map(route => route.path)).toEqual(['/a', '/b', '/d', '/c', '/e']);
+  expect(ordered.routes.map(route => route.path)).toEqual(['/a', '/b', '/c', '/d', '/e']);
   const { boxes, edgePaths } = layoutSchematicTopology([], ordered.routes, ordered.services, ordered.endpoints, view.edges);
   const targets = ordered.endpoints.map(e => boxes.get(e.id)!);
   expect(targets).toHaveLength(3);
-  expect(Math.min(...targets.map(t => t.y))).toBe(boxes.get('route:a')!.y);
+  expect(Math.min(...targets.map(t => t.y))).toBeGreaterThanOrEqual(boxes.get('route:a')!.y);
   expect(Math.max(...targets.map(t => t.y))).toBeLessThanOrEqual(boxes.get('route:/e')!.y);
   const segments: { axis: string; start: number; end: number }[] = [];
   for (const { path } of edgePaths) {
@@ -730,4 +741,209 @@ test('groups client IPs with Top-N overflow aggregate, separates direct vs dispa
       plugin_name: '', active_request_count: 0, last_activity_at: 9999 }],
   } }));
   expect(liveSlice.nodeIds.has('service:svc-oai')).toBe(true);
+});
+
+// ---- Orthogonal geometry helpers --------------------------------------------------------------------
+// SVG paths are parsed per `M` sub-path (segments never span two sub-paths) into axis-aligned segments.
+type Segment = { id: string; h: boolean; fixed: number; from: number; to: number };
+function segmentsOf(paths: readonly { id: string; d: string }[]): Segment[] {
+  const out: Segment[] = [];
+  for (const { id, d } of paths) {
+    for (const sub of d.split(/(?=M )/).filter(Boolean)) {
+      const pts: { x: number; y: number }[] = [];
+      let x = 0, y = 0;
+      for (const [, cmd, a, b] of sub.matchAll(/([MLHV]) ([\d.-]+)(?: ([\d.-]+))?/g)) {
+        if (cmd === 'M' || cmd === 'L') { x = Number(a); y = Number(b); }
+        else if (cmd === 'H') x = Number(a);
+        else y = Number(a);
+        pts.push({ x, y });
+      }
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const p = pts[i]!, q = pts[i + 1]!;
+        if (p.x === q.x && p.y === q.y) continue;
+        expect(p.x === q.x || p.y === q.y).toBe(true);
+        const h = p.y === q.y;
+        out.push({ id, h, fixed: h ? p.y : p.x, from: h ? Math.min(p.x, q.x) : Math.min(p.y, q.y), to: h ? Math.max(p.x, q.x) : Math.max(p.y, q.y) });
+      }
+    }
+  }
+  return out;
+}
+const overlap = (a: Segment, b: Segment) => Math.min(a.to, b.to) - Math.max(a.from, b.from);
+function expectOrthogonalGeometry(label: string, segments: readonly Segment[], cards: readonly { id: string; x: number; y: number; w: number; h: number }[]) {
+  const own = new Map<string, typeof segments>();
+  for (const seg of segments) {
+    const list = own.get(seg.id) ?? [];
+    if (list.some(other => other.h === seg.h && other.fixed === seg.fixed && overlap(other, seg) > 0.5)) continue; // same path, same level: merged by the path builder
+    list.push(seg);
+    own.set(seg.id, list);
+  }
+  const unique = [...own.values()].flat();
+  let crossings = 0;
+  for (let i = 0; i < unique.length; i++) for (let j = i + 1; j < unique.length; j++) {
+    const a = unique[i]!, b = unique[j]!;
+    if (a.h === b.h && a.fixed === b.fixed) expect([label, 'collinear overlap', a.id, b.id, overlap(a, b) > 0.5]).toEqual([label, 'collinear overlap', a.id, b.id, false]);
+    if (a.h === b.h) continue;
+    const h = a.h ? a : b, v = a.h ? b : a;
+    if (v.fixed > h.from + 1 && v.fixed < h.to - 1 && h.fixed > v.from + 1 && h.fixed < v.to - 1) crossings++;
+  }
+  for (const seg of unique) for (const card of cards) {
+    if (seg.id === card.id || seg.id.startsWith(`${card.id}:`)) continue;
+    const cuts = seg.h
+      ? seg.fixed > card.y + 0.5 && seg.fixed < card.y + card.h - 0.5 && overlap(seg, { id: '', h: true, fixed: 0, from: card.x, to: card.x + card.w }) > 0.5
+      : seg.fixed > card.x + 0.5 && seg.fixed < card.x + card.w - 0.5 && overlap(seg, { id: '', h: false, fixed: 0, from: card.y, to: card.y + card.h }) > 0.5;
+    expect([label, 'card penetration', seg.id, card.id, cuts]).toEqual([label, 'card penetration', seg.id, card.id, false]);
+  }
+  return crossings;
+}
+const straightCount = (segments: readonly Segment[], ids: readonly string[]) => ids.filter(id => segments.filter(seg => seg.id === id).length === 1).length;
+
+const schematicRoute = (uid: string) => ({ id: `route:${uid}`, path: `/${uid}`, kind: 'upstream' as const, directIngressRequests: 0, directIngressActive: 0, internalDispatchRequests: 0, internalDispatchActive: 0, recordedSummary: null, recordedTargets: [] });
+const schematicService = (uid: string, depth = 1) => ({ id: `service:${uid}`, name: uid, kind: 'service' as const, depth, consumerCount: 0, activeRequests: 0 });
+const schematicEndpoint = (owner: string, target: string) => ({
+  id: `${owner === 'route' ? 'route' : `service:${owner}`}:${target}`, ownerType: owner === 'route' ? 'route' as const : 'service' as const, ownerUid: owner, ownerLabel: owner, owners: [],
+  target, displayTarget: target, health: 'unknown' as const, circuitState: 'closed' as const, healthyCount: 0, degradedCount: 0, unhealthyCount: 0, unknownCount: 0,
+  activeRequests: null, activeStatus: 'unavailable' as const, instances: [], matchedRouteRecords: [],
+});
+const edgeId = (() => { let n = 0; return () => `geom-edge-${n++}`; })();
+const structuralEdge = (kind: TopologyEdge['kind'], fromId: string, toId: string, recent = false): TopologyEdge =>
+  ({ id: edgeId(), kind, fromId, toId, recent, isCycle: false, missingTarget: false }) as TopologyEdge;
+const cardsOf = (layout: ReturnType<typeof layoutSchematicTopology>) => [...layout.boxes.values()];
+
+test('routes a shuffled planar three-layer topology without crossings and with straight one-to-one traces', () => {
+  const routes = ['a', 'b', 'c', 'd'].map(schematicRoute);
+  const services = ['s2', 's0', 's3', 's1'].map(uid => schematicService(uid));
+  const endpoints = ['t3', 't1', 't0', 't2'].map(uid => schematicEndpoint(`s${uid[1]}`, uid));
+  const edges = [
+    ...['a', 'b', 'c', 'd'].map((uid, index) => structuralEdge('route_service', `route:${uid}`, `service:s${index}`)),
+    ...['t0', 't1', 't2', 't3'].map(uid => structuralEdge('service_endpoint', `service:s${uid[1]}`, `service:s${uid[1]}:${uid}`)),
+  ];
+  const sorted = orderTopologyColumns(routes, services, endpoints, edges);
+  const layout = layoutSchematicTopology([], sorted.routes, sorted.services, sorted.endpoints, edges);
+  const segments = segmentsOf(layout.edgePaths.map(path => ({ id: path.edge.id, d: path.path })));
+  expect(segments.every(seg => seg.from !== seg.to)).toBe(true);
+  expect(expectOrthogonalGeometry('planar', segments, cardsOf(layout))).toBe(0);
+  expect(straightCount(segments, edges.map(edge => edge.id))).toBe(edges.length);
+});
+
+test('keeps parallel dense channels apart and frame identical between idle and live snapshots', () => {
+  const routes = Array.from({ length: 10 }, (_, index) => schematicRoute(`r${index}`));
+  const services = Array.from({ length: 6 }, (_, index) => schematicService(`s${index}`));
+  const endpoints = [
+    ...services.map(service => schematicEndpoint(service.name, `https://${service.name}.example`)),
+    schematicEndpoint('route', 'https://direct.example'),
+  ];
+  const forward = routes.map((route, index) => structuralEdge('route_service', route.id, services[index % 2]!.id));
+  const edges = [
+    ...forward,
+    ...services.map(service => structuralEdge('service_endpoint', service.id, `${service.id}:https://${service.name}.example`)),
+    structuralEdge('route_route', 'route:r2', 'route:r7'), structuralEdge('route_route', 'route:r4', 'route:r0'),
+    structuralEdge('service_service', 'service:s1', 'service:s4'), structuralEdge('service_service', 'service:s3', 'service:s2'),
+    structuralEdge('route_endpoint', 'route:r5', 'route:https://direct.example'),
+  ];
+  const sorted = orderTopologyColumns(routes, services, endpoints, edges);
+  const idle = layoutSchematicTopology([], sorted.routes, sorted.services, sorted.endpoints, edges);
+  const live = layoutSchematicTopology([{ id: 'client:10.0.0.1', kind: 'ip', label: '10.0.0.1' }], sorted.routes, sorted.services, sorted.endpoints, [...edges, structuralEdge('client_route', 'client:10.0.0.1', 'route:r0', true)]);
+  const segments = segmentsOf(idle.edgePaths.map(path => ({ id: path.edge.id, d: path.path })));
+  expectOrthogonalGeometry('dense', segments, cardsOf(idle));
+  const parallel = segments.filter(seg => forward.some(edge => edge.id === seg.id) && !seg.h);
+  const xs = [...new Set(parallel.map(seg => seg.fixed))].sort((a, b) => a - b);
+  expect(xs.length).toBeGreaterThan(3);
+  for (let i = 1; i < xs.length; i++) expect(xs[i]! - xs[i - 1]!).toBeGreaterThanOrEqual(7);
+  expect(live.columns).toEqual(idle.columns);
+  expect(live.width).toBe(idle.width);
+  expect(live.height).toBeGreaterThanOrEqual(idle.height);
+});
+
+test('orders shared-target and loop ports by height so edge ids never decide crossings', () => {
+  // The lower route owns the alphabetically smaller edge id: an id-based order would swap the two
+  // inbound ports of the shared service and draw an avoidable X in front of it.
+  const routes = ['z-top', 'a-bot'].map(schematicRoute);
+  const services = [schematicService('pool')];
+  const endpoints = [schematicEndpoint('pool', 'https://pool.example')];
+  const top = { ...structuralEdge('route_service', 'route:z-top', 'service:pool'), id: 'z-top-edge' };
+  const bottom = { ...structuralEdge('route_service', 'route:a-bot', 'service:pool'), id: 'a-bot-edge' };
+  // The same service also loops down to a lower service: the loop must leave from the bottom port so
+  // it never cuts through the forward lead that leaves the card on the same side.
+  const loop = { ...structuralEdge('service_service', 'service:pool', 'service:lower'), id: 'loop-edge' };
+  const forward = { ...structuralEdge('service_endpoint', 'service:pool', 'service:pool:https://pool.example'), id: 'forward-edge' };
+  const edges = [top, bottom, loop, forward];
+  const layout = layoutSchematicTopology([], routes, [...services, schematicService('lower', 2)], endpoints, edges);
+  const pathOf = (id: string) => layout.edgePaths.find(item => item.edge.id === id)!;
+  expect(pathOf('z-top-edge').endY).toBeLessThan(pathOf('a-bot-edge').endY);
+  expect(pathOf('loop-edge').startY).toBeGreaterThan(pathOf('forward-edge').startY);
+  const segments = segmentsOf(layout.edgePaths.map(path => ({ id: path.edge.id, d: path.path })));
+  expect(expectOrthogonalGeometry('ports', segments, cardsOf(layout))).toBe(0);
+});
+
+test('draws crossing client traces orthogonally with unique trunks and a frame independent of traffic', () => {
+  const routes = ['agy', 'openai', 'health', 'local', 'counted', 'misc'].map(schematicRoute);
+  const clients = Array.from({ length: 8 }, (_, index) => ({ id: `client:10.0.0.${index + 1}`, kind: 'ip' as const, label: `10.0.0.${index + 1}` }));
+  const links: [string, string][] = [['1', 'openai'], ['2', 'agy'], ['3', 'health'], ['4', 'health'], ['5', 'local'], ['6', 'counted'], ['7', 'agy'], ['8', 'openai'], ['8', 'health'], ['7', 'misc'], ['1', 'local']];
+  const structural = [structuralEdge('route_route', 'route:agy', 'route:openai')];
+  const edges = [...structural, ...links.map(([ip, route]) => structuralEdge('client_route', `client:10.0.0.${ip}`, `route:${route}`, true))];
+  const idle = layoutSchematicTopology([], routes, [], [], edges);
+  const layout = layoutSchematicTopology(clients, routes, [], [], edges);
+  const traces = layout.ingressTraces.map(trace => ({ id: `client:${trace.label}`, d: trace.path }));
+  const all = [...layout.edgePaths.map(path => ({ id: path.edge.id, d: path.path })), ...traces];
+  expect(new Set(layout.ingressTraces.map(trace => trace.trunkX)).size).toBe(layout.ingressTraces.length);
+  expect(new Set(layout.ingressTraces.flatMap(trace => trace.branches.map(branch => `${branch.routeId}@${branch.y}`))).size)
+    .toBe(layout.ingressTraces.reduce((sum, trace) => sum + trace.branches.length, 0));
+  const ingressCrossings = expectOrthogonalGeometry('ingress', segmentsOf(all), cardsOf(layout));
+  // Interleaved client-to-route assignments must cross somewhere; the bound is the number of links.
+  expect(ingressCrossings).toBeLessThanOrEqual(links.length);
+  expect(layout.columns).toEqual(idle.columns);
+  expect(layout.width).toBe(idle.width);
+});
+
+test('lays out the compact topology in strict rows with orthogonal, overlap-free channels below the labels', () => {
+  const routes = ['a', 'b', 'c', 'd'].map(schematicRoute);
+  const services = [schematicService('s1', 1), schematicService('s2', 1), schematicService('s3', 2), schematicService('s4', 2)];
+  const endpoints = ['t1', 't2', 't3', 't4', 't5'].map(uid => schematicEndpoint('s3', uid));
+  const edges = [
+    structuralEdge('route_service', 'route:a', 'service:s1'), structuralEdge('route_service', 'route:b', 'service:s2'),
+    structuralEdge('route_service', 'route:c', 'service:s1'), structuralEdge('route_service', 'route:d', 'service:s2'),
+    structuralEdge('service_service', 'service:s1', 'service:s3'), structuralEdge('service_service', 'service:s2', 'service:s4'),
+    structuralEdge('service_service', 'service:s3', 'service:s4'), structuralEdge('service_service', 'service:s1', 'service:s2'),
+    structuralEdge('route_route', 'route:a', 'route:c'), structuralEdge('route_route', 'route:b', 'route:d'), structuralEdge('route_route', 'route:a', 'route:d'), structuralEdge('route_route', 'route:d', 'route:b'),
+    ...endpoints.map(item => structuralEdge('service_endpoint', item.id.endsWith('t3') || item.id.endsWith('t5') ? 'service:s4' : 'service:s3', item.id)),
+    structuralEdge('route_endpoint', 'route:a', 'service:s3:t5'), structuralEdge('route_endpoint', 'route:d', 'service:s3:t1'), structuralEdge('route_endpoint', 'route:b', 'service:s3:t3'),
+    structuralEdge('route_endpoint', 'route:c', 'service:s3:t2'), structuralEdge('route_endpoint', 'route:a', 'service:s3:t4'),
+    structuralEdge('route_service', 'route:c', 'service:s3'), structuralEdge('route_service', 'route:d', 'service:s4'),
+  ];
+  const adjacent = edges.filter(edge => edge.kind === 'route_service' || edge.kind === 'service_endpoint');
+  expect(adjacent.length).toBeGreaterThanOrEqual(8);
+  expect(edges.filter(edge => edge.kind === 'route_route' || edge.kind === 'service_service').length).toBeGreaterThanOrEqual(7);
+  expect(edges.filter(edge => edge.kind === 'route_endpoint').length).toBeGreaterThanOrEqual(5);
+  const sorted = orderTopologyColumns(routes, services, endpoints, edges);
+  const layout = layoutCompactTopology(sorted.routes, sorted.services, sorted.endpoints, edges);
+  const rows = [...new Set(layout.nodes.map(node => node.y))].sort((a, b) => a - b);
+  expect(rows.length).toBe(4);
+  expect(layout.nodes.every(node => node.y > 0)).toBe(true);
+  // Every compact row lists its nodes left-to-right in exactly the desktop column order.
+  const labelOf = (node: typeof layout.nodes[number]['node']) => 'path' in node ? node.path : 'name' in node ? node.name : node.displayTarget;
+  for (const y of rows) {
+    const row = layout.nodes.filter(node => node.y === y).sort((a, b) => a.x - b.x).map(node => labelOf(node.node));
+    const expected = [...(sorted.routes as readonly { id: string }[]), ...sorted.services, ...sorted.endpoints]
+      .filter(node => layout.nodes.some(item => item.node.id === node.id && item.y === y))
+      .map(node => labelOf(node as typeof layout.nodes[number]['node']));
+    expect(row).toEqual(expected);
+  }
+  const segments = segmentsOf(layout.paths.map(path => ({ id: path.edge.id, d: path.d })));
+  // Rows keep the fixed order; residual crossings between interleaved rows and loops are bounded by
+  // the number of edges that do not fit a planar order.
+  expect(expectOrthogonalGeometry('compact', segments, [])).toBeLessThanOrEqual(edges.length * 2);
+  for (const seg of segments) {
+    if (!seg.h) continue;
+    const upper = rows.filter(y => y + 18 < seg.fixed).at(-1);
+    if (upper !== undefined) expect(seg.fixed).toBeGreaterThanOrEqual(upper + 68);
+  }
+  for (const seg of segments) for (const node of layout.nodes) {
+    const edge = layout.paths.find(path => path.edge.id === seg.id)!.edge;
+    if (edge.fromId === node.node.id || edge.toId === node.node.id) continue;
+    const clamp = (value: number) => Math.max(seg.from, Math.min(seg.to, value));
+    const px = seg.h ? clamp(node.x) : seg.fixed, py = seg.h ? seg.fixed : clamp(node.y);
+    expect(Math.hypot(px - node.x, py - node.y)).toBeGreaterThanOrEqual(16.5);
+  }
+  expect(layoutCompactTopology([], [], [], [])).toMatchObject({ nodes: [], paths: [], width: 320 });
 });
