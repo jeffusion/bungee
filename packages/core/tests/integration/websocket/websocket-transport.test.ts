@@ -7,7 +7,7 @@ import type { WebSocketMessageView, WebSocketSessionMetrics } from '../../../src
 import type { LogExecutionCause, RequestLogTransportFacts } from '../../../src/gateway/request-log-contracts';
 import {
   createWebSocketBridge, createWebSocketMessageView, isWebSocketUpgradeRequest, validateWebSocketRequest,
-  type WebSocketBridge, type WebSocketBridgeOptions, type WebSocketUpgradeOptions,
+  type WebSocketBridge, type WebSocketBridgeData, type WebSocketBridgeOptions, type WebSocketUpgradeOptions,
 } from '../../../src/websocket';
 
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
@@ -430,8 +430,14 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     const up = await upstream({ connected: (socket) => { producer = socket; } });
     const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
     const sent: number[] = [];
+    // The queue state is only trustworthy at the synchronous send callback: macOS
+    // loopback can drain the first queued frame before a 5 ms poll observes it.
+    let queuedBeforeDrain = false;
     const gate = gateway(up.url, {}, {
-      onDownstreamMessage(_message, sequence) { sent.push(sequence); },
+      onDownstreamMessage(_message, sequence) {
+        sent.push(sequence);
+        if ((facts.at(-1)?.deliveredThrough ?? 0) < sequence) queuedBeforeDrain = true;
+      },
       onDownstreamTransport(value) { facts.push(value); },
     }); const socket = await client(gate.url);
     const received: number[] = [];
@@ -443,7 +449,7 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
       payload.writeUInt32BE(index, 0); producer!.send(Buffer.from(payload));
     }
     await until(() => gate.bridge.stats.downstreamBackpressureEvents > 0);
-    expect(facts.at(-1)?.deliveredThrough ?? 0).toBeLessThan(sent.length);
+    expect(queuedBeforeDrain).toBe(true);
     expect(gate.bridge.stats.bufferedBytes).toBeLessThanOrEqual(gate.bridge.limits.maxBufferedBytes);
     socket.resume(); await until(() => received.length === 8, 5000);
     expect(received).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
@@ -454,6 +460,70 @@ describe('bounded WebSocket bridge with the real npm ws client', () => {
     const done = closed(socket); socket.close(1000); await done;
     await until(() => facts.at(-1)?.closeCode === 1000);
     expect(facts.at(-1)?.deliveredThrough).toBe(deliveredThrough);
+    const states = facts.map(({ delivery, deliveredThrough, code, closeCode }) => JSON.stringify([delivery, deliveredThrough, code, closeCode]));
+    expect(states.every((state, index) => state !== states[index - 1])).toBe(true);
+  });
+
+  test('queued -1 downstream sends hold deliveredThrough until bufferedAmount drains to zero without resending', async () => {
+    let producer: WebSocket | undefined;
+    const up = await upstream({ connected: (socket) => { producer = socket; } });
+    const bridge = createWebSocketBridge({ closeTimeoutMs: 100, handshakeTimeoutMs: 1000 });
+    const facts: Array<Extract<RequestLogTransportFacts, { transportType: 'websocket' }>> = [];
+    const sent: number[] = [];
+    const upgrade = new Request('http://localhost/proxy', { headers: {
+      Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    } });
+    let data!: WebSocketBridgeData;
+    const pending = await bridge.upgrade(upgrade, { upgrade(_request: Request, input: { data: WebSocketBridgeData }) { data = input.data; return true; } }, {
+      url: up.url, headers: upgrade.headers,
+      onDownstreamMessage(_message, sequence) { sent.push(sequence); },
+      onDownstreamTransport(value) { facts.push(value); },
+    });
+    expect(pending).toBeUndefined();
+    let sendStatus = -1; let buffered = 64;
+    const socketSent: string[] = [];
+    const socket = {
+      data, readyState: 1, getBufferedAmount: () => buffered,
+      send(message: string) { socketSent.push(message); return sendStatus; },
+      close() { this.readyState = 3; }, terminate() { this.readyState = 3; },
+    } as unknown as Bun.ServerWebSocket<WebSocketBridgeData>;
+    bridge.websocket.open!(socket);
+    cleanups.push(async () => {
+      if (socket.readyState === 1) bridge.websocket.close!(socket, 1000, 'fixture done');
+      await bridge.stop();
+    });
+
+    await until(() => producer !== undefined);
+    producer!.send('first');
+    await until(() => sent.length === 1);
+    expect(bridge.stats.downstreamBackpressureEvents).toBe(1);
+    expect(bridge.stats.bufferedBytes).toBe(64);
+    expect(socketSent).toEqual(['first']);
+    expect(facts.at(-1)).toMatchObject({ delivery: 'accepted' });
+    expect(facts.at(-1)?.deliveredThrough).toBeUndefined();
+
+    // A drain while native bytes are still buffered must not confirm delivery.
+    bridge.websocket.drain!(socket);
+    expect(bridge.stats.downstreamDrainEvents).toBe(1);
+    expect(facts.at(-1)?.deliveredThrough).toBeUndefined();
+    expect(socketSent).toEqual(['first']);
+
+    buffered = 0; sendStatus = 6;
+    bridge.websocket.drain!(socket);
+    expect(bridge.stats.downstreamDrainEvents).toBe(2);
+    expect(bridge.stats.bufferedBytes).toBe(0);
+    expect(facts.at(-1)?.deliveredThrough).toBe(1);
+    expect(socketSent).toEqual(['first']);
+
+    producer!.send('second');
+    await until(() => sent.length === 2);
+    expect(sent).toEqual([1, 2]);
+    expect(socketSent).toEqual(['first', 'second']);
+    expect(facts.at(-1)?.deliveredThrough).toBe(2);
+
+    bridge.websocket.close!(socket, 1000, 'done');
+    await until(() => bridge.stats.connections === 0);
+    expect(facts.at(-1)).toMatchObject({ deliveredThrough: 2, closeCode: 1000 });
     const states = facts.map(({ delivery, deliveredThrough, code, closeCode }) => JSON.stringify([delivery, deliveredThrough, code, closeCode]));
     expect(states.every((state, index) => state !== states[index - 1])).toBe(true);
   });
