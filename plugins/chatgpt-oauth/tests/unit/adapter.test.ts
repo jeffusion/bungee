@@ -260,7 +260,7 @@ describe('ChatGPT OAuth adapter', () => {
     expect(manifest.capabilities).not.toContain('sandboxUiExtension');
     expect(manifest.ui?.components).toContainEqual({ name: 'ChatgptAccountsPage', entry: 'ui/AccountsPage.svelte' });
     expect(manifest.contributes?.navigation).toContainEqual({ label: 'ui.accountsPageTitle', path: '/accounts',
-      component: 'ChatgptAccountsPage', target: 'header', icon: 'manage_accounts' });
+      component: 'ChatgptAccountsPage', layout: 'standalone', target: 'header', icon: 'manage_accounts' });
     expect(manifest.contributes?.nativeSettingsComponent).toBeUndefined();
     expect(manifest.contributes?.settings).toBeUndefined();
     expect(manifest.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedHeaderNames)

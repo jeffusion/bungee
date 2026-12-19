@@ -236,3 +236,100 @@ export function usageState(row, busy = false, notice = '') {
     if (usage.state !== 'fresh' || resetCredits.state !== 'fresh' || !windows.length || windows.some(window => !(typeof window?.usedPercent === 'number' && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100)) || creditCount(row) === undefined) return 'partial';
     return 'fresh';
   }
+
+/**
+ * Authoritative reset-credit count for a usage snapshot. Fresh data wins over stale; the
+ * dedicated reset-credit resource wins over the usage resource's count. Undefined means
+ * no count was ever received.
+ * @param {ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}} snapshot
+ */
+export function authoritativeCreditCount(snapshot) {
+  if (!snapshot || !('usage' in snapshot)) return undefined;
+  const sources = [
+    [snapshot.resetCredits, 'fresh'], [snapshot.usage, 'fresh'],
+    [snapshot.resetCredits, 'stale'], [snapshot.usage, 'stale'],
+  ];
+  for (const [section, state] of sources) {
+    if (section.state === state && section.value?.availableCount !== undefined) return section.value.availableCount;
+  }
+  return undefined;
+}
+/**
+ * Whether the count is last-known rather than current: the account is no longer eligible for
+ * usage queries, or only stale data carries a count.
+ * @param {ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}} snapshot
+ * @param {{status: string, authType?: string}} [account]
+ */
+export function creditCountIsStale(snapshot, account) {
+  if (!snapshot || !('usage' in snapshot)) return false;
+  if (account && !canQueryUsage(account) && (snapshot.usage.value || snapshot.resetCredits.value)) return true;
+  if (snapshot.resetCredits.state === 'fresh' && snapshot.resetCredits.value?.availableCount !== undefined) return false;
+  if (snapshot.usage.state === 'fresh' && snapshot.usage.value?.availableCount !== undefined) return false;
+  if (snapshot.resetCredits.state === 'stale' && snapshot.resetCredits.value?.availableCount !== undefined) return true;
+  return snapshot.usage.state === 'stale' && snapshot.usage.value?.availableCount !== undefined;
+}
+const attentionUsageStates = new Set(['failed', 'refreshFailed', 'stale', 'expired', 'partialExpired']);
+/**
+ * An account needs attention when it cannot serve, when an automatic reset is waiting for
+ * explicit resolution, or when its quota data is degraded.
+ * @param {ReturnType<typeof accountSummary>} account
+ * @param {ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}} snapshot
+ * @param {boolean} [requestFailed]
+ * @param {boolean} [hasPendingReset]
+ * @param {number} [now]
+ */
+export function accountNeedsAttention(account, snapshot, requestFailed = false, hasPendingReset = false, now = Date.now()) {
+  if (!account || !account.available || account.status !== 'active') return true;
+  if (hasPendingReset) return true;
+  if (account.authType === 'siwc' || !canQueryUsage(account) || !snapshot || !('usage' in snapshot)) return false;
+  if (attentionUsageStates.has(usageDisplayState(snapshot, requestFailed, now))) return true;
+  return attentionUsageStates.has(resetCardDisplayState(snapshot, requestFailed));
+}
+/**
+ * Telemetry for the account page header strip.
+ * @param {ReturnType<typeof accountSummary>[]} accounts
+ * @param {Record<string, ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}>} usageByAccount
+ * @param {Record<string, boolean>} usageErrors
+ * @param {Record<string, unknown>} pendingResetByAccount
+ * @param {number} [now]
+ */
+export function summarizeAccounts(accounts, usageByAccount, usageErrors, pendingResetByAccount, now = Date.now()) {
+  const summary = { total: accounts.length, available: 0, attention: 0, codexCount: 0, siwcCount: 0,
+    totalResetCredits: 0, hasCreditData: false, pendingResetCount: 0, autoResetActiveCount: 0 };
+  for (const account of accounts) {
+    if (account.authType === 'siwc') summary.siwcCount++;
+    else {
+      summary.codexCount++;
+      if (account.autoResetCredits || account.autoResetOnLowBalance) summary.autoResetActiveCount++;
+      const snapshot = usageByAccount[account.id];
+      if (snapshot && account.status === 'active') {
+        const count = authoritativeCreditCount(snapshot);
+        if (count !== undefined) { summary.totalResetCredits += count; summary.hasCreditData = true; }
+      }
+    }
+    const pending = pendingResetByAccount[account.id];
+    if (pending) summary.pendingResetCount++;
+    if (account.available) summary.available++;
+    if (accountNeedsAttention(account, usageByAccount[account.id], !!usageErrors[account.id], !!pending, now)) summary.attention++;
+  }
+  return summary;
+}
+/**
+ * Combine a free-text query with status and sign-in filters. The query matches label,
+ * email and plan case-insensitively.
+ * @param {ReturnType<typeof accountSummary>[]} accounts
+ * @param {{query?: string, statusFilter?: 'all'|'available'|'attention', authFilter?: 'all'|'codex'|'siwc'}} filters
+ * @param {{usageByAccount: Record<string, ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}>,
+ *   usageErrors: Record<string, boolean>, pendingResetByAccount: Record<string, unknown>, now?: number}} state
+ */
+export function filterAccounts(accounts, { query = '', statusFilter = 'all', authFilter = 'all' } = {}, state) {
+  const needle = query.trim().toLowerCase();
+  return accounts.filter(account => {
+    if (authFilter !== 'all' && account.authType !== authFilter) return false;
+    if (needle && ![account.label, account.email, account.plan].some(field => typeof field === 'string' && field.toLowerCase().includes(needle))) return false;
+    if (statusFilter === 'all') return true;
+    const needs = accountNeedsAttention(account, state.usageByAccount[account.id], !!state.usageErrors[account.id],
+      !!state.pendingResetByAccount[account.id], state.now);
+    return statusFilter === 'attention' ? needs : !needs;
+  });
+}
