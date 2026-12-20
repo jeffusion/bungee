@@ -28,11 +28,10 @@ broker = new WorkerPeerBroker({services:host, credential:deriveWorkerSupervision
 const registry = new ScopedPluginRegistry(process.cwd(),host);
 const provider = createWorkerPluginControlPeerProvider();
 const routes = ['/oauth-a/responses','/oauth-b/responses'];
-const binding = {plugin:'chatgpt-oauth',contributionId:'chatgpt',bindingId:facts.bindingId,bindingOptions:{accountRef:'forged-worker-options'}};
+const binding = {plugin:'chatgpt-oauth',provider:'chatgpt-account',profile:'codex',ref:'forged-worker-ref'};
 const attempt = {revision:1,endpointId:facts.endpointId,attemptId:crypto.randomUUID()};
 const signal = new AbortController().signal;
-const plugin = {id:facts.bindingId,name:'chatgpt-oauth',path:new URL('../../plugins/chatgpt-oauth/server/index.ts',import.meta.url).pathname,enabled:true,options:binding.bindingOptions};
-const config = {plugins:[],services:[{id:'shared-oauth',name:'shared-oauth',endpoints:[{id:facts.endpointId,target:'https://chatgpt.com',weight:100,priority:1,plugins:[plugin],managedBy:{plugin:binding.plugin,contributionId:binding.contributionId,bindingId:binding.bindingId}}]}],routes:routes.map(path=>({path,service_references:[{id:`reference-${path}`,position:0,service_id:'shared-oauth',weight:100,priority:1,is_disabled:false}],path_rewrite:{'^/oauth-[ab]':''},timeouts:{request_ms:5000}}))} as any;
+const config = {plugins:[],services:[{id:'shared-oauth',name:'shared-oauth',endpoints:[{id:facts.endpointId,target:'https://chatgpt.com',weight:100,priority:1,plugins:[],provider:binding}]}],routes:routes.map(path=>({path,service_references:[{id:`reference-${path}`,position:0,service_id:'shared-oauth',weight:100,priority:1,is_disabled:false}],path_rewrite:{'^/oauth-[ab]':''},timeouts:{request_ms:5000}}))} as any;
 const originalFetch = global.fetch;
 let upstream: ReturnType<typeof Bun.serve> | undefined;
 let ingress: ReturnType<typeof Bun.serve> | undefined;
@@ -57,7 +56,7 @@ try {
     ambiguous:await refusal(()=>registry.invokeBoundControl(binding,attempt,'getCredential',{},signal)),
     missing:await refusal(()=>registry.runWithRequestLeases(new Map(),()=>registry.invokeBoundControl(binding,attempt,'getCredential',{},signal))),
     multiple:await refusal(()=>registry.runWithRequestLeases(new Map([...leases[0]!,...leases[1]!]),()=>registry.invokeBoundControl(binding,attempt,'getCredential',{},signal))),
-    binding:await refusal(()=>registry.runWithRequestLeases(leases[0]!,()=>registry.invokeBoundControl({...binding,bindingId:crypto.randomUUID()},attempt,'getCredential',{},signal))),
+    binding:await refusal(()=>registry.runWithRequestLeases(leases[0]!,()=>registry.invokeBoundControl({...binding,ref:'wrong-provider-ref'},attempt,'getCredential',{},signal))),
     endpoint:await refusal(()=>registry.runWithRequestLeases(leases[0]!,()=>registry.invokeBoundControl(binding,{...attempt,endpointId:crypto.randomUUID()},'getCredential',{},signal))),
     wrongProof:await refusal(()=>registry.runWithRequestLeases(new Map([[`${owners[0]!.pluginName}\0${owners[0]!.scopeKey}`,leases[1]!.values().next().value!]]),()=>registry.invokeBoundControl(binding,attempt,'getCredential',{},signal))),
     forgedPayload:await refusal(()=>registry.runWithRequestLeases(leases[0]!,()=>registry.invokeBoundControl(binding,attempt,'getCredential',{accountRef:'forged'},signal))),
