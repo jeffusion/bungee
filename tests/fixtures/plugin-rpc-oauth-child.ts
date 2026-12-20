@@ -18,8 +18,8 @@ const registry = new ScopedPluginRegistry(process.cwd(),host);
 registry.setServiceDependencies(graph.declarations());
 try {
   broker.start(); await broker.waitUntilDirectoryLoaded({timeoutMs:5000});
-  await registry.createInstance({type:'upstream',routeId:'/oauth-peer',upstreamId:facts.endpointId}, {id:facts.bindingId,name:'chatgpt-oauth',path:new URL('../../plugins/chatgpt-oauth/server/index.ts',import.meta.url).pathname,enabled:true,options:{accountRef:'forged-worker-options'}} as any);
-  const binding={plugin:'chatgpt-oauth',contributionId:'upstream',bindingId:facts.bindingId,bindingOptions:{accountRef:'forged-worker-options'}};
+  const binding={plugin:'chatgpt-oauth',provider:'chatgpt-account',profile:'codex',ref:'forged-worker-ref'};
+  await registry.createInstance({type:'upstream',routeId:'/oauth-peer',upstreamId:facts.endpointId}, {name:'chatgpt-oauth',path:new URL('../../plugins/chatgpt-oauth/server/index.ts',import.meta.url).pathname,enabled:true} as any, undefined, binding);
   const attempt={revision:1,endpointId:facts.endpointId,attemptId:crypto.randomUUID()};
   const signal=new AbortController().signal;
   const owner=registry.getBoundControlOwners('/oauth-peer',facts.endpointId)[0]!;

@@ -28,7 +28,7 @@ test('a real worker binding consumes its global OAuth provider over typed peer R
   let projected=0;
   broker=new ControlPeerBroker({services:host,instance:()=>worker.master_generation,authority:()=>authority,catalog:()=>catalog,resolvePeer:identity=>Object.entries(worker).every(([key,value])=>(identity as any)[key]===value)?{credential,activatedPlugins:['chatgpt-oauth'],configurationTarget:{revision:1,content_hash:catalog,plugin_catalog_hash:catalog}}:null,projectInvocation:async(identity,metadata,signal)=>{
     expect(identity).toEqual(worker);expect(metadata.caller.subject).toBe(`chatgpt-oauth@upstream:/oauth-peer#${endpointId}`);expect(metadata.caller.scope).toBe('binding');expect(metadata.host).toMatchObject({kind:'bound',revision:1,endpointId});projected++;
-    return {binding:{plugin:'chatgpt-oauth',contributionId:'upstream',bindingId,bindingOptions:{accountRef:account.id}},attempt:{attemptId:(metadata.host as any).attemptId,clientStreaming:false,signal,boundClient:{call:async()=>{throw new Error('nested unavailable');}}}};
+    return {binding:{plugin:'chatgpt-oauth',provider:'chatgpt-account',profile:'codex',ref:account.id},attempt:{attemptId:(metadata.host as any).attemptId,clientStreaming:false,signal,boundClient:{call:async()=>{throw new Error('nested unavailable');}}}};
   }});
   const services=host.createContext('chatgpt-oauth','global');
   const lifetime=new AbortController();
@@ -77,7 +77,7 @@ test('two real proxy routes sharing one OAuth endpoint preserve exact caller sco
     projected.push({scope,method:metadata.target.method});
     // Binding authority comes from the trusted control fixture, never the
     // forged worker/client account option or incoming Authorization header.
-    return {binding:{plugin:'chatgpt-oauth',contributionId:'chatgpt',bindingId,bindingOptions:{accountRef:account.id}},attempt:{attemptId:(metadata.host as any).attemptId,clientStreaming:false,signal,boundClient:{call:async()=>{throw new Error('nested unavailable');}}}};
+    return {binding:{plugin:'chatgpt-oauth',provider:'chatgpt-account',profile:'codex',ref:account.id},attempt:{attemptId:(metadata.host as any).attemptId,clientStreaming:false,signal,boundClient:{call:async()=>{throw new Error('nested unavailable');}}}};
   }});
   const services=host.createContext('chatgpt-oauth','global');
   const control=createControl({signal:new AbortController().signal,secretStore:store,storage:{} as any,services,resolveRpcCallee:readHostRpcCalleeFrame});

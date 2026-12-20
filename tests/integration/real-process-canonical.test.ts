@@ -111,10 +111,12 @@ async function makeFixture(root: string, name: string, credentialPort: number): 
       consumes: [{ plugin: 'canonical-plugin', id: credentialContract.id, version: 1, process: 'worker', kind: 'rpc' }] },
     contributes: { api: [
       { path: '/accounts', methods: ['GET'], handler: 'listAccounts', execution: 'control' },
-      { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', execution: 'control' },
-    ], upstreamSources: [{ id: 'canonical', label: 'Canonical', listAccounts: 'listAccounts', createDraft: 'createDraft', credentialPolicy: {
-      allowedOrigins: [`https://127.0.0.1:${credentialPort}`], allowedRequests: [{ pathname: '/managed-proxy', methods: ['GET'] }], allowedHeaderNames: ['x-canonical-token'],
-    } }] }, configSchema: [], metadata: { name: 'canonical-plugin', description: 'canonical', icon: 'test' },
+      { path: '/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control' },
+    ], endpointProviders: [{ id: 'canonical', label: 'Canonical', listEndpoints: 'listEndpoints', profiles: { default: {
+      origin: `https://127.0.0.1:${credentialPort}`, credentialPolicy: {
+        allowedOrigins: [`https://127.0.0.1:${credentialPort}`], allowedRequests: [{ pathname: '/managed-proxy', methods: ['GET'] }], allowedHeaderNames: ['x-canonical-token'],
+      },
+    } } }] }, configSchema: [], metadata: { name: 'canonical-plugin', description: 'canonical', icon: 'test' },
   }));
   await writeFile(join(pluginPath, 'index.js'), `import { existsSync } from 'node:fs';
 export default class CanonicalPlugin {
@@ -133,7 +135,7 @@ export default class CanonicalPlugin {
   };
   return { api: [
   { path: '/accounts', methods: ['GET'], handler: 'listAccounts', invoke: async () => ({ accounts: [] }) },
-  { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', invoke: async () => ({}) },
+  { path: '/endpoints', methods: ['GET'], handler: 'listEndpoints', invoke: async () => ({ items: [] }) },
 ], rpc: [{ name: 'getCredential', handler: 'getCredential', invoke: getCredential }],
  policy: () => ({ version: 0, value: null }),
  start() { context.services.rpc.publish(contract, { getCredential }); }, dispose() {} }; } };
@@ -384,9 +386,9 @@ function aggregate(upstreamPort: number, path = '/proxy', managed = false, manag
     id: '20000000-0000-4000-8000-000000000001', position: 1, target: `http://127.0.0.1:${upstreamPort}`, weight: 100, priority: 1, is_disabled: false, plugins: [],
   };
   const managedEndpoint = {
-    id: '20000000-0000-4000-8000-000000000002', position: 1, target: `https://127.0.0.1:${managedPort}/`, weight: 100, priority: 1, is_disabled: false,
-    managedBy: { plugin: 'canonical-plugin', contributionId: 'canonical', bindingId: '40000000-0000-4000-8000-000000000001' },
-    plugins: [{ id: '40000000-0000-4000-8000-000000000001', position: 1, name: 'canonical-plugin', enabled: true, options: {} }],
+    id: '20000000-0000-4000-8000-000000000002', position: 1, target: `https://127.0.0.1:${managedPort}`, weight: 100, priority: 1, is_disabled: false,
+    provider: { plugin: 'canonical-plugin', provider: 'canonical', profile: 'default', ref: 'canonical-ref-1' },
+    plugins: [],
   };
 
   return {
