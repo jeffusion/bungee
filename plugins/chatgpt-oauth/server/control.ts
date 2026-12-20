@@ -7,8 +7,8 @@ import type {
   ControlPlugin,
   ControlRpcContext,
   CredentialLease,
+  EndpointProviderItem,
   PluginControl,
-  UpstreamDraft,
 } from '@jeffusion/bungee-core/plugin';
 import type { FetchLike, CodexTokenSet } from './oauth';
 import { refreshCodexToken } from './oauth';
@@ -20,7 +20,6 @@ import { AutoResetScheduler, type AutoResetTimer } from './auto-reset';
 
 export const CHATGPT_TARGET = 'https://chatgpt.com';
 export const SIWC_TARGET = 'https://api.openai.com';
-export const CONTROL_HOST_CONTRACT_GAP = 'ControlRpcContext.binding.bindingOptions.accountRef is required and host-resolved; RPC payload is never used as a fallback.';
 
 export interface ControlDependencies extends LoginSessionDependencies { now?: () => number; timeoutMs?: number; autoResetTimer?: AutoResetTimer }
 
@@ -78,6 +77,23 @@ function errorResponse(error: unknown): Response {
   const safe = safeError(error);
   const status = safe.code === 'not_found' ? 404 : safe.code === 'invalid_input' || safe.code === 'request_cancelled' ? 400 : safe.code === 'body_limit' ? 413 : safe.code === 'binding_options_unavailable' ? 501 : 409;
   return jsonResponse({ error: safe.code }, status);
+}
+
+const PROVIDER_ID = 'chatgpt-account';
+
+function providerEndpointItem(account: AccountListItem): EndpointProviderItem {
+  const status = account.status === 'active' || account.status === 'disabled' || account.status === 'reauth_required' ? account.status : 'unavailable';
+  const subtitle = account.identity?.email;
+  return {
+    ref: account.id,
+    label: account.label,
+    ...(subtitle ? { subtitle } : {}),
+    badge: account.authType === 'siwc' ? 'SIWC' : 'Codex',
+    profile: account.authType,
+    available: account.available,
+    status,
+    ...(account.available ? {} : { reason: account.reason ?? (account.status === 'active' ? 'reauth_required' : status) }),
+  };
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -145,12 +161,6 @@ async function readRequestJson(request: Request, requestSignal: AbortSignal, hos
   } finally { reader.releaseLock(); }
   if (!text) return {};
   try { return record(JSON.parse(text)); } catch { throw new ControlError('invalid_input'); }
-}
-
-function accountRefFromBinding(context: ControlRpcContext): string {
-  const value = context.binding.bindingOptions?.accountRef;
-  if (typeof value !== 'string' || value.length < 1 || value.length > 128 || value.trim() !== value) throw new ControlError('binding_options_unavailable');
-  return value;
 }
 
 function lease(account: StoredAccount): CredentialLease {
@@ -291,20 +301,14 @@ class ChatgptControl implements PluginControl {
   }
 
   private async bindingAccount(context: ControlRpcContext): Promise<string> {
-    const id = accountRefFromBinding(context);
-    const source = context.binding.contributionId;
-    if (source === 'chatgpt-siwc') await this.requireKind(id, 'siwc');
-    else if (source === 'chatgpt' || source === 'upstream') await this.requireKind(id, 'codex');
-    else throw new ControlError('source_mismatch');
-    return id;
-  }
-
-  private async draft(context: ControlApiHandlerContext, kind: 'siwc' | 'codex'): Promise<Response> {
-    const body = await this.readJson(context); exactKeys(body, ['accountRef']);
-    const account = await this.requireKind(requiredText(body.accountRef, 128), kind);
-    if (!accountListItem(account).available) throw new ControlError(account.status === 'active' ? 'reauth_required' : account.status);
-    const draft: UpstreamDraft = { target: kind === 'siwc' ? SIWC_TARGET : CHATGPT_TARGET, bindingOptions: { accountRef: account.id } };
-    return jsonResponse(draft);
+    const binding = context.binding;
+    const ref = binding.ref;
+    if (binding.provider !== PROVIDER_ID) throw new ControlError('source_mismatch');
+    if (typeof ref !== 'string' || ref.length < 1 || ref.length > 128 || ref.trim() !== ref) throw new ControlError('binding_options_unavailable');
+    const profile = binding.profile;
+    if (profile !== 'siwc' && profile !== 'codex') throw new ControlError('source_mismatch');
+    await this.requireKind(ref, profile);
+    return ref;
   }
 
   private async credential(id: string, signal: AbortSignal, kind?: 'codex'): Promise<CredentialLease> {
@@ -371,8 +375,10 @@ class ChatgptControl implements PluginControl {
     };
     return [
       { path: '/accounts', methods: ['GET'], handler: 'listAccounts', invoke: invoke(async () => jsonResponse({ accounts: await this.accounts.list() })) },
-      { path: '/accounts/codex', methods: ['GET'], handler: 'listCodexAccounts', invoke: invoke(async () => jsonResponse({ accounts: (await this.accounts.list()).filter(account => account.authType === 'codex') })) },
-      { path: '/accounts/siwc', methods: ['GET'], handler: 'listSiwcAccounts', invoke: invoke(async () => jsonResponse({ accounts: (await this.accounts.list()).filter(account => account.authType === 'siwc') })) },
+      { path: '/provider/endpoints', methods: ['GET'], handler: 'listProviderEndpoints', invoke: invoke(async () => {
+        const items = (await this.accounts.list()).map(providerEndpointItem);
+        return jsonResponse({ items });
+      }) },
       { path: '/accounts/usage', methods: ['GET'], handler: 'getAccountUsage', invoke: invoke(async (context) => {
         const id = this.accountRefQuery(context.request);
         return jsonResponse(await this.usage.get(id, context.requestSignal));
@@ -412,8 +418,6 @@ class ChatgptControl implements PluginControl {
           leadMinutes: body.leadMinutes as number | undefined, lowBalanceEnabled: body.lowBalanceEnabled as boolean | undefined, remainingPercent: body.remainingPercent as number | undefined,
         })) });
       }) },
-      { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', invoke: invoke(context => this.draft(context, 'codex')) },
-      { path: '/accounts/siwc/draft', methods: ['POST'], handler: 'createSiwcDraft', invoke: invoke(context => this.draft(context, 'siwc')) },
       { path: '/login/siwc', methods: ['POST'], handler: 'startSiwcLogin', invoke: invoke(async context => {
         const body = await this.readJson(context); exactKeys(body, ['accountRef']);
         const accountRef = optionalText(body.accountRef, 128);
@@ -524,13 +528,10 @@ export function createControl(context: ControlHostContext, dependencies: Control
 
 export const api = Object.freeze([
   { path: '/accounts', methods: ['GET'], handler: 'listAccounts' },
-  { path: '/accounts/codex', methods: ['GET'], handler: 'listCodexAccounts' },
-  { path: '/accounts/siwc', methods: ['GET'], handler: 'listSiwcAccounts' },
+  { path: '/provider/endpoints', methods: ['GET'], handler: 'listProviderEndpoints' },
   { path: '/accounts/usage', methods: ['GET'], handler: 'getAccountUsage' },
   { path: '/accounts/usage/reset', methods: ['POST'], handler: 'resetAccountUsage' },
   { path: '/accounts/auto-reset', methods: ['POST'], handler: 'setAutoResetCredits' },
-  { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft' },
-  { path: '/accounts/siwc/draft', methods: ['POST'], handler: 'createSiwcDraft' },
   { path: '/login/siwc', methods: ['POST'], handler: 'startSiwcLogin' },
   { path: '/login/device', methods: ['POST'], handler: 'startDeviceLogin' },
   { path: '/login/pkce', methods: ['POST'], handler: 'startPkceLogin' },

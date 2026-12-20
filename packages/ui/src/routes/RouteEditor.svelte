@@ -1,13 +1,12 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { get } from 'svelte/store';
   import { location, pop, querystring } from 'svelte-spa-router';
   import { isEqual, sortBy } from 'lodash-es';
   import { RoutesAPI, RouteStaleError } from '$api/routes';
   import { ConfigurationStaleError, getConfigSnapshot } from '$api/config';
   import { outboundBindings, outboundSample, redactionPlugins, RedactionRuleConflictError, validBindings } from '$api/redaction-commit';
-  import { consumeRouteSourceHandoff, prepareRouteSourceHandoff, RouteSourceHandoffError, type RouteSourceHandoffErrorCode } from '$api/source-handoff';
   import type { ConfigurationRoute, RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import type { Route, Service } from '$api/routes';
   import { ServicesAPI } from '$api/services';
@@ -33,30 +32,17 @@
   import { _ } from '$i18n';
   import { isLoading } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
+  import { listEndpointProviders, loadProviderEndpointIndex, type EndpointProviderIndex } from '$api/endpoint-providers';
   import { v4 as uuidv4 } from 'uuid';
   import { isEditorShortcutBlocked, isModifierPressed } from '$utils/platform';
   import { DEFAULT_REQUEST_MS } from '$utils/route-timeouts';
   import { BSwitch, LoadingIndicator, PanelCard, StatusBadge, StatusDot } from '$components/industrial';
 
   let { params = {} }: { params?: { path?: string } } = $props();
-  const handoffText = (key: string) => $isLoading ? '' : getPluginText(key, 'chatgpt-oauth', $_);
-  const handoffErrorKeys: Record<RouteSourceHandoffErrorCode, string> = {
-    invalid_handoff: 'ui.routeHandoffInvalid',
-    route_changed: 'ui.routeHandoffChanged',
-    unsupported_target: 'ui.routeHandoffUnsupported',
-    source_unavailable: 'ui.routeHandoffSourceUnavailable',
-    account_unavailable: 'ui.routeHandoffAccountUnavailable',
-  };
-  const handoffErrorText = (error: unknown) => {
-    const code = error instanceof RouteSourceHandoffError ? error.code : error === 'invalid_handoff' ? 'invalid_handoff' : null;
-    return handoffText(code ? handoffErrorKeys[code] : 'ui.routeDraftError');
-  };
   const lifetime = new AbortController();
   let baseline = $state.raw<ConfigurationRoute | null>(null);
-  let conflictMessage = $state(''), handoffMessage = $state('');
-  let handoffError = $state.raw<unknown>(null);
+  let conflictMessage = $state('');
   let reloading = $state(false);
-  let handoffDraft = false;
   let editorPath = '';
   const currentEditor = () => !lifetime.signal.aborted && window.location.hash.slice(1).split('?')[0] === editorPath;
 
@@ -64,6 +50,7 @@
   let originalPath = $state('');
   let loading = $state(true);
   let saving = $state(false);
+  let providerIndex = $state.raw<EndpointProviderIndex>(new Map());
   let pluginCatalog = $state.raw<PluginBindingCatalog | null>();
   function reviewPluginName(name: string) {
     const label = pluginCatalog?.schemas[name]?.metadata?.name;
@@ -137,7 +124,7 @@
   $effect(() => {
     const pending = pendingRestore;
     if (!pending) return;
-    if (!currentEditor() || isEditMode || handoffDraft || JSON.stringify(route) !== pending.initialRoute) {
+    if (!currentEditor() || isEditMode || JSON.stringify(route) !== pending.initialRoute) {
       pendingRestore = null;
       return;
     }
@@ -147,7 +134,7 @@
       $_('confirmDialog.restoreDraftTitle'),
       $_('confirmDialog.restoreDraftMessage'),
       () => {
-        if (currentEditor() && !isEditMode && !handoffDraft && JSON.stringify(route) === pending.initialRoute) {
+        if (currentEditor() && !isEditMode && JSON.stringify(route) === pending.initialRoute) {
           route = normalizeRoute(pending.draft);
           pendingRedactionRules = pending.pendingRules;
         }
@@ -318,7 +305,7 @@
         }
         return;
       }
-      toast.show(handoffDraft ? handoffText('ui.routeSaveError') : $_('routeEditor.saveFailed', { values: { error: e.message } }), 'error');
+      toast.show($_('routeEditor.saveFailed', { values: { error: e.message } }), 'error');
     } finally {
       saving = false;
     }
@@ -363,7 +350,7 @@
     pendingRedactionRules = [];
     redactionCatalog = loaded.catalog ?? { rules: [], logRuleIds: [] };
     savedSignature = JSON.stringify({ route, pendingRedactionRules }); baselineReady = true;
-    conflictMessage = ''; handoffMessage = '';
+    conflictMessage = '';
   }
 
   async function reloadRules() {
@@ -408,17 +395,22 @@
     let active = true;
     void loadPluginBindingCatalog().then(result => { if (active) pluginCatalog = result; })
       .catch(() => { if (active) pluginCatalog = null; });
-    return () => { active = false; };
+    // Provider labels are a display concern; a failing provider never blocks the editor.
+    const lifetime = new AbortController();
+    void (async () => {
+      try {
+        const providers = await listEndpointProviders({ enabledOnly: true });
+        if (lifetime.signal.aborted) return;
+        const index = await loadProviderEndpointIndex(providers, lifetime.signal);
+        if (!lifetime.signal.aborted) providerIndex = index;
+      } catch { /* labels fall back to raw refs */ }
+    })();
+    return () => { active = false; lifetime.abort(); };
   });
 
   onMount(async () => {
     const hash = window.location.hash.slice(1), queryStart = hash.indexOf('?');
     editorPath = queryStart < 0 ? hash : hash.slice(0, queryStart);
-    const query = queryStart < 0 ? '' : hash.slice(queryStart + 1);
-    const consumed = consumeRouteSourceHandoff(query);
-    handoffDraft = !!consumed.handoff || !!consumed.error;
-    if (consumed.query !== query) window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${editorPath}${consumed.query ? `?${consumed.query}` : ''}`);
-    if (consumed.error) handoffError = consumed.error;
     window.addEventListener('keydown', handleKeydown);
     window.addEventListener('hashchange', cancelPendingRestoreOnNavigation);
     autoSaveInterval = setInterval(() => autoSaveDraft(), 30000);
@@ -434,11 +426,11 @@
         await loadExistingRoute();
       } catch (e: any) {
         if (!currentEditor()) return;
-        toast.show(handoffDraft ? handoffErrorText(e) : $_('routeEditor.saveFailed', { values: { error: e.message } }), 'error');
+        toast.show($_('routeEditor.saveFailed', { values: { error: e.message } }), 'error');
         pop();
         return;
       }
-    } else if (!handoffDraft) {
+    } else {
       try {
         const draft = localStorage.getItem('bungee-route-draft');
         if (draft) {
@@ -455,38 +447,8 @@
         toast.show(e instanceof Error ? e.message : '无法加载路由配置。', 'error');
       }
     }
-    // A new-route handoff draft is unsaved: baseline the empty initial draft before applying it.
-    if (!isEditMode && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
-    let focusIndex = -1;
-    if (consumed.handoff && (!isEditMode || baseline) && currentEditor()) {
-      const before = JSON.stringify(route);
-      try {
-        const result = await prepareRouteSourceHandoff(JSON.parse(before), consumed.handoff, lifetime.signal);
-        if (!currentEditor()) return;
-        if (JSON.stringify(route) !== before) throw new RouteSourceHandoffError('route_changed');
-        route = normalizeRoute(result.route);
-        focusIndex = result.index;
-        selectSection('target');
-        handoffMessage = handoffText(result.duplicate ? 'ui.routeDraftExisting' : 'ui.routeDraftAdded');
-      } catch (error) {
-        if (currentEditor()) handoffError = error;
-      }
-    }
     if (!currentEditor()) return;
     loading = false;
-    if (focusIndex >= 0) {
-      await tick();
-      if (currentEditor()) {
-        // The list is displayed by priority, while handoff.index refers to the original array.
-        const selected = route.endpoints?.[focusIndex];
-        const visibleIndex = [...(route.endpoints ?? [])].map((endpoint, index) => ({ endpoint, index }))
-          .sort((a, b) => (a.endpoint.priority ?? 1) - (b.endpoint.priority ?? 1))
-          .findIndex(item => item.index === focusIndex);
-        const rows = document.querySelectorAll<HTMLElement>('[data-testid="route-target-section"] [role="listitem"][draggable="true"]');
-        const button = rows[visibleIndex]?.querySelector<HTMLElement>('[data-testid="upstream-edit-button"]');
-        if (selected && button) { button.scrollIntoView({ block: 'center' }); button.focus(); }
-      }
-    }
   });
 
   onDestroy(() => {
@@ -609,8 +571,6 @@
 
       <!-- ===== Content panel ===================================== -->
       <section class="flex-1 min-w-0 space-y-4">
-        {#if handoffMessage}<div role="status" class="border-l-2 border-nexus-500 bg-carbon-800 px-3 py-2 text-sm text-zinc-200" data-testid="route-handoff-notice">{handoffMessage}</div>{/if}
-        {#if handoffError && !$isLoading}<div role="alert" class="border-l-2 border-amber-500 bg-carbon-800 px-3 py-2 text-sm text-amber-300" data-testid="route-handoff-error">{handoffErrorText(handoffError)}</div>{/if}
         {#if conflictMessage}<div role="alert" class="flex flex-wrap items-center gap-3 border-l-2 border-amber-500 bg-carbon-800 px-3 py-2 text-sm text-amber-300" data-testid="route-stale-warning"><span class="flex-1">{conflictMessage}</span><Button variant="ghost" size="sm" disabled={reloading} onclick={requestReload}>{$_('routeEditor.reload')}</Button></div>{/if}
         {#if activeSection === 'match'}
           <PanelCard title={$_('routeEditor.builder.match')} tag="MA-01">
@@ -772,7 +732,7 @@
             </PanelCard>
 
             <PanelCard title={$_('routeEditor.builder.target')} tag="REVIEW">
-              <div class="overflow-x-auto"><ServiceTargets service={route} {services} /></div>
+              <div class="overflow-x-auto"><ServiceTargets service={route} {services} {providerIndex} /></div>
             </PanelCard>
 
             <PanelCard title={$_('routeEditor.builder.response')} tag="REVIEW">

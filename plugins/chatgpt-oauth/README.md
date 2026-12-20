@@ -1,6 +1,6 @@
 # ChatGPT OAuth 插件
 
-插件将 ChatGPT 账号用作 Bungee 的托管上游，提供账号登录、凭据管理、请求适配和额度展示。
+插件将 ChatGPT 账号作为 Bungee 的端点提供方（endpoint provider），提供账号登录、凭据管理、请求适配和额度展示。宿主只保存账号引用，不需要了解 ChatGPT 账号的概念。
 
 ## 账号与凭据
 
@@ -11,20 +11,26 @@
 
 新增账号默认选择 SIWC，重新登录沿用账号所属的认证类型。两种来源分别管理凭据和请求权限，不能互换账号引用。
 
-凭据由插件控制面通过 Bungee 的 SecretStore 保存。服务和路由绑定只保存 `accountRef`，不保存令牌。`accountRef` 必须是无首尾空白、长度不超过 128 的非空字符串。SIWC 使用 `Authorization`；Codex OAuth 使用 `Authorization` 和 `Chatgpt-Account-Id`。插件按凭据到期时间刷新令牌。
+凭据由插件控制面通过 Bungee 的 SecretStore 保存。服务和路由的端点只保存 `endpoint.provider = { plugin: "chatgpt-oauth", provider: "chatgpt-account", profile, ref }`，其中 `ref` 是 `accountRef`，不保存令牌。`accountRef` 必须是无首尾空白、长度不超过 128 的非空字符串。SIWC 使用 `Authorization`；Codex OAuth 使用 `Authorization` 和 `Chatgpt-Account-Id`。插件按凭据到期时间刷新令牌。
 
-## 登录与绑定
+## 登录与挂载
 
 1. 从「用量与预算 → ChatGPT账号」打开独立页面，点击「添加账号」，选择登录方式并点击「开始登录」。已有自定义菜单保留原布局，可在「菜单管理」中调整位置。
 2. SIWC 和 Codex 浏览器登录：打开授权地址，完成授权后，将完整回调 URL 提交到登录窗口。回调必须保留全部查询参数，不能只提交 `code`。
 3. Codex 设备码登录：打开验证地址并输入设备码，等待插件确认授权结果。
-4. 账号保存后，点击「用于服务」或「用于路由」准备上游绑定草稿；保存编辑器中的配置后，绑定才生效。
+4. 在 Route 或 Service 编辑器点击「添加目标」，在来源列表中选择「ChatGPT 账号」，搜索或筛选账号后勾选一个或多个，确认后加入目标列表；保存编辑器中的配置后，挂载才生效。
 
-关闭登录窗口不会取消认证会话。需要停止时使用「取消登录」；会话进入账号保存状态后不能取消。回调输入在提交或关闭窗口时清空，不写入浏览器存储或绑定草稿。
+关闭登录窗口不会取消认证会话。需要停止时使用「取消登录」；会话进入账号保存状态后不能取消。回调输入在提交或关闭窗口时清空，不写入浏览器存储。
+
+账号页不再提供「用于服务」或「用于路由」入口。账号卡片菜单的「账号影响范围」只读展示当前配置中引用该账号的 Route 与 Service，并标记配置版本；点击引用可跳转到对应编辑器。它反映已保存配置，不表示运行中的 worker 正在使用该账号。
+
+编辑器目标列表中的账号端点显示来源徽章和账号名，而不是裸 URL。编辑该端点时显示绑定卡片，可以通过资源下拉切换到同一提供方的其他账号，但不能改成普通上游；要换回普通端点，删除后重新添加。
 
 SIWC 使用 PKCE、state 和 nonce 校验授权过程，并验证返回的身份。重新登录必须与已有账号身份匹配。授权地址、回调 URL 和令牌属于敏感认证数据，不应写入日志或文档。
 
 ## 上游接口
+
+插件在 manifest 的 `contributes.endpointProviders` 中声明 `chatgpt-account` 提供方，两个 profile 对应两种账户来源；每个 profile 的 `origin` 即挂载后端点的 `target`，`credentialPolicy` 限定凭据可发送的 origin、路径、方法与请求头。宿主通过 `listEndpoints` 对应的 `GET /provider/endpoints` 列出可挂载账号，并按 `endpoint.provider` 为每个端点实例化插件、通过控制面 RPC 获取凭据。插件本身不能绑定到 Route / Service / Endpoint。
 
 插件的上游地址使用账户来源对应的 origin，不添加 `/v1`、`/codex` 或 `/backend-api/codex` 前缀。
 

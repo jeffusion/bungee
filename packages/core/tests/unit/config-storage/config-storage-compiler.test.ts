@@ -228,28 +228,42 @@ describe('parseNormalizeCompile', () => {
     expect(result.value.routes[0]?.position).toBe(0);
   });
 
-  test('preserves managed upstream markers and requires their matching binding', () => {
-    const result = parseNormalizeCompile({
-      services: [{
-        id: IDS.service, name: 'primary', endpoints: [{
-          id: IDS.upstream, target: 'https://example.com',
-          managedBy: { plugin: 'endpoint-plugin', contributionId: 'provider', bindingId: IDS.binding },
-          plugins: [{ id: IDS.binding, name: 'endpoint-plugin', enabled: false }],
-        }],
-      }],
-    }, PLUGINS);
+  test('preserves provider refs and validates them against the declared profile catalog', () => {
+    const origin = 'https://api.endpoint-plugin.test';
+    const catalog: ConfigurationCompileOptions = {
+      ...PLUGINS,
+      endpointProviders: new Map([['endpoint-plugin', new Map([['provider', new Map([['default', origin]])]])]]),
+    };
+    const provider = { plugin: 'endpoint-plugin', provider: 'provider', profile: 'default', ref: 'resource-1' };
+    const endpoint = { id: IDS.upstream, target: origin, provider, plugins: [] };
+    const result = parseNormalizeCompile({ services: [{ id: IDS.service, name: 'primary', endpoints: [endpoint] }] }, catalog);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.services[0]?.endpoints[0]?.managedBy).toEqual({
-      plugin: 'endpoint-plugin', contributionId: 'provider', bindingId: IDS.binding,
-    });
-    expect(parseNormalizeCompile({
-      services: [{ id: IDS.service, name: 'primary', endpoints: [{
-        id: IDS.upstream, target: 'https://example.com',
-        managedBy: { plugin: 'endpoint-plugin', contributionId: 'provider', bindingId: IDS.binding },
-        plugins: [],
-      }] }],
-    }, PLUGINS)).toMatchObject({ ok: false });
+    expect(result.value.services[0]?.endpoints[0]?.provider).toEqual(provider);
+    // Provider endpoints need no plugin binding; the provider instance is created by the host per endpoint.
+    expect(result.value.services[0]?.endpoints[0]?.plugins).toEqual([]);
+
+    // Without the catalog, the ref shape is still validated but the profile cannot be confirmed.
+    expect(errorSummary({ services: [{ id: IDS.service, name: 'primary', endpoints: [
+      { ...endpoint, provider: { ...provider, provider: 'Not A Slug' } },
+    ] }] }, PLUGINS)).toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].provider.provider' });
+    expect(errorSummary({ services: [{ id: IDS.service, name: 'primary', endpoints: [
+      { ...endpoint, provider: { ...provider, ref: ' padded ' } },
+    ] }] }, PLUGINS)).toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].provider.ref' });
+
+    // With the catalog, an undeclared profile and a mismatched origin are both rejected.
+    expect(errorSummary({ services: [{ id: IDS.service, name: 'primary', endpoints: [
+      { ...endpoint, provider: { ...provider, profile: 'other' } },
+    ] }] }, catalog)).toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].provider' });
+    expect(errorSummary({ services: [{ id: IDS.service, name: 'primary', endpoints: [
+      { ...endpoint, target: 'https://other.example.test' },
+    ] }] }, catalog)).toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].target' });
+
+    // The provider plugin owns the endpoint; binding it again as middleware would
+    // collide with the host-created provider instance in the same upstream scope.
+    expect(errorSummary({ services: [{ id: IDS.service, name: 'primary', endpoints: [
+      { ...endpoint, plugins: [{ id: IDS.binding, name: 'endpoint-plugin' }] },
+    ] }] }, catalog)).toContainEqual({ code: 'invalid_value', path: 'services[0].endpoints[0].plugins' });
   });
 
   test('enforces trimmed plugin options without changing other string fields', () => {

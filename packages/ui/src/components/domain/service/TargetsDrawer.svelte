@@ -2,6 +2,7 @@
   import { _ } from '$i18n';
   import type { Service } from '$api/services';
   import type { TargetOwner } from '$components/domain/route/sections/upstream-groups';
+  import type { EndpointProviderIndex } from '$api/endpoint-providers';
   import { buttonVariants } from '$components/ui/button';
   import * as Sheet from '$components/ui/sheet';
   import ServiceTargets from './ServiceTargets.svelte';
@@ -12,9 +13,10 @@
     title: string;
     services: Service[];
     trigger: HTMLElement | null;
+    providerIndex?: EndpointProviderIndex;
   }
 
-  let { open = $bindable(false), owner, title, services, trigger }: Props = $props();
+  let { open = $bindable(false), owner, title, services, trigger, providerIndex }: Props = $props();
 </script>
 
 <Sheet.Root bind:open preventScroll closeFocus={() => trigger}>
@@ -47,7 +49,7 @@
       </div>
 
       <div class="min-h-0 flex-1 overflow-auto">
-        <ServiceTargets service={owner} {services} />
+        <ServiceTargets service={owner} {services} {providerIndex} />
       </div>
 
       <footer class="shrink-0 px-5 py-3 border-t border-carbon-600 bg-carbon-900 flex justify-end">

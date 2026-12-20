@@ -1,4 +1,5 @@
 import type { Route, Service, Upstream } from '../api/routes';
+import { resolveProviderEndpoint, type EndpointProviderIndex } from '../api/endpoint-providers';
 import { findRuntimeUpstream, type RuntimeUpstreamsResponse } from '../api/runtime';
 import { sortBy } from 'lodash-es';
 import { topologyTargetLabel } from './route-topology';
@@ -225,10 +226,23 @@ export function getServiceHealthAggregate(service: Partial<Service>, runtime: Ru
 
 export type ServiceTargetPreviewState = ServiceHealthAggregate['state'] | 'disabled' | 'missing';
 
+/** Provider-bound endpoints are identified by their plugin resource, not by the shared profile origin. */
+export interface EndpointPreviewProvider {
+  /** Plugin id owning the provider. */
+  plugin: string;
+  /** Raw contribution label; translate with `getPluginText(source, plugin, _)`. */
+  source: string;
+  /** Resource label reported by the provider, or the raw ref when unresolved. */
+  label: string;
+  badge?: string;
+  unresolved: boolean;
+}
+
 export interface ServiceEndpointPreviewGroup {
   kind: 'endpoint';
   key: string;
   target: string;
+  provider?: EndpointPreviewProvider;
   state: Exclude<ServiceTargetPreviewState, 'missing' | 'empty' | 'neutral'>;
   count: number;
   enabledCount: number;
@@ -259,9 +273,38 @@ export interface ServiceTargetPreviewSummary {
   overflowTargets: number;
 }
 
+function providerPreview(endpoint: Upstream, providerIndex: EndpointProviderIndex): EndpointPreviewProvider | undefined {
+  const ref = endpoint.provider;
+  if (ref === undefined) return undefined;
+  const resolved = resolveProviderEndpoint(ref, providerIndex);
+  return {
+    plugin: ref.plugin,
+    source: resolved?.provider.contribution.label ?? ref.provider,
+    label: resolved?.item.label ?? ref.ref,
+    ...(resolved?.item.badge ? { badge: resolved.item.badge } : {}),
+    unresolved: resolved === undefined,
+  };
+}
+
+/** Display label for an endpoint row: provider resource when bound, otherwise the target host. */
+export function endpointDisplayLabel(endpoint: Upstream, providerIndex: EndpointProviderIndex = new Map()): string {
+  const provider = providerPreview(endpoint, providerIndex);
+  return provider ? provider.label : topologyTargetLabel(endpoint.target, false);
+}
+
+/** Searchable values for an endpoint row (label, subtitle, badge and raw ref included). */
+export function endpointSearchValues(endpoint: Upstream, providerIndex: EndpointProviderIndex = new Map()): string[] {
+  const ref = endpoint.provider;
+  if (ref === undefined) return [endpoint.target, endpoint.description ?? ''];
+  const resolved = resolveProviderEndpoint(ref, providerIndex);
+  return [resolved?.item.label, resolved?.item.subtitle, resolved?.item.badge, ref.ref, ref.plugin].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0);
+}
+
 /** A display-only grouping of direct targets; configuration and endpoint identities are unchanged. */
 export function summarizeServiceTargets(
   service: Partial<Service>, services: Service[] = [], runtime: RuntimeUpstreamsResponse | null = null, limit = 3,
+  providerIndex: EndpointProviderIndex = new Map(),
 ): ServiceTargetPreviewSummary {
   const targets = [
     ...(service.endpoints ?? []).map((endpoint, index) => ({
@@ -283,12 +326,15 @@ export function summarizeServiceTargets(
       continue;
     }
     const { endpoint } = target;
-    const label = topologyTargetLabel(endpoint.target, false);
-    let group = groups.get(label);
+    const provider = providerPreview(endpoint, providerIndex);
+    const label = provider?.label ?? topologyTargetLabel(endpoint.target, false);
+    const groupKey = provider ? `endpoint:${provider.plugin}/${label}` : `endpoint:${label}`;
+    let group = groups.get(groupKey);
     if (!group) {
-      group = { kind: 'endpoint', key: `endpoint:${label}`, target: label, state: 'disabled', count: 0,
-        enabledCount: 0, disabledCount: 0, healthy: 0, halfOpen: 0, mixed: 0, unknown: 0, unhealthy: 0 };
-      groups.set(label, group);
+      group = { kind: 'endpoint', key: groupKey, target: label, state: 'disabled', count: 0,
+        enabledCount: 0, disabledCount: 0, healthy: 0, halfOpen: 0, mixed: 0, unknown: 0, unhealthy: 0,
+        ...(provider ? { provider } : {}) };
+      groups.set(groupKey, group);
       entries.push(group);
     }
     group.count++;

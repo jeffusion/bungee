@@ -273,3 +273,49 @@ test('each configuration owns its probe timers, selector cursors, counters, and 
     fetchProbe.mockRestore(); clearRecurring.mockRestore(); clearOnce.mockRestore(); interval.mockRestore(); timeout.mockRestore();
   }
 });
+
+test('endpoint providers own their upstream reachability, so probes only visit plain endpoints', async () => {
+  const config: AppConfig = { routes: [], services: [{ id: 'mixed', name: 'mixed',
+    endpoints: [{ id: 'plain', target: 'http://plain.test' },
+      { id: 'managed', target: 'https://chatgpt.com',
+        provider: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'acct-1' } }],
+    health_check: { enabled: true, interval_ms: 10_000, timeout_ms: 3_000 } }] };
+  const serving = createRuntimeStateStore(config, { startHealthChecks: false });
+  const pendingProbe = Promise.withResolvers<Response>();
+  const once = new Map<number, () => void>();
+  const recurring = new Map<number, () => void>();
+  let nextTimer = 0;
+  const timeout = spyOn(globalThis, 'setTimeout').mockImplementation((fn, _delay, ...args) => {
+    const id = ++nextTimer;
+    once.set(id, () => { once.delete(id); fn(...args); });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  });
+  const interval = spyOn(globalThis, 'setInterval').mockImplementation((fn, _delay, ...args) => {
+    const id = ++nextTimer;
+    recurring.set(id, () => fn(...args));
+    return id as unknown as ReturnType<typeof setInterval>;
+  });
+  const clearOnce = spyOn(globalThis, 'clearTimeout').mockImplementation(id => { once.delete(Number(id)); });
+  const clearRecurring = spyOn(globalThis, 'clearInterval').mockImplementation(id => { recurring.delete(Number(id)); });
+  const fetchProbe = spyOn(globalThis, 'fetch').mockImplementation(() => pendingProbe.promise);
+  try {
+    const plain = serving.get('mixed')!.upstreams[0]!;
+    const managed = serving.get('mixed')!.upstreams[1]!;
+    expect(managed.upstream_id).toBe('managed');
+    serving.startHealthChecks();
+    once.values().next().value!();
+    expect(fetchProbe).toHaveBeenCalledTimes(1);
+    expect(String(fetchProbe.mock.calls[0]![0])).toBe('http://plain.test/health');
+    pendingProbe.resolve(new Response(null, { status: 200 }));
+    await pendingProbe.promise;
+    await Promise.resolve();
+    expect(plain.health_check_successes).toBe(1);
+    expect(managed.health_check_successes).toBe(0);
+    expect(managed.health_check_failures).toBe(0);
+    expect(managed.status).toBe('HEALTHY');
+  } finally {
+    pendingProbe.resolve(new Response(null, { status: 200 }));
+    serving.cleanup();
+    fetchProbe.mockRestore(); clearRecurring.mockRestore(); clearOnce.mockRestore(); interval.mockRestore(); timeout.mockRestore();
+  }
+});

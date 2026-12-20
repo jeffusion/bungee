@@ -2,43 +2,51 @@ import { describe, expect, test } from 'bun:test';
 import {
   assertCredentialTarget,
   applyOutboundHeaderProfile,
-  credentialPolicyFromManifest,
+  credentialPolicyFromProvider,
+  providerProfileOrigin,
   stripCredentialHeaders,
   validateCredentialLease,
   sanitizeError,
 } from '../../src/worker/request/credential';
 import { DataAdmissionError } from '../../src/data-admission/errors';
 
+const policy = {
+  allowedOrigins: ['https://api.example.test'],
+  allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
+  allowedHeaderNames: ['authorization', 'x-api-key'],
+};
+
 const manifest = {
   contributes: {
-    upstreamSources: [{
+    endpointProviders: [{
       id: 'provider',
-      credentialPolicy: {
-        allowedOrigins: ['https://api.example.test'],
-        allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
-        allowedHeaderNames: ['authorization', 'x-api-key'],
-      },
+      profiles: { default: { origin: 'https://api.example.test', credentialPolicy: policy } },
     }],
   },
 };
 
 const profileManifest = {
   contributes: {
-    upstreamSources: [{
+    endpointProviders: [{
       id: 'provider',
-      credentialPolicy: {
-        allowedOrigins: ['https://api.example.test'],
-        allowedRequests: [
-          {
-            pathname: '/v1/chat', methods: ['POST'],
-            outboundHeaders: {
-              passthrough: ['User-Agent', 'Originator'],
-              set: { Accept: 'application/json' },
-            },
+      profiles: {
+        default: {
+          origin: 'https://api.example.test',
+          credentialPolicy: {
+            allowedOrigins: ['https://api.example.test'],
+            allowedRequests: [
+              {
+                pathname: '/v1/chat', methods: ['POST'],
+                outboundHeaders: {
+                  passthrough: ['User-Agent', 'Originator'],
+                  set: { Accept: 'application/json' },
+                },
+              },
+              { pathname: '/v1/chat', methods: ['GET'], outboundHeaders: { passthrough: [], set: {} } },
+            ],
+            allowedHeaderNames: ['authorization', 'x-api-key'],
           },
-          { pathname: '/v1/chat', methods: ['GET'], outboundHeaders: { passthrough: [], set: {} } },
-        ],
-        allowedHeaderNames: ['authorization', 'x-api-key'],
+        },
       },
     }],
   },
@@ -64,13 +72,16 @@ describe('request credential boundary', () => {
       .toMatchObject({ code: 'data_admission_rejected', message: 'data_admission_rejected' });
   });
   test('requires the verified contribution policy and never falls back', () => {
-    expect(credentialPolicyFromManifest(manifest, 'provider').allowedHeaderNames).toEqual(['authorization', 'x-api-key']);
-    expect(() => credentialPolicyFromManifest({}, 'provider')).toThrow();
-    expect(() => credentialPolicyFromManifest({ contributes: { upstreamSources: [{ id: 'provider' }] } }, 'provider')).toThrow();
+    expect(credentialPolicyFromProvider(manifest, 'provider', 'default').allowedHeaderNames).toEqual(['authorization', 'x-api-key']);
+    expect(providerProfileOrigin(manifest, 'provider', 'default')).toBe('https://api.example.test');
+    expect(() => credentialPolicyFromProvider({}, 'provider', 'default')).toThrow();
+    expect(() => credentialPolicyFromProvider({ contributes: { endpointProviders: [{ id: 'provider' }] } }, 'provider', 'default')).toThrow();
+    // A profile that is not declared never falls back to another profile's policy.
+    expect(() => credentialPolicyFromProvider(manifest, 'provider', 'other')).toThrow();
   });
 
   test('scrubs client credentials and rejects a changed target', () => {
-    const policy = credentialPolicyFromManifest(manifest, 'provider');
+    const policy = credentialPolicyFromProvider(manifest, 'provider', 'default');
     const headers = new Headers({
       authorization: 'TEST_SECRET',
       cookie: 'session=TEST_SECRET',
@@ -92,7 +103,7 @@ describe('request credential boundary', () => {
   });
 
   test('selects the outbound profile by pathname and method and builds a closed header set', () => {
-    const policy = credentialPolicyFromManifest(profileManifest, 'provider');
+    const policy = credentialPolicyFromProvider(profileManifest, 'provider', 'default');
     const postRule = assertCredentialTarget(
       new URL('https://api.example.test/v1/chat'),
       new URL('https://api.example.test'),
@@ -137,10 +148,10 @@ describe('request credential boundary', () => {
 
   test('runtime policy validation rejects duplicate rules and unsafe outbound profiles', () => {
     const duplicate = structuredClone(profileManifest) as any;
-    duplicate.contributes.upstreamSources[0].credentialPolicy.allowedRequests.push({
+    duplicate.contributes.endpointProviders[0].profiles.default.credentialPolicy.allowedRequests.push({
       pathname: '/v1/chat', methods: ['post'],
     });
-    expect(() => credentialPolicyFromManifest(duplicate, 'provider')).toThrow();
+    expect(() => credentialPolicyFromProvider(duplicate, 'provider', 'default')).toThrow();
 
     for (const profile of [
       { passthrough: ['Host'], set: {} },
@@ -155,32 +166,35 @@ describe('request credential boundary', () => {
       { passthrough: [], set: { Accept: 'x'.repeat(8193) } },
     ]) {
       const invalid = structuredClone(manifest) as any;
-      invalid.contributes.upstreamSources[0].credentialPolicy.allowedRequests[0].outboundHeaders = profile;
-      expect(() => credentialPolicyFromManifest(invalid, 'provider')).toThrow();
+      invalid.contributes.endpointProviders[0].profiles.default.credentialPolicy.allowedRequests[0].outboundHeaders = profile;
+      expect(() => credentialPolicyFromProvider(invalid, 'provider', 'default')).toThrow();
     }
   });
 
   test('runtime credential validation keeps legal auth headers and rejects unsafe lease headers', () => {
     const legal = structuredClone(manifest) as any;
-    legal.contributes.upstreamSources[0].credentialPolicy.allowedHeaderNames = [
+    legal.contributes.endpointProviders[0].profiles.default.credentialPolicy.allowedHeaderNames = [
       'Authorization', 'Chatgpt-Account-Id',
     ];
-    expect(credentialPolicyFromManifest(legal, 'provider').allowedHeaderNames)
+    expect(credentialPolicyFromProvider(legal, 'provider', 'default').allowedHeaderNames)
       .toEqual(['Authorization', 'Chatgpt-Account-Id']);
     for (const name of [
       'Host', 'Content-Length', 'Accept-Encoding', 'Keep-Alive', 'Proxy-Authenticate',
       'Proxy-Authorization', 'TE', 'Trailer', 'Transfer-Encoding', 'Upgrade',
       'Cookie', 'Set-Cookie', 'X-Forwarded-For', 'Sec-Fetch-Site',
     ]) {
-      expect(() => credentialPolicyFromManifest({
-        contributes: { upstreamSources: [{
+      expect(() => credentialPolicyFromProvider({
+        contributes: { endpointProviders: [{
           id: 'provider',
-          credentialPolicy: {
-            ...manifest.contributes.upstreamSources[0].credentialPolicy,
-            allowedHeaderNames: [name],
-          },
+          profiles: { default: {
+            origin: 'https://api.example.test',
+            credentialPolicy: {
+              ...policy,
+              allowedHeaderNames: [name],
+            },
+          } },
         }] },
-      }, 'provider')).toThrow();
+      }, 'provider', 'default')).toThrow();
       expect(() => validateCredentialLease({
         version: 1,
         expiresAt: Date.now() + 10_000,

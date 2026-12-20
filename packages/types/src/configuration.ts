@@ -23,10 +23,15 @@ export interface PluginBinding {
   readonly enabled: boolean;
 }
 
-export interface UpstreamManagedBy {
+/**
+ * A plugin-supplied endpoint. The host never interprets `ref`; the owning
+ * plugin resolves it and supplies credentials within its declared policy.
+ */
+export interface EndpointProviderRef {
   readonly plugin: string;
-  readonly contributionId: string;
-  readonly bindingId: ConfigurationId;
+  readonly provider: string;
+  readonly profile: string;
+  readonly ref: string;
 }
 
 type ConfigurationUpstreamPolicy = Omit<
@@ -40,7 +45,7 @@ export interface ConfigurationUpstream extends ConfigurationUpstreamPolicy {
   readonly weight: number;
   readonly priority: number;
   readonly is_disabled: boolean;
-  readonly managedBy?: UpstreamManagedBy;
+  readonly provider?: EndpointProviderRef;
   readonly plugins: readonly PluginBinding[];
 }
 

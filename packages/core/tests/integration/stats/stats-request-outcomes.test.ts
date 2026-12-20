@@ -146,13 +146,16 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
         getPluginStateSnapshot: () => ({
           pluginName: 'provider', discovery: 'discovered', validation: 'validated', persistedEnabled: 'enabled',
           manifest: {
-            contributes: { upstreamSources: [{
+            contributes: { endpointProviders: [{
               id: 'provider',
-              credentialPolicy: {
-                allowedOrigins: [`http://127.0.0.1:${upstream.port}`],
-                allowedRequests: [{ pathname: '/control-unavailable', methods: ['POST'] }],
-                allowedHeaderNames: ['authorization'],
-              },
+              profiles: { default: {
+                origin: `http://127.0.0.1:${upstream.port}`,
+                credentialPolicy: {
+                  allowedOrigins: [`http://127.0.0.1:${upstream.port}`],
+                  allowedRequests: [{ pathname: '/control-unavailable', methods: ['POST'] }],
+                  allowedHeaderNames: ['authorization'],
+                },
+              } },
             }] },
           },
         }),
@@ -163,8 +166,8 @@ async function exerciseScenario(scenario: string, dbPath: string, logsDir: strin
           failover: { enabled: true, retry_on: [503] },
           endpoints: [{
             id: 'managed', target: `http://127.0.0.1:${upstream.port}`, priority: 0,
-            plugins: [{ id: 'binding', name: 'provider', enabled: true, options: {} }],
-            managedBy: { plugin: 'provider', contributionId: 'provider', bindingId: 'binding' },
+            plugins: [],
+            provider: { plugin: 'provider', provider: 'provider', profile: 'default', ref: 'resource-1' },
           }, { id: 'fallback', target: `http://127.0.0.1:${upstream.port}`, priority: 1 }],
         }],
         routes: [{ path: '/control-unavailable', service_references:[{id:'ref-'+('managed'),service_id:'managed',position:0,weight:100,priority:1,is_disabled:false}] }],

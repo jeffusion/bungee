@@ -7,16 +7,13 @@ import {
 import { configurationWrite } from '../stores/configuration-write';
 import { v4 as uuidv4 } from 'uuid';
 
-export interface UpstreamSourceContribution {
+export interface EndpointProviderContribution {
   readonly id: string;
   readonly label: string;
-  readonly listAccounts: string;
-  readonly createDraft: string;
-  readonly credentialPolicy: {
-    readonly allowedOrigins: readonly string[];
-    readonly allowedRequests: readonly { readonly pathname: string; readonly methods: readonly string[] }[];
-    readonly allowedHeaderNames: readonly string[];
-  };
+  readonly icon?: string;
+  readonly managePath?: string;
+  readonly listEndpoints: string;
+  readonly profiles: Readonly<Record<string, Readonly<{ origin: string }>>>;
 }
 
 export interface PluginMetadata {
@@ -24,7 +21,7 @@ export interface PluginMetadata {
   description?: string;
   icon?: string;
   contributes?: {
-    upstreamSources?: readonly UpstreamSourceContribution[];
+    endpointProviders?: readonly EndpointProviderContribution[];
     navigation?: Array<{
       label: string;
       path: string;

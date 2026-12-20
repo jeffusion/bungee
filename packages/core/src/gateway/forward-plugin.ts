@@ -41,7 +41,7 @@ import { getPluginRegistry } from '../worker/state/plugin-manager';
 import {
   assertCredentialTarget,
   applyOutboundHeaderProfile,
-  credentialPolicyFromManifest,
+  credentialPolicyFromProvider,
   HOP_HEADERS,
   sanitizeError,
   sanitizeMessage,
@@ -223,14 +223,15 @@ function normalizePercentEscapes(value: string): string {
   return value.replace(/%[\da-f]{2}/gi, escape => escape.toUpperCase());
 }
 
-type ManagedBy = { plugin: string; contributionId: string; bindingId: string };
+type EndpointProvider = { plugin: string; provider: string; profile: string; ref: string };
 
-function isManagedBy(value: unknown): value is ManagedBy {
+function isEndpointProvider(value: unknown): value is EndpointProvider {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
   return typeof item.plugin === 'string' && item.plugin.length > 0
-    && typeof item.contributionId === 'string' && item.contributionId.length > 0
-    && typeof item.bindingId === 'string' && item.bindingId.length > 0;
+    && typeof item.provider === 'string' && item.provider.length > 0
+    && typeof item.profile === 'string' && item.profile.length > 0
+    && typeof item.ref === 'string' && item.ref.length > 0;
 }
 
 function stripHopHeaders(headers: Headers): void {
@@ -365,36 +366,31 @@ function isSafeAdaptedErrorResponse(
 }
 
 type ManagedCredentialContext = {
-  readonly managedBy: ManagedBy;
+  readonly provider: EndpointProvider;
   readonly control: NonNullable<PluginManifest['control']>;
-  readonly bindingOptions: Record<string, unknown>;
-  readonly policy: ReturnType<typeof credentialPolicyFromManifest>;
+  readonly policy: ReturnType<typeof credentialPolicyFromProvider>;
   readonly source: URL;
   readonly endpointId: string;
 };
 
 function inspectManagedCredential(upstream: RuntimeUpstream): ManagedCredentialContext {
   const endpoint = upstream as unknown as {
-    managedBy?: unknown;
-    plugins?: Array<{ id?: string; name?: string; options?: Record<string, unknown>; enabled?: boolean }>;
+    provider?: unknown;
   };
-  if (!isManagedBy(endpoint.managedBy)) throw new Error('managed upstream marker is invalid');
-  const managedBy = endpoint.managedBy;
-  const pluginSnapshot = getPluginRegistry()?.getPluginStateSnapshot(managedBy.plugin);
+  if (!isEndpointProvider(endpoint.provider)) throw new Error('managed upstream marker is invalid');
+  const provider = endpoint.provider;
+  const pluginSnapshot = getPluginRegistry()?.getPluginStateSnapshot(provider.plugin);
   const control = pluginSnapshot?.manifest?.control;
   if (pluginSnapshot?.persistedEnabled === 'disabled' || control === undefined || pluginSnapshot?.manifest === undefined) {
     throw new Error('managed upstream control is unavailable');
   }
-  const binding = endpoint.plugins?.find((item) => item.name === managedBy.plugin && item.id === managedBy.bindingId);
-  if (!binding || binding.enabled !== true) throw new Error('managed upstream binding is unavailable');
   if (typeof upstream.id !== 'string' || upstream.id.length === 0) {
     throw new Error('managed upstream endpoint identity is unavailable');
   }
   return {
-    managedBy,
+    provider,
     control,
-    bindingOptions: binding.options ?? {},
-    policy: credentialPolicyFromManifest(pluginSnapshot.manifest, managedBy.contributionId),
+    policy: credentialPolicyFromProvider(pluginSnapshot.manifest, provider.provider, provider.profile),
     source: new URL(upstream.target),
     endpointId: upstream.id,
   };
@@ -418,10 +414,10 @@ async function acquireManagedCredential(
   const credentialMethod = managed.control.rpc.find((entry) => entry.name === 'getCredential');
   if (!credentialMethod) throw new Error('managed upstream credential method is not declared');
   const client = getBoundControlClient({
-    plugin: managed.managedBy.plugin,
-    contributionId: managed.managedBy.contributionId,
-    bindingId: managed.managedBy.bindingId,
-    bindingOptions: managed.bindingOptions as PluginConfigOptions,
+    plugin: managed.provider.plugin,
+    provider: managed.provider.provider,
+    profile: managed.provider.profile,
+    ref: managed.provider.ref,
   }, {
     revision: attemptOptions.servingRevision,
     endpointId: managed.endpointId,
@@ -560,7 +556,7 @@ export async function executeForward(
   );
 
   const upstream_id = upstream.upstream_id; // Use the unique upstream_id
-  const managedEndpoint = (upstream as unknown as { managedBy?: unknown }).managedBy !== undefined;
+  const managedEndpoint = (upstream as unknown as { provider?: unknown }).provider !== undefined;
   let managedCredential: ManagedCredentialContext | undefined;
   if (managedEndpoint) {
     try {

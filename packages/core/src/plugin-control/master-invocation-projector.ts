@@ -53,11 +53,11 @@ type ActiveRecord = {
   readonly identity: SupervisedWorkerAdmissionIdentity;
 };
 
-type ManagedBy = { readonly plugin: string; readonly contributionId: string; readonly bindingId: string };
+type ProviderRef = { readonly plugin: string; readonly provider: string; readonly profile: string; readonly ref: string };
 type Endpoint = {
   readonly id: string;
   readonly is_disabled?: boolean;
-  readonly managedBy?: ManagedBy;
+  readonly provider?: ProviderRef;
   readonly plugins?: readonly { readonly id: string; readonly name: string; readonly enabled: boolean; readonly options?: PluginConfigOptions }[];
 };
 
@@ -71,8 +71,10 @@ function sameAuthority(left: ControllerAuthority, right: ControllerAuthority): b
   return left.controller_epoch === right.controller_epoch && left.controller_id === right.controller_id;
 }
 
-function sameManagedBy(left: ManagedBy | undefined, right: ManagedBy | undefined): boolean {
-  return left?.plugin === right?.plugin && left?.contributionId === right?.contributionId && left?.bindingId === right?.bindingId;
+function sameProvider(left: ProviderRef | undefined, right: ProviderRef | undefined): boolean {
+  return left !== undefined && right !== undefined
+    && left.plugin === right.plugin && left.provider === right.provider
+    && left.profile === right.profile && left.ref === right.ref;
 }
 
 function endpoints(snapshot: RepositorySnapshot): readonly Endpoint[] | null {
@@ -89,10 +91,8 @@ function endpoints(snapshot: RepositorySnapshot): readonly Endpoint[] | null {
   return result;
 }
 
-function binding(endpoint: Endpoint, managedBy: ManagedBy): { readonly options: PluginConfigOptions } | null {
-  if (endpoint.is_disabled === true || !sameManagedBy(endpoint.managedBy, managedBy)) return null;
-  const matches = endpoint.plugins?.filter((item) => item.id === managedBy.bindingId && item.name === managedBy.plugin && item.enabled) ?? [];
-  return matches.length === 1 ? { options: matches[0]!.options ?? {} } : null;
+function activeEndpoint(endpoint: Endpoint, provider: ProviderRef): boolean {
+  return endpoint.is_disabled !== true && sameProvider(endpoint.provider, provider);
 }
 
 function safeInactive(): Error { return new Error('plugin control bridge inactive'); }
@@ -228,21 +228,21 @@ export class PluginControlInvocationProjector {
     const currentEndpoint = currentEndpoints.find((endpoint) => endpoint.id === call.body.endpoint_id);
     const servingEndpoint = servingEndpoints.find((endpoint) => endpoint.id === call.body.endpoint_id);
     if (currentEndpoint === undefined || servingEndpoint === undefined || currentEndpoint.id !== servingEndpoint.id
-      || currentEndpoint.managedBy === undefined || !sameManagedBy(currentEndpoint.managedBy, servingEndpoint.managedBy)) throw safeInactive();
-    const managedBy = currentEndpoint.managedBy;
-    const currentBinding = binding(currentEndpoint, managedBy);
-    const servingBinding = binding(servingEndpoint, managedBy);
-    if (currentBinding === null || servingBinding === null
-      || !current.aggregate.plugin_activations.some(({ plugin_name }) => plugin_name === managedBy.plugin)
-      || this.options.pluginControlHost.status(managedBy.plugin) !== 'ready') throw safeInactive();
-    const manifest = this.options.catalog.records().find(({ name }) => name === managedBy.plugin)?.manifest;
+      || currentEndpoint.provider === undefined || !sameProvider(currentEndpoint.provider, servingEndpoint.provider)) throw safeInactive();
+    const provider = currentEndpoint.provider;
+    if (!activeEndpoint(currentEndpoint, provider) || !activeEndpoint(servingEndpoint, provider)
+      || !current.aggregate.plugin_activations.some(({ plugin_name }) => plugin_name === provider.plugin)
+      || this.options.pluginControlHost.status(provider.plugin) !== 'ready') throw safeInactive();
+    const manifest = this.options.catalog.records().find(({ name }) => name === provider.plugin)?.manifest;
+    const declared = manifest?.contributes?.endpointProviders?.some((entry) =>
+      entry.id === provider.provider && entry.profiles[provider.profile] !== undefined);
+    if (declared !== true) throw safeInactive();
     if (manifest?.control?.rpc.some(({ name }) => name === call.body.method) !== true) throw safeInactive();
     if (!this.isCurrent(call.worker, session) || signal.aborted) throw safeInactive();
     const invocation: BoundControlInvocation = {
-      pluginName: managedBy.plugin,
+      pluginName: provider.plugin,
       binding: {
-        plugin: managedBy.plugin, contributionId: managedBy.contributionId, bindingId: managedBy.bindingId,
-        bindingOptions: snapshotJsonGraph(servingBinding.options) as PluginConfigOptions,
+        plugin: provider.plugin, provider: provider.provider, profile: provider.profile, ref: provider.ref,
       },
       attempt: {
         attemptId: call.body.attempt_id, clientStreaming: false, signal,

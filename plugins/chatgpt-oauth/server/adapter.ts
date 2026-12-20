@@ -447,8 +447,18 @@ function protocolStreamBody(
 export class ChatgptOauthAdapter {
   private readonly requests = new Map<string, AdaptedRequest>();
   private readonly nativeResponses = new WeakSet<Response>();
+  private readonly profile: () => 'codex' | 'siwc' | undefined;
 
-  constructor() {}
+  constructor(profile?: () => 'codex' | 'siwc' | undefined) {
+    this.profile = profile ?? (() => undefined);
+  }
+
+  /** Explicit provider profile decides the upstream protocol; the URL origin is only a hint for unbound fixtures. */
+  private isSiwc(url: URL): boolean {
+    const profile = this.profile();
+    if (profile !== undefined) return profile === 'siwc';
+    return url.origin === SIWC_ORIGIN;
+  }
 
   endRequest(requestId:string):void {this.requests.delete(requestId);}
 
@@ -459,7 +469,7 @@ export class ChatgptOauthAdapter {
       : context.url.pathname === CHAT_COMPLETIONS_PATH
       ? 'chat'
       : isResponsesRequest(context.url) ? 'responses' : undefined;
-    if (context.url.origin === SIWC_ORIGIN) {
+    if (this.isSiwc(context.url)) {
       if (target === undefined) return context;
       const input = target === 'models' ? undefined : record(context.body);
       const stream = input?.stream === true;
@@ -524,7 +534,8 @@ export class ChatgptOauthAdapter {
       target,
       stream,
       includeUsage,
-      allowMissingContentType: context.url.origin === CHATGPT_ORIGIN
+      allowMissingContentType: this.isSiwc(context.url) === false
+        && context.url.origin === CHATGPT_ORIGIN
         && context.url.pathname === CODEX_RESPONSES_PATH,
       adaptedResponses: new WeakSet<Response>(),
     }));
@@ -532,7 +543,7 @@ export class ChatgptOauthAdapter {
   }
 
   reconcileOutboundRequest(context: MutableRequestContext): MutableRequestContext {
-    if (context.url.origin === SIWC_ORIGIN) {
+    if (this.isSiwc(context.url)) {
       if (context.url.pathname === SIWC_RESPONSES_PATH) {
         context.body = normalizeSiwcRequest(record(context.body), 'responses');
         setSiwcHeaders(context, 'responses');

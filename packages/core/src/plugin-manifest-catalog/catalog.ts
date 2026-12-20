@@ -130,10 +130,21 @@ export class PluginManifestCatalog {
     return new Map([...this.#records].map(([name, record]) => [name, record.manifest.configUpdate ?? 'static']));
   }
   toCompileOptions(): ConfigurationCompileOptions {
+    const endpointProviders = new Map<string, Map<string, Map<string, string>>>();
+    for (const [name, record] of this.#records) {
+      const contributed = record.manifest.contributes?.endpointProviders;
+      if (!contributed?.length) continue;
+      const byProvider = new Map<string, Map<string, string>>();
+      for (const provider of contributed) {
+        byProvider.set(provider.id, new Map(Object.entries(provider.profiles).map(([profile, { origin }]) => [profile, origin])));
+      }
+      endpointProviders.set(name, byProvider);
+    }
     return Object.freeze({
       rejectLegacyAuth: true,
       managementProviders: new Set([...this.#records.values()].filter(record => record.manifest.management).map(record => record.name)),
       pluginSchemas: this.schemaEntries(),
+      endpointProviders,
       pluginBindingScopes: new Map([...this.#records].map(([name, { manifest }]) => [name, pluginBindingCapabilities(manifest).bindingScopes])),
       pluginConstraints: new Map([...this.#records].map(([name, record]) => [name, record.manifest.configConstraints ?? []])),
       availablePlugins: new Set(this.#records.keys()),

@@ -29,13 +29,13 @@
 
   let {
     plugins = $bindable(), scope, scopeId = '', canNavigateToSettings = false,
-    settingsBlockedReason = '', title, catalog, loadCatalog = false, protectedBindingIds = [],
+    settingsBlockedReason = '', title, catalog, loadCatalog = false,
     redactionCatalog, pendingRedactionRules = $bindable<RedactionRule[]>([]),
     sample = $bindable(outboundSample), saving = false,
   }: {
     plugins?: Array<EditorPluginBinding | string>; scope: PluginBindingScope; scopeId?: string;
     canNavigateToSettings?: boolean; settingsBlockedReason?: string; title?: string;
-    catalog?: PluginBindingCatalog | null; loadCatalog?: boolean; protectedBindingIds?: readonly string[];
+    catalog?: PluginBindingCatalog | null; loadCatalog?: boolean;
     redactionCatalog?: RedactionCatalog; pendingRedactionRules?: RedactionRule[];
     sample?: string; saving?: boolean;
   } = $props();
@@ -122,9 +122,6 @@
     const icon = plugin?.metadata?.icon;
     return icon && /^[a-z][a-z_]*$/.test(icon) ? icon : undefined;
   }
-  function isProtected(binding: EditorPluginBinding | string) {
-    return typeof binding !== 'string' && !!binding._uid && protectedBindingIds.includes(binding._uid);
-  }
   function change(next: Array<EditorPluginBinding | string>) {
     if (pendingRedactionRules.length) {
       const used = new Set(outboundBindings(next, redactionPlugins(directory)).flatMap(item => item.actions.map(action => action.ruleId)));
@@ -161,7 +158,6 @@
     adding = false;
   }
   function openEdit(index: number, binding: EditorPluginBinding | string) {
-    if (isProtected(binding)) return;
     editIndex = index;
     pluginConfig = typeof binding === 'string' ? {} : JSON.parse(JSON.stringify(binding.options ?? {}));
     configErrors = {};
@@ -169,7 +165,7 @@
     editing = true;
   }
   function saveEdit() {
-    if (editIndex === null || !editBinding || isProtected(editBinding) || !editSchema) return;
+    if (editIndex === null || !editBinding || !editSchema) return;
     submitAttempted = true;
     const binding: EditorPluginBinding = {
       ...(typeof editBinding === 'string' ? { name: editBinding } : editBinding),
@@ -180,7 +176,6 @@
     editing = false;
   }
   function remove(index: number, binding: EditorPluginBinding | string) {
-    if (isProtected(binding)) return;
     const key = bindingKey(binding, index);
     if (expandedKeys.has(key)) {
       const next = new Set(expandedKeys);
@@ -221,7 +216,6 @@
           {@const schema = directory?.schemas[name]}
           {@const mode = getPluginConfigMode(plugin, schema)}
           {@const options = typeof binding === 'string' ? undefined : binding.options}
-          {@const protectedBinding = isProtected(binding)}
           {@const pending = isSettingsPageBindingPending(binding, mode)}
           {@const incomplete = mode === 'inline' && isInlineBindingIncomplete(binding, schema)}
           {@const disabled = typeof binding !== 'string' && binding.enabled === false}
@@ -255,7 +249,6 @@
                     {:else if incomplete}<StatusBadge variant="standby">{$_('plugin.bindingIncomplete')}</StatusBadge>
                     {:else if disabled}<StatusBadge variant="muted">{$_('plugin.bindingDisabled')}</StatusBadge>{/if}
                   </div>
-                  {#if protectedBinding}<p class="text-xs text-nexus-300">{$_('upstream.managedProtected')}</p>{/if}
                   {#if mode === 'settings-page' && !isBodyRedaction && settingsHint}<p class="text-xs text-zinc-400">{settingsHint}</p>{/if}
                 </div>
               {/snippet}
@@ -277,15 +270,15 @@
                     {$_(expanded ? 'plugin.collapse' : 'plugin.configure')}
                   </Button>
                 {:else if mode === 'inline' && plugin?.enabled && !isBodyRedaction}
-                  <Button variant="ghost" size="sm" onclick={() => openEdit(index, binding)} disabled={protectedBinding}>{$_('common.edit')}</Button>
+                  <Button variant="ghost" size="sm" onclick={() => openEdit(index, binding)}>{$_('common.edit')}</Button>
                 {:else if mode === 'settings-page' && !isBodyRedaction}
-                  {#if href && !protectedBinding}
+                  {#if href}
                     <Button variant="ghost" size="sm" class="gap-1.5" {href}>{$_('plugin.openPluginSettings')}<ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" /></Button>
                   {:else}
                     <Button variant="ghost" size="sm" disabled>{$_('plugin.openPluginSettings')}</Button>
                   {/if}
                 {/if}
-                <Button variant="destructive" size="sm" onclick={() => remove(index, binding)} disabled={protectedBinding || saving}>{$_('plugin.removePlugin')}</Button>
+                <Button variant="destructive" size="sm" onclick={() => remove(index, binding)} disabled={saving}>{$_('plugin.removePlugin')}</Button>
               </div>
             </div>
             {#if !expanded && hasDetails}
@@ -322,7 +315,7 @@
               <div id={panelId} data-testid="plugin-card-details" class="border-t border-carbon-600/80 bg-carbon-900/35 p-3">
                 {#if inlineRedaction && redactionCatalog && typeof binding !== 'string'}
                   <InlineRedactionBinding {binding} catalog={redactionCatalog} bind:pendingRules={pendingRedactionRules} bind:sample
-                    disabled={protectedBinding || saving || !plugin?.enabled} onchange={next => replaceAt(index, next)} />
+                    disabled={saving || !plugin?.enabled} onchange={next => replaceAt(index, next)} />
                 {:else if hasDisplay && schema && options}
                   <PluginConfigDisplay schema={schema.configSchema} pluginName={name} config={options} bodyRedaction={schema.bodyRedaction} />
                 {/if}

@@ -1,4 +1,5 @@
 import type { PublicationPolicy } from './publication-policy.js';
+import type { EndpointProviderRef } from './configuration.js';
 
 // --- Type Definitions ---
 
@@ -101,6 +102,8 @@ export interface Endpoint extends DirectionalModificationRules {
   id?: string;
   /** Ordering shared with Service references in the same selection layer. */
   position?: number;
+  /** When set, `target` is the profile origin declared by the provider plugin. */
+  provider?: EndpointProviderRef;
   target: string;
   weight?: number;
   priority?: number;

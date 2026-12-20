@@ -8,7 +8,7 @@ import { validatePluginOptions } from '../../../../packages/core/src/config-stor
 import { ValidationContext } from '../../../../packages/core/src/config-storage/validation';
 import { parsePluginManifestText } from '../../../../packages/core/src/plugin-manifest-catalog';
 import { setBoundControlClientProvider } from '../../../../packages/core/src/config-worker/runtime-dependencies';
-import { applyOutboundHeaderProfile, assertCredentialTarget, credentialPolicyFromManifest } from '../../../../packages/core/src/worker/request/credential';
+import { applyOutboundHeaderProfile, assertCredentialTarget, credentialPolicyFromProvider } from '../../../../packages/core/src/worker/request/credential';
 import { setPluginRegistry } from '../../../../packages/core/src/worker/state/plugin-manager';
 import { CHAT_COMPLETIONS_PATH, CODEX_COMPATIBILITY_VERSION, CODEX_MODELS_PATH, CODEX_MODELS_USER_AGENT, CODEX_RESPONSES_PATH, CODEX_RESPONSES_USER_AGENT, CODEX_SEARCH_PATH, MODELS_PATH, RESPONSES_PATH, SEARCH_PATH } from '../../server/adapter';
 import ChatgptOauthPlugin from '../../server/index';
@@ -127,7 +127,7 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('search credentials allow only Codex POST and use a JSON outbound profile', () => {
     const manifest = parsePluginManifestText(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const policy = credentialPolicyFromManifest(manifest, 'chatgpt');
+    const policy = credentialPolicyFromProvider(manifest, 'chatgpt-account', 'codex');
     const source = new URL('https://chatgpt.com');
     const target = new URL('https://chatgpt.com' + CODEX_SEARCH_PATH);
     const allowed = assertCredentialTarget(target, source, policy, 'POST');
@@ -146,7 +146,7 @@ describe('ChatGPT OAuth adapter', () => {
     }
     expect(() => assertCredentialTarget(new URL('https://other.example' + CODEX_SEARCH_PATH), source, policy, 'POST')).toThrow();
     expect(() => assertCredentialTarget(new URL('https://api.openai.com' + CODEX_SEARCH_PATH), new URL('https://api.openai.com'),
-      credentialPolicyFromManifest(manifest, 'chatgpt-siwc'), 'POST')).toThrow();
+      credentialPolicyFromProvider(manifest, 'chatgpt-account', 'siwc'), 'POST')).toThrow();
   });
 
   const frameLimit = 256 * 1024;
@@ -234,22 +234,10 @@ describe('ChatGPT OAuth adapter', () => {
     } finally { fixture.source.dispose(); }
   });
 
-  test('manifest persists the required accountRef and compiler validation matches the control boundary', async () => {
+  test('manifest declares the ChatGPT endpoint provider and profile injection selects the upstream protocol', async () => {
     const manifest = parsePluginManifestText(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const schema = new Map([[manifest.name, manifest.configSchema]]);
-    const validate = (options: Record<string, any>) => {
-      const context = new ValidationContext();
-      validatePluginOptions(manifest.name, options as any, 'plugins[0]', schema, context);
-      return context.errors;
-    };
-    expect(validate({ accountRef: 'account-1' })).toEqual([]);
-    expect(validate({})).toHaveLength(1);
-    expect(validate({ accountRef: 1 })).toHaveLength(1);
-    expect(validate({ accountRef: `x${'a'.repeat(128)}` })).toHaveLength(1);
-    expect(() => new ChatgptOauthPlugin({ accountRef: ' account-1' })).toThrow();
-    expect(() => new ChatgptOauthPlugin({ accountRef: 'account-1 ' })).toThrow();
     expect(manifest.engines.bungee).toBe('^6.0.0');
-    expect(manifest.configSchema.map((field) => field.name)).toEqual(['accountRef']);
+    expect(manifest.configSchema).toEqual([]);
     for (const asset of ['AccountsPage.svelte', 'account-model.js']) {
       expect(Bun.file(new URL(`../../ui/${asset}`, import.meta.url)).size).toBeGreaterThan(0);
     }
@@ -263,8 +251,37 @@ describe('ChatGPT OAuth adapter', () => {
       component: 'ChatgptAccountsPage', layout: 'standalone', target: 'header', icon: 'manage_accounts' });
     expect(manifest.contributes?.nativeSettingsComponent).toBeUndefined();
     expect(manifest.contributes?.settings).toBeUndefined();
-    expect(manifest.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedHeaderNames)
+    const provider = manifest.contributes?.endpointProviders?.[0];
+    expect(provider).toMatchObject({
+      id: 'chatgpt-account', managePath: '/accounts', listEndpoints: 'listProviderEndpoints',
+    });
+    expect(Object.keys(provider?.profiles ?? {}).sort()).toEqual(['codex', 'siwc']);
+    expect(provider?.profiles.codex.origin).toBe('https://chatgpt.com');
+    expect(provider?.profiles.siwc.origin).toBe('https://api.openai.com');
+    expect(provider?.profiles.codex.credentialPolicy.allowedHeaderNames)
       .toEqual(['Authorization', 'Chatgpt-Account-Id']);
+    expect(provider?.profiles.siwc.credentialPolicy.allowedHeaderNames)
+      .toEqual(['Authorization']);
+
+    const siwcPlugin = new ChatgptOauthPlugin();
+    siwcPlugin.init({ endpointProvider: { provider: 'chatgpt-account', profile: 'siwc', ref: 'a' } } as any);
+    const siwcHooks = createPluginHooks();
+    siwcPlugin.register(siwcHooks);
+    const siwcContext = request(RESPONSES_PATH, true, { input: 'hi' });
+    siwcContext.url = new URL(`https://api.openai.com${RESPONSES_PATH}`);
+    await siwcHooks.onBeforeRequest.promise(siwcContext);
+    expect(siwcContext.url.pathname).toBe('/v1/responses');
+    expect(siwcContext.headers['user-agent']).toBe('Bungee/5.11.0');
+
+    const codexPlugin = new ChatgptOauthPlugin();
+    codexPlugin.init({ endpointProvider: { provider: 'chatgpt-account', profile: 'codex', ref: 'b' } } as any);
+    const codexHooks = createPluginHooks();
+    codexPlugin.register(codexHooks);
+    const codexContext = request(RESPONSES_PATH, true, { input: 'hi' });
+    codexContext.url = new URL(`https://chatgpt.com${RESPONSES_PATH}`);
+    await codexHooks.onBeforeRequest.promise(codexContext);
+    expect(codexContext.url.pathname).toBe(CODEX_RESPONSES_PATH);
+    expect(codexContext.headers['user-agent']).toBe(CODEX_RESPONSES_USER_AGENT);
   });
 
   test('adapts Chat Completions and native Responses requests independently', () => {
@@ -346,11 +363,11 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('Lite reconciliation follows the current later stage-200 hook and retains its header in the profile', async () => {
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const profile = manifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests
+    const profile = manifest.contributes.endpointProviders[0].profiles.codex.credentialPolicy.allowedRequests
       .find((item: any) => item.pathname === CODEX_RESPONSES_PATH).outboundHeaders;
     for (const path of [CHAT_COMPLETIONS_PATH, RESPONSES_PATH, CODEX_RESPONSES_PATH]) {
       const hooks = createPluginHooks();
-      new ChatgptOauthPlugin({ accountRef: 'test-account' }).register(hooks);
+      new ChatgptOauthPlugin().register(hooks);
       hooks.onBeforeRequest.tap({ name: 'later-body-rewriter', stage: 200 }, (context) => {
         if (context.url.pathname === CODEX_RESPONSES_PATH) context.body.parallel_tool_calls = true;
         return context;
@@ -398,7 +415,7 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('sanitizes native Codex Responses hints without changing its body, URL, or other headers', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const profile = manifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests
+    const profile = manifest.contributes.endpointProviders[0].profiles.codex.credentialPolicy.allowedRequests
       .find((item: any) => item.pathname === CODEX_RESPONSES_PATH).outboundHeaders;
     const context = request(CODEX_RESPONSES_PATH, true, {
       model: 'native-model', service_tier: 'auto', input: 'unchanged',
@@ -440,7 +457,7 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('late routing-hint tap tracks model mapping after the OAuth conversion tap', async () => {
     const hooks = createPluginHooks();
-    new ChatgptOauthPlugin({ accountRef: 'test-account' }).register(hooks);
+    new ChatgptOauthPlugin().register(hooks);
     new ModelMappingPlugin({ modelMappings: { 'client-model': 'mapped-model' } }).register(hooks);
     const context = request(CHAT_COMPLETIONS_PATH, true, {
       model: 'client-model', service_tier: 'priority',
@@ -720,7 +737,7 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('manifest profile keeps the Responses UA separate from the Models compatibility version', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const requests = manifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests;
+    const requests = manifest.contributes.endpointProviders[0].profiles.codex.credentialPolicy.allowedRequests;
     const models = requests.find((item: any) => item.pathname === CODEX_MODELS_PATH).outboundHeaders;
     const responses = requests.find((item: any) => item.pathname === CODEX_RESPONSES_PATH).outboundHeaders;
     expect(models.passthrough).toEqual(['If-None-Match']);
@@ -740,7 +757,7 @@ describe('ChatGPT OAuth adapter', () => {
 
   test('manifest outbound profile preserves the adapter routing hint and overrides its UA', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const responsePolicy = manifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests
+    const responsePolicy = manifest.contributes.endpointProviders[0].profiles.codex.credentialPolicy.allowedRequests
       .find((item: any) => item.pathname === CODEX_RESPONSES_PATH);
     const profile = responsePolicy.outboundHeaders;
     expect(profile.passthrough).toContain('X-Codex-Routing-Hint');

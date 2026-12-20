@@ -43,10 +43,10 @@ function admission(item: Worker, sequence = 1): any {
   };
 }
 
-function endpoint(options: Record<string, unknown> = { accountRef: 'serving', nested: { value: 'serving' } }): any {
+function endpoint(options: Record<string, unknown> = { nested: { value: 'serving' } }): any {
   return {
     id: ENDPOINT_ID, target: 'https://example.test', weight: 100, priority: 1, is_disabled: false,
-    managedBy: { plugin: PLUGIN, contributionId: 'credential', bindingId: 'binding' },
+    provider: { plugin: PLUGIN, provider: 'credential', profile: 'default', ref: 'serving' },
     plugins: [{ id: 'binding', position: 0, name: PLUGIN, enabled: true, options }],
   };
 }
@@ -152,7 +152,10 @@ function createHarness(options: {
     },
     catalog: {
       hash: CATALOG,
-      records: () => [{ name: PLUGIN, manifest: { control: { rpc: allowedMethods.map((name) => ({ name, access: 'bound-attempt' })) } } }] as any,
+      records: () => [{ name: PLUGIN, manifest: {
+        control: { rpc: allowedMethods.map((name) => ({ name, access: 'bound-attempt' })) },
+        contributes: { endpointProviders: [{ id: 'credential', profiles: { default: {} } }] },
+      } }] as any,
     },
   };
   const bridge = createPluginControlInvocationProjector(bridgeOptions);
@@ -317,7 +320,7 @@ test('config-ready evidence kind/status and every bound identity field are enfor
   pid.dispose();
 });
 
-test('current and serving endpoint topology and managed binding checks reject every mismatched source', async () => {
+test('current and serving endpoint topology and provider identity checks reject every mismatched source', async () => {
   const cases: readonly [string, (current: any, serving: any) => void][] = [
     ['current duplicate', (current) => { current.aggregate.logical_configuration.routes = [{ endpoints: [current.aggregate.logical_configuration.services[0].endpoints[0]] }]; }],
     ['serving duplicate', (_current, serving) => { serving.aggregate.logical_configuration.routes = [{ endpoints: [serving.aggregate.logical_configuration.services[0].endpoints[0]] }]; }],
@@ -325,15 +328,10 @@ test('current and serving endpoint topology and managed binding checks reject ev
     ['serving missing', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints = []; }],
     ['current disabled', (current) => { current.aggregate.logical_configuration.services[0].endpoints[0].is_disabled = true; }],
     ['serving disabled', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].is_disabled = true; }],
-    ['current binding missing', (current) => { current.aggregate.logical_configuration.services[0].endpoints[0].plugins = []; }],
-    ['current binding disabled', (current) => { current.aggregate.logical_configuration.services[0].endpoints[0].plugins[0].enabled = false; }],
-    ['current binding duplicate', (current) => { current.aggregate.logical_configuration.services[0].endpoints[0].plugins.push(clone(current.aggregate.logical_configuration.services[0].endpoints[0].plugins[0])); }],
-    ['plugin mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].managedBy.plugin = 'other-plugin'; }],
-    ['contribution mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].managedBy.contributionId = 'other'; }],
-    ['binding mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].managedBy.bindingId = 'other'; }],
-    ['binding missing', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].plugins = []; }],
-    ['binding disabled', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].plugins[0].enabled = false; }],
-    ['binding duplicate', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].plugins.push(clone(serving.aggregate.logical_configuration.services[0].endpoints[0].plugins[0])); }],
+    ['plugin mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].provider.plugin = 'other-plugin'; }],
+    ['provider mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].provider.provider = 'other'; }],
+    ['profile mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].provider.profile = 'other'; }],
+    ['ref mismatch', (_current, serving) => { serving.aggregate.logical_configuration.services[0].endpoints[0].provider.ref = 'other'; }],
     ['activation missing', (current) => { current.aggregate.plugin_activations = []; }],
   ];
   for (const [name, configure] of cases) {
@@ -385,20 +383,18 @@ test('publication windows accept monotonic current snapshots but require exact s
   }
 });
 
-test('serving binding options are deep-cloned and payload accountRef/bindingOptions cannot override them', async () => {
+test('the bound identity is the serving provider ref and payload cannot override it', async () => {
   const current = snapshot();
   const serving = snapshot();
   let received: any;
   const harness = createHarness({ invoke: (_payload, context) => {
-    received = context.binding.bindingOptions;
-    context.binding.bindingOptions.nested.value = 'plugin-mutated';
-    return context.binding.bindingOptions;
+    received = { ...context.binding };
+    return received;
   } });
   harness.setSnapshots(current, serving);
-  await expect(harness.call(harness.activeWorker, { accountRef: 'forged', bindingOptions: { accountRef: 'forged' } })).resolves.toEqual({ accountRef: 'serving', nested: { value: 'plugin-mutated' } });
-  expect(received.accountRef).toBe('serving');
-  expect(serving.aggregate.logical_configuration.services[0].endpoints[0].plugins[0].options.nested.value).toBe('serving');
-  expect(current.aggregate.logical_configuration.services[0].endpoints[0].plugins[0].options.nested.value).toBe('serving');
+  await expect(harness.call(harness.activeWorker, { plugin: 'forged', ref: 'forged', profile: 'forged', provider: 'forged' }))
+    .resolves.toEqual({ plugin: PLUGIN, provider: 'credential', profile: 'default', ref: 'serving' });
+  expect(received.ref).toBe('serving');
   harness.dispose();
 });
 

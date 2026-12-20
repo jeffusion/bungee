@@ -1,24 +1,36 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
   import { _ } from '$i18n';
+  import { isLoading } from 'svelte-i18n';
   import type { Service } from '$api/services';
+  import { resolveProviderEndpoint, type EndpointProviderIndex } from '$api/endpoint-providers';
   import { findRuntimeUpstream } from '$api/runtime';
   import { formatLastUsed } from '$api/runtime-presentation';
   import { runtimeUpstreams } from '$stores/runtime';
   import { groupTargets, type TargetRow, type TargetOwner } from '$components/domain/route/sections/upstream-groups';
+  import { endpointDisplayLabel } from '$utils/route-service-view-model';
+  import { getPluginText } from '$utils/plugin-i18n';
+  import { StatusBadge } from '$components/industrial';
   import RelationshipLink from './RelationshipLink.svelte';
   import RuntimeStatus from './RuntimeStatus.svelte';
   import ServiceReferenceStatus from './ServiceReferenceStatus.svelte';
 
-  let { service, services, compact = false, inline = false, onshowall }: {
+  let { service, services, compact = false, inline = false, providerIndex, onshowall }: {
     service: TargetOwner & Pick<Service, '_uid'>;
     services: Service[];
     compact?: boolean;
     inline?: boolean;
+    providerIndex?: EndpointProviderIndex;
     onshowall?: () => void;
   } = $props();
 
-  const targets = $derived(groupTargets(service).flatMap(group => group.targets));
+  const targets = $derived(groupTargets(service, [], '', providerIndex).flatMap(group => group.targets));
+
+  function providerName(target: TargetRow): string {
+    const ref = target.kind === 'endpoint' ? target.endpoint.provider : undefined;
+    const entry = ref ? resolveProviderEndpoint(ref, providerIndex) : undefined;
+    return $isLoading ? '' : entry ? getPluginText(entry.provider.contribution.label, entry.provider.plugin.name, $_) : ref?.plugin ?? '';
+  }
 </script>
 
 {#snippet identity(target: TargetRow)}
@@ -27,10 +39,23 @@
       {target.kind === 'endpoint' ? 'EP' : 'SVC'}
     </span>
     {#if target.kind === 'endpoint'}
+      {@const providerEntry = target.endpoint.provider ? resolveProviderEndpoint(target.endpoint.provider, providerIndex) : undefined}
       <div class="min-w-0">
-        <code class="block font-mono text-sm text-zinc-200 {compact ? 'truncate' : 'break-all'}" title={target.endpoint.target}>{target.endpoint.target}</code>
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+          {#if target.endpoint.provider}
+            <span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-nexus-300" title={target.endpoint.provider.plugin}>{providerName(target)}</span>
+            {#if providerEntry?.item.badge}<span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{providerEntry.item.badge}</span>{/if}
+          {/if}
+          <code class="min-w-0 font-mono text-sm text-zinc-200 {compact ? 'truncate' : 'break-all'}" title={target.endpoint.target}>{endpointDisplayLabel(target.endpoint, providerIndex)}</code>
+        </div>
+        {#if target.endpoint.provider && !providerEntry}
+          <StatusBadge variant="standby">{$_('upstream.providerUnresolved')}</StatusBadge>
+        {/if}
         {#if !compact && target.endpoint.description}
           <p class="mt-1 text-sm text-zinc-400 break-words">{target.endpoint.description}</p>
+        {/if}
+        {#if !compact && target.endpoint.provider}
+          <p class="mt-1 break-all font-mono text-2xs text-zinc-500" title={target.endpoint.target}>{target.endpoint.target}</p>
         {/if}
       </div>
     {:else}

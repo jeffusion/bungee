@@ -252,9 +252,9 @@ export class ConfigRepository {
       };
       const bindings = (values: readonly PluginBinding[]) => values.filter(value => installed(value.name));
       const endpoints = (values: readonly ConfigurationUpstream[]) => values.map(value => {
-        const { managedBy, ...endpoint } = value;
+        const { provider, ...endpoint } = value;
         return { ...endpoint, plugins: bindings(value.plugins),
-          ...(managedBy && installed(managedBy.plugin) ? { managedBy } : {}) };
+          ...(provider === undefined ? {} : installed(provider.plugin) ? { provider } : { is_disabled: true }) };
       });
       const logical = snapshot.aggregate.logical_configuration;
       const aggregate = {

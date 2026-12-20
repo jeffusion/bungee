@@ -2,7 +2,7 @@ import { pluginConfigConstraintSatisfied } from '@jeffusion/bungee-types';
 import { resolveRedactionActions, validateRedactionCatalog } from '@jeffusion/bungee-types/redaction';
 import { validateGatewayTargets } from './gateway-target-validation';
 import type {
-  LogicalConfiguration, ServiceReference, PluginBinding, ConfigurationRoute, ConfigurationService, UpstreamManagedBy, ConfigurationUpstream, RedactionCatalog,
+  LogicalConfiguration, ServiceReference, PluginBinding, ConfigurationRoute, ConfigurationService, EndpointProviderRef, ConfigurationUpstream, RedactionCatalog,
 } from '@jeffusion/bungee-types';
 import {
   validateRouteDomain, validateServiceDomain, validateUpstreamDomain,
@@ -14,6 +14,7 @@ import { pluginBindings } from './plugin-bindings';
 import { isPluginName } from './plugin-name';
 import {
   type ConfigurationCompileOptions,
+  type EndpointProviderCatalog,
   type PluginSchemaCatalog,
   validatePluginOptions,
 } from './plugin-schema';
@@ -45,29 +46,49 @@ const SERVICE_FIELDS = allowed(ENTITY_KEYS, SERVICE_KEYS, ['name', 'endpoints', 
 const ROUTE_FIELDS = allowed(ENTITY_KEYS, ROUTE_KEYS, ['path', 'service_references', 'endpoints']);
 const UPSTREAM_FIELDS = allowed(ENTITY_KEYS, UPSTREAM_KEYS, [
   'target', 'weight', 'priority', 'is_disabled', 'route_id', 'service_id',
-  'managedBy',
+  'provider',
 ]);
 
-const MANAGED_BY_FIELDS = new Set(['plugin', 'contributionId', 'bindingId']);
+const PROVIDER_FIELDS = new Set(['plugin', 'provider', 'profile', 'ref']);
+const SAFE_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-function parseManagedBy(
+/** Resolves a declared endpoint provider profile, or reports every mismatch as a validation error. */
+function parseEndpointProvider(
   value: unknown,
   path: string,
-  plugins: readonly PluginBinding[],
+  target: string,
+  targetPath: string,
+  catalog: EndpointProviderCatalog | undefined,
   context: ValidationContext,
-): UpstreamManagedBy | undefined {
+): EndpointProviderRef | undefined {
   if (value === undefined) return undefined;
   const object = context.object(value, path);
   if (!object) return undefined;
-  rejectUnknownFields(object, MANAGED_BY_FIELDS, path, context);
+  rejectUnknownFields(object, PROVIDER_FIELDS, path, context);
   const plugin = context.string(object, 'plugin', `${path}.plugin`);
-  const contributionId = context.string(object, 'contributionId', `${path}.contributionId`);
-  const bindingId = context.string(object, 'bindingId', `${path}.bindingId`);
-  const matches = plugins.filter((binding) => binding.id === bindingId && binding.name === plugin);
-  if (matches.length !== 1) {
-    context.add('invalid_value', path, 'managedBy must match exactly one plugin binding on this upstream');
+  const provider = context.string(object, 'provider', `${path}.provider`);
+  const profile = context.string(object, 'profile', `${path}.profile`);
+  const ref = context.string(object, 'ref', `${path}.ref`);
+  if (!isPluginName(plugin)) {
+    context.add('invalid_value', `${path}.plugin`, 'Plugin name must use lowercase ASCII letters, digits, and single hyphens');
   }
-  return { plugin, contributionId, bindingId };
+  for (const [field, name] of [['provider', provider], ['profile', profile]] as const) {
+    if (!SAFE_SLUG.test(name)) {
+      context.add('invalid_value', `${path}.${field}`, `${field === 'provider' ? 'Provider' : 'Profile'} ID must use lowercase ASCII letters, digits, and single hyphens`);
+    }
+  }
+  if (ref.length === 0 || ref.length > 128 || ref.trim() !== ref || /[\u0000-\u001f\u007f]/.test(ref)) {
+    context.add('invalid_value', `${path}.ref`, 'Provider resource reference must be 1-128 characters without surrounding whitespace or control characters');
+  }
+  if (catalog !== undefined) {
+    const expected = catalog.get(plugin)?.get(provider)?.get(profile);
+    if (expected === undefined) {
+      context.add('invalid_value', path, 'Endpoint provider is not declared by an installed plugin');
+    } else if (target !== expected) {
+      context.add('invalid_value', targetPath, 'Provider endpoint target must equal the declared profile origin');
+    }
+  }
+  return { plugin, provider, profile, ref };
 }
 
 function parsePlugins(
@@ -149,6 +170,7 @@ function parseUpstreams(
   context: ValidationContext,
   present = false,
   sharedPositions?: readonly number[],
+  providers?: EndpointProviderCatalog,
 ): ConfigurationUpstream[] {
   const upstreams: ConfigurationUpstream[] = [];
   const candidates = context.array(value, path, present);
@@ -163,16 +185,20 @@ function parseUpstreams(
       if (owner in object) context.add('conflicting_owner', `${itemPath}.${owner}`, 'Ownership is defined by nesting');
     }
     const plugins = parsePlugins(object.plugins, `${itemPath}.plugins`, catalog, context, 'plugins' in object);
-    const managedBy = parseManagedBy(object.managedBy, `${itemPath}.managedBy`, plugins, context);
+    const target = context.string(object, 'target', `${itemPath}.target`);
+    const provider = parseEndpointProvider(object.provider, `${itemPath}.provider`, target, `${itemPath}.target`, providers, context);
+    if (provider !== undefined && plugins.some(binding => binding.name === provider.plugin)) {
+      context.add('invalid_value', `${itemPath}.plugins`, 'Endpoint provider plugin cannot also be bound in endpoint plugins');
+    }
     upstreams.push({
       ...copyKnown(object, UPSTREAM_KEYS, itemPath, context),
       id: context.id(object, `${itemPath}.id`),
       position: context.position(object, positions[index]!, `${itemPath}.position`),
-      target: context.string(object, 'target', `${itemPath}.target`),
+      target,
       weight: numberDefault(object, 'weight', 100, itemPath, context),
       priority: numberDefault(object, 'priority', 1, itemPath, context),
       is_disabled: booleanDefault(object, 'is_disabled', false, itemPath, context),
-      ...(managedBy === undefined ? {} : { managedBy }),
+      ...(provider === undefined ? {} : { provider }),
       plugins,
     });
   });
@@ -209,6 +235,7 @@ function parseServices(
   value: unknown,
   catalog: PluginSchemaCatalog | undefined,
   context: ValidationContext,
+  providers?: EndpointProviderCatalog,
 ): ConfigurationService[] {
   const services: ConfigurationService[] = [];
   const names = new Set<string>();
@@ -238,7 +265,7 @@ function parseServices(
       id,
       position: context.position(object, positions[index]!, `${path}.position`),
       name,
-      endpoints: parseUpstreams(object.endpoints, `${path}.endpoints`, catalog, context, 'endpoints' in object, sharedPositions),
+      endpoints: parseUpstreams(object.endpoints, `${path}.endpoints`, catalog, context, 'endpoints' in object, sharedPositions, providers),
       ...(references.length ? { service_references: references } : {}),
       plugins: parsePlugins(object.plugins, `${path}.plugins`, catalog, context, 'plugins' in object),
     });
@@ -249,6 +276,7 @@ function parseRoutes(
   value: unknown,
   catalog: PluginSchemaCatalog | undefined,
   context: ValidationContext,
+  providers?: EndpointProviderCatalog,
 ): ConfigurationRoute[] {
   const routes: ConfigurationRoute[] = [];
   const paths = new Set<string>();
@@ -283,7 +311,7 @@ function parseRoutes(
       plugins: parsePlugins(object.plugins, `${itemPath}.plugins`, catalog, context, 'plugins' in object),
     };
     const endpoints = parseUpstreams(object.endpoints, `${itemPath}.endpoints`, catalog,
-      context, 'endpoints' in object, sharedPositions);
+      context, 'endpoints' in object, sharedPositions, providers);
     if (hasService) {
       routes.push({ ...base, service_references: references as [ServiceReference, ...ServiceReference[]],
         ...(endpoints.length ? { endpoints } : {}) });
@@ -322,11 +350,16 @@ export function parseNormalizeCompile(
     ? options?.pluginSchemas
     : new Map([...options.pluginSchemas].filter(([name]) => options.availablePlugins?.has(name)));
   const plugins = parsePlugins(root.plugins, 'plugins', catalog, context, 'plugins' in root);
-  const services = parseServices(root.services, catalog, context);
+  const providers = options?.endpointProviders === undefined
+    ? undefined
+    : options.availablePlugins === undefined
+      ? options.endpointProviders
+      : new Map([...options.endpointProviders].filter(([name]) => options.availablePlugins?.has(name)));
+  const services = parseServices(root.services, catalog, context, providers);
   const value: LogicalConfiguration = {
     ...policies,
     services,
-    routes: parseRoutes(root.routes, catalog, context),
+    routes: parseRoutes(root.routes, catalog, context, providers),
     plugins,
   };
   validateGatewayTargets(value, catalog, context);

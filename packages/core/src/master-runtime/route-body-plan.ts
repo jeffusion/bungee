@@ -1,5 +1,5 @@
 import {resolveReachableServices,resolveReachableEndpoints} from '../utils/endpoint-resolver';
-import type { ConfigurationAggregate, ModificationRules, ResponseModificationRules } from '@jeffusion/bungee-types';
+import type { ConfigurationAggregate, ConfigurationUpstream, ModificationRules, ResponseModificationRules } from '@jeffusion/bungee-types';
 import { analyzeExpressionDependencies, hasBodyModification } from '../utils/expression-dependencies';
 import { deepMergeRules } from '../worker/rules/deep-merge';
 
@@ -26,6 +26,8 @@ export function buildRouteBodyPlans(aggregate: ConfigurationAggregate) {
   const active = new Set(aggregate.plugin_activations.map(value => value.plugin_name));
   const pluginNames = (...bindings: Array<readonly {name: string; enabled: boolean}[] | undefined>) =>
     [...new Set(bindings.flatMap(values => (values ?? []).filter(value => value.enabled && active.has(value.name)).map(value => value.name)))];
+  const providerNames = (endpoint: ConfigurationUpstream): readonly { name: string; enabled: boolean }[] =>
+    endpoint.provider !== undefined && active.has(endpoint.provider.plugin) ? [{ name: endpoint.provider.plugin, enabled: true }] : [];
   return logical.routes.map(route => {
     const services=resolveReachableServices(route,logical.services);
     const endpoints=resolveReachableEndpoints(route,logical.services);
@@ -41,7 +43,7 @@ export function buildRouteBodyPlans(aggregate: ConfigurationAggregate) {
         response.body_formats = route.response?.body_formats ?? endpoint.response?.body_formats;
         return { upstream_id: endpoint.id,
           ...directionPlan(request, response, { condition: endpoint.condition, rate_limit: route.rate_limit, load_balancing:owners.map(service=>service.load_balancing) }),
-          replay: retry, dynamic_plugins: pluginNames(logical.plugins,route.plugins,...services.map(service=>service.plugins),endpoint.plugins) };
+          replay: retry, dynamic_plugins: pluginNames(logical.plugins,route.plugins,...services.map(service=>service.plugins),endpoint.plugins,providerNames(endpoint)) };
       }),
     };
   });

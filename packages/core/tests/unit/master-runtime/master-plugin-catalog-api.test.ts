@@ -44,7 +44,7 @@ const record = {
     control: { entry: 'server/control.ts', rpc: [] },
     contributes: {
       api: [{ path: '/accounts', methods: ['GET'], handler: 'accounts', execution: 'control' }],
-      upstreamSources: [],
+      endpointProviders: [],
       unexpected: 'must not leak',
     },
     translations: { en: { 'enabled.label': 'Enabled' } },
@@ -101,7 +101,8 @@ test('scope filtering uses binding declarations without changing the global or u
   }) as unknown as PluginManifestRecord;
   const catalog = createMasterPluginCatalogApi({ catalog: { records: () => [record, global, builtin(oauthManifest), builtin(agyManifest)] } });
   const state = snapshot(['sandbox-plugin', 'global-plugin', 'chatgpt-oauth', 'agy-router']);
-  for (const [scope, expected] of [['route', ['agy-router']], ['service', []], ['upstream', ['chatgpt-oauth']]] as const) {
+  // A pure endpoint provider is instantiated per provider endpoint and is never bound by hand.
+  for (const [scope, expected] of [['route', ['agy-router']], ['service', []], ['upstream', []]] as const) {
     const response = await catalog.handle(new Request(`http://test/api/plugins/schemas?enabledOnly=true&scope=${scope}`), state);
     const schemas = await response.json();
     expect(Object.keys(schemas).sort()).toEqual([...expected, 'sandbox-plugin'].sort());
@@ -113,6 +114,7 @@ test('scope filtering uses binding declarations without changing the global or u
   expect(plugins).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: 'global-plugin', runtimeScope: 'global', enabled: true, bindingScopes: [] }),
     expect.objectContaining({ name: 'agy-router', bindingScopes: ['route'], bindingConfigMode: 'settings-page' }),
+    expect.objectContaining({ name: 'chatgpt-oauth', enabled: true, bindingScopes: [] }),
   ]));
   expect(plugins.find((p: { name: string }) => p.name === 'sandbox-plugin').uiExtensionMode).toBe('sandbox-iframe');
   for (const query of ['', '?scope=global']) {

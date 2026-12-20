@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { get } from 'svelte/store';
   import { location, pop, querystring } from 'svelte-spa-router';
   import { isEqual, sortBy } from 'lodash-es';
@@ -8,8 +8,6 @@
   import { outboundBindings, outboundSample, redactionPlugins, RedactionRuleConflictError, validBindings } from '$api/redaction-commit';
   import type { RedactionCatalog, RedactionRule } from '@jeffusion/bungee-types';
   import { validateServiceReferences } from '$validation/service-references';
-  import { ManagedBindingError } from '$api/config-adapters';
-  import { consumeSourceHandoff, prepareSourceHandoff } from '$api/source-handoff';
   import { RoutesAPI, type Route } from '$api/routes';
   import { validateUpstreamSync, validateWeights, type ValidationError } from '$validation';
   import UpstreamsSection from '$components/domain/route/sections/UpstreamsSection.svelte';
@@ -28,6 +26,7 @@
   import { editorDirty } from '$stores/navigation-guard';
   import { _ } from '$i18n';
   import { isLoading } from 'svelte-i18n';
+  import { listEndpointProviders, loadProviderEndpointIndex, type EndpointProviderIndex } from '$api/endpoint-providers';
   import { v4 as uuidv4 } from 'uuid';
 import { isEditorShortcutBlocked, isModifierPressed } from '$utils/platform';
 import { LoadingIndicator, PanelCard, StatusBadge, StatusDot } from '$components/industrial';
@@ -50,6 +49,7 @@ import { Button } from '$components/ui/button';
   let upstreamSection: UpstreamsSection | undefined = $state();
   const lifetime = new AbortController();
   let saving = $state(false);
+  let providerIndex = $state.raw<EndpointProviderIndex>(new Map());
   let baseline = $state.raw<ServiceBaseline | null>(null);
   let conflictMessage = $state('');
   let reloading = $state(false);
@@ -340,16 +340,20 @@ let service = $state<Service>({
     let active = true;
     void loadPluginBindingCatalog().then(result => { if (active) pluginCatalog = result; })
       .catch(() => { if (active) pluginCatalog = null; });
-    return () => { active = false; };
+    // Provider labels are a display concern; a failing provider never blocks the editor.
+    const lifetime = new AbortController();
+    void (async () => {
+      try {
+        const providers = await listEndpointProviders({ enabledOnly: true });
+        if (lifetime.signal.aborted) return;
+        const index = await loadProviderEndpointIndex(providers, lifetime.signal);
+        if (!lifetime.signal.aborted) providerIndex = index;
+      } catch { /* labels fall back to raw refs */ }
+    })();
+    return () => { active = false; lifetime.abort(); };
   });
 
   onMount(async () => {
-    const hash = window.location.hash.slice(1), queryStart = hash.indexOf('?');
-    const path = queryStart < 0 ? hash : hash.slice(0, queryStart);
-    const query = queryStart < 0 ? '' : hash.slice(queryStart + 1);
-    const consumed = consumeSourceHandoff(query);
-    if (consumed.query !== query) window.history.replaceState(window.history.state, '', `${window.location.pathname}${window.location.search}#${path}${consumed.query ? `?${consumed.query}` : ''}`);
-    if (consumed.error) toast.show(consumed.error, 'error');
     window.addEventListener('keydown', handleKeydown);
     autoSaveInterval = setInterval(() => autoSaveDraft(), 30000);
 
@@ -367,10 +371,9 @@ let service = $state<Service>({
         await loadExistingService();
       } catch (e: any) {
         toast.show(e.message, 'error');
-        if (e instanceof ManagedBindingError) conflictMessage = e.message;
-        else pop();
+        pop();
       }
-    } else if (!consumed.handoff) {
+    } else {
       try {
         const draft = localStorage.getItem('bungee-service-draft');
         if (draft) {
@@ -393,24 +396,8 @@ let service = $state<Service>({
         toast.show($_('outboundRedaction.badDraft'), 'error');
       }
     }
-    // A new-service handoff draft is unsaved: baseline the empty initial draft before applying it.
-    if (!isEditMode && !baselineReady) { savedSignature = draftSignature; baselineReady = true; }
-    let focusIndex = -1;
-    if (consumed.handoff && !conflictMessage && (!isEditMode || baseline)) {
-      const before = JSON.stringify(service);
-      try {
-        const result = await prepareSourceHandoff(JSON.parse(before), consumed.handoff, lifetime.signal);
-        if (lifetime.signal.aborted) return;
-        if (JSON.stringify(service) !== before) throw new Error('草稿已变化，未覆盖你的修改。请重新选择账号。');
-        service = result.service;
-        focusIndex = result.index;
-        selectSection('endpoints');
-        toast.show(result.duplicate ? '该账号已在此服务中使用，已定位已有上游。' : '已加入未保存的上游草稿，请检查后保存服务。', 'success');
-      } catch (error: any) { if (!lifetime.signal.aborted) toast.show(error.message, 'error'); }
-    }
     try { allServices = await ServicesAPI.list(); } catch (error: any) { toast.show(error.message, 'error'); }
     loading = false;
-    if (focusIndex >= 0) { await tick(); upstreamSection?.openUpstreamModal(focusIndex); }
   });
 
   onDestroy(() => {
@@ -653,7 +640,7 @@ let service = $state<Service>({
             </PanelCard>
 
             <PanelCard title={$_('serviceEditor.builder.endpoints')} tag="EP-LIST">
-              <EndpointQuickPreview stateKey={service._uid ?? ''} endpoints={service.endpoints} limit={5} />
+              <EndpointQuickPreview stateKey={service._uid ?? ''} endpoints={service.endpoints} limit={5} {providerIndex} />
               {#each service.service_references ?? [] as reference}<div class="mt-2 font-mono text-sm text-nexus-300">SVC · {allServices.find(service => service._uid === reference.service_id)?.name ?? reference.service_id} · p:{reference.priority} · w:{reference.weight}</div>{/each}
             </PanelCard>
 

@@ -3,7 +3,8 @@
   import { createEventDispatcher } from 'svelte';
   import { _ } from '$i18n';
   import type { Upstream } from '$api/routes';
-  import { getEndpointPreview } from '$utils/route-service-view-model';
+  import type { EndpointProviderIndex } from '$api/endpoint-providers';
+  import { endpointDisplayLabel, getEndpointPreview } from '$utils/route-service-view-model';
   import RuntimeStatus from './RuntimeStatus.svelte';
 
   const dispatch = createEventDispatcher<{
@@ -15,13 +16,15 @@
     limit?: number;
     className?: string;
     stateKey?: string;
+    providerIndex?: EndpointProviderIndex;
   }
 
   let {
     endpoints = [],
     limit = 3,
     className = '',
-    stateKey = ''
+    stateKey = '',
+    providerIndex
   }: Props = $props();
 
   let preview = $derived(getEndpointPreview(endpoints, limit));
@@ -42,9 +45,13 @@
     >
       <div class="flex items-center gap-2 min-w-0 flex-1">
         <RuntimeStatus {stateKey} {upstream} />
-        <code class="truncate font-mono text-zinc-300" title={upstream.target}>
-          {upstream.target}
-        </code>
+        {#if upstream.provider}
+          <span class="truncate text-zinc-200" title={`${upstream.provider.plugin} · ${upstream.provider.ref} · ${upstream.target}`}>{endpointDisplayLabel(upstream, providerIndex)}</span>
+        {:else}
+          <code class="truncate font-mono text-zinc-300" title={upstream.target}>
+            {upstream.target}
+          </code>
+        {/if}
       </div>
       
       <div class="flex items-center gap-2 flex-shrink-0 text-zinc-500">

@@ -245,6 +245,12 @@ export interface PluginInitContext {
   readonly signal?: AbortSignal;
   /** Host-generated providers have no application binding; configured instances do. */
   readonly initializationKind?: 'automatic-provider' | 'configured';
+  /** Present only for instances a host created for an endpoint `provider` reference. */
+  readonly endpointProvider?: Readonly<{
+    readonly provider: string;
+    readonly profile: string;
+    readonly ref: string;
+  }>;
   /** Host-controlled, dependency-restricted public service facade. */
   readonly services?: PluginServices;
   readonly dispatchTargets?: readonly import('../gateway/contracts').GatewayDispatchTarget[];

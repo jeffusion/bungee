@@ -21,7 +21,7 @@
 }
 ```
 
-`runtimeScope` 缺省为 `scoped`。`configUpdate` 缺省为 `static`：任何配置发布都替换 worker 进程。仅无状态 worker hook 插件可显式声明 `"configUpdate": "dynamic"`，此时若该插件自身的激活、绑定、选项与作用域均未变化，可随其他纯配置变更原地热切换；含 `control`、`ingress`、`management`、`services`、`upstreamSources` 或 `requestLogging` 的插件不能声明 `dynamic`。
+`runtimeScope` 缺省为 `scoped`。`configUpdate` 缺省为 `static`：任何配置发布都替换 worker 进程。仅无状态 worker hook 插件可显式声明 `"configUpdate": "dynamic"`，此时若该插件自身的激活、绑定、选项与作用域均未变化，可随其他纯配置变更原地热切换；含 `control`、`ingress`、`management`、`services`、`endpointProviders` 或 `requestLogging` 的插件不能声明 `dynamic`。
 
 2. 建立 `plugins/example-header/server/index.ts`：
 
@@ -72,7 +72,7 @@ bun run build
 
 API、管理登录和 UI 贡献均需 manifest 声明。管理登录与一次性初始化由选中的 provider 组件实现，见[登录与初始化组件契约](../reference/plugin-api.md#管理认证登录界面)。原生导航页通过 `contributes.navigation` 引用 `ui.components` 中声明的组件；设 `layout: "standalone"` 可让该导航页在管理外壳内独立显示，不套用插件详情页布局。参考[请求日志 manifest](../../plugins/request-logs/manifest.json)；绑定到路由、服务或上游的插件通过 `contributes.settings` 与 `nativeSettingsComponent` 提供原生配置页，参考 [Antigravity Router manifest](../../plugins/agy-router/manifest.json)；要贡献仪表板原生卡片，参考 [LLM TPS manifest](../../plugins/llm-tps/manifest.json) 的 `nativeWidgets`。API 权限由宿主门禁执行；声明不能将第三方 JavaScript 代码变成沙箱。
 
-需要让管理界面用插件账号准备托管上游时，在 `contributes.upstreamSources` 声明来源。`listAccounts` 和 `createDraft` 分别引用已声明的 GET 和 POST control API handler，而不是另写 API 路径。`credentialPolicy` 限定精确 HTTPS Origin、请求路径、方法和允许的凭据头。账号选择生成绑定草稿；保存并发布 Route 或 Service 后才会生效。参考 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json) 及其[使用指南](../../plugins/chatgpt-oauth/README.md)。
+需要把插件管理的账号等资源作为 Route / Service 的上游端点提供时，在 `contributes.endpointProviders` 声明端点提供方。每个提供方包含 `id`、`label`、`listEndpoints` 和按 `profile` 组织的 `origin` 与 `credentialPolicy`，可选 `icon` 与 `managePath`。`listEndpoints` 引用 `contributes.api` 中已声明的 GET control handler（返回 `{ items: [{ ref, label, profile, available, ... }] }`），`managePath` 必须指向该插件已声明的导航或设置页，不能另写 API 路径。`credentialPolicy` 限定精确 HTTPS Origin、请求路径、方法和允许的凭据头。宿主按 `endpoint.provider` 四元组 `{ plugin, provider, profile, ref }` 实例化插件并获取凭据；`ref` 对宿主不透明，由插件自行解析。声明 `endpointProviders` 的插件不能再作为普通中间件绑定到 Route / Service / Endpoint（`bindingScopes` 为空），同一端点也不能同时绑定该插件。参考 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json) 及其[使用指南](../../plugins/chatgpt-oauth/README.md)。
 
 ## 调试与结果确认
 

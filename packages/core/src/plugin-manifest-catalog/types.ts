@@ -78,16 +78,20 @@ export type PluginContributions = Readonly<{
     capability?: string;
     methodCapabilities?: Readonly<Record<string, string>>;
   }>[];
-  upstreamSources?: readonly Readonly<{
+  endpointProviders?: readonly Readonly<{
     id: string;
     label: string;
-    listAccounts: string;
-    createDraft: string;
-    credentialPolicy: Readonly<{
-      allowedOrigins: readonly string[];
-      allowedRequests: readonly CredentialRequestPolicy[];
-      allowedHeaderNames: readonly string[];
-    }>;
+    icon?: string;
+    managePath?: string;
+    listEndpoints: string;
+    profiles: Readonly<Record<string, Readonly<{
+      origin: string;
+      credentialPolicy: Readonly<{
+        allowedOrigins: readonly string[];
+        allowedRequests: readonly CredentialRequestPolicy[];
+        allowedHeaderNames: readonly string[];
+      }>;
+    }>>>;
   }>[];
   widgets?: readonly Readonly<{
     title: string;

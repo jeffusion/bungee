@@ -12,13 +12,17 @@ type BindingManifest = {
   runtimeScope?: PluginRuntimeScope;
   bindingScopes?: readonly PluginBindingScope[];
   bindingConfigMode?: PluginBindingConfigMode;
+  contributes?: { endpointProviders?: readonly unknown[] };
 };
 
 export function pluginBindingCapabilities(manifest: BindingManifest & { capabilities?: readonly string[] }):
-  Required<Omit<BindingManifest, 'runtimeScope'>> & { bodyRedaction?: true } {
+  Required<Omit<BindingManifest, 'runtimeScope' | 'contributes'>> & { bodyRedaction?: true } {
   const bodyRedaction = manifest.capabilities?.includes('bodyRedaction');
+  // A pure endpoint provider is instantiated by the host per provider endpoint;
+  // it is never a middleware users bind by hand.
+  const unbindable = manifest.runtimeScope === 'global' || (manifest.contributes?.endpointProviders?.length ?? 0) > 0;
   return {
-    bindingScopes: manifest.bindingScopes ?? (manifest.runtimeScope === 'global' ? [] : BINDING_SCOPES),
+    bindingScopes: manifest.bindingScopes ?? (unbindable ? [] : BINDING_SCOPES),
     bindingConfigMode: bodyRedaction ? 'settings-page' : manifest.bindingConfigMode ?? 'inline',
     ...(bodyRedaction ? { bodyRedaction: true } : {}),
   };
@@ -29,7 +33,7 @@ export function parseBindingCapabilities(
   mode: PluginConfigValue | undefined,
   runtimeScope: PluginRuntimeScope | undefined,
   contributes: { settings?: string; navigation?: readonly { path: string }[] } | undefined,
-): Omit<BindingManifest, 'runtimeScope'> {
+): Pick<BindingManifest, 'bindingScopes' | 'bindingConfigMode'> {
   const bindingScopes = scopes === undefined ? undefined : uniqueStrings(scopes, 'bindingScopes', false)
     .map((scope, index) => literal(scope, BINDING_SCOPES, `bindingScopes[${index}]`));
   const bindingConfigMode = mode === undefined ? undefined : literal(mode, BINDING_CONFIG_MODES, 'bindingConfigMode');
@@ -111,13 +115,13 @@ export type PluginConfigUpdateContext = Readonly<{
   hasIngress: boolean;
   hasManagement: boolean;
   hasServices: boolean;
-  hasUpstreamSources: boolean;
+  hasEndpointProviders: boolean;
 }>;
 
 /**
  * Resolves the declared configuration update policy. `dynamic` is a request the
  * host grants only for stateless worker hooks: a plugin that owns ingress,
- * control-plane, management, service, upstream-source or request-logging
+ * control-plane, management, service, endpoint-provider or request-logging
  * surfaces is replaced for every publication instead.
  */
 export function configUpdatePolicy(
@@ -138,7 +142,7 @@ export function configUpdatePolicy(
   }
   for (const [owned, surface] of [
     [context.hasIngress, 'ingress'], [context.hasManagement, 'management'],
-    [context.hasServices, 'service'], [context.hasUpstreamSources, 'upstream source'],
+    [context.hasServices, 'service'], [context.hasEndpointProviders, 'endpoint provider'],
     [context.hasControl, 'control plane'],
   ] as const) {
     if (owned) {

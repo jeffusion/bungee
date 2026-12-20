@@ -1,5 +1,5 @@
 import { PluginDependencyGraph, type PluginDependencyManifest } from './plugin-dependencies';
-import type { AppConfig, PluginConfig } from '@jeffusion/bungee-types';
+import type { AppConfig, Endpoint, PluginConfig } from '@jeffusion/bungee-types';
 import type { PluginRegistry } from './plugin-registry';
 import { resolveReachableEndpoints } from './utils/endpoint-resolver';
 
@@ -52,13 +52,20 @@ export function createRuntimeEligibleConfig(
       return provider;
     });
 
+  const eligibleEndpoint = (endpoint: Endpoint): Endpoint => {
+    const { provider, ...rest } = endpoint;
+    const keepProvider = provider !== undefined && scopedEligible({ name: provider.plugin });
+    return {
+      ...rest,
+      ...(keepProvider ? { provider } : {}),
+      ...(endpoint.plugins ? { plugins: endpoint.plugins.filter(scopedEligible) } : {}),
+    };
+  };
+
   const services = (config.services || []).map((service) => ({
     ...service,
     ...(service.plugins && { plugins: service.plugins.filter(scopedEligible) }),
-    endpoints: (service.endpoints || []).map((endpoint) => ({
-      ...endpoint,
-      plugins: (endpoint.plugins || []).filter(scopedEligible),
-    })),
+    endpoints: (service.endpoints || []).map(eligibleEndpoint),
   }));
 
   return {
@@ -70,10 +77,7 @@ export function createRuntimeEligibleConfig(
       plugins: (route.plugins || []).filter(scopedEligible),
       // Keep service references intact; scoped initialization resolves them once.
       ...(route.endpoints !== undefined && {
-        endpoints: route.endpoints.map((endpoint) => ({
-          ...endpoint,
-          plugins: (endpoint.plugins || []).filter(scopedEligible),
-        })),
+        endpoints: route.endpoints.map(eligibleEndpoint),
       }),
     })),
   };
@@ -98,10 +102,14 @@ export function collectDeclaredPluginConfigs(config: AppConfig): PluginConfig[] 
     for (const plugin of route.plugins || []) add(plugin);
     for (const endpoint of resolveReachableEndpoints(route, config.services)) {
       for (const plugin of endpoint.plugins || []) add(plugin);
+      if (endpoint.provider !== undefined) add({ name: endpoint.provider.plugin, enabled: true });
     }
   }
   for (const service of config.services || []) {
     for (const plugin of service.plugins || []) add(plugin);
+    for (const endpoint of service.endpoints || []) {
+      if (endpoint.provider !== undefined) add({ name: endpoint.provider.plugin, enabled: true });
+    }
   }
   return Array.from(deduped.values());
 }

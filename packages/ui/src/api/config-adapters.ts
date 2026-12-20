@@ -18,7 +18,7 @@ export type EditorPluginBinding = PluginConfig & {
 };
 
 export type EditorUpstream = Omit<Endpoint, 'id' | 'plugins'> & {
-  managedBy?: ConfigurationUpstream['managedBy'];
+  provider?: ConfigurationUpstream['provider'];
   _uid?: string;
   _position?: number;
   plugins?: Array<EditorPluginBinding | string>;
@@ -75,7 +75,6 @@ function toV2Plugins(
 }
 
 export function toEditorUpstream(upstream: ConfigurationUpstream): EditorUpstream {
-  assertManagedBinding(upstream.managedBy, upstream.plugins);
   const { id, position, plugins, ...policy } = upstream;
   return {
     ...structuredClone(policy),
@@ -85,48 +84,19 @@ export function toEditorUpstream(upstream: ConfigurationUpstream): EditorUpstrea
   };
 }
 
-export class ManagedBindingError extends Error {
-  readonly name = 'ManagedBindingError';
-  constructor() { super('插件管理绑定缺失或不匹配，无法保存。请恢复绑定后重试；目标不会转为手动 URL。'); }
-}
-
-function assertManagedBinding(
-  managedBy: ConfigurationUpstream['managedBy'],
-  plugins: readonly (PluginBinding | EditorPluginBinding | string)[] | undefined,
-): void {
-  if (managedBy === undefined) return;
-  if (!managedBy || !managedBy.plugin || !managedBy.contributionId || !managedBy.bindingId
-    || !Array.isArray(plugins)
-    || plugins.filter(binding => typeof binding !== 'string'
-      && ('id' in binding ? binding.id : binding._uid) === managedBy.bindingId
-      && binding.name === managedBy.plugin).length !== 1) {
-    throw new ManagedBindingError();
-  }
-}
-
-export function hasInvalidManagedBinding(upstream: EditorUpstream): boolean {
-  try { assertManagedBinding(upstream.managedBy, upstream.plugins); return false; }
-  catch { return true; }
-}
-
 // Configuration is JSON; this also accepts Svelte's reactive proxy drafts.
 export function cloneUpstreamDraft(upstream: EditorUpstream): EditorUpstream {
   return JSON.parse(JSON.stringify(upstream));
 }
 
 export function duplicateEditorUpstream(upstream: EditorUpstream): EditorUpstream {
-  assertManagedBinding(upstream.managedBy, upstream.plugins);
   const copy = cloneUpstreamDraft(upstream);
   copy._uid = uuidv4();
   delete copy._position;
   copy.plugins = copy.plugins?.map(binding => {
     if (typeof binding === 'string') return binding;
-    const id = uuidv4();
-    if (copy.managedBy && copy.managedBy.bindingId === binding._uid) {
-      copy.managedBy = { ...copy.managedBy, bindingId: id };
-    }
     const { _position, ...policy } = binding;
-    return { ...policy, _uid: id };
+    return { ...policy, _uid: uuidv4() };
   });
   return copy;
 }
@@ -157,8 +127,6 @@ function toV2Upstreams(
     const match = previous.find((candidate) => !used.has(candidate.id)
       && (candidate.id === upstream._uid || (upstream._uid === undefined && candidate.target === upstream.target)));
     if (match !== undefined) used.add(match.id);
-    if (match?.managedBy && !upstream.managedBy) throw new ManagedBindingError();
-    assertManagedBinding(upstream.managedBy, upstream.plugins);
     const {
       _uid, _position, plugins = [], condition, ...policy
     } = upstream;

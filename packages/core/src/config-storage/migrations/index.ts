@@ -13,6 +13,7 @@ import { readMenuLayout } from '../menu-store';
 import { readSupervisionState } from '../../supervision/state-repository';
 import { CONFIG_MIGRATIONS, type ConfigMigration } from './plan';
 import { convertInlineRedactionRules, REDACTION_RULE_CATALOG_MIGRATION } from './redaction-rule-catalog';
+import { convertManagedEndpointsToProviders, ENDPOINT_PROVIDERS_MIGRATION } from './endpoint-providers';
 export { CONFIG_MIGRATIONS, CONFIG_SCHEMA_VERSION } from './plan';
 export { CONFIG_BASELINE_VERSION, CONFIG_BASELINE_NAME } from './baseline';
 
@@ -59,6 +60,9 @@ function migrate(db: Database, plan: readonly ConfigMigration[], options: Config
       }
       if (plan === CONFIG_MIGRATIONS && applied.length > 0 && applied.at(-1)!.version < REDACTION_RULE_CATALOG_MIGRATION.version) {
         convertInlineRedactionRules(db, options);
+      }
+      if (plan === CONFIG_MIGRATIONS && applied.length > 0 && applied.at(-1)!.version < ENDPOINT_PROVIDERS_MIGRATION.version) {
+        convertManagedEndpointsToProviders(db, options);
       }
       if (plan === CONFIG_MIGRATIONS) {
         verifyRuntimeCutoverCatalog(db, options.compileOptions?.availablePlugins);

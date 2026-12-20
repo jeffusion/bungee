@@ -159,7 +159,7 @@ afterEach(async () => {
 });
 
 describe('configuration control with an explicit management provider', () => {
-  test('route duplication rebuilds owned identities and preserves policies, references and managed bindings', async () => {
+  test('route duplication rebuilds owned identities and preserves policies, references and provider bindings', async () => {
     const { api, repository, publishCalls } = fixture(1, 'converged');
     const id = (value: number) => `a0000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
     const plugin = { id: id(4), position: 0, name: 'fixture-plugin', enabled: true, options: { nested: { id: 'business-id' } } };
@@ -167,12 +167,13 @@ describe('configuration control with an explicit management provider', () => {
       id: id(1), position: 0, path: '/source/', path_rewrite: { '^/source': '' },
       timeouts: { request_ms: 12345 }, plugins: [plugin],
       service_references: [{ id: id(6), position: 1, service_id: id(5), weight: 30, priority: 2, is_disabled: true }],
+      // The provider plugin owns the resource; a provider plugin is never bound on the same endpoint.
       endpoints: [{ id: id(2), position: 0, target: 'https://example.test', weight: 70, priority: 1,
         is_disabled: false, plugins: [{ ...plugin, id: id(3) }],
-        managedBy: { plugin: plugin.name, contributionId: 'account', bindingId: id(3) } }],
+        provider: { plugin: 'account-provider', provider: 'account', profile: 'default', ref: 'account-1' } }],
     };
     const seeded = { ...aggregate(), logical_configuration: { ...aggregate().logical_configuration,
-      services: [{ id: id(5), position: 0, name: 'shared', endpoints: [{ ...source.endpoints[0]!, id: id(9), plugins: [], managedBy: undefined }], plugins: [] }],
+      services: [{ id: id(5), position: 0, name: 'shared', endpoints: [{ ...source.endpoints[0]!, id: id(9), plugins: [], provider: undefined }], plugins: [] }],
       routes: [source, { id: id(7), position: 1, path: '/source/-copy', direct_response: { enabled: true, status: 200, body: 'ok' }, endpoints: [], plugins: [] },
         { id: id(8), position: 2, path: '/source/-copy-2', direct_response: { enabled: true, status: 200, body: 'ok' }, endpoints: [], plugins: [] }],
     } };
@@ -197,14 +198,14 @@ describe('configuration control with an explicit management provider', () => {
     expect(copy.service_references![0].id).not.toBe(source.service_references[0]!.id);
     expect(copy.endpoints![0]!.id).not.toBe(source.endpoints[0]!.id);
     expect(copy.endpoints![0]!.plugins[0]!.id).not.toBe(id(3));
-    expect(copy.endpoints![0]!.managedBy!.bindingId).toBe(copy.endpoints![0]!.plugins[0]!.id);
+    // The provider reference is immutable config; only owned binding identities are rebuilt.
+    expect(copy.endpoints![0]!.provider).toEqual(source.endpoints[0]!.provider);
     expect(copy).toEqual({ ...before.aggregate.logical_configuration.routes[0]!,
       id: copy.id, position: 3, path: copy.path,
       plugins: [{ ...plugin, id: copy.plugins[0]!.id }],
       service_references: [{ ...source.service_references[0]!, id: copy.service_references![0].id }],
       endpoints: [{ ...source.endpoints[0]!, id: copy.endpoints![0]!.id,
-        plugins: [{ ...plugin, id: copy.endpoints![0]!.plugins[0]!.id }],
-        managedBy: { ...source.endpoints[0]!.managedBy, bindingId: copy.endpoints![0]!.plugins[0]!.id } }],
+        plugins: [{ ...plugin, id: copy.endpoints![0]!.plugins[0]!.id }] }],
     });
     expect([...after.aggregate.logical_configuration.routes].slice(0, -1)).toEqual([...before.aggregate.logical_configuration.routes]);
     expect(after.aggregate.logical_configuration.services).toEqual(before.aggregate.logical_configuration.services);

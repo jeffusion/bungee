@@ -4,8 +4,6 @@
   import { PanelCard, MetricBar, StatusBadge, StatusDot, LoadingIndicator } from '$components/industrial';
   import { Button } from '$components/ui/button';
   import * as DropdownMenu from '$components/ui/dropdown-menu';
-  import Server from 'lucide-svelte/icons/server';
-  import RouteIcon from 'lucide-svelte/icons/route';
   import Ellipsis from 'lucide-svelte/icons/ellipsis';
   import Pencil from 'lucide-svelte/icons/pencil';
   import LogIn from 'lucide-svelte/icons/log-in';
@@ -27,7 +25,7 @@
     account, snapshot, status, creditStatus, credits = [], pending = undefined, count = undefined, staleCount = false,
     usageRefreshing = false, actionBusy = false, clock = Date.now(),
     t, dateText, resetTime, formatWindow, windowLabel, resetTypeLabel,
-    onRefreshUsage, onOpenReset, onOpenPendingReset, onOpenAction, onOpenLogin, onOpenUse, onOpenRoute,
+    onRefreshUsage, onOpenReset, onOpenPendingReset, onOpenAction, onOpenLogin,
   }: {
     account: Account; snapshot: UsageSnapshot; status: string; creditStatus: string; credits?: Credit[];
     pending?: PendingReset; count?: number; staleCount?: boolean; usageRefreshing?: boolean;
@@ -37,7 +35,6 @@
     windowLabel: (seconds: unknown) => string; resetTypeLabel: (resetType: unknown) => string;
     onRefreshUsage: () => void; onOpenReset: (credit: Credit) => void; onOpenPendingReset: () => void;
     onOpenAction: (action: string, account: Account) => void; onOpenLogin: (accountRef: string) => void;
-    onOpenUse: () => void; onOpenRoute: () => void;
   } = $props();
 
   let eligible = $derived(account.authType !== 'siwc' && account.status === 'active');
@@ -186,10 +183,7 @@
   </div>
 
   <div slot="foot" class="flex flex-wrap items-center justify-between gap-2" data-testid="account-actions">
-    <div class="flex flex-wrap items-center gap-2">
-      <Button variant="secondary" size="sm" disabled={!account.available} onclick={onOpenUse}>{#snippet icon()}<Server class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.useService')}</Button>
-      <Button variant="secondary" size="sm" disabled={!account.available} onclick={onOpenRoute}>{#snippet icon()}<RouteIcon class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.useRoute')}</Button>
-    </div>
+    <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-500">{t('ui.attachFromEditorHint')}</span>
     <div class="flex items-center gap-2">
       {#if reauth}<Button variant="outline" size="sm" onclick={() => onOpenLogin(account.id)}>{#snippet icon()}<LogIn class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.relogin')}</Button>{/if}
       <DropdownMenu.Root>

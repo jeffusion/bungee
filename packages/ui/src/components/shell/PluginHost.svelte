@@ -5,7 +5,7 @@
   import { Button } from '$components/ui/button';
   import { api, requestPluginControl } from '$api/client';
   import { getConfigSnapshot } from '$api/config';
-  import { accountReferences } from '$api/upstream-sources';
+  import { providerResourceReferences } from '$api/endpoint-providers';
   import { allowedHostAction, isCanonicalControlPath, safeExternalUrl, validateHostRequest, MAX_SEEN_HOST_REQUEST_IDS, type PluginHostPolicy, type PluginHostRequest } from '$pluginSdk/host-messages';
 
   let { pluginName, path, height = 'calc(100vh - var(--app-header-height))' }: { pluginName: string; path: string; height?: string } = $props();
@@ -74,10 +74,10 @@
       } else if (message.action === 'new-service') {
         await push('/services/new'); result = { opened: true };
       } else if (message.action === 'references') {
-        const accountRef = message.accountRef;
-        if (typeof accountRef !== 'string' || !accountRef || accountRef.length > 128) throw new Error('账号引用无效');
+        const resourceRef = message.resourceRef;
+        if (typeof resourceRef !== 'string' || !resourceRef || resourceRef.length > 128) throw new Error('资源引用无效');
         const snapshot = await getConfigSnapshot();
-        result = { ...accountReferences(snapshot.config.logical_configuration, owner, accountRef), revision: snapshot.revision };
+        result = { ...providerResourceReferences(snapshot.config.logical_configuration, owner, resourceRef), revision: snapshot.revision };
       } else if (message.action === 'control') {
         result = await requestPluginControl(owner, message.path as string, message.method as 'GET' | 'POST' | 'PUT' | 'DELETE', message.body, lifetime.signal);
       }

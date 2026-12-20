@@ -15,7 +15,8 @@ const SCOPED_BINDINGS: Record<string, ReturnType<typeof pluginBindingCapabilitie
   'agy-router': { bindingScopes: ['route'], bindingConfigMode: 'settings-page' },
   'request-body-redaction': { bindingScopes: ['route', 'service'], bindingConfigMode: 'settings-page', bodyRedaction: true },
   'codex-router': { bindingScopes: ['route'], bindingConfigMode: 'inline' },
-  'chatgpt-oauth': { bindingScopes: ['upstream'], bindingConfigMode: 'inline' },
+  // Endpoint provider plugins are never bound; their resources attach through `endpoint.provider`.
+  'chatgpt-oauth': { bindingScopes: [], bindingConfigMode: 'inline' },
   'llm-protocol-adapter': { bindingScopes: ['route', 'service', 'upstream'], bindingConfigMode: 'inline' },
   'model-mapping': { bindingScopes: ['route', 'service', 'upstream'], bindingConfigMode: 'inline' },
 };

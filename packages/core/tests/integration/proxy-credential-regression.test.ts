@@ -36,12 +36,17 @@ const manifest = {
     rpc: [{ name: 'getCredential', access: 'bound-attempt' as const }, { name: 'rejectAccess', access: 'bound-attempt' as const }],
   },
   contributes: {
-    upstreamSources: [{
+    endpointProviders: [{
       id: 'provider',
-      credentialPolicy: {
-        allowedOrigins: ['https://api.example.test'],
-        allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
-        allowedHeaderNames: ['authorization', 'x-api-key'],
+      profiles: {
+        default: {
+          origin: 'https://api.example.test',
+          credentialPolicy: {
+            allowedOrigins: ['https://api.example.test'],
+            allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
+            allowedHeaderNames: ['authorization', 'x-api-key'],
+          },
+        },
       },
     }],
   },
@@ -99,8 +104,8 @@ function createUpstream(): RuntimeUpstream {
     id: 'endpoint-1',
     target: 'https://api.example.test',
     upstream_id: 'endpoint-1',
-    plugins: [{ id: 'binding-1', name: 'provider', enabled: true, options: {} }],
-    managedBy: { plugin: 'provider', contributionId: 'provider', bindingId: 'binding-1' },
+    plugins: [],
+    provider: { plugin: 'provider', provider: 'provider', profile: 'default', ref: 'resource-1' },
     status: 'HEALTHY',
     consecutive_failures: 0,
     consecutive_successes: 0,
@@ -205,7 +210,7 @@ describe('proxy credential regressions', () => {
 
   test('final request logs redact custom lease headers and retain the profiled SSE Accept', async () => {
     const customManifest = structuredClone(manifest) as any;
-    const policy = customManifest.contributes.upstreamSources[0].credentialPolicy;
+    const policy = customManifest.contributes.endpointProviders[0].profiles.default.credentialPolicy;
     policy.allowedHeaderNames = ['X-Provider-Key'];
     policy.allowedRequests[0].outboundHeaders = { passthrough: [], set: { Accept: 'text/event-stream' } };
     setPluginRegistry({ getPluginStateSnapshot: () => ({ persistedEnabled: 'enabled', manifest: customManifest }) } as unknown as PluginRegistry);
@@ -891,7 +896,6 @@ describe('proxy credential regressions', () => {
   test('committed ChatGPT V2 aggregate traverses real scopes with a closed credential header profile', async () => {
     const routeId = '20000000-0000-4000-8000-000000000026';
     const endpointId = '30000000-0000-4000-8000-000000000026';
-    const bindingId = '40000000-0000-4000-8000-000000000026';
     const mappingBindingId = '40000000-0000-4000-8000-000000000027';
     const compiledInput = parseNormalizeCompileAggregate({
       logical_configuration: {
@@ -903,10 +907,9 @@ describe('proxy credential regressions', () => {
             id: endpointId,
             position: 1,
             target: 'https://chatgpt.com',
-            managedBy: { plugin: 'chatgpt-oauth', contributionId: 'chatgpt', bindingId },
+            provider: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'account-1' },
             plugins: [
-              { id: bindingId, position: 1, name: 'chatgpt-oauth', options: { accountRef: 'account-1' }, enabled: true },
-              { id: mappingBindingId, position: 2, name: 'model-mapping', options: { modelMappings: [{ source: 'codex-alias', target: 'anthropic:canonical-codex-v2' }] }, enabled: true },
+              { id: mappingBindingId, position: 1, name: 'model-mapping', options: { modelMappings: [{ source: 'codex-alias', target: 'anthropic:canonical-codex-v2' }] }, enabled: true },
             ],
           }],
         }],
@@ -922,14 +925,11 @@ describe('proxy credential regressions', () => {
     const runtime = compileRuntimeConfigSnapshot(committed);
     const route = runtime.config.routes[0] as EffectiveRouteConfig;
     const endpoint = route.endpoints[0];
-    const binding = endpoint.plugins?.[0];
-    const mappingBinding = endpoint.plugins?.[1];
-    if (!binding || typeof binding === 'string' || !binding.id) throw new Error('missing materialized ChatGPT binding');
+    const mappingBinding = endpoint.plugins?.[0];
     if (!mappingBinding || typeof mappingBinding === 'string' || mappingBinding.id !== mappingBindingId) throw new Error('missing materialized model-mapping binding');
     if (!endpoint.id) throw new Error('missing materialized ChatGPT endpoint id');
-    expect(binding.id).toBe(bindingId);
-    expect(binding.options).toEqual({ accountRef: 'account-1' });
-    expect((endpoint as unknown as { managedBy: { bindingId: string } }).managedBy.bindingId).toBe(binding.id);
+    expect((endpoint as unknown as { provider: unknown }).provider)
+      .toEqual({ plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'account-1' });
 
     const realManifest = JSON.parse(readFileSync(new URL('../../../../plugins/chatgpt-oauth/manifest.json', import.meta.url), 'utf8'));
     const modelMappingManifest = JSON.parse(readFileSync(new URL('../../../../plugins/model-mapping/manifest.json', import.meta.url), 'utf8'));
@@ -978,7 +978,7 @@ describe('proxy credential regressions', () => {
     const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)), serviceHost);
     registry.setServiceDependencies(new Map([['model-mapping', { 'models-dev': '^1.0.0' }]]));
     const pluginScope = { type: 'upstream' as const, routeId, upstreamId: endpoint.id };
-    await registry.createInstance(pluginScope, binding);
+    await registry.createInstance(pluginScope, { name: 'chatgpt-oauth', enabled: true }, undefined, endpoint.provider);
     await registry.createInstance(pluginScope, mappingBinding);
     const hooks = registry.getPrecompiledHooks(routeId, endpoint.id);
     const runtimeUpstream = {
@@ -1108,7 +1108,7 @@ describe('proxy credential regressions', () => {
       return originalFetch(new URL(`${targetUrl.pathname}${targetUrl.search}`, server.url), init);
     }) as unknown as typeof fetch;
     setBoundControlClientProvider((bindingContext, attempt) => {
-      expect(bindingContext.bindingId).toBe(bindingId);
+      expect(bindingContext).toEqual({ plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'account-1' });
       if (!attempt) throw new Error('missing bound attempt identity');
       return {
         call: <T>(method: string, payload: unknown, signal: AbortSignal): Promise<T> =>

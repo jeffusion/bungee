@@ -17,6 +17,7 @@
   import { runtimeUpstreams } from '$stores/runtime';
   import ConfirmDialog from '$components/shell/ConfirmDialog.svelte';
   import { getPluginBindingName } from '$components/domain/plugin/plugin-binding-model';
+  import { getPluginText } from '$utils/plugin-i18n';
   import FeatureBadge from '$components/domain/route/FeatureBadge.svelte';
   import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
   import RouteTopologyDetailDrawer, { type TopologyNodeSelection } from '$components/domain/route/RouteTopologyDetailDrawer.svelte';
@@ -25,8 +26,10 @@
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
   import { dotStatus, statusLabelKey } from '$components/domain/service/ServiceTargetPreviewList.svelte';
   import TargetsDrawer from '$components/domain/service/TargetsDrawer.svelte';
+  import { listEndpointProviders, loadProviderEndpointIndex, type EndpointProviderIndex } from '$api/endpoint-providers';
   import { toast } from '$stores/toast';
   import {
+    endpointSearchValues,
     getRouteTargetSummary,
     getRouteFeatureBadges,
     getRouteHealthAggregate,
@@ -111,6 +114,7 @@
   let showTargetsDrawer = $state(false);
   let selectedRoutePath = $state<string | null>(null);
   let targetsDrawerTrigger = $state<HTMLElement | null>(null);
+  let providerIndex = $state.raw<EndpointProviderIndex>(new Map());
   const selectedRouteForTargets = $derived(routes.find(route => route.path === selectedRoutePath));
   $effect(() => {
     if (showTargetsDrawer && !selectedRouteForTargets) showTargetsDrawer = false;
@@ -309,7 +313,7 @@
   // ------------------------------------------------------------------
   const routeRows = $derived(routes.map(route => {
     const badges = getRouteFeatureBadges(route);
-    const { items } = summarizeServiceTargets(route, services, $runtimeUpstreams, Number.MAX_SAFE_INTEGER);
+    const { items } = summarizeServiceTargets(route, services, $runtimeUpstreams, Number.MAX_SAFE_INTEGER, providerIndex);
     return {
       route,
       target: getRouteTargetSummary(route, services),
@@ -337,7 +341,7 @@
     return routeRows.filter(({ route, target, badges, healthAgg }) => {
       const matchesSearch = !q || route.path.toLowerCase().includes(q) ||
         (target.serviceName?.toLowerCase().includes(q) ?? false) ||
-        resolveRouteEndpoints(route, services).some(upstream => upstream.target.toLowerCase().includes(q));
+        resolveRouteEndpoints(route, services).some(upstream => endpointSearchValues(upstream, providerIndex).some(value => value.toLowerCase().includes(q)));
       return matchesSearch &&
         (filterTargetType === 'all' || target.kind === filterTargetType) &&
         (filterFeature === 'all' || badges.some(badge => badge.section === filterFeature)) &&
@@ -542,8 +546,18 @@
 
   onMount(() => {
     loadRoutes();
+    const lifetime = new AbortController();
+    // Provider labels are a display concern; a failing provider never blocks the route list.
+    void (async () => {
+      try {
+        const providers = await listEndpointProviders({ enabledOnly: true });
+        if (lifetime.signal.aborted) return;
+        const index = await loadProviderEndpointIndex(providers, lifetime.signal);
+        if (!lifetime.signal.aborted) providerIndex = index;
+      } catch { /* labels fall back to raw refs */ }
+    })();
     const refreshInterval = setInterval(() => loadRoutes(true), 5000);
-    return () => clearInterval(refreshInterval);
+    return () => { lifetime.abort(); clearInterval(refreshInterval); };
   });
 </script>
 
@@ -810,7 +824,11 @@
                           <ArrowRight class="h-3.5 w-3.5 shrink-0 text-nexus-400" aria-hidden="true" />
                         {/if}
                         <span class="inline-flex shrink-0" title={$_(statusLabelKey[item.state])}><StatusDot status={dotStatus[item.state]} /></span>
-                        <code class="min-w-0 flex-1 truncate">{item.target}</code>
+                        {#if item.provider}
+                          <span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-nexus-300" title={item.provider.plugin}>{$isLoading ? '' : getPluginText(item.provider.source, item.provider.plugin, $_)}</span>
+                          {#if item.provider.badge}<span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{item.provider.badge}</span>{/if}
+                        {/if}
+                        <code class="min-w-0 flex-1 truncate" class:text-amber-300={item.provider?.unresolved} title={item.provider?.unresolved ? $_('upstream.providerUnresolvedHelp') : undefined}>{item.target}</code>
                         <span class="flex shrink-0 items-center gap-1.5 text-2xs tabular-nums text-zinc-400">
                           {#if item.state === 'disabled'}<span>{$_('upstream.disabled')}</span>
                           {:else if item.unhealthy > 0}<span class="text-red-300" title={$_('upstreamsModal.statusUnhealthy')}>{item.unhealthy}/{item.enabledCount}</span>
@@ -879,7 +897,7 @@
   {/if}
 
   <TargetsDrawer bind:open={showTargetsDrawer} owner={selectedRouteForTargets}
-    title={selectedRouteForTargets?.path ?? ''} {services} trigger={targetsDrawerTrigger} />
+    title={selectedRouteForTargets?.path ?? ''} {services} trigger={targetsDrawerTrigger} {providerIndex} />
 
   <RouteTopologyDetailDrawer bind:selection={topologySelection} />
 

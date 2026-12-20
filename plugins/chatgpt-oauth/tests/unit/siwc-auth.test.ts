@@ -46,9 +46,9 @@ const managers: LoginSessionManager[] = [];
 afterEach(async () => { for (const item of controls.splice(0)) await item.dispose(); for (const item of managers.splice(0)) item.dispose(); });
 function host(store: Store): ControlHostContext { return { secretStore: store, signal: new AbortController().signal, storage: {} as ControlHostContext['storage'] }; }
 function control(store: Store, fetchImpl?: FetchLike): PluginControl { const value = createControl(host(store), { fetchImpl }); controls.push(value); return value; }
-function rpc(store: Store, accountRef: string, contributionId: string): ControlRpcContext {
+function rpc(store: Store, accountRef: string, profile: string): ControlRpcContext {
   const base = host(store);
-  return { ...base, binding: { plugin: 'chatgpt-oauth', contributionId, bindingId: 'binding', bindingOptions: { accountRef } }, attempt: { signal: base.signal, attemptId: 'test', clientStreaming: false, boundClient: { call: async <T>() => undefined as T } } };
+  return { ...base, binding: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile, ref: accountRef }, attempt: { signal: base.signal, attemptId: 'test', clientStreaming: false, boundClient: { call: async <T>() => undefined as T } } };
 }
 async function api(value: PluginControl, store: Store, name: string, body?: unknown, query = ''): Promise<Response> {
   const declaration = value.api.find(item => item.handler === name)!;
@@ -71,7 +71,7 @@ test('local account deletion clears credentials, removes the list entry and neve
     expect((await (await api(value, store, 'listAccounts')).json()).accounts).toEqual([]);
     expect((await accounts.read()).aggregate.accounts).toEqual([]);
     await expect(accounts.get(account.id)).rejects.toMatchObject({ code: 'not_found' });
-    await expect(value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, kind === 'siwc' ? 'chatgpt-siwc' : 'chatgpt'))).rejects.toMatchObject({ code: 'not_found' });
+    await expect(value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, kind))).rejects.toMatchObject({ code: 'not_found' });
     await expect(accounts.relogin(account.id, token(), fence)).rejects.toMatchObject({ code: 'not_found' });
     expect(calls).toBe(0);
   }
@@ -195,26 +195,26 @@ describe('SIWC accounts and control isolation', () => {
     const siwc = await accounts.create('SIWC', token());
     const legacy = await accounts.create('Codex', token({ siwc: undefined, identity: { accountId: 'acct-codex' } }));
     const value = control(store); const get = value.rpc.find(item => item.name === 'getCredential')!;
-    expect(await get.invoke({}, rpc(store, siwc.id, 'chatgpt-siwc'))).toMatchObject({ headers: { Authorization: 'Bearer access-secret' } });
-    expect(Object.keys((await get.invoke({}, rpc(store, siwc.id, 'chatgpt-siwc')) as { headers: object }).headers)).toEqual(['Authorization']);
-    expect(await get.invoke({}, rpc(store, legacy.id, 'chatgpt'))).toMatchObject({ headers: { 'Chatgpt-Account-Id': 'acct-codex' } });
-    for (const [id, source] of [[siwc.id, 'chatgpt'], [siwc.id, 'upstream'], [legacy.id, 'chatgpt-siwc'], [legacy.id, 'unknown']]) await expect(get.invoke({}, rpc(store, id!, source!))).rejects.toMatchObject({ code: 'source_mismatch' });
+    expect(await get.invoke({}, rpc(store, siwc.id, 'siwc'))).toMatchObject({ headers: { Authorization: 'Bearer access-secret' } });
+    expect(Object.keys((await get.invoke({}, rpc(store, siwc.id, 'siwc')) as { headers: object }).headers)).toEqual(['Authorization']);
+    expect(await get.invoke({}, rpc(store, legacy.id, 'codex'))).toMatchObject({ headers: { 'Chatgpt-Account-Id': 'acct-codex' } });
+    for (const [id, source] of [[siwc.id, 'codex'], [siwc.id, 'upstream'], [legacy.id, 'siwc'], [legacy.id, 'unknown']]) await expect(get.invoke({}, rpc(store, id!, source!))).rejects.toMatchObject({ code: 'source_mismatch' });
     const reject = value.rpc.find(item => item.name === 'rejectAccess')!;
-    await expect(reject.invoke({ version: 1 }, rpc(store, siwc.id, 'chatgpt'))).rejects.toMatchObject({ code: 'source_mismatch' });
+    await expect(reject.invoke({ version: 1 }, rpc(store, siwc.id, 'codex'))).rejects.toMatchObject({ code: 'source_mismatch' });
     expect((await accounts.get(siwc.id)).status).toBe('active');
   });
 
-  test('filtered account lists and drafts cannot select the other kind or leak credentials', async () => {
+  test('provider endpoints expose both kinds with their profile and never leak credentials', async () => {
     const store = new Store(); const accounts = new AccountStore(store);
     const siwc = await accounts.create('SIWC', token());
     const legacy = await accounts.create('Codex', token({ siwc: undefined, identity: { accountId: 'acct' } }));
     const value = control(store);
-    for (const [handler, expected] of [['listSiwcAccounts', siwc.id], ['listCodexAccounts', legacy.id]]) {
-      const result = await (await api(value, store, handler!)).json();
-      expect(result.accounts.map((item: { id: string }) => item.id)).toEqual([expected]); expect(JSON.stringify(result)).not.toContain('secret');
-    }
-    expect(await (await api(value, store, 'createSiwcDraft', { accountRef: siwc.id })).json()).toEqual({ target: 'https://api.openai.com', bindingOptions: { accountRef: siwc.id } });
-    for (const [handler, id] of [['createDraft', siwc.id], ['createSiwcDraft', legacy.id], ['startPkceLogin', siwc.id], ['startDeviceLogin', siwc.id], ['startSiwcLogin', legacy.id]]) expect(await (await api(value, store, handler!, { accountRef: id })).json()).toEqual({ error: 'source_mismatch' });
+    const response = await api(value, store, 'listProviderEndpoints');
+    const result = await response.json() as { items: Array<{ ref: string; profile: string; badge: string; available: boolean; status: string }> };
+    expect(JSON.stringify(result)).not.toContain('secret');
+    expect(result.items.find((item) => item.ref === siwc.id)).toMatchObject({ profile: 'siwc', badge: 'SIWC', available: true, status: 'active' });
+    expect(result.items.find((item) => item.ref === legacy.id)).toMatchObject({ profile: 'codex', badge: 'Codex', available: true, status: 'active' });
+    for (const [handler, id] of [['startPkceLogin', siwc.id], ['startDeviceLogin', siwc.id], ['startSiwcLogin', legacy.id]]) expect(await (await api(value, store, handler!, { accountRef: id })).json()).toEqual({ error: 'source_mismatch' });
   });
 
   test('SIWC usage/reset/auto-reset are rejected without upstream requests or scheduler eligibility', async () => {
@@ -251,7 +251,7 @@ describe('SIWC accounts and control isolation', () => {
     let calls = 0;
     const fetchImpl: FetchLike = async () => { calls++; await new Promise(resolve => setTimeout(resolve, 10)); return response({ access_token: 'fresh', expires_in: 3600 }); };
     const one = control(store, fetchImpl); const two = control(store, fetchImpl);
-    const invoke = (value: PluginControl) => value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, 'chatgpt-siwc'));
+    const invoke = (value: PluginControl) => value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, 'siwc'));
     const results = await Promise.all([invoke(one), invoke(two)]);
     expect(calls).toBe(1); for (const result of results) expect(result).toMatchObject({ headers: { Authorization: 'Bearer fresh' } });
     expect((await accounts.get(account.id)).siwc).toEqual(account.siwc); expect((await accounts.get(account.id)).refreshToken).toBe(account.refreshToken);
@@ -262,7 +262,7 @@ describe('SIWC accounts and control isolation', () => {
       const store = new Store(); const accounts = new AccountStore(store); const account = await accounts.create('SIWC', token({ expiresAt: Date.now() + 1 }));
       let calls = 0; const value = control(store, async () => { calls++; return response({ error, secret: 'never log me' }, 400); });
       const get = value.rpc.find(item => item.name === 'getCredential')!;
-      for (let i = 0; i < 2; i++) await expect(get.invoke({}, rpc(store, account.id, 'chatgpt-siwc'))).rejects.toMatchObject({ code: 'reauth_required' });
+      for (let i = 0; i < 2; i++) await expect(get.invoke({}, rpc(store, account.id, 'siwc'))).rejects.toMatchObject({ code: 'reauth_required' });
       expect(calls).toBe(1); expect((await accounts.get(account.id)).status).toBe('reauth_required');
     }
   });
@@ -317,7 +317,7 @@ describe('SIWC accounts and control isolation', () => {
     let entered!: () => void; let release!: () => void;
     const fetched = new Promise<void>(resolve => { entered = resolve; }); const gate = new Promise<void>(resolve => { release = resolve; });
     const value = control(store, async () => { entered(); await gate; return response({ access_token: 'late-access', expires_in: 3600 }); });
-    const pending = value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, 'chatgpt-siwc'));
+    const pending = value.rpc.find(item => item.name === 'getCredential')!.invoke({}, rpc(store, account.id, 'siwc'));
     await fetched; await accounts.setStatus(account.id, 'disabled'); release();
     await expect(pending).rejects.toMatchObject({ code: 'stale_refresh' });
     expect((await accounts.get(account.id)).status).toBe('disabled'); expect((await accounts.get(account.id)).accessToken).toBe('access-secret');

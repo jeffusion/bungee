@@ -66,7 +66,7 @@ function metadata(record: PluginManifestRecord): object {
 }
 
 const CONTRIBUTION_KEYS = [
-  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'upstreamSources', 'resourceExtensions',
+  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'endpointProviders', 'resourceExtensions',
 ] as const;
 
 function safeContributions(value: NonNullable<PluginManifestRecord['manifest']['contributes']>): object {

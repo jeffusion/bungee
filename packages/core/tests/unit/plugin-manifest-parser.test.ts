@@ -24,16 +24,40 @@ function credentialManifest(policy: Record<string, unknown>, allowedHeaderNames:
     capabilities: ['hooks', 'api', 'dynamicRuntimeLoad', 'controlPlane'],
     control: { entry: 'server/control.ts', rpc: [{ name: 'getCredential', access: 'bound-attempt' }] },
     contributes: {
-      api: [
-        { path: '/accounts', methods: ['GET'], handler: 'listAccounts', execution: 'control' },
-        { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', execution: 'control' },
-      ],
-      upstreamSources: [{
-        id: 'provider', label: 'Provider', listAccounts: 'listAccounts', createDraft: 'createDraft',
-        credentialPolicy: {
-          allowedOrigins: ['https://api.example.com'],
-          allowedHeaderNames,
-          ...policy,
+      api: [{ path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control' }],
+      endpointProviders: [{
+        id: 'provider', label: 'Provider', listEndpoints: 'listEndpoints',
+        profiles: { default: {
+          origin: 'https://api.example.com',
+          credentialPolicy: {
+            allowedOrigins: ['https://api.example.com'],
+            allowedHeaderNames,
+            ...policy,
+          },
+        } },
+      }],
+    },
+  });
+}
+
+/** Provider contribution with two profiles to prove that profile selection is part of the contract. */
+function profilesManifest(): Record<string, unknown> {
+  return manifest({
+    capabilities: ['hooks', 'api', 'dynamicRuntimeLoad', 'controlPlane'],
+    control: { entry: 'server/control.ts', rpc: [] },
+    contributes: {
+      api: [{ path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control' }],
+      endpointProviders: [{
+        id: 'provider', label: 'Provider', listEndpoints: 'listEndpoints',
+        profiles: {
+          codex: { origin: 'https://codex.example.com', credentialPolicy: {
+            allowedOrigins: ['https://codex.example.com'], allowedHeaderNames: ['authorization'],
+            allowedRequests: [{ pathname: '/backend-api/codex/responses', methods: ['POST'] }],
+          } },
+          siwc: { origin: 'https://siwc.example.com', credentialPolicy: {
+            allowedOrigins: ['https://siwc.example.com'], allowedHeaderNames: ['authorization'],
+            allowedRequests: [{ pathname: '/api/codex/responses', methods: ['POST'] }],
+          } },
         },
       }],
     },
@@ -85,7 +109,7 @@ describe('parsePluginManifestText', () => {
       control: { entry: 'server/control.ts', rpc: [] }, management: { loginComponent: 'Login' },
     }), 'management');
     rejects(dynamic({ services: { provides: [{ id: 'counter', version: 1, process: 'worker' }] } }), 'service');
-    rejects({ ...credentialManifest({ allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }] }), configUpdate: 'dynamic' }, 'upstream source');
+    rejects({ ...credentialManifest({ allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }] }), configUpdate: 'dynamic' }, 'endpoint provider');
   });
 
   test('derives the host version from the core package', () => {
@@ -334,23 +358,23 @@ describe('parsePluginManifestText', () => {
         { name: 'rejectAccess', access: 'bound-attempt' },
       ] },
       contributes: {
-        api: [
-          { path: '/accounts', methods: ['GET'], handler: 'listAccounts', execution: 'control' },
-          { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', execution: 'control' },
-        ],
-        upstreamSources: [{
-          id: 'provider', label: 'Provider', listAccounts: 'listAccounts', createDraft: 'createDraft',
-          credentialPolicy: {
-            allowedOrigins: ['https://api.example.com'],
-            allowedRequests: [{ pathname: '/v1/accounts', methods: ['GET'] }],
-            allowedHeaderNames: ['x-api-key'],
-          },
+        api: [{ path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control' }],
+        endpointProviders: [{
+          id: 'provider', label: 'Provider', listEndpoints: 'listEndpoints',
+          profiles: { default: {
+            origin: 'https://api.example.com',
+            credentialPolicy: {
+              allowedOrigins: ['https://api.example.com'],
+              allowedRequests: [{ pathname: '/v1/accounts', methods: ['GET'] }],
+              allowedHeaderNames: ['x-api-key'],
+            },
+          } },
         }],
       },
     })));
     expect(parsed.control?.rpc[0]?.access).toBe('bound-attempt');
     expect(parsed.contributes?.api?.[0]?.execution).toBe('control');
-    expect(parsed.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedOrigins)
+    expect(parsed.contributes?.endpointProviders?.[0]?.profiles.default?.credentialPolicy.allowedOrigins)
       .toEqual(['https://api.example.com']);
     rejects(manifest({
       capabilities: ['hooks', 'api', 'dynamicRuntimeLoad'],
@@ -367,7 +391,7 @@ describe('parsePluginManifestText', () => {
       { allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }] },
       ['Authorization', 'Chatgpt-Account-Id'],
     )));
-    expect(parsed.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedHeaderNames)
+    expect(parsed.contributes?.endpointProviders?.[0]?.profiles.default?.credentialPolicy.allowedHeaderNames)
       .toEqual(['Authorization', 'Chatgpt-Account-Id']);
     for (const header of [
       'Host', 'Content-Length', 'Accept-Encoding', 'Keep-Alive', 'Proxy-Authenticate',
@@ -381,7 +405,7 @@ describe('parsePluginManifestText', () => {
     }
   });
 
-  test('resolves upstream operations only through declared control APIs', () => {
+  test('resolves provider listing only through a declared GET control API', () => {
     const base = {
       capabilities: ['hooks', 'api', 'dynamicRuntimeLoad', 'controlPlane'],
       control: { entry: 'server/control.ts', rpc: [
@@ -389,21 +413,21 @@ describe('parsePluginManifestText', () => {
         { name: 'rejectAccess', access: 'bound-attempt' },
       ] },
       contributes: {
-        api: [
-          { path: '/accounts', methods: ['GET'], handler: 'listAccounts', execution: 'control' },
-          { path: '/accounts/draft', methods: ['POST'], handler: 'createDraft', execution: 'control' },
-        ],
-        upstreamSources: [{
-          id: 'provider', label: 'Provider', listAccounts: 'listAccounts', createDraft: 'createDraft',
-          credentialPolicy: {
-            allowedOrigins: ['https://api.example.com'],
-            allowedRequests: [{ pathname: '/v1/accounts', methods: ['GET'] }],
-            allowedHeaderNames: ['x-api-key'],
-          },
+        api: [{ path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control' }],
+        endpointProviders: [{
+          id: 'provider', label: 'Provider', listEndpoints: 'listEndpoints',
+          profiles: { default: {
+            origin: 'https://api.example.com',
+            credentialPolicy: {
+              allowedOrigins: ['https://api.example.com'],
+              allowedRequests: [{ pathname: '/v1/accounts', methods: ['GET'] }],
+              allowedHeaderNames: ['x-api-key'],
+            },
+          } },
         }],
       },
     };
-    expect(parsePluginManifestText(JSON.stringify(manifest(base))).contributes?.upstreamSources).toHaveLength(1);
+    expect(parsePluginManifestText(JSON.stringify(manifest(base))).contributes?.endpointProviders).toHaveLength(1);
     const missingExecution = structuredClone(base) as Record<string, any>;
     delete missingExecution.contributes.api[0].execution;
     rejects(manifest(missingExecution), 'execution');
@@ -413,17 +437,43 @@ describe('parsePluginManifestText', () => {
     const missingControlCapability = structuredClone(base) as Record<string, any>;
     missingControlCapability.capabilities = missingControlCapability.capabilities.filter((capability: string) => capability !== 'controlPlane');
     rejects(manifest(missingControlCapability), 'control');
-    for (const [field, api] of [
-      ['listAccounts', { path: '/accounts', methods: ['GET'], handler: 'listAccounts', execution: 'worker' }],
-      ['createDraft', { path: '/accounts/draft', methods: ['GET'], handler: 'createDraft', execution: 'control' }],
+    for (const [label, api, fragment] of [
+      ['execution', { path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'worker' }, 'execution'],
+      ['method', { path: '/provider/endpoints', methods: ['POST'], handler: 'listEndpoints', execution: 'control' }, 'GET'],
     ] as const) {
       const source = structuredClone(base) as Record<string, any>;
-      source.contributes.api = [api, ...base.contributes.api.filter((item) => item.handler !== api.handler)];
-      rejects(manifest(source), field === 'listAccounts' ? 'execution' : 'POST');
+      source.contributes.api = [api];
+      rejects(manifest(source), fragment);
     }
     const unknown = structuredClone(base) as Record<string, any>;
-    unknown.contributes.upstreamSources[0].listAccounts = 'notDeclared';
+    unknown.contributes.endpointProviders[0].listEndpoints = 'notDeclared';
     rejects(manifest(unknown), 'unknown control API handler');
+  });
+
+  test('binds each profile origin to its own credential policy and validates managePath against declared pages', () => {
+    const parsed = parsePluginManifestText(JSON.stringify(profilesManifest()));
+    const providers = parsed.contributes!.endpointProviders!;
+    expect(providers).toHaveLength(1);
+    expect(providers[0]!.managePath).toBeUndefined();
+    const profiles = providers[0]!.profiles;
+    expect(Object.keys(profiles).sort()).toEqual(['codex', 'siwc']);
+    expect(profiles.codex!.origin).toBe('https://codex.example.com');
+    expect(profiles.codex!.credentialPolicy.allowedOrigins).toEqual(['https://codex.example.com']);
+    expect(profiles.siwc!.credentialPolicy.allowedOrigins).toEqual(['https://siwc.example.com']);
+    expect(Object.isFrozen(profiles)).toBe(true);
+
+    const manage = profilesManifest() as Record<string, any>;
+    manage.contributes.endpointProviders[0].managePath = '/accounts';
+    manage.contributes.navigation = [{ label: 'Accounts', path: '/accounts' }];
+    expect(parsePluginManifestText(JSON.stringify(manifest(manage))).contributes?.endpointProviders?.[0]?.managePath).toBe('/accounts');
+    // managePath must point at a page the plugin actually declares.
+    const undeclared = profilesManifest() as Record<string, any>;
+    undeclared.contributes.endpointProviders[0].managePath = '/nowhere';
+    rejects(manifest(undeclared), 'must reference a declared navigation or settings page');
+    // A policy that omits its own profile origin cannot authorize requests to it.
+    const foreignOrigin = profilesManifest() as Record<string, any>;
+    foreignOrigin.contributes.endpointProviders[0].profiles.siwc.credentialPolicy.allowedOrigins = ['https://codex.example.com'];
+    rejects(manifest(foreignOrigin), 'allowedOrigins');
   });
 
   test('round-trips a closed-world outbound header profile', () => {
@@ -434,10 +484,10 @@ describe('parsePluginManifestText', () => {
     const parsed = parsePluginManifestText(JSON.stringify(credentialManifest({
       allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'], outboundHeaders }],
     })));
-    expect(parsed.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedRequests).toEqual([{
+    expect(parsed.contributes?.endpointProviders?.[0]?.profiles.default?.credentialPolicy.allowedRequests).toEqual([{
       pathname: '/v1/chat', methods: ['POST'], outboundHeaders,
     }]);
-    expect(Object.isFrozen(parsed.contributes?.upstreamSources?.[0]?.credentialPolicy.allowedRequests[0]?.outboundHeaders)).toBe(true);
+    expect(Object.isFrozen(parsed.contributes?.endpointProviders?.[0]?.profiles.default?.credentialPolicy.allowedRequests[0]?.outboundHeaders)).toBe(true);
   });
 
   test('rejects malformed or conflicting outbound header profiles', () => {

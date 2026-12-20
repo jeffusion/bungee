@@ -3,21 +3,16 @@
   import { push } from 'svelte-spa-router';
   import { requestPluginControl } from '$api/client';
   import { getConfigSnapshot } from '$api/config';
-  import { ServicesAPI, type Service } from '$api/services';
-  import { accountReferences } from '$api/upstream-sources';
-  import { sourceHandoffUrl, routeSourceHandoffUrl } from '$api/source-handoff';
-  import { RoutesAPI, type Route } from '$api/routes';
+  import { providerResourceReferences } from '$api/endpoint-providers';
   import { PanelCard, LoadingIndicator, IndustrialDialog, IndustrialToggle, SystemAlertBar, BSegmentedControl } from '$components/industrial';
   import { NumberInput } from '$components/ui/number-input';
   import { Button } from '$components/ui/button';
   import { Input } from '$components/ui/input';
-  import * as Select from '$components/ui/select';
   import { Close as ResetClose } from '$components/ui/dialog';
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
   import Plus from 'lucide-svelte/icons/plus';
   import Search from 'lucide-svelte/icons/search';
   import X from 'lucide-svelte/icons/x';
-  import ArrowRight from 'lucide-svelte/icons/arrow-right';
   import Check from 'lucide-svelte/icons/check';
   import Pencil from 'lucide-svelte/icons/pencil';
   import Power from 'lucide-svelte/icons/power';
@@ -29,7 +24,7 @@
   import { isLoading } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
   import { loginStates, terminal, verificationUrl, loginStatus, parseLoginStart, accountSummary, accountUsage, usageDisplayState,
-    resetCardDisplayState, resetOutcome, errorText, errorCode, accountSourceId, canQueryUsage, loginMethods,
+    resetCardDisplayState, resetOutcome, errorText, errorCode, canQueryUsage, loginMethods,
     authoritativeCreditCount, creditCountIsStale, accountNeedsAttention, summarizeAccounts, filterAccounts } from './account-model.js';
   import AccountCard from './AccountCard.svelte';
   import AccountLoginDialog from './AccountLoginDialog.svelte';
@@ -61,7 +56,7 @@
   let actionBusy = $state(false), label = $state(''), actionNotice = $state(''), referenceNotice = $state('');
   let autoResetLeadEnabled = $state(false), autoResetLeadMinutes = $state(30);
   let autoResetLowBalanceEnabled = $state(false), autoResetRemainingPercent = $state(10);
-  let references = $state<(ReturnType<typeof accountReferences> & { revision: number }) | null>(null);
+  let references = $state<(ReturnType<typeof providerResourceReferences> & { revision: number }) | null>(null);
   let referenceGeneration = 0;
   let usageByAccount = $state<Record<string, UsageSnapshot>>({});
   let usageGeneration = $state<Record<string, number>>({});
@@ -69,11 +64,6 @@
   let usageErrors = $state<Record<string, boolean>>({});
   let clock = $state(Date.now());
   let usageTimer: ReturnType<typeof setInterval> | undefined;
-  let useOpen = $state(false), useAccount = $state<Account | null>(null), services = $state<Service[]>([]);
-  let serviceChoice = $state('new'), servicesLoading = $state(false), serviceError = $state('');
-  let routeOpen = $state(false), routeAccount = $state<Account | null>(null), routes = $state<Route[]>([]);
-  let routeChoice = $state('new'), routesLoading = $state(false), routeError = $state('');
-  let routeGeneration = 0;
   let resetOpen = $state(false), resetAccount = $state<Account | null>(null), resetCredit = $state<Credit | null>(null);
   let resetRequestId = $state(''), resetBusy = $state(false), resetNotice = $state('');
   let pendingResetByAccount = $state<Record<string, PendingReset>>({});
@@ -94,11 +84,6 @@
     { value: 'all', label: t('ui.filterAuthAll') }, { value: 'codex', label: t('ui.filterAuthCodex') }, { value: 'siwc', label: t('ui.filterAuthSiwc') },
   ]);
   let availabilityDotClass = $derived(summary.available ? 'bg-emerald-400 shadow-glow-emerald' : summary.total ? 'bg-amber-400' : 'bg-zinc-600');
-  let selectedService = $derived($isLoading ? undefined : { value: serviceChoice, label: serviceChoice === 'new' ? t('ui.newService') : services.find(service => service._uid === serviceChoice)?.name ?? serviceChoice });
-  let selectedRoute = $derived(routes.find(route => route.path === routeChoice));
-  let referencedRouteServices = $derived((selectedRoute?.service_references ?? []).map(reference => ({ id: reference.service_id,
-    service: services.find(service => service._uid === reference.service_id) })));
-  let routeSelection = $derived($isLoading ? undefined : { value: routeChoice, label: routeChoice === 'new' ? t('ui.newRoute') : selectedRoute?.path ?? routeChoice });
   const actionTitles: Record<string, string> = { rename: 'ui.renameTitle', disable: 'ui.disableTitle', enable: 'ui.enableTitle', delete: 'ui.deleteTitle', references: 'ui.referencesTitle', 'auto-reset': 'ui.autoResetSettingsTitle' };
   const actionIcons: Record<string, typeof Check> = { rename: Pencil, disable: PowerOff, enable: Power, delete: Trash2, references: Check, 'auto-reset': Check };
 
@@ -306,7 +291,7 @@
     referenceNotice = 'ui.referencesLoading';
     try {
       const snapshot = await getConfigSnapshot();
-      const refs = accountReferences(snapshot.config.logical_configuration, pluginName, account.id);
+      const refs = providerResourceReferences(snapshot.config.logical_configuration, pluginName, account.id);
       if (generation !== referenceGeneration) return;
       references = { ...refs, revision: snapshot.revision }; referenceNotice = '';
     } catch { if (generation === referenceGeneration) referenceNotice = 'ui.referencesFailed'; }
@@ -371,57 +356,10 @@
     } catch (error) { actionNotice = errorText(error); }
     finally { actionBusy = false; }
   }
-  async function loadServices() {
-    servicesLoading = true; serviceError = '';
-    try { services = await ServicesAPI.list(); }
-    catch { serviceError = 'ui.servicesFailed'; }
-    finally { servicesLoading = false; }
-  }
-  function openUse(account: Account) {
-    if (!account.available) return;
-    routeOpen = false;
-    useAccount = account; serviceChoice = 'new'; services = []; useOpen = true; void loadServices();
-  }
-  async function continueToService() {
-    if (!useAccount?.available || servicesLoading || serviceError) return;
-    const existing = services.find(service => service._uid === serviceChoice);
-    if (serviceChoice !== 'new' && !existing) { serviceError = 'ui.serviceMissing'; return; }
-    const handoff = { sourcePlugin: pluginName, sourceId: accountSourceId(useAccount), accountRef: useAccount.id,
-      mode: existing ? 'existing' as const : 'new' as const, ...(existing ? { serviceId: existing._uid } : {}) };
-    useOpen = false; loginOpen = false; clearSecrets();
-    await tick(); // Flush the dialog close before navigation unmounts the account page.
-    if (lifetime.signal.aborted) return;
-    void push(sourceHandoffUrl(handoff, existing?.name));
-  }
-  async function loadRoutes() {
-    const generation = ++routeGeneration;
-    routesLoading = true; routeError = '';
-    try { const [loaded, loadedServices] = await Promise.all([RoutesAPI.list(), ServicesAPI.list()]); if (generation === routeGeneration) { routes = loaded; services = loadedServices; } }
-    catch { if (generation === routeGeneration) routeError = 'ui.routesFailed'; }
-    finally { if (generation === routeGeneration) routesLoading = false; }
-  }
-  function openRoute(account: Account) {
-    if (!account.available) return;
-    useOpen = false;
-    routeAccount = account; routeChoice = 'new'; routes = []; routeOpen = true; void loadRoutes();
-  }
-  async function continueToRoute() {
-    if (!routeAccount?.available || routesLoading || routeError) return;
-    if (routeChoice !== 'new' && !selectedRoute?._uid) { routeError = 'ui.routeMissing'; return; }
-    const handoff = { sourcePlugin: pluginName, sourceId: accountSourceId(routeAccount), accountRef: routeAccount.id,
-      mode: selectedRoute ? 'existing' as const : 'new' as const,
-      ...(selectedRoute ? { routeId: selectedRoute._uid } : {}) };
-    routeOpen = false; loginOpen = false; clearSecrets();
+  async function openReference(kind: 'service' | 'route', name: string) {
+    actionOpen = false; loginOpen = false; clearSecrets();
     await tick();
-    if (lifetime.signal.aborted) return;
-    void push(routeSourceHandoffUrl(handoff, selectedRoute?.path));
-  }
-  async function editReferencedService(serviceId: string) {
-    const service = services.find(service => service._uid === serviceId);
-    if (!service) return;
-    routeOpen = false;
-    await tick();
-    if (!lifetime.signal.aborted) void push(`/services/edit/${encodeURIComponent(service.name)}`);
+    if (!lifetime.signal.aborted) void push(kind === 'service' ? `/services/edit/${encodeURIComponent(name)}` : `/routes/edit/${encodeURIComponent(name)}`);
   }
   function resetFilters() { query = ''; statusFilter = 'all'; authFilter = 'all'; }
   function invalidatePolling() { pollGeneration += 1; clearTimeout(timer); timer = undefined; }
@@ -542,7 +480,7 @@
               usageRefreshing={!!usageRefreshing[account.id]} actionBusy={actionBusy} {t} {dateText} {resetTime} {formatWindow} {windowLabel} {resetTypeLabel}
               onRefreshUsage={() => { if (!usageRefreshing[account.id]) void refreshUsage(account); }}
               onOpenReset={credit => openReset(account, credit)} onOpenPendingReset={() => openPendingReset(account)}
-              onOpenAction={openAction} onOpenLogin={openLogin} onOpenUse={() => openUse(account)} onOpenRoute={() => openRoute(account)} />
+              onOpenAction={openAction} onOpenLogin={openLogin} />
           </div>
         {/each}
       </div>
@@ -604,10 +542,23 @@
         <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 border border-carbon-600 bg-carbon-950/60 p-3 text-sm">
           <dt class="nx-label">// {t('ui.referenceRevision')}</dt><dd class="font-mono text-zinc-200">R{references.revision}</dd>
           <dt class="nx-label">// {t('ui.referenceServices')}</dt>
-          <dd class="break-all text-zinc-300">{#if references.services.length}{references.services.map(item => item.name).join(', ')}{:else}<span class="text-zinc-500">—</span>{/if}</dd>
+          <dd class="flex flex-wrap gap-1.5">
+            {#if references.services.length}
+              {#each references.services as item (item.id)}
+                <Button variant="outline" size="sm" class="max-w-full border-carbon-500" data-testid="reference-service-link" title={item.name}
+                  onclick={() => openReference('service', item.name)}>{item.name}</Button>
+              {/each}
+            {:else}<span class="text-zinc-500">—</span>{/if}
+          </dd>
           <dt class="nx-label">// {t('ui.referenceRoutes')}</dt>
-          <dd class="break-all text-zinc-300">{#if references.routes.length}{references.routes.map(item => item.path).join(', ')}{:else}<span class="text-zinc-500">—</span>{/if}</dd>
-          {#if references.global}<dt class="nx-label">// GLOBAL</dt><dd class="text-zinc-300">{t('ui.globalReference')}</dd>{/if}
+          <dd class="flex flex-wrap gap-1.5">
+            {#if references.routes.length}
+              {#each references.routes as item (item.id)}
+                <Button variant="outline" size="sm" class="max-w-full border-carbon-500" data-testid="reference-route-link" title={item.path}
+                  onclick={() => openReference('route', item.path)}>{item.path}</Button>
+              {/each}
+            {:else}<span class="text-zinc-500">—</span>{/if}
+          </dd>
         </dl>
         <p class="text-xs text-zinc-500">{t('ui.runtimeUnknown')}</p>
       {/if}
@@ -646,43 +597,3 @@
   {/snippet}
 </IndustrialDialog>
 
-<IndustrialDialog bind:open={useOpen} closeLabel={t('ui.close')} title={t('ui.useService')} description={t('ui.useDescription', { label: useAccount?.label ?? '' })}>
-  {#snippet body()}
-    <div class="space-y-1.5"><span class="nx-field-label">{t('ui.chooseService')}</span>
-      <Select.Root selected={selectedService} onSelectedChange={(next) => serviceChoice = next?.value ?? 'new'}>
-        <Select.Trigger class="w-full" aria-label={t('ui.chooseService')} disabled={servicesLoading}><Select.Value placeholder={t('ui.chooseService')} /></Select.Trigger>
-        <Select.Content><Select.Item value="new" label={t('ui.newService')}>{t('ui.newService')}</Select.Item>{#each services.filter(service => service._uid) as service (service._uid)}<Select.Item value={service._uid!} label={service.name}>{service.name}</Select.Item>{/each}</Select.Content>
-      </Select.Root>
-    </div>
-    {#if servicesLoading}<p role="status" class="text-sm text-zinc-400">{t('ui.servicesLoading')}</p>{/if}
-    <p class="text-sm text-zinc-400">{t('ui.useHelp')}</p>
-    {#if serviceError}<p role="alert" class="text-sm text-red-300">{t(serviceError)}</p><Button variant="outline" pending={servicesLoading} onclick={loadServices}>{#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.reloadServices')}</Button>{/if}
-  {/snippet}
-  {#snippet footer()}
-    <Button disabled={servicesLoading || !!serviceError} pending={servicesLoading} onclick={continueToService}>{#snippet icon()}<ArrowRight class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.continue')}</Button>
-  {/snippet}
-</IndustrialDialog>
-
-<IndustrialDialog bind:open={routeOpen} closeLabel={t('ui.close')} title={t('ui.useRoute')} description={t('ui.routeDescription', { label: routeAccount?.label ?? '' })}>
-  {#snippet body()}
-    <div class="space-y-1.5"><span class="nx-field-label">{t('ui.chooseRoute')}</span>
-      <Select.Root selected={routeSelection} onSelectedChange={(next) => routeChoice = next?.value ?? 'new'}>
-        <Select.Trigger class="w-full" aria-label={t('ui.chooseRoute')} disabled={routesLoading}><Select.Value placeholder={t('ui.chooseRoute')} /></Select.Trigger>
-        <Select.Content><Select.Item value="new" label={t('ui.newRoute')}>{t('ui.newRoute')}</Select.Item>{#each routes.filter(route => route._uid) as route (route._uid)}<Select.Item value={route.path} label={route.path}>{route.path}</Select.Item>{/each}</Select.Content>
-      </Select.Root>
-    </div>
-    {#if routesLoading}<p role="status" class="text-sm text-zinc-400">{t('ui.routesLoading')}</p>{/if}
-    {#if referencedRouteServices.length}
-      <div class="space-y-2 border-l-2 border-carbon-600 bg-carbon-900 px-3 py-2 text-sm text-zinc-400">
-        <p>{t('ui.routeUsesService', { name: referencedRouteServices.map(reference => reference.service?.name ?? reference.id).join(', ') })}</p>
-        {#each referencedRouteServices as reference (reference.id)}
-          <Button variant="outline" size="sm" disabled={!reference.service} onclick={() => editReferencedService(reference.id)}>{#snippet icon()}<ArrowRight class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.editReferencedService')} · {reference.service?.name ?? reference.id}</Button>
-        {/each}
-      </div>
-    {:else}<p class="text-sm text-zinc-400">{t('ui.routeHelp')}</p>{/if}
-    {#if routeError}<p role="alert" class="text-sm text-red-300">{t(routeError)}</p><Button variant="outline" pending={routesLoading} onclick={loadRoutes}>{#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.reloadRoutes')}</Button>{/if}
-  {/snippet}
-  {#snippet footer()}
-    <Button disabled={!routeAccount?.available || routesLoading || !!routeError} pending={routesLoading} onclick={continueToRoute}>{#snippet icon()}<ArrowRight class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.continueRoute')}</Button>
-  {/snippet}
-</IndustrialDialog>
