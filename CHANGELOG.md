@@ -1,3 +1,10 @@
+## [6.36.1](https://github.com/jeffusion/bungee/compare/v6.36.0...v6.36.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **ui:** 修复 BCheckbox 变更事件名以恢复 onchange 回调 ([5027c6f](https://github.com/jeffusion/bungee/commit/5027c6fa29065dd472621d21846008135babf0e1))
+
 # [6.36.0](https://github.com/jeffusion/bungee/compare/v6.35.0...v6.36.0) (2026-12-20)
 
 
