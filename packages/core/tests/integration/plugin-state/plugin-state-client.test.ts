@@ -662,36 +662,58 @@ describe('IPC physical progress and orphan resources',()=>{
       await client.close();
     }
   });
-  const healthy=deferred<void>();
+  const healthyProbes=new Set<number>();
+  const requestTimeoutMs=200,progressTimeoutMs=30,probeTimeoutMs=50;
   function longRunningClient() {
     return longRunning ??= PluginStateClient.open(copyStateDatabase(templateDir!,'healthy-progress.db'),{
-      requestTimeoutMs:200,progressTimeoutMs:30,probeTimeoutMs:50,probeIntervalMs:10,
-      onDiagnostic:event=>{if(event.event==='probe_healthy')healthy.resolve();},
+      requestTimeoutMs,progressTimeoutMs,probeTimeoutMs,probeIntervalMs:10,
+      onDiagnostic:event=>{if(event.event==='probe_healthy')healthyProbes.add(event.requestId);},
     });
+  }
+  async function checkLongCallback(client:PluginStateClient,started:Promise<void>,setup:()=>Promise<unknown>,
+    run:(deadlineAt:number)=>Promise<unknown>,finish:()=>void) {
+    // Arm the real SQL probe only once the business callback owns the request, never during journal setup.
+    const release=deferred<void>();
+    const {result:ready,expirations}=captureTimers([progressTimeoutMs],setup,release.promise);
+    try {
+      await ready;
+      const deadlineAt=Date.now()+1000;
+      const result=run(deadlineAt);
+      await Promise.race([started,result]);
+      const [{requestId}]=client.health().requests;
+      await waitForState(()=>client.health().requests.some(p=>p.requestId===requestId && p.ageMs>=progressTimeoutMs));
+      // Exercise SQL completion, independently of the real-time probe failure test below.
+      captureTimers([probeTimeoutMs],expirations.get(progressTimeoutMs)!.at(-1)!);
+      await waitForState(()=>healthyProbes.has(requestId) && client.health().requests.some(
+        pending=>pending.requestId===requestId && pending.ageMs>=requestTimeoutMs));
+      expect(client.health()).toMatchObject({failure:null,physicalCallbackCount:1,requests:[{phase:'sent',requestId,deadlineAt}]});
+      return result;
+    } finally {
+      release.resolve();
+      finish();
+    }
   }
   test('SQL probes prove long business progress without imposing the ordinary request deadline',async()=>{
     const finish=deferred<any>(),started=deferred<void>();
     const client=await longRunningClient();
-    const journal=client.journal({namespace:'rpc.long',privateStateNamespace:'owner'});await journal.status();
+    const journal=client.journal({namespace:'rpc.long',privateStateNamespace:'owner'});
     const command=execution('long','none',()=>{started.resolve();return finish.promise;});
-    const pending=journal.execute({...command,context:{...command.context,deadlineAt:Date.now()+1000}});
-    await started.promise;await healthy.promise;
-    await new Promise(resolve=>setTimeout(resolve,230));expect(client.health().failure).toBeNull();
-    expect(client.health().physicalCallbackCount).toBe(1);finish.resolve({ok:true});expect(await pending).toEqual({ok:true});
+    const result=await checkLongCallback(client,started.promise,()=>journal.status(),
+      deadlineAt=>journal.execute({...command,context:{...command.context,deadlineAt}}),()=>finish.resolve({ok:true}));
+    expect(result).toEqual({ok:true});
   });
   test('reconciliation inherits the real business deadline and retains its callback frame',async()=>{
     const finish=deferred<any>(),started=deferred<void>();
     const client=await longRunningClient();
     const journal=client.journal({namespace:'rpc.long-reconcile',privateStateNamespace:'owner',resolveExternal:()=>({reconcile:()=>{started.resolve();return finish.promise;}})});
-    await journal.status();const command=execution('long-reconcile','external-contract',async()=>{throw new Error('unconfirmed');});
-    // Seed a journal-level unknown result using a business deadline, independent of the ordinary IPC timeout.
-    expect(await failure(journal.execute({...command,context:{...command.context,deadlineAt:Date.now()+1000}}))).toMatchObject({code:'unknown'});
+    const command=execution('long-reconcile','external-contract',async()=>{throw new Error('unconfirmed');});
     const {executeBusiness,...request}=command;
-    const deadlineAt=Date.now()+1000;
-    const pending=journal.reconcile({...request,context:{...request.context,deadlineAt}});
-    await started.promise;await new Promise(resolve=>setTimeout(resolve,230));expect(client.health().failure).toBeNull();
-    expect(client.health()).toMatchObject({physicalCallbackCount:1,requests:[{phase:'sent',deadlineAt}]});
-    finish.resolve({status:'committed',result:{confirmed:true}});expect(await pending).toEqual({confirmed:true});
+    const result=await checkLongCallback(client,started.promise,async()=>{
+      await journal.status();
+      expect(await failure(journal.execute({...command,context:{...command.context,deadlineAt:Date.now()+1000}}))).toMatchObject({code:'unknown'});
+    },deadlineAt=>journal.reconcile({...request,context:{...request.context,deadlineAt}}),
+    ()=>finish.resolve({status:'committed',result:{confirmed:true}}));
+    expect(result).toEqual({confirmed:true});
   });
   test('journal response does not free late physical callback capacity or its token',async()=>{
     const finish=deferred<any>(),started=deferred<void>();const client=await fault('normal',{maxPendingRequests:2});
