@@ -36,7 +36,7 @@
 		bind:checked
 		{disabled}
 		{indeterminate}
-		oncheckedchange={handleChange}
+		onCheckedChange={handleChange}
 		class="cursor-pointer"
 	/>
 	<div class="space-y-0.5 min-w-0">
