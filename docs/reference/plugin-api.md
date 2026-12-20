@@ -17,7 +17,7 @@
 | `runtimeScope` | `scoped`（缺省）、`global` 或 `global-and-scoped`；双作用域插件自动发布全局服务，显式绑定运行自身配置，详见 [LLM 协议适配器](llm-protocol-adapter.md) |
 | `bindingScopes` | 允许直接绑定的作用域：`route`、`service`、`upstream`（Endpoint）。显式声明必须为非空、无重复的列表；`scoped` 和 `global-and-scoped` 缺省允许三者，`global` 不允许声明此字段或直接绑定到这些作用域。 |
 | `bindingConfigMode` | `inline`（缺省）按 `configSchema` 编辑，无字段时不提供编辑操作。`settings-page` 只用于作用域绑定，要求 `contributes.settings` 显式声明静态路径，或在没有设置路径时提供唯一一个静态 `contributes.navigation` 入口。 |
-| `configUpdate` | `static`（缺省）或 `dynamic`。`static` 在每次配置发布中替换 worker；`dynamic` 允许在自身激活、绑定、选项与作用域均未变化时随其他纯配置变更原地热切换。仅无状态 worker hook 插件可声明，含 `control`、`ingress`、`management`、`services`、`upstreamSources` 或 `requestLogging` 的声明被拒绝 |
+| `configUpdate` | `static`（缺省）或 `dynamic`。`static` 在每次配置发布中替换 worker；`dynamic` 允许在自身激活、绑定、选项与作用域均未变化时随其他纯配置变更原地热切换。仅无状态 worker hook 插件可声明，含 `control`、`ingress`、`management`、`services`、`endpointProviders` 或 `requestLogging` 的声明被拒绝 |
 | `capabilities` | 运行、控制面及 UI 能力，见下表 |
 | `engines.bungee` | 可运行的宿主版本范围 |
 | `control.entry`, `control.rpc` | 控制面入口、声明的 bound-attempt RPC |
@@ -31,7 +31,7 @@
 | `metadata` | 可选展示字段 `name`、`description`、`icon`；不改变插件身份 |
 | `uiExtensionMode` | none、native-static 或 sandbox-iframe |
 | `ui.components` | 构建期原生组件名称及相对入口 |
-| `contributes` | API、导航、widgets、设置、上游来源及资源扩展等声明，见[贡献声明](#apiui-与资源扩展) |
+| `contributes` | API、导航、widgets、设置、端点提供方及资源扩展等声明，见[贡献声明](#apiui-与资源扩展) |
 | `management.loginComponent`, `management.setupComponent` | 已声明的原生登录、首次账号初始化组件名称 |
 | `translations` | 按语言组织的插件 namespace 翻译 |
 
@@ -290,12 +290,22 @@ Stream 的读信用 `creditBytes` 和 duplex 的 `readCreditBytes` 均以字节�
 
 | `contributes` 字段 | 声明与限制 |
 | --- | --- |
-| `upstreamSources` | `id`、`label`、`listAccounts`、`createDraft` 和 `credentialPolicy`。`listAccounts` 和 `createDraft` 分别引用 `contributes.api` 中的 GET 和 POST control handler，不能另外指定路径。创建的是上游配置草稿，保存后才发布。 |
+| `endpointProviders` | 插件提供的端点来源。每项含唯一 `id`、`label`、`listEndpoints` 和至少一个 `profiles.{id}`（`origin` 必须是精确 HTTPS Origin，`credentialPolicy` 见下文）；可选 `icon` 与 `managePath`。`listEndpoints` 引用 `contributes.api` 中已声明的 GET control handler，返回 `{ items: [{ ref, label, subtitle?, badge?, profile, available, status?, reason? }] }`，不能另外指定路径；`managePath` 必须指向本插件已声明的导航或设置页。声明后插件不可绑定（`bindingScopes` 为空），见[端点提供方](#端点提供方)。 |
 | `nativeWidgets` | `id`、`title`、`size`（`small`、`medium`、`large` 或 `full`）和 `component`，可选 `presentation: "kpi"` 与 `props`。组件名来自 `ui.components`，要求 `native-static`。 |
 | `nativeSettingsComponent` | 设置页组件名，必须同时声明 `contributes.settings`、`builtin: true` 和 `native-static`，并在 `ui.components` 注册组件。 |
 | `commands` | 命令元数据：`command`、`title`，可选 `category`、`icon`。声明不等于注册可执行处理器。 |
 
-公开 `CredentialPolicy` 声明托管上游可使用凭据的精确 HTTPS origin（`allowedOrigins`）、路径与方法组合（`allowedRequests`）及凭据请求头名称（`allowedHeaderNames`）。目标必须符合声明；请求条目可提供 `outboundHeaders`，指定透传头 `passthrough` 和宿主设置的固定头 `set`。配置草稿使用插件绑定选项，不携带秘密值；托管账户的具体实现见 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json)。
+公开 `CredentialPolicy` 声明端点提供方可使用凭据的精确 HTTPS origin（`allowedOrigins`）、路径与方法组合（`allowedRequests`）及凭据请求头名称（`allowedHeaderNames`）。目标必须符合声明；请求条目可提供 `outboundHeaders`，指定透传头 `passthrough` 和宿主设置的固定头 `set`。配置只保存 `endpoint.provider` 引用与 profile origin，不携带秘密值；账号类资源的具体实现见 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json)。
+
+### 端点提供方
+
+声明 `contributes.endpointProviders` 的插件把自身管理的资源作为 Route / Service 的上游端点交给宿主使用，宿主不需要了解资源类型。契约如下：
+
+- 配置中的端点通过 `endpoint.provider = { plugin, provider, profile, ref }` 引用提供方资源。`plugin` 必须是已安装且声明了对应 `provider` / `profile` 的插件；`ref` 对宿主不透明，由提供方解析。`target` 必须等于所选 profile 的 `origin`。
+- 提供方插件不能再作为普通中间件绑定到 Route / Service / Endpoint（解析后的 `bindingScopes` 为空），同一端点的 `plugins` 中也不能再绑定该提供方插件；配置编译时拒绝这两种情况。
+- 宿主为每个 `provider` 端点实例化提供方插件，`PluginInitContext.endpointProvider` 携带 `{ provider, profile, ref }`；控制面 RPC 的 `ControlRpcContext.binding`（`ControlBindingIdentity`，四元组）标识当前端点。凭据通过控制面 RPC 获取，只能发送到 `credentialPolicy` 允许的 origin、路径、方法和请求头。
+- 宿主不对 `provider` 端点执行主动健康探测；可达性由提供方自行负责。
+- 管理界面在 Route / Service 编辑器的「添加目标」弹窗中按提供方列出资源（调用 `listEndpoints`），支持搜索、按徽章／状态筛选和多选；已挂载的资源禁用。编辑已有 `provider` 端点时显示绑定卡片，不能改写成普通端点，可切换到同一提供方的其他资源。
 
 在线激活 control 插件时，模块通过 `supportsOnlinePreparation: true` 声明加载、`createControl` 和 `start` 可以先于配置保存执行。这些步骤完成必需的读取、校验和服务注册。宿主在准备阶段限制存储写入，插件把恢复写入、外部请求和后台调度注册到 `ControlHostContext.afterActivation`。配置确认持久化并结束 ingress 切换临界区后，宿主执行这些回调。准备失败或撤销会释放候选实例并丢弃回调。缺少声明的 control 插件可以在已保存配置的启动路径加载，在线新启用会拒绝保存。
 

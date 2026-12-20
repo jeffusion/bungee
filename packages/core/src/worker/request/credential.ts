@@ -96,20 +96,24 @@ function validateOutboundHeaders(value: unknown, allowedHeaderNames: ReadonlySet
   return { passthrough, set };
 }
 
-export function credentialPolicyFromManifest(manifest: unknown, contributionId: string): CredentialPolicy {
+export function credentialPolicyFromProvider(manifest: unknown, providerId: string, profileId: string): CredentialPolicy {
   const contributes = isRecord(manifest) && isRecord(manifest.contributes)
     ? manifest.contributes
     : undefined;
-  const sources = contributes?.upstreamSources;
-  if (!Array.isArray(sources)) invalidPolicy();
-  const source = sources.find((item) => isRecord(item) && item.id === contributionId);
-  if (!isRecord(source) || !isRecord(source.credentialPolicy)) invalidPolicy();
+  const providers = contributes?.endpointProviders;
+  if (!Array.isArray(providers)) invalidPolicy();
+  const provider = providers.find((item) => isRecord(item) && item.id === providerId);
+  if (!isRecord(provider) || !isRecord(provider.profiles)) invalidPolicy();
+  const profile = provider.profiles[profileId];
+  if (!isRecord(profile) || !isRecord(profile.credentialPolicy)) invalidPolicy();
+  if (typeof profile.origin !== 'string' || !exactHttpsOrigin(profile.origin)) invalidPolicy();
 
-  const policy = source.credentialPolicy;
+  const policy = profile.credentialPolicy;
   const origins = policy.allowedOrigins;
   const requests = policy.allowedRequests;
   const headers = policy.allowedHeaderNames;
   if (!Array.isArray(origins) || !origins.every(exactHttpsOrigin)
+    || !origins.includes(profile.origin)
     || !Array.isArray(requests)
     || !Array.isArray(headers)) {
     invalidPolicy();
@@ -147,6 +151,20 @@ export function credentialPolicyFromManifest(manifest: unknown, contributionId: 
     allowedRequests,
     allowedHeaderNames,
   };
+}
+
+export function providerProfileOrigin(manifest: unknown, providerId: string, profileId: string): string {
+  const contributes = isRecord(manifest) && isRecord(manifest.contributes)
+    ? manifest.contributes
+    : undefined;
+  const providers = contributes?.endpointProviders;
+  const provider = Array.isArray(providers)
+    ? providers.find((item) => isRecord(item) && item.id === providerId)
+    : undefined;
+  const profiles = isRecord(provider) && isRecord(provider.profiles) ? provider.profiles : undefined;
+  const profile = profiles?.[profileId];
+  if (!isRecord(profile) || typeof profile.origin !== 'string' || !exactHttpsOrigin(profile.origin)) invalidPolicy();
+  return profile.origin;
 }
 
 export function stripCredentialHeaders(headers: Headers, policy: CredentialPolicy): void {

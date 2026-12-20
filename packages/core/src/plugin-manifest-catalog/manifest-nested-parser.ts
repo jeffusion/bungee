@@ -14,7 +14,7 @@ import {
 } from './parse-utils';
 
 const CONTRIBUTION_FIELDS = new Set([
-  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'upstreamSources', 'resourceExtensions',
+  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'endpointProviders', 'resourceExtensions',
 ]);
 const NATIVE_WIDGET_FIELDS = new Set(['id', 'title', 'size', 'component', 'props', 'presentation']);
 const API_FIELDS = new Set(['path', 'methods', 'handler', 'execution', 'capability', 'methodCapabilities']);
@@ -25,7 +25,8 @@ const COMPONENT_FIELDS = new Set(['name', 'entry']);
 const METADATA_FIELDS = new Set(['name', 'description', 'icon']);
 const AUTHOR_FIELDS = new Set(['name', 'email', 'url']);
 const REPOSITORY_FIELDS = new Set(['type', 'url']);
-const UPSTREAM_SOURCE_FIELDS = new Set(['id', 'label', 'listAccounts', 'createDraft', 'credentialPolicy']);
+const ENDPOINT_PROVIDER_FIELDS = new Set(['id', 'label', 'icon', 'managePath', 'listEndpoints', 'profiles']);
+const ENDPOINT_PROVIDER_PROFILE_FIELDS = new Set(['origin', 'credentialPolicy']);
 const CREDENTIAL_POLICY_FIELDS = new Set(['allowedOrigins', 'allowedRequests', 'allowedHeaderNames']);
 const ALLOWED_REQUEST_FIELDS = new Set(['pathname', 'methods', 'outboundHeaders']);
 const OUTBOUND_HEADER_FIELDS = new Set(['passthrough', 'set']);
@@ -165,31 +166,28 @@ export function parseContributions(value: PluginConfigValue | undefined, path: s
       })()),
     };
   });
-  const upstreamSourceIds = new Set<string>();
-  const upstreamSources = objects(object.upstreamSources, `${path}.upstreamSources`, (item, itemPath) => {
-    const source = record(item, itemPath);
-    exact(source, UPSTREAM_SOURCE_FIELDS, itemPath);
-    const id = safeSlug(string(source.id, `${itemPath}.id`), `${itemPath}.id`);
-    if (upstreamSourceIds.has(id)) throw new PluginManifestCatalogError(`${itemPath}.id`, 'upstream source ids must be unique');
-    upstreamSourceIds.add(id);
-    const policy = record(source.credentialPolicy, `${itemPath}.credentialPolicy`);
-    exact(policy, CREDENTIAL_POLICY_FIELDS, `${itemPath}.credentialPolicy`);
-    const origins = uniqueStrings(policy.allowedOrigins, `${itemPath}.credentialPolicy.allowedOrigins`, false);
+  const parseCredentialPolicy = (policy: PluginConfigValue, policyPath: string, requiredOrigin?: string) => {
+    const policyObject = record(policy, policyPath);
+    exact(policyObject, CREDENTIAL_POLICY_FIELDS, policyPath);
+    const origins = uniqueStrings(policyObject.allowedOrigins, `${policyPath}.allowedOrigins`, false);
     for (const [index, origin] of origins.entries()) {
       let parsed: URL;
-      try { parsed = new URL(origin); } catch { throw new PluginManifestCatalogError(`${itemPath}.credentialPolicy.allowedOrigins[${index}]`, 'invalid URL'); }
+      try { parsed = new URL(origin); } catch { throw new PluginManifestCatalogError(`${policyPath}.allowedOrigins[${index}]`, 'invalid URL'); }
       if (parsed.protocol !== 'https:' || parsed.origin !== origin || parsed.username || parsed.password) {
-        throw new PluginManifestCatalogError(`${itemPath}.credentialPolicy.allowedOrigins[${index}]`, 'must be an exact HTTPS origin');
+        throw new PluginManifestCatalogError(`${policyPath}.allowedOrigins[${index}]`, 'must be an exact HTTPS origin');
       }
     }
+    if (requiredOrigin !== undefined && !origins.includes(requiredOrigin)) {
+      throw new PluginManifestCatalogError(`${policyPath}.allowedOrigins`, 'must include the profile origin');
+    }
     const headerNames = parseHeaderNameList(
-      policy.allowedHeaderNames,
-      `${itemPath}.credentialPolicy.allowedHeaderNames`,
+      policyObject.allowedHeaderNames,
+      `${policyPath}.allowedHeaderNames`,
       POLICY_FORBIDDEN_HEADERS,
     );
     const allowedHeaderNames = new Set(headerNames.map((header) => header.toLowerCase()));
-    const requests = array(policy.allowedRequests, `${itemPath}.credentialPolicy.allowedRequests`).map((request, index) => {
-      const requestPath = `${itemPath}.credentialPolicy.allowedRequests[${index}]`;
+    const requests = array(policyObject.allowedRequests, `${policyPath}.allowedRequests`).map((request, index) => {
+      const requestPath = `${policyPath}.allowedRequests[${index}]`;
       const requestObject = record(request, requestPath);
       exact(requestObject, ALLOWED_REQUEST_FIELDS, requestPath);
       const pathname = string(requestObject.pathname, `${requestPath}.pathname`);
@@ -210,17 +208,44 @@ export function parseContributions(value: PluginConfigValue | undefined, path: s
       for (const method of request.methods) {
         const key = `${request.pathname}\u0000${method}`;
         if (requestMethods.has(key)) {
-          throw new PluginManifestCatalogError(`${itemPath}.credentialPolicy.allowedRequests`, 'pathname and method pairs must be unique');
+          throw new PluginManifestCatalogError(`${policyPath}.allowedRequests`, 'pathname and method pairs must be unique');
         }
         requestMethods.add(key);
       }
     }
+    return { allowedOrigins: origins, allowedRequests: requests, allowedHeaderNames: headerNames };
+  };
+  const endpointProviderIds = new Set<string>();
+  const endpointProviders = objects(object.endpointProviders, `${path}.endpointProviders`, (item, itemPath) => {
+    const provider = record(item, itemPath);
+    exact(provider, ENDPOINT_PROVIDER_FIELDS, itemPath);
+    const id = safeSlug(string(provider.id, `${itemPath}.id`), `${itemPath}.id`);
+    if (endpointProviderIds.has(id)) throw new PluginManifestCatalogError(`${itemPath}.id`, 'endpoint provider ids must be unique');
+    endpointProviderIds.add(id);
+    const profilesValue = record(provider.profiles, `${itemPath}.profiles`);
+    const profileIds = Object.keys(profilesValue);
+    if (profileIds.length === 0) throw new PluginManifestCatalogError(`${itemPath}.profiles`, 'must declare at least one profile');
+    const profiles: Record<string, { origin: string; credentialPolicy: ReturnType<typeof parseCredentialPolicy> }> = {};
+    for (const [profileId, profileValue] of Object.entries(profilesValue)) {
+      const profilePath = `${itemPath}.profiles.${profileId}`;
+      safeSlug(profileId, profilePath);
+      const profile = record(profileValue, profilePath);
+      exact(profile, ENDPOINT_PROVIDER_PROFILE_FIELDS, profilePath);
+      const origin = string(profile.origin, `${profilePath}.origin`);
+      let parsed: URL;
+      try { parsed = new URL(origin); } catch { throw new PluginManifestCatalogError(`${profilePath}.origin`, 'invalid URL'); }
+      if (parsed.protocol !== 'https:' || parsed.origin !== origin || parsed.username || parsed.password) {
+        throw new PluginManifestCatalogError(`${profilePath}.origin`, 'must be an exact HTTPS origin');
+      }
+      profiles[profileId] = { origin, credentialPolicy: parseCredentialPolicy(profile.credentialPolicy, `${profilePath}.credentialPolicy`, origin) };
+    }
     return {
       id,
-      label: string(source.label, `${itemPath}.label`),
-      listAccounts: safeIdentifier(string(source.listAccounts, `${itemPath}.listAccounts`), `${itemPath}.listAccounts`),
-      createDraft: safeIdentifier(string(source.createDraft, `${itemPath}.createDraft`), `${itemPath}.createDraft`),
-      credentialPolicy: { allowedOrigins: origins, allowedRequests: requests, allowedHeaderNames: headerNames },
+      label: string(provider.label, `${itemPath}.label`),
+      ...optionalProperty('icon', provider.icon === undefined ? undefined : optionalString(provider.icon, `${itemPath}.icon`)),
+      ...optionalProperty('managePath', provider.managePath === undefined ? undefined : internalRoute(string(provider.managePath, `${itemPath}.managePath`), `${itemPath}.managePath`)),
+      listEndpoints: safeIdentifier(string(provider.listEndpoints, `${itemPath}.listEndpoints`), `${itemPath}.listEndpoints`),
+      profiles,
     };
   });
   const widgets = objects(object.widgets, `${path}.widgets`, (item, itemPath) => {
@@ -268,7 +293,7 @@ export function parseContributions(value: PluginConfigValue | undefined, path: s
     })),
     ...optionalProperty('nativeWidgets', nativeWidgets), ...optionalProperty('api', api),
     ...optionalProperty('widgets', widgets), ...optionalProperty('navigation', navigation),
-    ...optionalProperty('upstreamSources', upstreamSources),
+    ...optionalProperty('endpointProviders', endpointProviders),
     ...optionalProperty('settings', object.settings === undefined ? undefined
       : internalRoute(string(object.settings, `${path}.settings`), `${path}.settings`)),
     ...optionalProperty('nativeSettingsComponent', object.nativeSettingsComponent === undefined ? undefined

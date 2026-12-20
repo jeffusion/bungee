@@ -165,7 +165,7 @@ export async function loadPluginArtifactManifest(
     configUpdatePolicy(manifest.configUpdate, {
       capabilities, hasControl: manifest.control !== undefined, hasIngress: manifest.ingress !== undefined,
       hasManagement: manifest.management !== undefined, hasServices: manifest.services !== undefined,
-      hasUpstreamSources: (manifest.contributes?.upstreamSources?.length ?? 0) > 0,
+      hasEndpointProviders: (manifest.contributes?.endpointProviders?.length ?? 0) > 0,
     });
   } catch (error) {
     throwManifestValidationError(

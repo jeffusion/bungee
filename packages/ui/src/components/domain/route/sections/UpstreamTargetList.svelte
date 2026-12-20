@@ -3,13 +3,14 @@
   import { groupTargets, moveTarget, type TargetOwner, type DropDestination } from './upstream-groups';
   import UpstreamPriorityGroup from '../UpstreamPriorityGroup.svelte';
   import UpstreamTargetRow from '../UpstreamTargetRow.svelte';
+  import type { EndpointProviderIndex } from '$api/endpoint-providers';
   import { _ } from '$i18n';
-  let { owner = $bindable(), services = [], stateKey = '', searchTerm = '', onedit, onremove, onduplicate, ontogglestatus, onupdateweight }: {
-    owner: TargetOwner; services?: Service[]; stateKey?: string; searchTerm?: string;
+  let { owner = $bindable(), services = [], stateKey = '', searchTerm = '', providerIndex, onedit, onremove, onduplicate, ontogglestatus, onupdateweight }: {
+    owner: TargetOwner; services?: Service[]; stateKey?: string; searchTerm?: string; providerIndex?: EndpointProviderIndex;
     onedit?: (index: number) => void; onremove?: (index: number) => void; onduplicate?: (index: number) => void;
     ontogglestatus?: (index: number) => void; onupdateweight?: (index: number, weight: number | undefined) => void;
   } = $props();
-  const groups = $derived(groupTargets(owner, services, searchTerm));
+  const groups = $derived(groupTargets(owner, services, searchTerm, providerIndex));
   let spacer = $state<number | null>(null);
   function drop(event: DragEvent, destination: DropDestination) {
     event.preventDefault(); spacer = null;
@@ -37,7 +38,7 @@
   {#each groups as group, index (group.priority)}
     <UpstreamPriorityGroup {group} ondrop={drop}>
       {#snippet row(target)}
-        <UpstreamTargetRow {target} {services} {stateKey}
+        <UpstreamTargetRow {target} {services} {stateKey} {providerIndex}
           onedit={() => { if (target.kind === 'endpoint') onedit?.(target.originalIndex); }}
           onremove={() => { if (target.kind === 'endpoint') onremove?.(target.originalIndex); else owner.service_references = owner.service_references?.filter(reference => reference.id !== target.reference.id); }}
           onduplicate={() => { if (target.kind === 'endpoint') onduplicate?.(target.originalIndex); }}

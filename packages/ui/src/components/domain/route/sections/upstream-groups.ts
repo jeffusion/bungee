@@ -1,5 +1,7 @@
 import type { Route, Service, Upstream } from '$api/routes';
 import type { ServiceReference } from '@jeffusion/bungee-types';
+import type { EndpointProviderIndex } from '$api/endpoint-providers';
+import { endpointSearchValues } from '$utils/route-service-view-model';
 
 export type TargetOwner = Pick<Route, 'endpoints' | 'service_references'>;
 export type TargetRow = { key: string; priority: number; position: number } & (
@@ -13,7 +15,7 @@ export interface PriorityGroup {
 }
 export type DropDestination = { groupIndex: number; targetKey?: string; after?: boolean } | { insertIndex: number };
 
-export function groupTargets(owner: TargetOwner, services: Service[] = [], searchTerm = ''): PriorityGroup[] {
+export function groupTargets(owner: TargetOwner, services: Service[] = [], searchTerm = '', providerIndex: EndpointProviderIndex = new Map()): PriorityGroup[] {
   const targets: TargetRow[] = [
     ...(owner.endpoints ?? []).map((endpoint, originalIndex) => ({
       kind: 'endpoint' as const, endpoint, originalIndex, key: `endpoint:${endpoint._uid}`,
@@ -37,7 +39,7 @@ export function groupTargets(owner: TargetOwner, services: Service[] = [], searc
   if (!query) return groups;
   // Search is only a projection; drag destinations retain full-list boundaries.
   return groups.map(group => ({ ...group, targets: group.targets.filter(target => {
-    const values = target.kind === 'endpoint' ? [target.endpoint.target, target.endpoint.description]
+    const values = target.kind === 'endpoint' ? endpointSearchValues(target.endpoint, providerIndex)
       : [target.reference.service_id, services.find(service => service._uid === target.reference.service_id)?.name];
     return values.some(value => value?.toLowerCase().includes(query));
   }) })).filter(group => group.targets.length > 0);

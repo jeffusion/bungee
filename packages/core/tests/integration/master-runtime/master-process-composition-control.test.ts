@@ -64,16 +64,16 @@ function identity(slot: number): ConfigProcessIdentity {
   };
 }
 
-function snapshot(revision: number, disabled = false, accountRef = 'serving'): RepositorySnapshot {
+function snapshot(revision: number, disabled = false, resourceRef = 'serving'): RepositorySnapshot {
   return {
     revision,
     content_hash: HASH,
     aggregate: {
       logical_configuration: {
         services: [{ id: 'service-1', position: 1, name: 'service', plugins: [], endpoints: [{
-          id: 'endpoint-1', position: 1, target: 'http://127.0.0.1:1', is_disabled: disabled,
-          managedBy: { plugin: 'fake-control', contributionId: 'source', bindingId: 'binding-1' },
-          plugins: [{ id: 'binding-1', name: 'fake-control', enabled: true, options: { accountRef } }],
+          id: 'endpoint-1', position: 1, target: 'https://127.0.0.1:1', is_disabled: disabled,
+          provider: { plugin: 'fake-control', provider: 'source', profile: 'default', ref: resourceRef },
+          plugins: [],
         }] }],
         routes: [], plugins: [],
       },
@@ -122,11 +122,17 @@ test('composition retains ACKed serving/draining snapshots and installs the peer
     await writeFile(join(pluginRoot, 'manifest.json'), JSON.stringify({
       name: 'fake-control', version: '1.0.0', schemaVersion: 3, artifactKind: 'runtime-plugin', main: 'main.ts',
       control: { entry: 'control.ts', rpc: [{ name: 'refresh', access: 'bound-attempt' }] },
-      capabilities: ['hooks', 'controlPlane', 'dynamicRuntimeLoad'], uiExtensionMode: 'none', engines: { bungee: '^6.0.0' }, configSchema: [],
+      capabilities: ['hooks', 'api', 'controlPlane', 'dynamicRuntimeLoad'], uiExtensionMode: 'none', engines: { bungee: '^6.0.0' }, configSchema: [],
+      contributes: {
+        api: [{ path: '/provider/endpoints', methods: ['GET'], handler: 'listEndpoints', execution: 'control', capability: 'config.read' }],
+        endpointProviders: [{ id: 'source', label: 'Source', listEndpoints: 'listEndpoints',
+          profiles: { default: { origin: 'https://127.0.0.1:1', credentialPolicy: {
+            allowedOrigins: ['https://127.0.0.1:1'], allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }], allowedHeaderNames: ['authorization'],
+          } } } }],
+      },
     }));
     await writeFile(join(pluginRoot, 'main.ts'), 'export default {};\n');
-    (globalThis as any).__bungeeCompositionControlInvokes = 0;
-    await writeFile(join(pluginRoot, 'control.ts'), 'export function createControl(context) { return { api: [], rpc: [{ name: "refresh", handler: "refresh", invoke: async (payload, context) => { globalThis.__bungeeCompositionControlInvokes += 1; return { payload, accountRef: context.binding.bindingOptions.accountRef }; } }], async start() { await context.secretStore.compareAndSet("db-marker", null, "config-db"); await context.storage.set("db-marker", "access-db"); }, dispose() {} }; }\n');
+    await writeFile(join(pluginRoot, 'control.ts'), 'export function createControl(context) { return { api: [{ path: "/provider/endpoints", methods: ["GET"], handler: "listEndpoints", invoke: async () => Response.json({ items: [] }) }], rpc: [{ name: "refresh", handler: "refresh", invoke: async (payload, context) => { globalThis.__bungeeCompositionControlInvokes += 1; return { payload, ref: context.binding.ref }; } }], async start() { await context.secretStore.compareAndSet("db-marker", null, "config-db"); await context.storage.set("db-marker", "access-db"); }, dispose() {} }; }\n');
     const catalog = await PluginManifestCatalog.build({ scanDirectories: [root] });
     let current = snapshot(6, false, 'serving-6');
     configDatabase = new Database(':memory:');

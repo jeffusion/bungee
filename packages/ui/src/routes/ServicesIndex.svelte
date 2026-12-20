@@ -16,7 +16,9 @@
   import EntityCardActions from '$components/domain/service/EntityCardActions.svelte';
   import ServiceTargetPreviewList, { dotStatus, statusLabelKey } from '$components/domain/service/ServiceTargetPreviewList.svelte';
   import TargetsDrawer from '$components/domain/service/TargetsDrawer.svelte';
+  import { listEndpointProviders, loadProviderEndpointIndex, type EndpointProviderIndex } from '$api/endpoint-providers';
   import {
+    endpointSearchValues,
     getServiceConsumers,
     getServiceFeatureBadges,
     getServiceHealthAggregate,
@@ -81,6 +83,7 @@
     window.history.replaceState(window.history.state, '', `${pathname}${search}#/services${query ? `?${query}` : ''}`);
   });
   let isInitialLoad = true;
+  let providerIndex = $state.raw<EndpointProviderIndex>(new Map());
 
   // Delete confirmation state (custom modal due to friction-input)
   let showDeleteDialog = $state(false);
@@ -215,7 +218,7 @@
       ...consumers.routes.map(route => ({ type: 'route' as const, name: route.path })),
     ];
     return { service, consumerLinks, health, activity: getServiceActivity(service, $runtimeUpstreams), badges: getServiceFeatureBadges(service),
-      preview: summarizeServiceTargets(service, services, $runtimeUpstreams), isUnreferenced: consumers.count === 0 };
+      preview: summarizeServiceTargets(service, services, $runtimeUpstreams, 3, providerIndex), isUnreferenced: consumers.count === 0 };
   }));
 
   const summary = $derived.by(() => {
@@ -244,7 +247,7 @@
         (service.description?.toLowerCase().includes(q) ?? false) ||
         (service.service_references ?? []).some(reference => (services.find(item => item._uid === reference.service_id)?.name ?? reference.service_id).toLowerCase().includes(q)) ||
         consumerLinks.some(link => link.name.toLowerCase().includes(q)) ||
-        service.endpoints.some(endpoint => endpoint.target.toLowerCase().includes(q));
+        service.endpoints.some(endpoint => endpointSearchValues(endpoint, providerIndex).some(value => value.toLowerCase().includes(q)));
       return matchesSearch &&
         (filterUsage === 'all' || (filterUsage === 'unreferenced') === isUnreferenced) &&
         (filterFeature === 'all' || badges.some(badge => badge.id === filterFeature)) &&
@@ -296,8 +299,18 @@
 
   onMount(() => {
     loadData();
+    const lifetime = new AbortController();
+    // Provider labels are a display concern; a failing provider never blocks the service list.
+    void (async () => {
+      try {
+        const providers = await listEndpointProviders({ enabledOnly: true });
+        if (lifetime.signal.aborted) return;
+        const index = await loadProviderEndpointIndex(providers, lifetime.signal);
+        if (!lifetime.signal.aborted) providerIndex = index;
+      } catch { /* labels fall back to raw refs */ }
+    })();
     const refreshInterval = setInterval(() => loadData(true), 5000);
-    return () => clearInterval(refreshInterval);
+    return () => { lifetime.abort(); clearInterval(refreshInterval); };
   });
 
   function handleDocClick(e: MouseEvent) {
@@ -544,6 +557,7 @@
     title={selectedServiceForEndpoints?.name ?? ''}
     {services}
     trigger={endpointsDrawerTrigger}
+    {providerIndex}
   />
 
   <!-- ===== Delete confirmation (custom modal — has friction input) ==== -->

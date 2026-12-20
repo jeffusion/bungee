@@ -2,13 +2,13 @@ import { definePlugin,RequestRetryAction,type PluginHooks } from '@jeffusion/bun
 export default definePlugin(class {
   static readonly name='repair-attempt-fixture';
   static readonly version='1.0.0';
-  constructor(private readonly options:{key:string;mode:'convert'|'admission'}){}
-  private get state():any {return (globalThis as any)[this.options.key];}
-  bodyRequirements(){return this.options.mode==='admission'?{request:'none' as const}:{request:'json-write' as const,response:['json' as const],replay:true,observe:{request:true,response:true}};}
+  constructor(private readonly options:{key?:string;mode?:'convert'|'admission'}={}){}
+  private get state():any {return (globalThis as any)[this.options.key!];}
+  bodyRequirements(){return this.options.mode==='convert'?{request:'json-write' as const,response:['json' as const],replay:true,observe:{request:true,response:true}}:{request:'none' as const};}
   async prepareAdmissionAttempt(input:any){this.state.admissions.push({attemptId:input.target.attemptId,upstreamId:input.target.upstreamId,body:input.body});
     return {onResult:async(result:any)=>{this.state.admissionResults.push(result);}};}
   register(hooks:PluginHooks){
-    if(this.options.mode==='admission')return;
+    if(this.options.mode!=='convert')return;
     hooks.onBeforeRequest.tap('convert',context=>{
       this.state.conversions++;context.body={...context.body,conversions:this.state.conversions};context.url.pathname='/converted';
       this.state.finalBody=structuredClone(context.body);return {...context,annotations:{trace:{converted:true,stages:['before']}}};

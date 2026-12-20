@@ -99,8 +99,8 @@ async function performHealthChecksForRoute(scheduler: HealthCheckScheduler): Pro
     'Performing health checks for route'
   );
 
-  // Perform health checks for all upstreams in parallel
-  const checks = scheduler.upstreams.map(async (upstream) => {
+  // Perform health checks for all upstreams in parallel; endpoint providers own their own upstream reachability.
+  const checks = scheduler.upstreams.filter((upstream) => (upstream as unknown as { provider?: unknown }).provider === undefined).map(async (upstream) => {
     try {
       const result = await performHealthCheck(upstream, scheduler.config);
       if (!scheduler.running) return;

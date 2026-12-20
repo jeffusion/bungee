@@ -12,7 +12,7 @@ export type PluginHostRequest = Readonly<{
   method?: unknown;
   body?: unknown;
   url?: unknown;
-  accountRef?: unknown;
+  resourceRef?: unknown;
 }>;
 
 const HOST_ACTIONS = new Set<HostAction>(['ui-context', 'copy-styles', 'open-external', 'new-service', 'references', 'control']);

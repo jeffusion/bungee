@@ -28,12 +28,12 @@ test.each(['success','credential','http-error','network-error','cancel','deadlin
     timeouts:{request_ms:mode==='deadline'?50:1000},endpoints:[{id:'same-upstream',target:'http://repair.test',plugins:[plugin('convert')]}]}]} as AppConfig;
   if(mode==='credential'){
     const endpoint=config.routes[0]!.endpoints![0]! as any;endpoint.target='https://repair.test';
-    Object.assign(endpoint.plugins[0],{id:'binding',enabled:true});endpoint.managedBy={plugin:'repair-attempt-fixture',contributionId:'fixture',bindingId:'binding'};
+    endpoint.provider={plugin:'repair-credential-provider',provider:'fixture',profile:'default',ref:'resource-1'};
     setPluginRegistry({getPluginStateSnapshot(){return {persistedEnabled:'enabled',manifest:{control:{rpc:[{name:'getCredential',access:'bound-attempt'}]},
-      contributes:{upstreamSources:[{id:'fixture',credentialPolicy:{allowedOrigins:['https://repair.test'],allowedRequests:[{pathname:'/converted',methods:['POST']}],allowedHeaderNames:['authorization']}}]}}};}} as any);
+      contributes:{endpointProviders:[{id:'fixture',profiles:{default:{origin:'https://repair.test',credentialPolicy:{allowedOrigins:['https://repair.test'],allowedRequests:[{pathname:'/converted',methods:['POST']}],allowedHeaderNames:['authorization']}}}}]}}};}} as any);
     setBoundControlClientProvider((_binding,attempt)=>({async call(){credentials.push(attempt);return {version:credentials.length,expiresAt:Date.now()+10000,headers:{authorization:`Bearer lease-${credentials.length}`}};} } as any));
   }
-  const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);registerRequestLogs(registry.getGatewayHooks());setScopedPluginRegistry(registry);
+  const registry=new ScopedPluginRegistry(import.meta.dir);if(mode==='credential')await registry.loadPluginClass(path,'repair-credential-provider');expect((await registry.initializeFromConfig(config)).failed).toBe(0);registerRequestLogs(registry.getGatewayHooks());setScopedPluginRegistry(registry);
   const principal={domain:'data',keyId:'repair-key',credentialVersion:1};
   const grant={version:1,principal,snapshots:{'repair-attempt-fixture':true}};
   const admissionOps:string[]=[];

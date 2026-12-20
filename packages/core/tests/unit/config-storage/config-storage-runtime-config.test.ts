@@ -64,7 +64,7 @@ function fullSnapshot(): CommittedConfigurationSnapshot {
             weight: 80,
             priority: 1,
             is_disabled: false,
-            managedBy: { plugin: 'active-plugin', contributionId: 'provider', bindingId: ID.upstreamBindingA },
+            provider: { plugin: 'endpoint-provider', provider: 'provider', profile: 'default', ref: 'resource-a' },
             plugins: [{ id: ID.upstreamBindingA, position: 5, name: 'active-plugin', options: { nested: { value: 1 } }, enabled: false }],
           },
         ],
@@ -98,7 +98,7 @@ function fullSnapshot(): CommittedConfigurationSnapshot {
         },
       ],
     },
-    plugin_activations: [{ plugin_name: 'installed-only' }, { plugin_name: 'active-plugin' }],
+    plugin_activations: [{ plugin_name: 'installed-only' }, { plugin_name: 'active-plugin' }, { plugin_name: 'endpoint-provider' }],
   });
 }
 
@@ -190,8 +190,8 @@ describe('compileRuntimeConfigSnapshot', () => {
       { id: ID.upstreamBindingA, name: 'active-plugin', options: { nested: { value: 1 } }, enabled: false },
     ]);
     expect(service?.endpoints[1]?.plugins).toEqual([{ id: ID.upstreamBindingB, name: 'active-plugin', enabled: true }]);
-    expect((service?.endpoints[0] as unknown as { managedBy?: unknown } | undefined)?.managedBy).toEqual({
-      plugin: 'active-plugin', contributionId: 'provider', bindingId: ID.upstreamBindingA,
+    expect((service?.endpoints[0] as unknown as { provider?: unknown } | undefined)?.provider).toEqual({
+      plugin: 'endpoint-provider', provider: 'provider', profile: 'default', ref: 'resource-a',
     });
     expect(JSON.stringify(output.config)).not.toContain('inactive-plugin');
     expect(JSON.stringify(output.config)).not.toContain('installed-only');

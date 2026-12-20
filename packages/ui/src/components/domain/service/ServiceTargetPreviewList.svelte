@@ -14,8 +14,10 @@
 
 <script lang="ts">
   import { _ } from '$i18n';
+  import { isLoading } from 'svelte-i18n';
   import StatusDot from '$components/industrial/StatusDot.svelte';
   import RelationshipLink from './RelationshipLink.svelte';
+  import { getPluginText } from '$utils/plugin-i18n';
 
   interface Props {
     preview: ServiceTargetPreviewSummary;
@@ -46,8 +48,13 @@
           class:opacity-55={item.state === 'disabled'}>
           <span class="inline-flex shrink-0"><StatusDot status={dotStatus[item.state]} /></span>
           <span class="shrink-0 border border-carbon-600 px-1 py-0.5 font-mono text-2xs leading-none text-zinc-400">EP</span>
-          <code class="min-w-0 flex-1 truncate font-mono text-xs text-zinc-200">{item.target}</code>
+          {#if item.provider}
+            <span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-nexus-300" title={item.provider.plugin}>{$isLoading ? '' : getPluginText(item.provider.source, item.provider.plugin, $_)}</span>
+            {#if item.provider.badge}<span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{item.provider.badge}</span>{/if}
+          {/if}
+          <code class="min-w-0 flex-1 truncate font-mono text-xs text-zinc-200" class:text-amber-300={item.provider?.unresolved}>{item.target}</code>
           <span class="ml-auto flex shrink-0 items-center gap-1.5">
+              {#if item.provider?.unresolved}<span class="shrink-0 whitespace-nowrap font-mono text-2xs text-amber-300" title={$_('upstream.providerUnresolvedHelp')}>{$_('upstream.providerUnresolved')}</span>{/if}
             {#if item.state === 'disabled'}
               <span class="whitespace-nowrap font-mono text-2xs text-zinc-400">{$_('upstream.disabled')}</span>
             {:else if item.unhealthy > 0}

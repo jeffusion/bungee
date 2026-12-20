@@ -85,8 +85,6 @@ export function accountSummary(input) {
     email: typeof identity.email === 'string' ? identity.email : undefined,
     plan, quotaCycle: quotaCycle(plan) };
 }
-/** @param {{authType?: string}} account */
-export const accountSourceId = account => account.authType === 'siwc' ? 'chatgpt-siwc' : 'chatgpt';
 /** @param {{authType?: string, status: string}} account */
 export const canQueryUsage = account => account.authType !== 'siwc' && account.status === 'active';
 /** New accounts default to SIWC; reauthentication stays in its original family.

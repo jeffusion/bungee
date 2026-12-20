@@ -12,11 +12,14 @@ export interface ConfigurationCompileOptions {
   readonly managementProviders?: ReadonlySet<string>;
   readonly globalPlugins?: ReadonlySet<string>;
   readonly pluginBindingScopes?: ReadonlyMap<string, readonly PluginBindingScope[]>;
+  /** Declared endpoint provider profiles: plugin → provider → profile → HTTPS origin. */
+  readonly endpointProviders?: EndpointProviderCatalog;
   readonly availablePlugins?: ReadonlySet<string>;
   readonly pluginCatalogHash?: Sha256Digest;
 }
 
 export type PluginSchemaCatalog = ReadonlyMap<string, readonly ReadonlyPluginConfigField[]>;
+export type EndpointProviderCatalog = ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<string, string>>>;
 
 type SplitGroup = Readonly<{ names: readonly string[]; allowed: ReadonlySet<string> }>;
 const TRIMMED_OPTION_MESSAGE = 'Plugin option must not have leading or trailing whitespace';

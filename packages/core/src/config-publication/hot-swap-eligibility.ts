@@ -39,7 +39,7 @@ const KNOWN_ROUTE_KEYS = new Set(['id', 'position', 'path', 'service_references'
   'endpoints', 'path_rewrite', 'auth', 'plugins', 'timeouts', 'websocket', 'rate_limit', 'cors', 'response_rules',
   'direct_response', 'redirect', 'retry', 'request', 'response']);
 const KNOWN_ENDPOINT_KEYS = new Set(['id', 'position', 'target', 'weight', 'priority', 'is_disabled',
-  'description', 'condition', 'request', 'response', 'managedBy', 'plugins']);
+  'description', 'condition', 'request', 'response', 'provider', 'plugins']);
 const COLD_ROUTE_POLICIES = ['websocket', 'rate_limit', 'cors', 'response_rules', 'direct_response', 'redirect'] as const;
 
 function hasUnknownKey(value: object, known: ReadonlySet<string>): boolean {
@@ -64,7 +64,7 @@ function endpointChange(
   for (const endpoint of current) {
     const next = byId.get(endpoint.id)!;
     if (canonicalJsonEquals(endpoint, next)) continue;
-    if (endpoint.managedBy !== undefined || next.managedBy !== undefined) return 'managed_upstream_changed';
+    if (endpoint.provider !== undefined || next.provider !== undefined) return 'managed_upstream_changed';
     // Enabling or disabling an endpoint can create or remove its reachable plugin scope.
     if (endpoint.plugins.length > 0 || next.plugins.length > 0) return 'plugin_binding_or_scope_changed';
   }

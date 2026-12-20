@@ -2,16 +2,20 @@
   import type { Service } from '$api/routes';
   import type { ServiceReference } from '@jeffusion/bungee-types';
   import type { TargetRow } from './sections/upstream-groups';
+  import { resolveProviderEndpoint, type EndpointProviderIndex } from '$api/endpoint-providers';
+  import { endpointDisplayLabel } from '$utils/route-service-view-model';
+  import { getPluginText } from '$utils/plugin-i18n';
+  import { isLoading } from 'svelte-i18n';
   import { _ } from '$i18n';
-  import { BSwitch, IconButton } from '$components/industrial';
+  import { BSwitch, IconButton, StatusBadge } from '$components/industrial';
   import { NumberInput } from '$components/ui/number-input';
   import { Button } from '$components/ui/button';
   import RuntimeStatus from '$components/domain/service/RuntimeStatus.svelte';
   import ServiceReferenceStatus from '$components/domain/service/ServiceReferenceStatus.svelte';
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
 
-  let { target, services, stateKey, onedit, onremove, onduplicate, ontogglestatus, onupdateweight, onreferenceupdate }: {
-    target: TargetRow; services: Service[]; stateKey: string;
+  let { target, services, stateKey, providerIndex, onedit, onremove, onduplicate, ontogglestatus, onupdateweight, onreferenceupdate }: {
+    target: TargetRow; services: Service[]; stateKey: string; providerIndex?: EndpointProviderIndex;
     onedit?: () => void; onremove: () => void; onduplicate?: () => void;
     ontogglestatus?: () => void; onupdateweight?: (weight: number | undefined) => void;
     onreferenceupdate: (reference: ServiceReference) => void;
@@ -19,6 +23,10 @@
   const policy = $derived(target.kind === 'endpoint' ? target.endpoint : target.reference);
   const serviceId = $derived(target.kind === 'service' ? target.reference.service_id : undefined);
   const service = $derived(services.find(item => item._uid === serviceId));
+  const providerRef = $derived(target.kind === 'endpoint' ? target.endpoint.provider : undefined);
+  const providerEntry = $derived(providerRef === undefined ? undefined : resolveProviderEndpoint(providerRef, providerIndex));
+  const providerName = $derived($isLoading ? '' : providerEntry
+    ? getPluginText(providerEntry.provider.contribution.label, providerEntry.provider.plugin.name, $_) : (providerRef?.plugin ?? ''));
   let expanded = $state(false);
 
   function toggle(enabled: boolean) {
@@ -44,7 +52,15 @@
     <div class="flex-1 min-w-24">
       <div class="flex min-w-0 items-center gap-2">
         <span class="nx-label-sm shrink-0">{target.kind === 'endpoint' ? 'EP' : 'SVC'}</span>
-        {#if target.kind === 'endpoint'}
+        {#if target.kind === 'endpoint' && providerRef}
+          <span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-nexus-300" title={providerName}>{providerName}</span>
+          {#if providerEntry?.item.badge}<span class="shrink-0 border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">{providerEntry.item.badge}</span>{/if}
+          <span class="truncate text-sm text-zinc-100" title={`${providerEntry?.item.label ?? providerRef.ref}${providerEntry?.item.subtitle ? ` · ${providerEntry.item.subtitle}` : ''}`} data-testid="upstream-provider-label">
+            {providerEntry?.item.label ?? providerRef.ref}
+          </span>
+          {#if !providerEntry}<StatusBadge variant="standby">{$_('upstream.providerUnresolved')}</StatusBadge>{/if}
+          <span class="truncate font-mono text-2xs text-zinc-500" title={target.endpoint.target}>{target.endpoint.target}</span>
+        {:else if target.kind === 'endpoint'}
           <span class="truncate font-mono text-sm text-zinc-100" title={target.endpoint.target}>{target.endpoint.target}</span>
         {:else if service}
           <RelationshipLink type="service" name={service.name} className="min-w-0 max-w-full [&>span]:max-w-none" />
@@ -85,7 +101,7 @@
   </div>
   {#if expanded && service}
     <div class="border-t border-carbon-600 px-3 py-2 space-y-2 text-xs text-zinc-400" data-testid="service-reference-details">
-      {#each service.endpoints as endpoint}<div class="flex items-center gap-2"><RuntimeStatus stateKey={service._uid ?? ''} upstream={endpoint} /><span class="nx-label-sm">EP</span><span class="font-mono break-all">{endpoint.target}</span></div>{/each}
+      {#each service.endpoints as endpoint}<div class="flex items-center gap-2"><RuntimeStatus stateKey={service._uid ?? ''} upstream={endpoint} /><span class="nx-label-sm">EP</span><span class="font-mono break-all">{endpointDisplayLabel(endpoint, providerIndex)}</span></div>{/each}
       {#each service.service_references ?? [] as reference}<div class="flex items-center gap-2"><ServiceReferenceStatus {reference} {services} /><span class="nx-label-sm">SVC</span><span class="break-all">{services.find(item => item._uid === reference.service_id)?.name ?? reference.service_id}</span></div>{/each}
     </div>
   {/if}

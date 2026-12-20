@@ -18,6 +18,8 @@ import {
 import { isSqliteBusyError } from '../../src/config-storage/sqlite-errors';
 import { canonicalJson } from '../../src/config-storage/content-hash';
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
+import { auditConfigurationTables } from '../../src/config-storage/cross-table-audit';
+import { readRawActiveAggregate } from '../../src/config-storage/read-materialization';
 import { readRepositorySnapshot, verifyAndReadRepositorySnapshot, verifyRepositoryIntegrity } from '../../src/config-storage/repository-snapshot';
 import { appendServingSnapshot, getServingSnapshot } from '../../src/config-storage/serving-snapshot';
 import { claimPublicationTarget } from '../../src/config-storage/active-publication';
@@ -647,7 +649,7 @@ describe('ConfigRepository initialization and migration', () => {
       const snapshots = db.query('SELECT * FROM configuration_serving_snapshots').all();
       migrateConfigurationDatabase(db);
       const upgraded = readRepositorySnapshot(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
       expect(upgraded.revision).toBe(3);
       expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
       const { services, routes, logging } = upgraded.aggregate.logical_configuration;
@@ -719,7 +721,7 @@ describe('ConfigRepository initialization and migration', () => {
 
       // A disabled binding without rules is pending setup in every format, never a historical one.
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
       expect(readRepositorySnapshot(db)).toEqual(claimed!.snapshot);
       expect(getServingSnapshot(db, { revision: 2, content_hash: claimed!.snapshot.content_hash, plugin_catalog_hash: REDACTION_CATALOG_HASH })!.aggregate)
         .toEqual(claimed!.snapshot.aggregate);
@@ -824,7 +826,7 @@ describe('ConfigRepository initialization and migration', () => {
       const frozen = db.query(`SELECT state,runtime_epoch FROM configuration_operations WHERE mutation_id='claimed-before'`).get();
       const retirement = db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get();
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
       const upgraded = readRepositorySnapshot(db);
       expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
       expect(upgraded.aggregate.logical_configuration.logging!.redaction!.rules).toHaveLength(7);
@@ -834,6 +836,202 @@ describe('ConfigRepository initialization and migration', () => {
       expect(frozen).toEqual({ state: 'draining', runtime_epoch: 0 });
       verifyRepositoryIntegrity(db);
     } finally { db.close(true); }
+  });
+
+  // Legacy format of the endpoint provider upgrade: `managedBy` points at an endpoint-scoped binding of the
+  // same plugin whose `options.accountRef` names the account. Everything else is the current schema.
+  type LegacyManagedBy = { readonly plugin: string; readonly contributionId: string; readonly bindingId: string };
+  const PROVIDER_IDS = {
+    codexUpstream: '30000000-0000-4000-8000-000000000011',
+    siwcUpstream: '30000000-0000-4000-8000-000000000012',
+    upstreamCodex: '30000000-0000-4000-8000-000000000013',
+    customUpstream: '30000000-0000-4000-8000-000000000014',
+    codexBinding: '40000000-0000-4000-8000-000000000011',
+    siwcBinding: '40000000-0000-4000-8000-000000000012',
+    upstreamBinding: '40000000-0000-4000-8000-000000000013',
+    customBinding: '40000000-0000-4000-8000-000000000014',
+    auditBinding: '40000000-0000-4000-8000-000000000015',
+  } as const;
+  const managedBy = (plugin: string, contributionId: string, bindingId: string): LegacyManagedBy => ({ plugin, contributionId, bindingId });
+  const managedBinding = (id: string, position: number, accountRef?: string) => ({
+    id, position, name: 'chatgpt-oauth',
+    ...(accountRef === undefined ? {} : { options: { accountRef } }), enabled: true,
+  });
+
+  /** A schema 18 database whose active revision still stores managed endpoints. */
+  function endpointProviderFixture(mutation: { kind: 'none' } | { kind: 'missing-binding' | 'empty-account' | 'unknown-contribution' }
+    | { kind: 'unfinished' } = { kind: 'none' }) {
+    const db = new Database(':memory:', { strict: true });
+    try {
+      db.run('PRAGMA foreign_keys=ON');
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 18));
+      // The current compiler rejects `managedBy`; the legacy revision is written through the materialization
+      // layer directly so hashes, request identity and relation rows stay exactly as an older build left them.
+      // The current schema cannot compile the legacy revision; the raw projection is its only readable form.
+      const legacyState = () => {
+        const audited = auditConfigurationTables(db);
+        const raw = readRawActiveAggregate(db);
+        return { revision: audited.activeRevision, raw, hash: hashConfigurationContent(raw),
+          managedBefore: db.query<{ count: number }, []>("SELECT count(*) AS count FROM upstreams WHERE json_extract(policy_json,'$.managedBy') IS NOT NULL").get()!.count };
+      };
+      const commitRaw = (aggregate: unknown, mutationId: string, targetSlots: readonly number[] = []) => {
+        const current = readRepositorySnapshot(db);
+        const typed = aggregate as ConfigurationAggregate;
+        const prepared = {
+          managementProvider: null, mutationId, expectedRevision: current.revision, aggregate: typed,
+          kind: 'config' as const, createdAt: current.revision, targetSlots,
+          contentHash: hashConfigurationContent(typed),
+          requestHash: hashConfigurationRequest({ kind: 'config', expected_revision: current.revision,
+            aggregate: typed, target_worker_slots: targetSlots, management_provider: null }),
+        };
+        db.transaction(() => {
+          commitTransaction(db, prepared, {}, current, false);
+          if (targetSlots.length === 0) finalizeOfflineOperation(db, mutationId, current.revision);
+        }).immediate();
+      };
+      const codexUpstream = (overrides: Partial<Record<string, unknown>> = {}) => ({
+        id: PROVIDER_IDS.codexUpstream, position: 0, target: 'https://chatgpt.com', weight: 100, priority: 1, is_disabled: false,
+        description: 'team account',
+        managedBy: managedBy('chatgpt-oauth', 'chatgpt', PROVIDER_IDS.codexBinding),
+        plugins: [managedBinding(PROVIDER_IDS.codexBinding, 0, 'acct-codex'),
+          { id: PROVIDER_IDS.auditBinding, position: 1, name: 'audit', options: { level: 'info' }, enabled: true }],
+        ...overrides,
+      });
+      const siwcUpstream = (overrides: Partial<Record<string, unknown>> = {}) => ({
+        id: PROVIDER_IDS.siwcUpstream, position: 1, target: 'https://api.openai.com', weight: 100, priority: 1, is_disabled: false,
+        managedBy: managedBy('chatgpt-oauth', 'chatgpt-siwc', PROVIDER_IDS.siwcBinding),
+        plugins: [managedBinding(PROVIDER_IDS.siwcBinding, 0, 'acct-siwc')], ...overrides,
+      });
+      const upstreamCodex = () => ({
+        id: PROVIDER_IDS.upstreamCodex, position: 2, target: 'https://chatgpt.com', weight: 50, priority: 1, is_disabled: false,
+        managedBy: managedBy('chatgpt-oauth', 'upstream', PROVIDER_IDS.upstreamBinding),
+        plugins: [managedBinding(PROVIDER_IDS.upstreamBinding, 0, 'acct-upstream')],
+      });
+      const customUpstream = (overrides: Partial<Record<string, unknown>> = {}) => ({
+        id: PROVIDER_IDS.customUpstream, position: 0, target: 'https://pool.example.com', weight: 100, priority: 1, is_disabled: true,
+        managedBy: managedBy('custom-provider', 'pool', PROVIDER_IDS.customBinding),
+        plugins: [{ id: PROVIDER_IDS.customBinding, position: 0, name: 'custom-provider', options: { accountRef: 'pool-a' }, enabled: true }],
+        ...overrides,
+      });
+      // Activations are stored and read back sorted by plugin name, exactly as the previous compiler normalized them.
+      const base = {
+        plugin_activations: [{ plugin_name: 'audit' }, { plugin_name: 'chatgpt-oauth' }, { plugin_name: 'custom-provider' }],
+        logical_configuration: {
+          services: [{ id: IDS.service, position: 0, name: 'primary',
+            endpoints: [codexUpstream(), siwcUpstream(), upstreamCodex()], plugins: [] }],
+          routes: [{ id: IDS.directRoute, position: 0, path: '/pool', endpoints: [customUpstream()], plugins: [] }],
+          plugins: [],
+        },
+      };
+      let legacy: unknown = base;
+      if (mutation.kind === 'missing-binding') {
+        legacy = { ...base, logical_configuration: { ...base.logical_configuration,
+          services: [{ ...base.logical_configuration.services[0], endpoints: [codexUpstream({ plugins: [] })] }] } };
+      } else if (mutation.kind === 'empty-account') {
+        legacy = { ...base, logical_configuration: { ...base.logical_configuration,
+          services: [{ ...base.logical_configuration.services[0], endpoints: [siwcUpstream({
+            plugins: [managedBinding(PROVIDER_IDS.siwcBinding, 0, '')] })] }] } };
+      } else if (mutation.kind === 'unknown-contribution') {
+        legacy = { ...base, logical_configuration: { ...base.logical_configuration,
+          services: [{ ...base.logical_configuration.services[0], endpoints: [upstreamCodex()] }],
+          routes: [{ ...base.logical_configuration.routes[0],
+            endpoints: [customUpstream({ managedBy: managedBy('chatgpt-oauth', 'chatgpt-other', PROVIDER_IDS.customBinding),
+              plugins: [{ id: PROVIDER_IDS.customBinding, position: 0, name: 'chatgpt-oauth', options: { accountRef: 'pool-a' }, enabled: true }] })] }] } };
+      }
+      if (mutation.kind === 'unfinished') {
+        // A publication frozen by the previous runtime for the current epoch owns the latest revision.
+        commitRaw(base, 'legacy-pending', [0]);
+        db.run("UPDATE configuration_operations SET state='committed',plugin_catalog_hash=? WHERE mutation_id='legacy-pending'",
+          [REDACTION_CATALOG_HASH]);
+      } else {
+        commitRaw(legacy, 'legacy-managed', []);
+      }
+      return { db, beforeUpgrade: legacyState() };
+    } catch (error) {
+      db.close(true);
+      throw error;
+    }
+  }
+
+  test('lifts managed endpoints into provider references once and keeps bindings, policies and identities', () => {
+    const { db, beforeUpgrade } = endpointProviderFixture();
+    try {
+      expect(beforeUpgrade.managedBefore).toBe(4);
+      const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
+      migrateConfigurationDatabase(db);
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      const upgraded = readRepositorySnapshot(db);
+      expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
+      expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
+      const { services, routes } = upgraded.aggregate.logical_configuration;
+      const endpoints = services[0]!.endpoints;
+      expect(endpoints).toHaveLength(3);
+      expect(endpoints[0]).toMatchObject({ id: PROVIDER_IDS.codexUpstream, target: 'https://chatgpt.com', weight: 100, priority: 1,
+        description: 'team account', provider: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'acct-codex' },
+        plugins: [{ id: PROVIDER_IDS.auditBinding, position: 0, name: 'audit', options: { level: 'info' }, enabled: true }] });
+      expect(endpoints[0]).not.toHaveProperty('managedBy');
+      expect(endpoints[1]).toMatchObject({ id: PROVIDER_IDS.siwcUpstream, target: 'https://api.openai.com',
+        provider: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'siwc', ref: 'acct-siwc' }, plugins: [] });
+      expect(endpoints[2]).toMatchObject({ id: PROVIDER_IDS.upstreamCodex, target: 'https://chatgpt.com', weight: 50,
+        provider: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'acct-upstream' }, plugins: [] });
+      const routeEndpoint = 'endpoints' in routes[0]! ? routes[0]!.endpoints![0]! : undefined;
+      expect(routeEndpoint).toMatchObject({ id: PROVIDER_IDS.customUpstream, target: 'https://pool.example.com', is_disabled: true,
+        provider: { plugin: 'custom-provider', provider: 'pool', profile: 'default', ref: 'pool-a' }, plugins: [] });
+      expect(db.query("SELECT count(*) AS count FROM upstreams WHERE json_extract(policy_json,'$.managedBy') IS NOT NULL").get())
+        .toEqual({ count: 0 });
+      expect(db.query('SELECT count(*) AS count FROM plugin_bindings WHERE plugin_name=?', ['chatgpt-oauth']).get())
+        .toEqual({ count: 0 });
+      expect(db.query('SELECT count(*) AS count FROM plugin_bindings WHERE plugin_name=?', ['custom-provider']).get())
+        .toEqual({ count: 0 });
+      // Earlier revisions stay auditable bytes and never load as the current configuration.
+      expect(db.query('SELECT * FROM configuration_revisions WHERE revision<=? ORDER BY revision').all(beforeUpgrade.revision))
+        .toEqual(history);
+      const again = readRepositorySnapshot(db);
+      migrateConfigurationDatabase(db);
+      expect(readRepositorySnapshot(db)).toEqual(again);
+      expect(db.query('SELECT count(*) AS count FROM configuration_operations').get()).toEqual({ count: 2 });
+      verifyRepositoryIntegrity(db);
+    } finally { db.close(true); }
+  });
+
+  test('upgrades a schema 18 file in place and reopens it without another revision', () => {
+    const source = endpointProviderFixture();
+    const root = mkdtempSync(join(tmpdir(), 'bungee-endpoint-provider-upgrade-'));
+    tempRoots.push(root);
+    const dbPath = join(root, 'config.db');
+    try {
+      const serialized = source.db.serialize();
+      writeFileSync(dbPath, serialized);
+    } finally { source.db.close(true); }
+    const upgraded = ConfigRepository.open(dbPath);
+    let expected: ReturnType<ConfigRepository['getSnapshot']>;
+    try {
+      expect(upgraded.getDatabase().query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      const { services } = upgraded.getSnapshot().aggregate.logical_configuration;
+      expect(services[0]!.endpoints.map(({ provider }) => provider?.profile)).toEqual(['codex', 'siwc', 'codex']);
+      expected = upgraded.getSnapshot();
+    } finally { upgraded.close(); }
+    const reopened = ConfigRepository.open(dbPath);
+    try {
+      expect(reopened.getSnapshot()).toEqual(expected);
+      expect(reopened.getDatabase().query('SELECT count(*) AS count FROM configuration_operations').get()).toEqual({ count: 2 });
+    } finally { reopened.close(); }
+  });
+
+  test('refuses unusable managed endpoints and an unfinished publication without changing schema 18', () => {
+    for (const kind of ['missing-binding', 'empty-account', 'unknown-contribution', 'unfinished'] as const) {
+      const legacy = endpointProviderFixture({ kind });
+      try {
+        expect(() => migrateConfigurationDatabase(legacy.db)).toThrow(expect.objectContaining({ code: 'migration_failed' }));
+        expect(legacy.db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 18 });
+        // The refused upgrade leaves the legacy revision, its raw projection and every marker untouched.
+        expect(auditConfigurationTables(legacy.db).activeRevision).toBe(legacy.beforeUpgrade.revision);
+        expect(hashConfigurationContent(readRawActiveAggregate(legacy.db))).toBe(legacy.beforeUpgrade.hash);
+        expect(readRawActiveAggregate(legacy.db)).toEqual(legacy.beforeUpgrade.raw);
+        expect(legacy.db.query('SELECT count(*) AS count FROM upstreams WHERE json_extract(policy_json,\'$.managedBy\') IS NOT NULL').get())
+          .toEqual({ count: legacy.beforeUpgrade.managedBefore });
+      } finally { legacy.db.close(true); }
+    }
   });
 
   test.each([1, 16 * 1024 * 1024, 100 * 1024 * 1024])('persists WS message bytes %p through export snapshots and reopening', (limit) => {

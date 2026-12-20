@@ -118,7 +118,7 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
   const configUpdate = configUpdatePolicy(root.configUpdate, {
     capabilities: parsedCapabilities, hasControl: control !== undefined, hasIngress: ingress !== undefined,
     hasManagement: management !== undefined, hasServices: services !== undefined,
-    hasUpstreamSources: (contributes?.upstreamSources?.length ?? 0) > 0,
+    hasEndpointProviders: (contributes?.endpointProviders?.length ?? 0) > 0,
   });
   const hasRequestLogging = parsedCapabilities.includes('requestLogging');
   if (hasRequestLogging && !ingress) throw new PluginManifestCatalogError('ingress', 'requestLogging requires an ingress entry');
@@ -185,9 +185,14 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
     const resolvedPath = declaration.path;
     if (resolvedPath.length === 0) throw new PluginManifestCatalogError(sourcePath, 'control API path must not be empty');
   };
-  for (const [index, source] of (contributes?.upstreamSources ?? []).entries()) {
-    resolveControlApi(source.listAccounts, 'GET', `contributes.upstreamSources[${index}].listAccounts`);
-    resolveControlApi(source.createDraft, 'POST', `contributes.upstreamSources[${index}].createDraft`);
+  for (const [index, provider] of (contributes?.endpointProviders ?? []).entries()) {
+    resolveControlApi(provider.listEndpoints, 'GET', `contributes.endpointProviders[${index}].listEndpoints`);
+    if (provider.managePath !== undefined) {
+      const pages = new Set([...(contributes?.navigation ?? []).map((page) => page.path), ...(contributes?.settings ? [contributes.settings] : [])]);
+      if (!pages.has(provider.managePath)) {
+        throw new PluginManifestCatalogError(`contributes.endpointProviders[${index}].managePath`, 'must reference a declared navigation or settings page');
+      }
+    }
   }
   const components = parseUi(root.ui, 'ui')?.components;
   const componentNames = new Set(components?.map(({ name: componentName }) => componentName) ?? []);

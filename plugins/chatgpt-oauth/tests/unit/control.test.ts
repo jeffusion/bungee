@@ -3,8 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'bun:test';
 import type { ControlHostContext, ControlRpcContext, SecretStore, SecretValue } from '../../../../packages/core/src/plugin-control/contracts';
 import { parseNormalizeCompile } from '../../../../packages/core/src/config-storage/compiler';
-import { validatePluginOptions } from '../../../../packages/core/src/config-storage/plugin-schema';
-import { ValidationContext } from '../../../../packages/core/src/config-storage/validation';
+import type { ConfigurationCompileOptions } from '../../../../packages/core/src/config-storage/plugin-schema';
 import { parsePluginManifestText } from '../../../../packages/core/src/plugin-manifest-catalog';
 import { AccountStore } from '../../server/accounts';
 import { createControl } from '../../server/control';
@@ -42,10 +41,21 @@ function host(store: SecretStore, signal = new AbortController().signal): Contro
   return controlHost(store, signal);
 }
 
+/** The compiler's provider catalog, derived exactly as the host derives it from the manifest. */
+function providerCatalog(manifest: ReturnType<typeof parsePluginManifestText>): ConfigurationCompileOptions['endpointProviders'] {
+  return new Map([[
+    manifest.name,
+    new Map((manifest.contributes?.endpointProviders ?? []).map((provider) => [
+      provider.id,
+      new Map(Object.entries(provider.profiles).map(([profileId, profile]) => [profileId, profile.origin])),
+    ])),
+  ]]);
+}
+
 function rpcContext(store: SecretStore, accountRef: string, signal = new AbortController().signal): ControlRpcContext {
   return {
     ...host(store, signal),
-    binding: { plugin: 'chatgpt-oauth', contributionId: 'upstream', bindingId: `binding-${accountRef}`, bindingOptions: { accountRef } },
+    binding: { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: accountRef },
     attempt: { attemptId: 'attempt-1', clientStreaming: false, signal, boundClient: { call: async <T>(): Promise<T> => undefined as T } },
   };
 }
@@ -61,7 +71,7 @@ describe('ChatGPT control', () => {
     await first.dispose();
   });
 
-  test('account list and draft are redacted and contain no aggregate or token', async () => {
+  test('account list and provider endpoints are redacted and contain no aggregate or token', async () => {
     const store = new FakeSecretStore();
     const account = await new AccountStore(store).create('A', token());
     const control = createControl(host(store));
@@ -71,11 +81,11 @@ describe('ChatGPT control', () => {
     expect(listText).toContain(account.id);
     expect(listText).not.toContain('old-access');
     expect(listText).not.toContain('old-refresh');
-    const draft = await invoke('createDraft', new Request('http://localhost/accounts/draft', { method: 'POST', body: JSON.stringify({ accountRef: account.id }) }));
-    expect(await (draft as Response).json()).toEqual({
-      target: 'https://chatgpt.com',
-      bindingOptions: { accountRef: account.id },
-    });
+    const endpoints = await invoke('listProviderEndpoints', new Request('http://localhost/provider/endpoints', { method: 'GET' }));
+    const endpointText = await (endpoints as Response).text();
+    expect(endpointText).not.toContain('old-access');
+    expect(endpointText).not.toContain('old-refresh');
+    expect(JSON.parse(endpointText)).toMatchObject({ items: [{ ref: account.id, profile: 'codex', badge: 'Codex', available: true, status: 'active' }] });
     await control.dispose();
   });
 
@@ -97,38 +107,32 @@ describe('ChatGPT control', () => {
     await control.dispose();
   });
 
-  test('createDraft output applies and compiles without a user-entered client version', async () => {
+  test('provider endpoint items compile as endpoint.provider against the declared profile catalog', async () => {
     const store = new FakeSecretStore();
     const account = await new AccountStore(store).create('A', token(Date.now() + 3_600_000));
     const control = createControl(host(store));
-    const handler = control.api.find((item) => item.handler === 'createDraft')!;
-    const response = await handler.invoke({
-      ...host(store),
-      request: new Request('http://localhost/accounts/draft', {
-        method: 'POST', body: JSON.stringify({ accountRef: account.id }),
-      }),
-      requestSignal: new AbortController().signal,
-    });
-    const draft = await response.json() as { target: string; bindingOptions: Record<string, string> };
+    const handler = control.api.find((item) => item.handler === 'listProviderEndpoints')!;
+    const response = await handler.invoke({ ...host(store), request: new Request('http://localhost/provider/endpoints', { method: 'GET' }), requestSignal: new AbortController().signal });
+    const { items } = await (response as Response).json() as { items: Array<{ ref: string; profile: string }> };
     const manifest = parsePluginManifestText(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
-    const catalog = new Map([[manifest.name, manifest.configSchema]]);
-    const optionsContext = new ValidationContext();
-    validatePluginOptions(manifest.name, draft.bindingOptions, 'plugins[0]', catalog, optionsContext);
-    expect(optionsContext.errors).toEqual([]);
+    const origin = manifest.contributes!.endpointProviders![0]!.profiles[items[0]!.profile]!.origin;
 
     // This is the editor's apply shape, kept local so the test does not bypass the control contract.
     const compiled = parseNormalizeCompile({
-      plugins: [{ id: crypto.randomUUID(), name: manifest.name, options: draft.bindingOptions }],
-    }, { pluginSchemas: catalog });
+      services: [{ id: crypto.randomUUID(), name: 'primary', endpoints: [{
+        id: crypto.randomUUID(), target: origin,
+        provider: { plugin: manifest.name, provider: 'chatgpt-account', profile: items[0]!.profile, ref: items[0]!.ref },
+      }] }],
+    }, { pluginSchemas: new Map([[manifest.name, manifest.configSchema]]), endpointProviders: providerCatalog(manifest) });
     expect(compiled.ok).toBe(true);
-    for (const accountRef of [` ${account.id}`, `${account.id} `]) {
+    for (const ref of [` ${account.id}`, `${account.id} `]) {
       const rejected = parseNormalizeCompile({
-        plugins: [{ id: crypto.randomUUID(), name: manifest.name, options: { accountRef } }],
-      }, { pluginSchemas: catalog });
-      expect(rejected).toMatchObject({
-        ok: false,
-        errors: [{ code: 'invalid_plugin_option', path: 'plugins[0].options.accountRef' }],
-      });
+        services: [{ id: crypto.randomUUID(), name: 'primary', endpoints: [{
+          id: crypto.randomUUID(), target: origin,
+          provider: { plugin: manifest.name, provider: 'chatgpt-account', profile: 'codex', ref },
+        }] }],
+      }, { pluginSchemas: new Map([[manifest.name, manifest.configSchema]]), endpointProviders: providerCatalog(manifest) });
+      expect(rejected).toMatchObject({ ok: false, errors: [{ code: 'invalid_value', path: 'services[0].endpoints[0].provider.ref' }] });
     }
     await control.dispose();
   });
@@ -180,15 +184,19 @@ describe('ChatGPT control', () => {
     await expect(accounts.enable(account.id)).rejects.toMatchObject({ code: 'reauth_required' });
   });
 
-  test('createDraft requires an active available account', async () => {
+  test('provider endpoints report disabled and reauth-required accounts as unavailable', async () => {
     const store = new FakeSecretStore();
-    const account = await new AccountStore(store).create('A', token());
+    const accounts = new AccountStore(store);
+    const disabled = await accounts.create('disabled', token());
+    const reauth = await accounts.create('reauth', token());
+    await accounts.setStatus(disabled.id, 'disabled');
+    await accounts.setStatus(reauth.id, 'reauth_required');
     const control = createControl(host(store));
-    await new AccountStore(store).setStatus(account.id, 'disabled');
-    const handler = control.api.find((item) => item.handler === 'createDraft') as NonNullable<typeof control.api[number]>;
-    const response = await handler.invoke({ ...host(store), request: new Request('http://localhost', { method: 'POST', body: JSON.stringify({ accountRef: account.id }) }), requestSignal: new AbortController().signal });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: 'disabled' });
+    const handler = control.api.find((item) => item.handler === 'listProviderEndpoints')!;
+    const response = await handler.invoke({ ...host(store), request: new Request('http://localhost/provider/endpoints', { method: 'GET' }), requestSignal: new AbortController().signal });
+    const { items } = await (response as Response).json() as { items: Array<{ ref: string; status: string; available: boolean; reason?: string }> };
+    expect(items.find((item) => item.ref === disabled.id)).toMatchObject({ status: 'disabled', available: false, reason: 'disabled' });
+    expect(items.find((item) => item.ref === reauth.id)).toMatchObject({ status: 'reauth_required', available: false, reason: 'reauth_required' });
     await control.dispose();
   });
 
@@ -372,7 +380,7 @@ describe('ChatGPT control', () => {
     const store = new FakeSecretStore();
     const account = await new AccountStore(store).create('A', token(Date.now() + 3600_000));
     const control = createControl(host(store));
-    const handler = control.api.find((item) => item.handler === 'createDraft')!;
+    const handler = control.api.find((item) => item.handler === 'disableAccount')!;
     const body = new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(new Uint8Array(65 * 1024)); controller.close(); },
     });
@@ -433,7 +441,7 @@ describe('ChatGPT control', () => {
     const control = createControl(host(store, lifetime.signal));
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true; } });
-    const handler = control.api.find((item) => item.handler === 'createDraft')!;
+    const handler = control.api.find((item) => item.handler === 'disableAccount')!;
     const request = handler.invoke({ ...host(store, lifetime.signal), request: new Request('http://localhost', { method: 'POST', body, duplex: 'half' } as RequestInit), requestSignal: new AbortController().signal });
     await new Promise((resolve) => setTimeout(resolve, 0));
     await control.dispose();

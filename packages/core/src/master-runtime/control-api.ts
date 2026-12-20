@@ -449,9 +449,6 @@ async function duplicateRoute(request: Request, options: ConfigControlApiOptions
       return {
         ...endpoint, id: randomUUID(),
         plugins: endpoint.plugins.map(binding => ({ ...binding, id: bindings.get(binding.id)! })),
-        ...(endpoint.managedBy ? { managedBy: {
-          ...endpoint.managedBy, bindingId: bindings.get(endpoint.managedBy.bindingId)!,
-        } } : {}),
       };
     });
     const next = options.parseAggregate({

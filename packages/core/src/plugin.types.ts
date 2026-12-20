@@ -221,16 +221,20 @@ export interface PluginManifest {
       methodCapabilities?: Record<string,string>;
     }>;
     resourceExtensions?: Array<{resource:'api-key';component:string;path:'/keys/:keyId'}>;
-    upstreamSources?: Array<{
+    endpointProviders?: Array<{
       id: string;
       label: string;
-      listAccounts: string;
-      createDraft: string;
-      credentialPolicy: {
-        allowedOrigins: string[];
-        allowedRequests: CredentialRequestPolicy[];
-        allowedHeaderNames: string[];
-      };
+      icon?: string;
+      managePath?: string;
+      listEndpoints: string;
+      profiles: Record<string, {
+        origin: string;
+        credentialPolicy: {
+          allowedOrigins: string[];
+          allowedRequests: CredentialRequestPolicy[];
+          allowedHeaderNames: string[];
+        };
+      }>;
     }>;
 
     /**

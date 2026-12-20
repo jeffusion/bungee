@@ -39,7 +39,7 @@ import type {
 } from './hooks';
 import { createPluginHooks } from './hooks';
 import { SyncBailHook } from './hooks/impl';
-import type { Endpoint, PluginConfig, RedactionCatalog, Service, ServiceReference } from '@jeffusion/bungee-types';
+import type { Endpoint, EndpointProviderRef, PluginConfig, RedactionCatalog, Service, ServiceReference } from '@jeffusion/bungee-types';
 import type { PluginStorage, PluginMetadata, PluginConfigField, PluginTranslations } from './plugin.types';
 import { getPluginContextManager, isPluginContextManagerInitialized } from './plugin-context-manager';
 import { validatePluginConfig, applyDefaults } from './utils/config-validator';
@@ -321,6 +321,9 @@ interface ScopedPluginInstance {
 
   /** 插件配置（用于调试） */
   config: PluginConfig;
+
+  /** Endpoint provider 实例绑定的端点引用（仅 provider 实例有值） */
+  provider?: EndpointProviderRef;
 }
 
 // ============ ScopedPluginRegistry 实现 ============
@@ -373,7 +376,9 @@ export class ScopedPluginRegistry {
     // A shared service endpoint has one owner per route. Only the exact owner
     // retained by this host request may supply its caller scope; never guess a
     // route or acquire a different owner when a request lease is missing.
-    const matches = [...this.upstreamInstances.values()].flat().filter(instance => instance.handler.pluginName === binding.plugin && instance.config.id === binding.bindingId && instance.scope.type === 'upstream' && instance.scope.upstreamId === attempt.endpointId
+    const matches = [...this.upstreamInstances.values()].flat().filter(instance => instance.handler.pluginName === binding.plugin
+      && instance.provider?.provider === binding.provider && instance.provider?.profile === binding.profile && instance.provider?.ref === binding.ref
+      && instance.scope.type === 'upstream' && instance.scope.upstreamId === attempt.endpointId
       && (requestLeases === undefined || requestLeases.has(`${binding.plugin}\0${getScopeKey(instance.scope)}`)));
     if (matches.length !== 1) throw new Error('bound control caller is unavailable');
     const scope = getScopeKey(matches[0]!.scope);
@@ -569,13 +574,14 @@ export class ScopedPluginRegistry {
     scope: PluginScope,
     pluginConfig: PluginConfig,
     retryCount: number = this.initRetryCount,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    provider?: EndpointProviderRef,
   ): Promise<{ success: boolean; instance?: ScopedPluginInstance; error?: Error }> {
     let lastError: Error | undefined;
 
     for (let attempt = 0; attempt <= retryCount; attempt++) {
       try {
-        const instance = await this.createInstance(scope, pluginConfig, signal);
+        const instance = await this.createInstance(scope, pluginConfig, signal, provider);
         return { success: true, instance };
       } catch (error) {
         lastError = error as Error;
@@ -852,12 +858,12 @@ export class ScopedPluginRegistry {
    * @param pluginConfig 插件配置
    * @returns 创建的实例
    */
-  async createInstance(scope: PluginScope, pluginConfig: PluginConfig, signal?: AbortSignal): Promise<ScopedPluginInstance> {
+  async createInstance(scope: PluginScope, pluginConfig: PluginConfig, signal?: AbortSignal, provider?: EndpointProviderRef): Promise<ScopedPluginInstance> {
     signal?.throwIfAborted();
     if (this.dependencies) {
-      for (const provider of this.dependencies.localDependenciesOf(pluginConfig.name, 'worker')) {
-        if (!this.serviceHost.isReady(provider, 'global')) {
-          throw new Error(`Required global provider is not ready: ${pluginConfig.name} -> ${provider}`);
+      for (const providerName of this.dependencies.localDependenciesOf(pluginConfig.name, 'worker')) {
+        if (!this.serviceHost.isReady(providerName, 'global')) {
+          throw new Error(`Required global provider is not ready: ${pluginConfig.name} -> ${providerName}`);
         }
       }
     }
@@ -865,12 +871,19 @@ export class ScopedPluginRegistry {
     const pluginClass = await this.ensurePluginClassLoaded(pluginConfig);
     const effectivePluginName = pluginConfig.name || pluginClass.name;
 
-    const config = this.validatedPluginOptions(pluginClass, pluginConfig, scope);
+    const config = provider === undefined ? this.validatedPluginOptions(pluginClass, pluginConfig, scope) : {};
 
     // 创建初始化上下文（包含 scope 信息）
     let createdHandler: PluginHandler | undefined;
+    // Only a context this attempt actually created may be released on failure.
+    // A duplicate (plugin, scope) leaves the live instance's context untouched.
+    let createdServices: import('./plugin-services').PluginServices | undefined;
     try {
-      const initContext = await this.createInitContext(effectivePluginName, config, scope, signal);
+      const endpointProvider = provider === undefined
+        ? undefined
+        : Object.freeze({ provider: provider.provider, profile: provider.profile, ref: provider.ref });
+      const initContext = await this.createInitContext(effectivePluginName, config, scope, signal, endpointProvider);
+      createdServices = initContext.services;
       Object.defineProperty(initContext, 'initializationKind', {
         value: scope.type === 'global' && isAutomaticGlobalProvider(pluginConfig) ? 'automatic-provider' : 'configured',
         enumerable: true,
@@ -890,8 +903,10 @@ export class ScopedPluginRegistry {
       // already created is not installed in the registry yet, so this is the
       // only place that can release it together with its service context.
       const cleanupErrors: unknown[] = [];
-      try { await this.serviceHost.dispose(effectivePluginName, getScopeKey(scope)); }
-      catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      if (createdServices !== undefined) {
+        try { await this.serviceHost.dispose(effectivePluginName, getScopeKey(scope), createdServices); }
+        catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      }
       if (createdHandler !== undefined) {
         try { await createdHandler.destroy?.(); }
         catch (cleanupError) { cleanupErrors.push(cleanupError); }
@@ -910,7 +925,8 @@ export class ScopedPluginRegistry {
       scope,
       handler,
       priority: (config.priority as number | undefined) ?? handler.priority ?? 0,
-      config: pluginConfig
+      config: pluginConfig,
+      ...(provider === undefined ? {} : { provider }),
     };
 
     // 存储到对应作用域
@@ -993,12 +1009,14 @@ export class ScopedPluginRegistry {
     pluginName: string,
     config: Record<string, any>,
     scope?: PluginScope,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    endpointProvider?: Readonly<{ provider: string; profile: string; ref: string }>,
   ): Promise<PluginInitContext> {
     const scopeInfo = scope ? toPluginScopeInfo(scope) : undefined;
     // The signal belongs to this attempt, never to the plugin-name-cached context.
-    const bindingContext: Pick<PluginInitContext, 'signal' | 'redactionCatalog' | 'recordRedaction'> = {
+    const bindingContext: Pick<PluginInitContext, 'signal' | 'redactionCatalog' | 'recordRedaction' | 'endpointProvider'> = {
       ...(signal === undefined ? {} : { signal }),
+      ...(endpointProvider === undefined ? {} : { endpointProvider }),
       ...(this.dependencies?.hasCapability(pluginName, 'bodyRedaction') && this.redactionCatalog && Array.isArray(config.actions) ? (() => {
         const referenced = new Set<string>();
         for (const action of config.actions) {
@@ -1790,6 +1808,33 @@ export class ScopedPluginRegistry {
 
       for (const [upstreamIndex, upstream] of endpoints.entries()) {
         const upstreamId = upstream.id || String(upstreamIndex); // Use config id or fallback to index
+
+        if (upstream.provider !== undefined) {
+          const providerConfig: PluginConfig = { name: upstream.provider.plugin, enabled: true };
+          const providerResult = await this.createInstanceWithRetry(
+            { type: 'upstream', routeId, upstreamId },
+            providerConfig,
+            this.initRetryCount,
+            signal,
+            upstream.provider,
+          );
+          if (providerResult.success) {
+            successCount++;
+            this.clearRuntimeFailure(providerConfig.name);
+          } else {
+            failedCount++;
+            recordFailure(providerConfig.name, providerResult.error!);
+            logger.error({
+              error: providerResult.error,
+              pluginConfig: providerConfig,
+              routeId,
+              upstreamId,
+              upstreamIndex,
+              upstreamTarget: upstream.target,
+              provider: upstream.provider,
+            }, 'Failed to create endpoint provider instance after retries');
+          }
+        }
 
         for (const pluginConfig of orderBindings(upstream.plugins || [])) {
           const normalized = normalizePluginConfig(pluginConfig);

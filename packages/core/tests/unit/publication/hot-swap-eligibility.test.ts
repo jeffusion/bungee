@@ -16,7 +16,7 @@ const service: ConfigurationService = {
 };
 const route: ConfigurationRoute = { id: 'route', position: 0, path: '/api', endpoints: [upstream], plugins: [] };
 const binding = { id: 'binding', position: 0, name: 'example-plugin', enabled: true };
-const managedBy = { plugin: binding.name, contributionId: 'contribution', bindingId: binding.id };
+const provider = { plugin: binding.name, provider: 'contribution', profile: 'default', ref: 'resource' };
 const auth = { enabled: true, tokens: ['fixture-token'] };
 const activation = { plugin_name: binding.name };
 const base = (fields: Partial<LogicalConfiguration> = {}): ConfigurationAggregate => ({
@@ -124,10 +124,13 @@ test('rejects binding changes and changes to an endpoint that owns a plugin scop
   }
 });
 
-test('requires the entire managed upstream to stay unchanged', () => {
-  const current = withUpstream({ managedBy, plugins: [binding] });
-  for (const changes of [{ is_disabled: true }, { target: 'http://127.0.0.1:9002' }, { weight: 20 }, { managedBy: undefined }]) {
-    expect(compare(current, withUpstream({ plugins: [binding], managedBy, ...changes })))
+test('requires the entire provider-bound upstream to stay unchanged', () => {
+  const current = withUpstream({ provider, plugins: [binding] });
+  for (const changes of [
+    { is_disabled: true }, { target: 'http://127.0.0.1:9002' }, { weight: 20 }, { provider: undefined },
+    { provider: { ...provider, ref: 'other' } },
+  ]) {
+    expect(compare(current, withUpstream({ plugins: [binding], provider, ...changes })))
       .toEqual({ eligible: false, reason: 'managed_upstream_changed' });
   }
   expect(compare(withUpstream({ plugins: [binding] }), current)).toEqual({ eligible: false, reason: 'managed_upstream_changed' });

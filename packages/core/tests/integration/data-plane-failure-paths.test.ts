@@ -19,13 +19,16 @@ let isManagedUpstreamAccessError: typeof import('../../src/worker/request/proxy'
 const manifest = {
   control: { rpc: [{ name: 'getCredential', access: 'bound-attempt' as const }] },
   contributes: {
-    upstreamSources: [{
+    endpointProviders: [{
       id: 'provider',
-      credentialPolicy: {
-        allowedOrigins: ['https://managed.example.test'],
-        allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
-        allowedHeaderNames: ['authorization'],
-      },
+      profiles: { default: {
+        origin: 'https://managed.example.test',
+        credentialPolicy: {
+          allowedOrigins: ['https://managed.example.test'],
+          allowedRequests: [{ pathname: '/v1/chat', methods: ['POST'] }],
+          allowedHeaderNames: ['authorization'],
+        },
+      } },
     }],
   },
 };
@@ -52,7 +55,7 @@ afterEach(() => {
 describe('data-plane final regressions', () => {
   test('proxy wraps the first managed policy mismatch without calling control or fetch', async () => {
     const mismatchManifest = structuredClone(manifest) as any;
-    mismatchManifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests = [
+    mismatchManifest.contributes.endpointProviders[0].profiles.default.credentialPolicy.allowedRequests = [
       { pathname: '/v1/other', methods: ['POST'] },
     ];
     setPluginRegistry({
@@ -73,8 +76,8 @@ describe('data-plane final regressions', () => {
     const route = { path: '/v1/chat', endpoints: [] } as any;
     const upstream = {
       id: 'managed', upstream_id: 'managed', target: 'https://managed.example.test', status: 'HEALTHY',
-      plugins: [{ id: 'binding-1', name: 'provider', enabled: true, options: {} }],
-      managedBy: { plugin: 'provider', contributionId: 'provider', bindingId: 'binding-1' },
+      plugins: [],
+      provider: { plugin: 'provider', provider: 'provider', profile: 'default', ref: 'resource-1' },
       consecutive_failures: 0, consecutive_successes: 0, recovery_attempt_count: 0,
     } as any;
     let caught: unknown;
@@ -91,7 +94,7 @@ describe('data-plane final regressions', () => {
 
   test('handler returns managed policy mismatches as dedicated 503 without failover or health failure', async () => {
     const mismatchManifest = structuredClone(manifest) as any;
-    mismatchManifest.contributes.upstreamSources[0].credentialPolicy.allowedRequests = [
+    mismatchManifest.contributes.endpointProviders[0].profiles.default.credentialPolicy.allowedRequests = [
       { pathname: '/v1/other', methods: ['POST'] },
     ];
     setPluginRegistry({
@@ -111,8 +114,8 @@ describe('data-plane final regressions', () => {
         endpoints: [
           {
             id: 'managed', target: 'https://managed.example.test', priority: 0,
-            plugins: [{ id: 'binding-1', name: 'provider', enabled: true, options: {} }],
-            managedBy: { plugin: 'provider', contributionId: 'provider', bindingId: 'binding-1' },
+            plugins: [],
+            provider: { plugin: 'provider', provider: 'provider', profile: 'default', ref: 'resource-1' },
           },
           { id: 'fallback', target: 'https://fallback.example.test', priority: 1 },
         ],
@@ -160,8 +163,8 @@ describe('data-plane final regressions', () => {
             id: 'managed',
             target: 'https://managed.example.test',
             priority: 0,
-            plugins: [{ id: 'binding-1', name: 'provider', enabled: true, options: {} }],
-            managedBy: { plugin: 'provider', contributionId: 'provider', bindingId: 'binding-1' },
+            plugins: [],
+            provider: { plugin: 'provider', provider: 'provider', profile: 'default', ref: 'resource-1' },
           },
           { id: 'non-managed', target: 'https://fallback.example.test', priority: 1 },
         ],

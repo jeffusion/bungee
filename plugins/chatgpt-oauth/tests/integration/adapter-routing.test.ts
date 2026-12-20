@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createDataPlaneRuntime } from '../../../../packages/core/tests/helpers/data-plane-runtime';
@@ -7,8 +7,23 @@ const dataPlane = await createDataPlaneRuntime();
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../../../packages/core/src/scoped-plugin-registry');
 const { setBoundControlClientProvider } = await import('../../../../packages/core/src/config-worker/runtime-dependencies');
 const { setPluginRegistry } = await import('../../../../packages/core/src/worker/state/plugin-manager');
+const { compileRuntimeConfigSnapshot, parseNormalizeCompileAggregate } = await import('../../../../packages/core/src/config-storage');
+const { createRuntimeEligibleConfig } = await import('../../../../packages/core/src/plugin-runtime-config');
+const { createRuntimeStateStore } = await import('../../../../packages/core/src/worker/state/runtime-state');
+const { handleRequest } = await import('../../../../packages/core/src/worker/request/handler');
 const { RESPONSES_PATH, CHAT_COMPLETIONS_PATH, CODEX_RESPONSES_PATH, CODEX_SEARCH_PATH, CODEX_RESPONSES_USER_AGENT } = await import('../../server/adapter');
 const originalFetch = global.fetch;
+const root = fileURLToPath(new URL('../../../..', import.meta.url));
+const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
+const runtimeState = createRuntimeStateStore();
+
+afterEach(() => {
+  global.fetch = originalFetch;
+  setBoundControlClientProvider(null);
+  setScopedPluginRegistry(null);
+  setPluginRegistry(null);
+  runtimeState.cleanup();
+});
 async function waitForCompletion(completion: Promise<unknown> | undefined, label: string) {
   expect(completion).toBeDefined();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -42,17 +57,21 @@ async function forwardSearch(options: {
   ]);
   const runtimeState = createRuntimeStateStore();
   const routeId = options.entry ?? '/codex/alpha/search';
-  const endpointId = 'search-primary', bindingId = 'search-binding', serviceName = 'managed-search';
-  const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
+  const endpointId = 'search-primary', serviceName = 'managed-search';
+  const profile = options.contributionId === 'chatgpt-siwc' ? 'siwc' : 'codex';
+  const provider = { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile, ref: 'integration-account' };
+  const registry = new ScopedPluginRegistry(root);
   const controlCalls: string[] = [];
   const upstreamCalls: Array<{ url: string; method?: string; headers: Headers; body: string }> = [];
   const status = options.status ?? 200;
   const upstreamBody = status === 200 ? '{ "output": "Keycloak docs", "results": [], "encrypted_output": "opaque" }\n'
     : JSON.stringify({ error: 'upstream search failure' });
   try {
-    for (const scope of options.combined ? ['route', 'service', 'upstream'] as const : ['upstream'] as const) {
-      await registry.createInstance(scope === 'upstream' ? { type: scope, routeId, upstreamId: endpointId } : scope === 'service' ? { type: scope, routeId, serviceName } : { type: scope, routeId },
-      { name: 'chatgpt-oauth', options: { accountRef: 'integration-account' } } as any);
+    // The host creates one provider instance per endpoint reference; outer scopes only when combined.
+    await registry.createInstance({ type: 'upstream', routeId, upstreamId: endpointId }, { name: 'chatgpt-oauth', enabled: true } as any, undefined, provider);
+    for (const scope of options.combined ? ['route', 'service'] as const : [] as const) {
+      await registry.createInstance(scope === 'service' ? { type: scope, routeId, serviceName } : { type: scope, routeId },
+      { name: 'chatgpt-oauth' } as any);
     }
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
     setPluginRegistry({ getPluginStateSnapshot: () => ({
@@ -76,8 +95,7 @@ async function forwardSearch(options: {
     const config = {
       services: [{ id:serviceName, name: serviceName, failover: { enabled: options.failover ?? false, retry_on: [503] }, endpoints: [{
         id: endpointId, target: options.target ?? 'https://chatgpt.com', priority: 0,
-        managedBy: { plugin: 'chatgpt-oauth', contributionId: options.contributionId ?? 'chatgpt', bindingId },
-        plugins: [{ id: bindingId, name: 'chatgpt-oauth', options: { accountRef: 'integration-account' }, enabled: true }],
+        provider, plugins: [],
       }, { id: 'fallback', target: 'https://fallback.example.test', priority: 1 }] }],
       routes: [{ path: routeId, service_references:[{id:'ref-'+(serviceName),service_id:serviceName,position:0,weight:100,priority:1,is_disabled:false}],
         ...(options.rewrite === false ? {} : { path_rewrite: { '^/codex/alpha/search$': '/alpha/search' } }) }],
@@ -146,7 +164,7 @@ describe('ChatGPT OAuth request handler integration', () => {
     ['unsupported method', { method: 'GET' }],
     ['similar path', { entry: '/alpha/search/extra' }],
     ['other origin', { target: 'https://other.example.test' }],
-    ['SIWC source', { target: 'https://api.openai.com', contributionId: 'chatgpt-siwc' }],
+    ['SIWC profile', { target: 'https://api.openai.com', contributionId: 'chatgpt-siwc' }],
   ] as const) {
     test(`standalone search rejects ${name} before acquiring credentials or fetching a sibling`, async () => {
       const result = await forwardSearch({ ...options, failover: true });
@@ -175,10 +193,10 @@ describe('ChatGPT OAuth request handler integration', () => {
           import('../../../../packages/core/src/logger/access-log-writer'),
         ]);
         const runtimeState = createRuntimeStateStore();
-        const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
+        const registry = new ScopedPluginRegistry(root);
         for (const binding of scope === 'combined' ? ['upstream', 'service', 'route'] as const : [scope]) {
-        await registry.createInstance(binding === 'upstream' ? { type: binding, routeId, upstreamId: 'primary' } : binding === 'service' ? { type: binding, routeId, serviceName: 'terminal' } : { type: binding, routeId },
-          { name: 'chatgpt-oauth', options: { accountRef: 'integration-account' } } as any);
+          await registry.createInstance(binding === 'upstream' ? { type: binding, routeId, upstreamId: 'primary' } : binding === 'service' ? { type: binding, routeId, serviceName: 'terminal' } : { type: binding, routeId },
+            { name: 'chatgpt-oauth' } as any);
         }
         registerRequestLogs(registry.getGatewayHooks());
         setScopedPluginRegistry(registry);
@@ -244,10 +262,10 @@ describe('ChatGPT OAuth request handler integration', () => {
       import('../../../../packages/core/src/logger/access-log-writer'),
     ]);
     const runtimeState = createRuntimeStateStore();
-    const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
+    const registry = new ScopedPluginRegistry(root);
     for (const scope of ['upstream', 'service', 'route'] as const) {
       await registry.createInstance(scope === 'upstream' ? { type: scope, routeId, upstreamId: 'primary' } : scope === 'service' ? { type: scope, routeId, serviceName: 'terminal' } : { type: scope, routeId },
-        { name: 'chatgpt-oauth', options: { accountRef: 'integration-account' } } as any);
+        { name: 'chatgpt-oauth' } as any);
     }
     registerRequestLogs(registry.getGatewayHooks());
     setScopedPluginRegistry(registry);
@@ -287,10 +305,10 @@ describe('ChatGPT OAuth request handler integration', () => {
     const routeId = CHAT_COMPLETIONS_PATH;
     const pluginManifestPath = fileURLToPath(new URL('../../manifest.json', import.meta.url));
     expect(await Bun.file(pluginManifestPath).exists()).toBe(true);
-    const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
+    const registry = new ScopedPluginRegistry(root);
     await registry.createInstance(
       { type: 'upstream', routeId, upstreamId: 'primary' },
-      { name: 'chatgpt-oauth', options: { accountRef: 'integration-account' } } as any,
+      { name: 'chatgpt-oauth' } as any,
     );
     registerRequestLogs(registry.getGatewayHooks());
     setScopedPluginRegistry(registry);
@@ -358,13 +376,13 @@ describe('ChatGPT OAuth request handler integration', () => {
     const runtimeState = createRuntimeStateStore();
     const routeId = CHAT_COMPLETIONS_PATH;
     const endpointId = 'managed-primary';
-    const bindingId = 'managed-binding';
     const pluginManifestPath = fileURLToPath(new URL('../../manifest.json', import.meta.url));
     expect(await Bun.file(pluginManifestPath).exists()).toBe(true);
-    const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../..', import.meta.url)));
+    const provider = { plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: 'integration-account' };
+    const registry = new ScopedPluginRegistry(root);
     await registry.createInstance(
       { type: 'upstream', routeId, upstreamId: endpointId },
-      { name: 'chatgpt-oauth', options: { accountRef: 'integration-account' } } as any,
+      { name: 'chatgpt-oauth', enabled: true } as any, undefined, provider,
     );
     const manifest = JSON.parse(readFileSync(new URL('../../manifest.json', import.meta.url), 'utf8'));
     setPluginRegistry({
@@ -407,8 +425,7 @@ describe('ChatGPT OAuth request handler integration', () => {
           id: endpointId,
           target: 'https://chatgpt.com',
           priority: 0,
-          managedBy: { plugin: 'chatgpt-oauth', contributionId: 'chatgpt', bindingId },
-          plugins: [{ id: bindingId, name: 'chatgpt-oauth', options: { accountRef: 'integration-account' }, enabled: true }],
+          provider, plugins: [],
         }, {
           id: 'managed-secondary', target: 'https://fallback.example.test', priority: 1,
         }],
@@ -457,4 +474,108 @@ describe('ChatGPT OAuth request handler integration', () => {
     }
   });
 });
+describe('ChatGPT OAuth account routing', () => {
+  const ids = {
+    service: '10000000-0000-4000-8000-000000000091',
+    route: '20000000-0000-4000-8000-000000000091',
+    free: '30000000-0000-4000-8000-000000000091',
+    paid: '30000000-0000-4000-8000-000000000092',
+  };
+  const providerRef = (account: 'free' | 'paid') => ({ plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: account });
+
+  for (const target of ['service', 'direct'] as const) {
+    test(`${target} routes keep same-URL accounts and OAuth hooks isolated across reloads`, async () => {
+      const endpoints = (['free', 'paid'] as const).map((account, position) => ({
+        id: ids[account], position, target: 'https://chatgpt.com',
+        priority: account === 'free' ? 1 : 2,
+        ...(account === 'free' ? { condition: "{{ body.model?.endsWith('-luna') }}" } : {}),
+        provider: providerRef(account), plugins: [],
+      }));
+      const parsed = parseNormalizeCompileAggregate({
+        logical_configuration: {
+          services: target === 'service' ? [{ id: ids.service, position: 0, name: 'openai', endpoints }] : [],
+          routes: [{
+            id: ids.route, position: 0, path: '/codex/',
+            path_rewrite: { '^/codex': '' }, timeouts: { request_ms: 1000 },
+            ...(target === 'service' ? { service_references:[{id:'50000000-0000-4000-8000-000000000091',position:0,service_id:ids.service,weight:100,priority:1,is_disabled:false}] } : { endpoints }),
+          }],
+        },
+        plugin_activations: [{ plugin_name: 'chatgpt-oauth' }],
+      });
+      if (!parsed.ok) throw new Error(`invalid fixture: ${JSON.stringify(parsed.errors)}`);
+      const config = compileRuntimeConfigSnapshot({
+        revision: 1, content_hash: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        aggregate: parsed.value,
+      }).config;
+      const before = structuredClone(config);
+      const pluginRegistry = {
+        getAllPluginManifests: () => new Map([['chatgpt-oauth', manifest]]),
+        getPluginStateSnapshot: () => ({ validation: 'validated', persistedEnabled: 'enabled', manifest }),
+      } as any;
+      setPluginRegistry(pluginRegistry);
+
+      const leases: Array<{ endpointId: string; binding: unknown }> = [];
+      setBoundControlClientProvider((binding, attempt) => ({
+        call: async <T>(method: string): Promise<T> => {
+          expect(method).toBe('getCredential');
+          expect(attempt?.revision).toBe(1);
+          expect(binding).toEqual({ plugin: 'chatgpt-oauth', provider: 'chatgpt-account', profile: 'codex', ref: binding.ref });
+          leases.push({ endpointId: attempt!.endpointId, binding });
+          return {
+            version: 1, expiresAt: Date.now() + 60_000,
+            headers: { Authorization: `Bearer ${binding.ref}`, 'Chatgpt-Account-Id': binding.ref },
+          } as T;
+        },
+      }));
+      const sent: Array<{ model: string; accountRef: string | null }> = [];
+      global.fetch = (async (url, init) => {
+        expect(String(url)).toBe('https://chatgpt.com/backend-api/codex/responses');
+        const body = JSON.parse(String(init?.body));
+        const headers = new Headers(init?.headers);
+        const accountRef = headers.get('Chatgpt-Account-Id');
+        expect(headers.get('Authorization')).toBe(`Bearer ${accountRef}`);
+        sent.push({ model: body.model, accountRef });
+        return new Response('data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n', {
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }) as typeof fetch;
+
+      let registry: InstanceType<typeof ScopedPluginRegistry> | undefined;
+      try {
+        for (const reverse of [false, true]) {
+          const nextConfig = structuredClone(config);
+          if (reverse) (target === 'service' ? nextConfig.services![0].endpoints : nextConfig.routes[0].endpoints!).reverse();
+          const eligible = createRuntimeEligibleConfig(nextConfig, pluginRegistry, new Set(['chatgpt-oauth']));
+          const nextRegistry = new ScopedPluginRegistry(root);
+          const initialized = await nextRegistry.initializeFromConfig(eligible);
+          setScopedPluginRegistry(nextRegistry);
+          registerRequestLogs(nextRegistry.getGatewayHooks());
+          await registry?.destroy();
+          registry = nextRegistry;
+          expect(initialized).toEqual({ success: 2, failed: 0 });
+          runtimeState.initialize(nextConfig);
+          for (const [model, accountRef] of [
+            ['gpt-5.6-luna', 'free'], ['gpt-6-luna', 'free'], ['gpt-6.1-sol', 'paid'],
+          ]) {
+            const response = await handleRequest(new Request('http://proxy.test/codex/responses', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model, input: 'test', stream: false }),
+            }), nextConfig, { runtimeState, servingRevision: 1 });
+            const body = await response.json();
+            expect(response.status).toBe(200);
+            expect(body.status).toBe('completed');
+            expect(sent.at(-1)).toEqual({ model, accountRef });
+            expect(leases.at(-1)).toEqual({ endpointId: accountRef === 'free' ? ids.free : ids.paid, binding: providerRef(accountRef) });
+          }
+        }
+        expect(sent).toHaveLength(6);
+        expect(leases).toHaveLength(6);
+        expect(config).toEqual(before);
+      } finally {
+        await registry?.destroy();
+      }
+    });
+  }
+});
+
 afterAll(async () => { global.fetch = originalFetch; await dataPlane.close(); });

@@ -29,18 +29,16 @@ export interface CredentialLease {
   readonly headers: Readonly<Record<string, string>>;
 }
 
-export interface UpstreamAccount {
-  readonly id: string;
+/** A resource a provider plugin offers as a proxy endpoint. */
+export interface EndpointProviderItem {
+  readonly ref: string;
   readonly label: string;
+  readonly subtitle?: string;
+  readonly badge?: string;
+  readonly profile: string;
   readonly available: boolean;
+  readonly status?: 'active' | 'disabled' | 'reauth_required' | 'unavailable';
   readonly reason?: string;
-}
-
-export type UpstreamAccountListItem = UpstreamAccount;
-
-export interface UpstreamDraft {
-  readonly target: string;
-  readonly bindingOptions: PluginConfigOptions;
 }
 
 export interface CredentialPolicy {
@@ -117,10 +115,9 @@ export interface ControlApiHandlerContext extends ControlHostContext {
 
 export interface ControlBindingIdentity {
   readonly plugin: string;
-  readonly contributionId: string;
-  readonly bindingId: string;
-  /** Host-resolved options from the bound endpoint; never sourced from RPC payload. */
-  readonly bindingOptions: PluginConfigOptions;
+  readonly provider: string;
+  readonly profile: string;
+  readonly ref: string;
 }
 
 export interface ControlRpcContext extends ControlHostContext {
