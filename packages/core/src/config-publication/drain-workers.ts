@@ -276,11 +276,20 @@ export async function drainWorkers(
             }
           } catch {
             started.fail(startFailure);
-            const completed = await completedTerminalExit(worker, scheduler, { drainId, policy: taskPolicy });
-            if (completed !== null) {
-              drainTasks.delete(process);
-              return { worker, acknowledgementFailure: terminalFailure(completed.terminalDrain!, process.slot), exitEvidence: completed };
-            }
+            // Control can close before the worker persists cleanup and releases its lifetime guard.
+            const deadline = monotonicNowMs() + 100;
+            do {
+              const completed = await completedTerminalExit(worker, scheduler, drainTask, deadline - monotonicNowMs());
+              if (completed !== null) {
+                drainTasks.delete(process);
+                return { worker, acknowledgementFailure: terminalFailure(completed.terminalDrain!, process.slot), exitEvidence: completed };
+              }
+              const remaining = deadline - monotonicNowMs();
+              if (startFailure.code !== 'timeout' || !process.verifyExactExit || remaining <= 1) break;
+              // Reserve the last millisecond for the final bounded probe.
+              await new Promise<void>(resolve => scheduler.schedule(Math.min(10, remaining - 1), resolve));
+              beforePoll();
+            } while (monotonicNowMs() < deadline);
             return { worker, acknowledgementFailure: startFailure,
               unknownStage: startFailure.code === 'timeout' ? 'exit' : 'rejected', exitEvidence: null };
           }
