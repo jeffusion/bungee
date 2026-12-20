@@ -91,6 +91,29 @@ async function completedTerminalExit(
       && message !== undefined && terminalMatchesWorker(message, worker, task) ? evidence : null;
   } catch { return null; }
 }
+// Control can close before the worker persists cleanup and releases its lifetime guard.
+async function waitForExitAfterControlLoss(
+  worker: ServingConfigWorker,
+  scheduler: PublicationScheduler,
+  task: FrozenDrainTask,
+  beforePoll: () => void,
+  monotonicNowMs: () => number,
+): Promise<WorkerExitEvidence | null> {
+  const deadline = monotonicNowMs() + 100;
+  while (true) {
+    const budget = deadline - monotonicNowMs();
+    if (budget <= 0) return null;
+    const completed = await completedTerminalExit(worker, scheduler, task, budget);
+    // A synchronous OS probe can delay the timeout callback past the deadline.
+    const remaining = deadline - monotonicNowMs();
+    if (remaining <= 0) return null;
+    if (completed !== null || remaining <= 1) return completed;
+    // Reserve the last millisecond for the final bounded probe.
+    await new Promise<void>(resolve => scheduler.schedule(Math.min(10, remaining - 1), resolve));
+    beforePoll();
+  }
+}
+
 function readExactExit(worker:ServingConfigWorker,scheduler:PublicationScheduler,timeoutMs:number):Promise<WorkerExitEvidence|null> {
   return new Promise(resolve=>{
     const timeout=scheduler.schedule(Math.max(1,timeoutMs),()=>resolve(null));
@@ -258,38 +281,25 @@ export async function drainWorkers(
         startedEvidence = started.message;
         if (startFailure !== null) {
           acknowledgementFailure = startFailure;
+          let current = null;
+          let controlLost = false;
           try {
-            const current = await process.drainStatus?.(Math.min(policy.drain_timeout_ms, 1_000)) ?? null;
-            if (current !== null && matchesDrainStatus(current, worker, drainId, bootNonce, taskPolicy)) {
-              startedEvidence = current;
-              confirmedByStatus = true;
-              started.fail(startFailure);
-            } else {
-              started.fail(startFailure);
-              const completed = await completedTerminalExit(worker, scheduler, { drainId, policy: taskPolicy });
-              if (completed !== null) {
-                drainTasks.delete(process);
-                return { worker, acknowledgementFailure: terminalFailure(completed.terminalDrain!, process.slot), exitEvidence: completed };
-              }
-              return { worker, acknowledgementFailure: startFailure,
-                unknownStage: startFailure.code === 'timeout' ? 'exit' : 'rejected', exitEvidence: null };
-            }
+            current = await process.drainStatus?.(Math.min(policy.drain_timeout_ms, 1_000)) ?? null;
           } catch {
-            started.fail(startFailure);
-            // Control can close before the worker persists cleanup and releases its lifetime guard.
-            const deadline = monotonicNowMs() + 100;
-            do {
-              const completed = await completedTerminalExit(worker, scheduler, drainTask, deadline - monotonicNowMs());
-              if (completed !== null) {
-                drainTasks.delete(process);
-                return { worker, acknowledgementFailure: terminalFailure(completed.terminalDrain!, process.slot), exitEvidence: completed };
-              }
-              const remaining = deadline - monotonicNowMs();
-              if (startFailure.code !== 'timeout' || !process.verifyExactExit || remaining <= 1) break;
-              // Reserve the last millisecond for the final bounded probe.
-              await new Promise<void>(resolve => scheduler.schedule(Math.min(10, remaining - 1), resolve));
-              beforePoll();
-            } while (monotonicNowMs() < deadline);
+            controlLost = true;
+          }
+          started.fail(startFailure);
+          if (current !== null && matchesDrainStatus(current, worker, drainId, bootNonce, taskPolicy)) {
+            startedEvidence = current;
+            confirmedByStatus = true;
+          } else {
+            const completed = controlLost && startFailure.code === 'timeout' && process.verifyExactExit
+              ? await waitForExitAfterControlLoss(worker, scheduler, drainTask, beforePoll, monotonicNowMs)
+              : await completedTerminalExit(worker, scheduler, drainTask);
+            if (completed !== null) {
+              drainTasks.delete(process);
+              return { worker, acknowledgementFailure: terminalFailure(completed.terminalDrain!, process.slot), exitEvidence: completed };
+            }
             return { worker, acknowledgementFailure: startFailure,
               unknownStage: startFailure.code === 'timeout' ? 'exit' : 'rejected', exitEvidence: null };
           }
