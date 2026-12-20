@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigurationAggregate } from '@jeffusion/bungee-types';
 import {
+  assertCompatibleScopedPluginBindings,
   ConfigRepository,
   ConfigRepositoryError,
   ConfigurationHashError,
@@ -27,7 +28,7 @@ import { commitTransaction } from '../../src/config-storage/commit-transaction';
 import { finalizeOfflineOperation } from '../../src/config-storage/operation-store';
 import { prepareCommitCommand } from '../../src/config-storage/prepared-command';
 import { resolveRedactionActions } from '@jeffusion/bungee-types/redaction';
-import { CONFIG_MIGRATIONS, migrateConfigurationDatabase } from '../../src/config-storage/migrations';
+import { CONFIG_MIGRATIONS, migrateConfigurationDatabase, migrateStoppedDockerCutover } from '../../src/config-storage/migrations';
 import { verifySchemaFingerprint } from '../../src/config-storage/schema-fingerprint';
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../helpers/test-budgets';
 import { settleWorkerLaunch } from '../helpers/worker-launch';
@@ -649,7 +650,7 @@ describe('ConfigRepository initialization and migration', () => {
       const snapshots = db.query('SELECT * FROM configuration_serving_snapshots').all();
       migrateConfigurationDatabase(db);
       const upgraded = readRepositorySnapshot(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       expect(upgraded.revision).toBe(3);
       expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
       const { services, routes, logging } = upgraded.aggregate.logical_configuration;
@@ -721,7 +722,7 @@ describe('ConfigRepository initialization and migration', () => {
 
       // A disabled binding without rules is pending setup in every format, never a historical one.
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       expect(readRepositorySnapshot(db)).toEqual(claimed!.snapshot);
       expect(getServingSnapshot(db, { revision: 2, content_hash: claimed!.snapshot.content_hash, plugin_catalog_hash: REDACTION_CATALOG_HASH })!.aggregate)
         .toEqual(claimed!.snapshot.aggregate);
@@ -826,7 +827,7 @@ describe('ConfigRepository initialization and migration', () => {
       const frozen = db.query(`SELECT state,runtime_epoch FROM configuration_operations WHERE mutation_id='claimed-before'`).get();
       const retirement = db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get();
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       const upgraded = readRepositorySnapshot(db);
       expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
       expect(upgraded.aggregate.logical_configuration.logging!.redaction!.rules).toHaveLength(7);
@@ -835,6 +836,90 @@ describe('ConfigRepository initialization and migration', () => {
       expect(db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get()).toEqual(retirement);
       expect(frozen).toEqual({ state: 'draining', runtime_epoch: 0 });
       verifyRepositoryIntegrity(db);
+    } finally { db.close(true); }
+  });
+
+  test('upgrades route-scoped LLM TPS once, preserving activation, other bindings and revision history', () => {
+    const scopes = { globalPlugins: new Set(['llm-tps']) };
+    for (const active of [true, false]) {
+      const db = new Database(':memory:', { strict: true });
+      try {
+        migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 19));
+        const base = richAggregate();
+        const expected = { ...base, plugin_activations: active
+          ? [...base.plugin_activations, { plugin_name: 'llm-tps' }] : base.plugin_activations };
+        const logical = base.logical_configuration;
+        const routes = logical.routes.map((route, i) => ({ ...route, plugins: [
+          { id: `40000000-0000-4000-8000-00000000002${i}`, name: 'llm-tps', position: 0, enabled: i === 0 },
+          ...route.plugins,
+        ] }));
+        const initial = readRepositorySnapshot(db);
+        const prepared = prepareCommitCommand({ mutation_id: 'route-tps', expected_revision: initial.revision,
+          aggregate: { ...expected, logical_configuration: { ...logical, routes } },
+          kind: 'config', created_at: 1, target_worker_slots: [] });
+        db.transaction(() => {
+          commitTransaction(db, prepared, {}, initial);
+          finalizeOfflineOperation(db, 'route-tps', 1);
+        }).immediate();
+        const before = readRepositorySnapshot(db);
+        expect(() => assertCompatibleScopedPluginBindings(before.aggregate.logical_configuration, scopes)).toThrow('llm-tps');
+        const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
+        if (active) {
+          expect(() => migrateConfigurationDatabase(db, undefined, { faultInjection(stage) {
+            if (stage === 'after_targets') throw new Error('interrupted');
+          } })).toThrow('configuration migration failed');
+          expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+          expect(readRepositorySnapshot(db)).toEqual(before);
+        }
+        migrateConfigurationDatabase(db);
+        const after = verifyAndReadRepositorySnapshot(db);
+        expect(after.revision).toBe(before.revision + 1);
+        expect(after.aggregate).toEqual(expected);
+        assertCompatibleScopedPluginBindings(after.aggregate.logical_configuration, scopes);
+        expect(db.query('SELECT * FROM configuration_revisions WHERE revision<=? ORDER BY revision').all(before.revision)).toEqual(history);
+        migrateConfigurationDatabase(db);
+        expect(readRepositorySnapshot(db)).toEqual(after);
+      } finally { db.close(true); }
+    }
+  });
+
+  test('requires a stopped cutover when a publication still owns route-scoped LLM TPS', () => {
+    const db = new Database(':memory:', { strict: true });
+    try {
+      migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 19));
+      const initial = readRepositorySnapshot(db);
+      const pending = prepareCommitCommand({ mutation_id: 'publishing-tps', expected_revision: initial.revision,
+        kind: 'config', created_at: 1, target_worker_slots: [0], aggregate: {
+          plugin_activations: [{ plugin_name: 'llm-tps' }],
+          logical_configuration: { services: [], plugins: [], routes: [{ id: IDS.directRoute, position: 0, path: '/direct',
+            endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com' }],
+            plugins: [{ id: IDS.routeBinding, position: 0, name: 'llm-tps', enabled: true }] }] },
+        } });
+      db.transaction(() => commitTransaction(db, pending, {}, initial)).immediate();
+      const frozen = readRepositorySnapshot(db);
+      claimPublicationTarget(db, frozen, REDACTION_CATALOG_HASH, 2);
+      expect(() => migrateConfigurationDatabase(db)).toThrow('cannot resume publication');
+      const stopped = Database.deserialize(db.serialize());
+      try {
+        const container = 'a'.repeat(64);
+        const cutover = migrateStoppedDockerCutover(stopped, container, 3);
+        expect(cutover).toMatchObject({ saved_revision: frozen.revision, runtime_epoch: 1 });
+        const after = readRepositorySnapshot(stopped);
+        expect(after.revision).toBe(frozen.revision + 1);
+        expect(after.aggregate.logical_configuration.routes[0]!.plugins).toEqual([]);
+        expect(stopped.query("SELECT runtime_epoch,state FROM configuration_operations WHERE mutation_id='publishing-tps'").get())
+          .toEqual({ runtime_epoch: 0, state: 'committed' });
+        expect(migrateStoppedDockerCutover(stopped, container, 4)).toEqual(cutover);
+        expect(readRepositorySnapshot(stopped)).toEqual(after);
+      } finally { stopped.close(true); }
+      const next = prepareCommitCommand({ mutation_id: 'removed-tps', expected_revision: frozen.revision,
+        kind: 'config', created_at: 3, target_worker_slots: [0], aggregate: EMPTY_AGGREGATE });
+      db.transaction(() => commitTransaction(db, next, {}, frozen)).immediate();
+      expect(() => migrateConfigurationDatabase(db)).toThrow('cannot resume publication');
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(readRepositorySnapshot(db).aggregate).toEqual(EMPTY_AGGREGATE);
+      migrateStoppedDockerCutover(db, 'b'.repeat(64), 4);
+      expect(readRepositorySnapshot(db).revision).toBe(frozen.revision + 1);
     } finally { db.close(true); }
   });
 
@@ -959,7 +1044,7 @@ describe('ConfigRepository initialization and migration', () => {
       expect(beforeUpgrade.managedBefore).toBe(4);
       const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       const upgraded = readRepositorySnapshot(db);
       expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
       expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
@@ -1006,7 +1091,7 @@ describe('ConfigRepository initialization and migration', () => {
     const upgraded = ConfigRepository.open(dbPath);
     let expected: ReturnType<ConfigRepository['getSnapshot']>;
     try {
-      expect(upgraded.getDatabase().query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(upgraded.getDatabase().query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       const { services } = upgraded.getSnapshot().aggregate.logical_configuration;
       expect(services[0]!.endpoints.map(({ provider }) => provider?.profile)).toEqual(['codex', 'siwc', 'codex']);
       expected = upgraded.getSnapshot();

@@ -14,6 +14,7 @@ import { readSupervisionState } from '../../supervision/state-repository';
 import { CONFIG_MIGRATIONS, type ConfigMigration } from './plan';
 import { convertInlineRedactionRules, REDACTION_RULE_CATALOG_MIGRATION } from './redaction-rule-catalog';
 import { convertManagedEndpointsToProviders, ENDPOINT_PROVIDERS_MIGRATION } from './endpoint-providers';
+import { LLM_TPS_GLOBAL_MIGRATION, removeLlmTpsRouteBindings } from './llm-tps';
 export { CONFIG_MIGRATIONS, CONFIG_SCHEMA_VERSION } from './plan';
 export { CONFIG_BASELINE_VERSION, CONFIG_BASELINE_NAME } from './baseline';
 
@@ -64,6 +65,15 @@ function migrate(db: Database, plan: readonly ConfigMigration[], options: Config
       if (plan === CONFIG_MIGRATIONS && applied.length > 0 && applied.at(-1)!.version < ENDPOINT_PROVIDERS_MIGRATION.version) {
         convertManagedEndpointsToProviders(db, options);
       }
+      // Fence the stopped instance before changing bindings owned by its publication.
+      let result: RuntimeCutover | undefined;
+      if (cutover !== undefined) {
+        readActivePublication(db);
+        result = recordRuntimeCutover(db, cutover.stoppedContainerId, cutover.now);
+      }
+      if (plan === CONFIG_MIGRATIONS && applied.length > 0 && applied.at(-1)!.version < LLM_TPS_GLOBAL_MIGRATION.version) {
+        removeLlmTpsRouteBindings(db, options);
+      }
       if (plan === CONFIG_MIGRATIONS) {
         verifyRuntimeCutoverCatalog(db, options.compileOptions?.availablePlugins);
         applyRequestLogsDefault(db, options);
@@ -73,8 +83,6 @@ function migrate(db: Database, plan: readonly ConfigMigration[], options: Config
         throw new ConfigRepositoryError('schema_corrupt', 'configuration migration left invalid references');
       }
       if (cutover === undefined) return;
-      readActivePublication(db);
-      const result = recordRuntimeCutover(db, cutover.stoppedContainerId, cutover.now);
       verifyRepositoryIntegrity(db);
       readRepositorySnapshot(db);
       readMenuLayout(db);
