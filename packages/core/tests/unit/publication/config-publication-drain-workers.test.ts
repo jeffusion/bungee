@@ -390,7 +390,7 @@ describe('drainWorkers', () => {
   });
 
   test('lost start ACK can outlive control shutdown before the exact exit proof is available', async () => {
-    for (const exitAt of [25, 99, 101]) {
+    for (const [exitAt, probeMs] of [[25, 0], [99, 0], [101, 0], [99, 1], [99, 2]] as const) {
       const scheduler = new FakeScheduler();
       class ClosingProcess extends CRecoveryProcess {
         override async drainStatus() {
@@ -398,18 +398,22 @@ describe('drainWorkers', () => {
           return null;
         }
         override async verifyExactExit() {
-          return scheduler.elapsed < exitAt ? null : super.verifyExactExit();
+          if (scheduler.elapsed < exitAt) return null;
+          // The OS check can finish before an overdue timer gets its turn.
+          scheduler.elapsed += probeMs;
+          return super.verifyExactExit();
         }
       }
       const process = new ClosingProcess();
       const [evidence] = await drainEvidenceWithFakeClock(process, scheduler, policy);
-      if (exitAt < 100) {
+      if (exitAt + probeMs < 100) {
         expect(evidence?.acknowledgementFailure).toBeNull();
         expect(evidence?.exitEvidence?.terminalDrain?.cleanup_state).toBe('success');
       } else {
         expect(evidence).toMatchObject({ unknownStage: 'exit', exitEvidence: null, acknowledgementFailure: { code: 'timeout' } });
       }
-      expect(scheduler.elapsed).toBeLessThanOrEqual(100);
+      if (probeMs) expect(scheduler.elapsed).toBe(99 + probeMs);
+      else expect(scheduler.elapsed).toBeLessThanOrEqual(100);
       expect(process.sent).toHaveLength(1);
       expect(process.calls).toEqual([]);
     }
