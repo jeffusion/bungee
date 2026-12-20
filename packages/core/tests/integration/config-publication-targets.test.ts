@@ -1160,7 +1160,7 @@ describe('publication safety barriers', () => {
         source_mutation_id: null, host_boot_id: null, saved_revision: 1, confirmed_at: CREATED_AT, recovery_budget_json: '{"tickets":1}' });
       migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 15));
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
       expect(prepareConfigurationRuntimeCutover(db, stoppedContainerId, CREATED_AT + 1)).toEqual({ runtime_epoch: 1,
         stopped_container_id: stoppedContainerId, saved_revision: 1, confirmed_at: CREATED_AT });
       expect(() => db.run('UPDATE runtime_cutovers SET confirmed_at=confirmed_at+1 WHERE runtime_epoch=1')).toThrow('history is immutable');
