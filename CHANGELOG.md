@@ -1,3 +1,10 @@
+# [6.36.0](https://github.com/jeffusion/bungee/compare/v6.35.0...v6.36.0) (2026-12-20)
+
+
+### Features
+
+* **llm-tps,token-metering:** 改为全局统计、按单一维度分组并新增路由速度卡片 ([748d9c3](https://github.com/jeffusion/bungee/commit/748d9c3e0ca95c4a868e82288f74945dbf40b7c6))
+
 # [6.35.0](https://github.com/jeffusion/bungee/compare/v6.34.0...v6.35.0) (2026-12-19)
 
 
