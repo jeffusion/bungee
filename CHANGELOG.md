@@ -1,3 +1,13 @@
+## [6.36.2](https://github.com/jeffusion/bungee/compare/v6.36.1...v6.36.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **core:** 升级配置库时移除 llm-tps 的历史路由绑定 ([28e2037](https://github.com/jeffusion/bungee/commit/28e2037962737e1d23f34bfb506fbeb2ca7a24b4))
+* **core:** 排空确认丢失且控制端口关闭后在原预算内核验退出证明 ([de3f32c](https://github.com/jeffusion/bungee/commit/de3f32c03c4e1ff88d72e14213434006cc32f747))
+* **core:** 核验排空退出证明返回时的单调截止时间 ([d724033](https://github.com/jeffusion/bungee/commit/d724033500feab673b96c2ec95a56e044a58faa7))
+* **test:** 按业务回调和请求身份验证插件状态 SQL 探针 ([cc2e967](https://github.com/jeffusion/bungee/commit/cc2e967558a87b0d9be868f416c582b1c0aef797))
+
 ## [6.36.1](https://github.com/jeffusion/bungee/compare/v6.36.0...v6.36.1) (2026-12-20)
 
 
