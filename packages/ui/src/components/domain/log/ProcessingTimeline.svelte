@@ -1,17 +1,10 @@
 <script lang="ts">
-  import { Button } from '$components/ui/button';
   import { _, isLoading } from '$i18n';
   import type { ChainEntry, LogDiagnosticEntry } from '$api/logs';
   import { getStatusToneClass, httpStatusLabel } from './outcomes';
-  import { buildChainTimeline, formatSignedOffsetMs, formatTimelineMs, type TimelineCategory } from './timeline';
+  import { buildChainTimeline, type TimelineCategory } from './timeline';
 
   let { chain, attempts = [] }: { chain: ChainEntry; attempts?: LogDiagnosticEntry[] } = $props();
-
-  let showTimeline = $state(false);
-  $effect(() => {
-    chain.chainId;
-    showTimeline = false;
-  });
 
   const t = (key: string, values?: any) => ($isLoading ? key : $_(key, values));
   const model = $derived(buildChainTimeline(chain, attempts));
@@ -22,6 +15,10 @@
     retry: 'bg-amber-600',
     error: 'bg-red-600',
   } satisfies Record<TimelineCategory, string>;
+
+  function formatSpan(ms: number): string {
+    return ms < 1000 ? `${Number(ms.toFixed(1))}ms` : `${(ms / 1000).toFixed(2)}s`;
+  }
 
   function stepName(name: string): string {
     const key = `logs.steps.${name}`;
@@ -47,31 +44,32 @@
 </script>
 
 {#if model.stepCount > 0}
-  <section class="nx-panel-sunken min-w-0 p-4">
-    <div class="flex items-center justify-between gap-3">
-      <div>
-        <h4 class="font-mono text-xs font-bold uppercase tracking-command text-zinc-100">{t('logs.detail.processingTimeline')}</h4>
-        <p class="mt-1 text-xs text-zinc-400">
-          {t('logs.detail.totalSteps', { values: { count: model.stepCount } })}
-          · {t('logs.detail.totalDuration', { values: { duration: formatTimelineMs(model.totalMs) } })}
-          {#if model.isRunning} · {t('logs.resultStates.running')}{/if}
-        </p>
+  <section class="min-w-0 border border-carbon-600 bg-carbon-900/40" aria-label={t('logs.detail.processingTimeline')}>
+    <div class="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 border-b border-carbon-600 bg-carbon-950/50 px-4 py-3">
+      <p class="text-sm text-zinc-300">
+        {t('logs.detail.totalSteps', { values: { count: model.stepCount } })}
+        · {t('logs.detail.recordedSpan', { values: { duration: formatSpan(model.totalMs) } })}
+        {#if model.isRunning} · {t('logs.resultStates.running')}
+        {:else if chain.scope === 'request' && formatSpan(chain.chainDurationMs) !== formatSpan(model.totalMs)}
+          · {t('logs.detail.mainRequestTotal', { values: { duration: formatSpan(chain.chainDurationMs) } })}
+        {/if}
+      </p>
+      <div class="flex flex-wrap gap-x-3 gap-y-1 text-label text-zinc-400">
+        {#each Object.entries(colors) as [category, color] (category)}
+          <span class="inline-flex items-center gap-1.5"><span class="size-2 {color}" aria-hidden="true"></span>{t(`logs.detail.timelineLegend.${category}`)}</span>
+        {/each}
       </div>
-      <Button variant="ghost" size="sm" class="shrink-0" aria-expanded={showTimeline} onclick={() => (showTimeline = !showTimeline)}>
-        {t(showTimeline ? 'logs.detail.hideTimeline' : 'logs.detail.showTimeline')}
-      </Button>
     </div>
-
-    {#if showTimeline}
-      <div class="mt-4 overflow-x-auto">
-        <div class="min-w-[44rem]">
-          <div class="gantt-row mb-4 font-mono text-xs text-zinc-400">
-            <div class="col-start-2 flex items-center gap-2">
-              <span>0 ms</span>
-              <span class="flex-1 border-t border-dashed border-carbon-500/50" aria-hidden="true"></span>
-              <span>{formatTimelineMs(model.totalMs)}</span>
-            </div>
+    <div class="overflow-x-auto px-4 py-3">
+      <div class="min-w-[42rem]">
+        <div class="gantt-row mb-2 text-label text-zinc-400">
+          <div class="col-start-2 flex items-center gap-2 font-mono">
+            <span>0ms</span>
+            <span class="flex-1 border-t border-dashed border-carbon-500/50" aria-hidden="true"></span>
+            <span>{formatSpan(model.totalMs)}</span>
           </div>
+          <span class="text-right">{t('logs.detail.timelineMarkHint')}</span>
+        </div>
 
           {#each model.lanes as lane, laneIndex}
             <section>
@@ -88,7 +86,7 @@
                 {@const category = t(`logs.detail.timelineLegend.${item.category}`)}
                 {@const color = colors[item.category]}
                 {@const badges = detailBadges(item.step === 'outbound_redaction' ? undefined : item.detail)}
-                {@const duration = item.isEvent ? t('logs.detail.timelineEvent') : formatTimelineMs(item.durationMs)}
+                {@const duration = item.isEvent ? t('logs.detail.timelineEvent') : formatSpan(item.durationMs)}
                 {@const percent = `${item.percentOfTotal.toFixed(1)}%`}
                 <div class="gantt-row group" data-start-ms={item.startMs} data-end-ms={item.endMs}>
                   <div class="flex min-w-0 gap-3">
@@ -100,7 +98,7 @@
                     </div>
                     <div class="min-w-0 flex-1 pb-3">
                       <div class="break-words text-sm font-medium">{name}</div>
-                      <div class="mt-0.5 flex flex-wrap items-center gap-1 text-xs">
+                      <div class="mt-0.5 flex flex-wrap items-center gap-1 text-label">
                         <span class="step-chip border-carbon-600 bg-carbon-800 text-zinc-400">{category}</span>
                         {#each badges.plugins as plugin}
                           <span class="step-chip border-nexus-500/60 bg-nexus-500/10 text-nexus-300" title={plugin}>{plugin}</span>
@@ -124,22 +122,21 @@
                     </div>
                   </div>
                   <div class="flex min-w-0 items-center pb-3">
-                    <div class="relative h-7 w-full overflow-hidden bg-carbon-700/30" aria-hidden="true">
+                    <div class="relative h-6 w-full overflow-hidden bg-carbon-700/30" aria-hidden="true">
                       {#if item.isEvent}
                         <div class="absolute inset-y-0.5 w-[2px] {color}" style:left={`clamp(0px, calc(${item.markerPercent}% - 1px), calc(100% - 2px))`} title={`${name}: ${duration}`}></div>
                       {:else}
                         <div class="absolute inset-y-0 {color} opacity-85 transition-opacity group-hover:opacity-100" style:left={`${item.leftPercent}%`} style:width={`${item.widthPercent}%`} title={`${name}: ${duration} (${percent})`}>
                           {#if item.widthPercent >= 8}
-                            <span class="block truncate px-2 font-mono text-xs leading-7 text-white tabular-nums">{percent}</span>
+                            <span class="block truncate px-2 font-mono text-label leading-6 text-white tabular-nums">{percent}</span>
                           {/if}
                         </div>
                       {/if}
                     </div>
                   </div>
-                  <div class="space-y-0.5 pb-3 font-mono text-xs tabular-nums">
-                    <div class="text-zinc-400">{formatSignedOffsetMs(item.startMs)}</div>
-                    <div class="font-semibold">{duration}</div>
-                    <div class="text-zinc-400">{item.isEvent ? '—' : percent}</div>
+                  <div class="pb-3 text-right font-mono tabular-nums">
+                    <div class="text-label text-zinc-400">+{formatSpan(item.startMs)}</div>
+                    <div class="text-sm font-semibold text-zinc-100">{duration}{#if !item.isEvent} <span class="font-normal text-zinc-400">· {percent}</span>{/if}</div>
                   </div>
                 </div>
               {/each}
@@ -148,22 +145,13 @@
         </div>
       </div>
 
-      <div class="mt-5 border-t border-carbon-600 pt-4 text-xs text-zinc-400">
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {#each Object.entries(colors) as [category, color] (category)}
-            <span class="inline-flex items-center gap-2"><span class="h-3 w-3 {color}" aria-hidden="true"></span>{t(`logs.detail.timelineLegend.${category}`)}</span>
-          {/each}
-          <span class="sm:ml-auto">{t('logs.detail.timelineMarkHint')}</span>
-        </div>
-      </div>
-    {/if}
   </section>
 {/if}
 
 <style>
   .gantt-row {
     display: grid;
-    grid-template-columns: 16rem minmax(16rem, 1fr) 7.5rem;
+    grid-template-columns: 13.5rem minmax(16rem, 1fr) 10.5rem;
     gap: 1rem;
   }
   .step-chip {

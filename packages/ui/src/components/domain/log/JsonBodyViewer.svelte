@@ -1,36 +1,38 @@
 <script lang="ts">
-  import { Button } from '$components/ui/button';
   import { copyToClipboard } from '$utils/clipboard';
   import { onDestroy } from 'svelte';
   import { JSONEditor, expandAll as expandAllNodes, getSelectionPaths, Mode } from 'svelte-jsoneditor';
   import type { Content, JSONEditorSelection, JSONSelection } from 'svelte-jsoneditor';
 
-  export let value: unknown = null;
-  export let emptyText = '';
-  export let copyText = 'Copy';
-  export let copiedText = 'Copied';
-  export let copyFailedText = 'Copy failed';
-  export let copySelectionText = 'Copy selection';
-  export let copyAllContentText = 'Copy all content';
-  export let expandAllText = 'Expand all';
-  export let collapseAllText = 'Collapse all';
-  export let defaultExpandDepth = 2;
+  let { title = '', value = null, emptyText = '', copyText = 'Copy', copiedText = 'Copied', copyFailedText = 'Copy failed', copySelectionText = 'Copy selection', copyAllContentText = 'Copy all content', expandAllText = 'Expand all', collapseAllText = 'Collapse all', defaultExpandDepth = 2 }: {
+    title?: string;
+    value?: unknown;
+    emptyText?: string;
+    copyText?: string;
+    copiedText?: string;
+    copyFailedText?: string;
+    copySelectionText?: string;
+    copyAllContentText?: string;
+    expandAllText?: string;
+    collapseAllText?: string;
+    defaultExpandDepth?: number;
+  } = $props();
 
   const UNINITIALIZED = Symbol('json-body-viewer-uninitialized');
 
-  let editor: InstanceType<typeof JSONEditor> | null = null;
-  let content: Content = { json: null };
-  let copyFeedback = false;
-  let copyFailed = false;
+  let editor = $state<InstanceType<typeof JSONEditor> | null>(null);
+  const content = $derived<Content>({ json: normalizeValue(value) });
+  let copyFeedback = $state(false);
+  let copyFailed = $state(false);
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let lastExpandedValue: unknown | typeof UNINITIALIZED = UNINITIALIZED;
-  let contextMenuVisible = false;
-  let contextMenuLeft = 8;
-  let contextMenuTop = 8;
-  let hasSelectionInViewer = false;
-  let viewerRoot: HTMLDivElement | null = null;
-  let viewerContentArea: HTMLDivElement | null = null;
-  let contextMenuElement: HTMLDivElement | null = null;
+  let contextMenuVisible = $state(false);
+  let contextMenuLeft = $state(8);
+  let contextMenuTop = $state(8);
+  let hasSelectionInViewer = $state(false);
+  let viewerRoot = $state<HTMLDivElement | null>(null);
+  let viewerContentArea = $state<HTMLDivElement | null>(null);
+  let contextMenuElement = $state<HTMLDivElement | null>(null);
   let editorSelection: JSONEditorSelection | undefined = undefined;
   let cachedRightClickSelectionText = '';
   let contextSelectionText = '';
@@ -299,7 +301,7 @@
       return;
     }
 
-    const target = event.currentTarget as HTMLElement | null;
+    const target = viewerContentArea;
     if (!target) {
       return;
     }
@@ -339,6 +341,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.target instanceof Node && viewerContentArea?.contains(event.target)) openContextMenuFromKeyboard(event);
     if (event.key === 'Escape' && contextMenuVisible) {
       closeContextMenu();
     }
@@ -417,11 +420,9 @@
     await applyDefaultExpansion();
   }
 
-  $: content = { json: normalizeValue(value) };
-
-  $: if (editor) {
-    void syncEditorWithCurrentValue();
-  }
+  $effect(() => {
+    if (editor) void syncEditorWithCurrentValue();
+  });
 
   onDestroy(() => {
     if (copyResetTimer) {
@@ -431,35 +432,25 @@
 </script>
 
 <svelte:window
-  on:keydown={handleWindowKeydown}
-  on:contextmenu|capture={handleWindowContextMenu}
-  on:mousedown|capture={handleWindowMouseDown}
+  onkeydown={handleWindowKeydown}
+  oncontextmenucapture={handleWindowContextMenu}
+  onmousedowncapture={handleWindowMouseDown}
 />
 
 {#if value === undefined}
-  <div class="text-sm opacity-60">{emptyText}</div>
+  <div class="py-6 text-center text-sm text-zinc-400">{emptyText}</div>
 {:else}
-  <div class="space-y-2 viewer-shell relative" bind:this={viewerRoot}>
-    <div class="flex flex-wrap items-center gap-2">
-      <Button variant="ghost" size="sm" onclick={expandAll}>{expandAllText}</Button>
-      <Button variant="ghost" size="sm" onclick={collapseAll}>{collapseAllText}</Button>
-      <Button variant="ghost" size="sm" onclick={copyAll}>
-        {#if copyFeedback}
-          <span class="text-success">{copiedText}</span>
-        {:else if copyFailed}
-          <span class="text-red-300">{copyFailedText}</span>
-        {:else}
-          {copyText}
-        {/if}
-      </Button>
+  <div class="viewer-shell relative min-w-0 border border-carbon-600 bg-carbon-900" bind:this={viewerRoot}>
+    <div class="flex min-h-control-lg flex-wrap items-center justify-between gap-x-3 border-b border-carbon-600 bg-carbon-950/70 px-3 py-1">
+      <h3 class="text-sm font-semibold text-zinc-200">{title || 'JSON'}</h3>
+      <div class="flex flex-wrap items-center gap-1">
+        <button type="button" class="viewer-action" onclick={expandAll}>{expandAllText}</button>
+        <button type="button" class="viewer-action" onclick={collapseAll}>{collapseAllText}</button>
+        <button type="button" class="viewer-action" onclick={copyAll}>{copyText}</button>
+        <span role="status" class="text-sm {copyFailed ? 'text-red-300' : 'text-emerald-300'}">{copyFeedback ? copiedText : copyFailed ? copyFailedText : ''}</span>
+      </div>
     </div>
-    <div
-      class="bg-carbon-900 border border-carbon-600 p-2 min-h-[360px] max-h-[640px] overflow-auto"
-      bind:this={viewerContentArea}
-      role="button"
-      tabindex="0"
-      on:keydown={openContextMenuFromKeyboard}
-    >
+    <div class="overflow-x-auto p-2" bind:this={viewerContentArea}>
       <JSONEditor
         bind:this={editor}
         {content}
@@ -479,16 +470,16 @@
         style={`left: ${contextMenuLeft}px; top: ${contextMenuTop}px;`}
         role="menu"
         tabindex="0"
-        on:contextmenu|preventDefault
+        oncontextmenu={(event) => event.preventDefault()}
       >
         <button
-          class="w-full rounded px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60 disabled:opacity-40 disabled:cursor-not-allowed"
-          on:click={copySelectionFromMenu}
+          class="w-full rounded-none px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60 disabled:opacity-40 disabled:cursor-not-allowed"
+          onclick={copySelectionFromMenu}
           disabled={!hasSelectionInViewer}
         >
           {copySelectionText}
         </button>
-        <button class="mt-0.5 w-full rounded px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60" on:click={copyAll}>
+        <button class="mt-0.5 w-full rounded-none px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60" onclick={copyAll}>
           {copyAllContentText}
         </button>
       </div>
@@ -497,7 +488,13 @@
 {/if}
 
 <style>
+  .viewer-action {
+    @apply min-h-control-sm px-2 text-sm text-zinc-400 hover:bg-carbon-800 hover:text-zinc-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-nexus-500;
+  }
+
   .viewer-shell {
+    --jse-font-size-mono: 0.9286rem;
+    --jse-line-height: 1.55;
     /* base theme */
     --jse-theme: dark;
     --jse-theme-color: #f97316; /* nexus orange accent */

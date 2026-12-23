@@ -90,11 +90,9 @@ export function resultExplanation(
   if (result.state === 'running') {
     return t('logs.resultExplanation.running');
   }
-  const basisKey = `logs.basis.${result.basis}`;
-  const basisLabel = t(basisKey);
-  const basisPart = basisLabel ? t('logs.resultExplanation.basis', { values: { basis: basisLabel } }) : '';
-  const codePart = result.code ? ` (${result.code})` : '';
-  return `${basisPart}${codePart}`.trim();
+  if (result.basis === 'http' && result.code) return `HTTP ${result.code}`;
+  const basis = t(`logs.basis.${result.basis}`);
+  return result.code ? `${basis} · ${result.code}` : basis;
 }
 
 /**
