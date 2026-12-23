@@ -1,3 +1,10 @@
+## [6.36.3](https://github.com/jeffusion/bungee/compare/v6.36.2...v6.36.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **core,request-logs,chatgpt-oauth:** 修正 WebSocket 中断归因、握手拒绝记录与关闭结算 ([f55b286](https://github.com/jeffusion/bungee/commit/f55b28617ce12c49abf7f37876ee26af25612904))
+
 ## [6.36.2](https://github.com/jeffusion/bungee/compare/v6.36.1...v6.36.2) (2026-12-21)
 
 
