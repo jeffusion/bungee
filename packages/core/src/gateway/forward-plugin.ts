@@ -1297,16 +1297,21 @@ export async function executeForward(
             }
             upstreamWaitPhase = reqLogger?.startPhase('upstream_response_wait');
           },
-          onMessage: (direction: 'client' | 'upstream', message: import('./websocket-contracts').WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status']) => {
+          onMessage: (direction: 'client' | 'upstream', message: import('./websocket-contracts').WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status'], protocolCode?: string) => {
             if (direction === 'upstream' && !responsePhase) responsePhase = reqLogger?.transitionPhase(upstreamWaitPhase, 'response_processing');
-            if (protocolOutcome) reqLogger?.recordWebSocketProtocol(protocolOutcome);
+            if (protocolOutcome) reqLogger?.recordWebSocketProtocol(protocolOutcome, protocolCode);
             if (config.logging?.body?.enabled) reqLogger?.observeWebSocketMessage(direction, message, config.logging.body.max_size ?? DEFAULT_BODY_LOG_MAX_BYTES);
+          },
+          onHandshakeRejected: (status: number) => {
+            reqLogger?.recordUpstreamResponse(status);
+            reqLogger?.recordWebSocketProtocol('failed', String(status));
           },
           onControl: attemptOptions.onNativeControl, onLateControl: attemptOptions.onNativeLateControl,
         };
         proxyRes = await abortable(persistentNative
           ? nativeTurn!.connection.request(nativeOptions, attemptOptions.nativeResponsesScope!, nativeTurn!)
           : attemptOptions.websocketBridge.requestResponses(nativeOptions), attemptSignal, late => late.body, attemptOptions.trackBackgroundSettlement);
+        if (!proxyRes.ok && proxyRes.status !== 499) reqLogger?.recordWebSocketProtocol('failed', String(proxyRes.status));
       } else {
         reqLogger?.startPhase('upstream_response_wait');
         reqLogger?.beginExecution('http');

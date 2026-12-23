@@ -90,7 +90,7 @@ describe('规范内容贡献', () => {
     }
   });
 
-  test('托管 Responses 在原终态边界提交候选，保留操作直到 settled', async () => {
+  test.each(['completed', 'interrupted'] as const)('托管 Responses 保留终态候选直到 settled（%s）', async terminal => {
     const observer = responses.websocket({ transportType: 'websocket', method: 'GET', path: '/responses', webSocketMode: 'responses' })!;
     const finished: Array<Parameters<RequestLogRecords['finish']>> = [];
     const records: RequestLogRecords = { async start() { return 'operation'; }, finish(...args) { finished.push(args); } };
@@ -99,12 +99,15 @@ describe('规范内容贡献', () => {
       await observer.prepareWebSocket?.({ kind: 'websocket', direction, message, timestamp: 1, relatedOperationId: 'hosted', ...extra })?.(records);
     };
     await deliver('client', { type: 'response.create', input: 'hello' });
-    await deliver('upstream', { type: 'response.completed', response: { object: 'response', id: 'response', status: 'completed' } });
-    expect(finished).toEqual([['operation', { state: 'succeeded' }]]);
+    const status = terminal === 'interrupted' ? 'incomplete' : terminal;
+    await deliver('upstream', { type: `response.${status}`, response: { object: 'response', id: 'response', status,
+      ...(terminal === 'interrupted' && { incomplete_details: { reason: terminal } }) } });
+    const expected = [['operation', terminal === 'interrupted' ? { state: 'cancelled', code: terminal } : { state: 'succeeded' }]];
+    expect(finished).toEqual(expected);
     await deliver('upstream', { type: 'error' }, { hostedErrorOutcome: 'failed' });
     await deliver('client', { type: 'response.cancel' });
     await deliver('upstream', { type: 'error' }, { hostedErrorOutcome: 'cancelled' });
-    expect(finished).toEqual([['operation', { state: 'succeeded' }]]);
+    expect(finished).toEqual(expected);
     await deliver('upstream', {}, { settled: true });
     expect(finished.at(-1)).toEqual(['operation', undefined]);
   });
@@ -383,6 +386,11 @@ describe('规范内容贡献', () => {
     const streaming = responses.http({ transportType: 'http', method: 'POST', path: '/responses' }, true);
     expect(streaming.observe({ type: 'response.completed', response: { status: 'completed' } }, undefined)).toEqual({ state: 'succeeded' });
     expect(streaming.observe({ type: 'response.failed', response: { status: 'failed' } }, undefined)).toEqual({ state: 'failed', code: 'upstream_protocol_error' });
-    expect(streaming.observe({ type: 'response.incomplete', response: { status: 'incomplete' } }, undefined)).toEqual({ state: 'incomplete', code: 'incomplete' });
+    for (const reason of [undefined, 'max_output_tokens', 'interrupted']) {
+      const response = { object: 'response', id: 'response', status: 'incomplete', ...(reason && { incomplete_details: { reason } }) };
+      const expected = reason === 'interrupted' ? { state: 'cancelled', code: reason } : { state: 'incomplete', code: 'incomplete' };
+      expect(decoder.observe(response, undefined)).toEqual(expected);
+      expect(streaming.observe({ type: 'response.incomplete', response }, undefined)).toEqual(expected);
+    }
   });
 });

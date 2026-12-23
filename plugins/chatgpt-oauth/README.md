@@ -76,7 +76,7 @@ SIWC 账号提供 [ChatGPT](https://chatgpt.com) 用量入口，不通过 Codex 
 
 原生 Codex Responses 保留事件正文、工具和加密字段；HTTP 错误保留原生正文和响应头。流式响应支持 `text/event-stream`、`application/octet-stream` 及缺少 Content-Type，输出使用 `text/event-stream`。
 
-协议完成以合法的 `response.completed` 为准；`response.incomplete` 和 `response.failed` 保留对应结果。完成事件到达后关闭连接可同时记录协议完成和传输取消；完成事件前断开、EOF 或 `[DONE]` 均不能证明协议完成。
+协议完成以合法的 `response.completed` 为准；`response.incomplete` 携带 `incomplete_details.reason === "interrupted"` 时记为协议取消（`cancelled` / `interrupted`）；其他 `response.incomplete` 和 `response.failed` 保留对应结果。完成事件到达后关闭连接可同时记录协议完成和传输取消；完成事件前断开、EOF 或 `[DONE]` 均不能证明协议完成。
 
 针对性测试：
 

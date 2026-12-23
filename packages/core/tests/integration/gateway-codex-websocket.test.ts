@@ -932,10 +932,11 @@ test('response.interrupt reaches a native upstream and only cancels a non-native
     }});
   const semantic:LogSemanticFact[]=[];
   const target=`http://127.0.0.1:${upstream.port}`;
+  const attempts:AccessLogEntry[]=[];
   // Unbound models keep one persistent socket; a bound Responses model opens one socket per generation.
   const env=await setup([{protocol:'responses',target,ws:true},{protocol:'responses',target,ws:true}],true,{
     ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
-    accessLogWriter:{...requestLogWriter,writeSemantic(fact){semantic.push(structuredClone(fact));}},
+    accessLogWriter:{...requestLogWriter,writeAttempt(entry){attempts.push(structuredClone(entry));},writeSemantic(fact){semantic.push(structuredClone(fact));}},
   });
   const running=async(body:Record<string,unknown>)=>{
     const start=env.events.length;
@@ -961,7 +962,9 @@ test('response.interrupt reaches a native upstream and only cancels a non-native
     expect(secondFrames[1]).toEqual({type:'response.interrupt.accepted',response_id:second.id});
     expect(secondFrames[2].response.incomplete_details).toEqual({reason:'interrupted'});
     expect(nativeCalls.filter(call=>call.type==='response.interrupt')).toEqual([{type:'response.interrupt',response_id:second.id,mode:'discard_partial_items'}]);
-    await waitUntil(()=>semantic.some(fact=>fact.kind==='closed'&&fact.candidate?.state==='incomplete'));
+    await waitUntil(()=>semantic.some(fact=>fact.kind==='closed'&&fact.candidate?.state==='cancelled'
+      &&fact.candidate.basis==='protocol'&&fact.candidate.code==='interrupted'));
+    await waitUntil(()=>attempts.some(attempt=>attempt.protocolOutcome==='cancelled'&&attempt.protocolCode==='interrupted'));
     expect(nativeConnections).toBe(1);
     await Bun.sleep(20);
     await completedTurn({model:'unbound-model',previous_response_id:second.id,input:'next'});
@@ -1004,6 +1007,28 @@ test('response.interrupt reaches a native upstream and only cancels a non-native
     expect((await env.terminal(idle)).at(-1)).toMatchObject({type:'error',status:422,error:{code:'codex_router_invalid_websocket_event'}});
     await completedTurn({model:'unbound-model',input:'still alive'});
   }finally{await env.close();upstream.stop(true);}
+});
+
+test.each([401,502])('preserves native handshake rejection %i when the client disconnects',async status=>{
+  const upstream=Bun.serve({hostname:'127.0.0.1',port:0,fetch(){
+    return Response.json({error:{type:'fixture_error',code:'fixture_handshake_rejected',message:'Handshake rejected'}},{status});
+  }});
+  const attempts:AccessLogEntry[]=[];
+  const semantic:LogSemanticFact[]=[];
+  try {
+    const env=await setup([{protocol:'responses',target:`http://127.0.0.1:${upstream.port}`,ws:true}],true,{
+      ownerId:'91000000-0000-4000-8000-000000000001:92000000-0000-4000-8000-000000000001',
+      accessLogWriter:{...requestLogWriter,writeAttempt(entry){attempts.push(structuredClone(entry));},writeSemantic(fact){semantic.push(structuredClone(fact));}},
+    });
+    try {
+      env.client.send(JSON.stringify({type:'response.create',model:'unbound-model',input:'reject'}));
+      expect((await env.terminal()).at(-1)).toMatchObject({type:'error',status,error:{code:'fixture_handshake_rejected'}});
+    } finally { await env.close(); }
+    const attempt=attempts.filter(entry=>entry.transportType==='websocket'&&entry.status===status).at(-1);
+    expect(attempt).toMatchObject({status,protocolOutcome:'failed',protocolCode:String(status)});
+    expect(semantic.find(fact=>fact.kind==='closed'&&fact.finalUpstreamResponse?.attemptId===attempt?.requestId))
+      .toMatchObject({kind:'closed',finalUpstreamResponse:{attemptId:attempt?.requestId,httpStatus:status}});
+  } finally { upstream.stop(true); }
 });
 
 const UPSTREAM_CONNECTION_LIMIT = {type:'error',status:400,error:{type:'invalid_request_error',code:'websocket_connection_limit_reached',

@@ -70,7 +70,7 @@ export type RawResponseCompletion =
   | { readonly status: 'completed' }
   | { readonly status: 'failed'; readonly code: string; readonly error?: RawResponseError }
   | { readonly status: 'incomplete'; readonly code: string }
-  | { readonly status: 'cancelled' };
+  | { readonly status: 'cancelled'; readonly code?: string };
 
 export interface RawResponseResult {
   readonly response: Response;

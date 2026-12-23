@@ -349,6 +349,9 @@ function nativeTerminal(event: CodexSSEEvent): RawResponseCompletion | undefined
     || response.status !== status || !Array.isArray(response.output)
     || (status === 'completed' && response.error != null))
     return { status: 'failed', code: 'invalid_response' };
+  const details = response.incomplete_details;
+  if (status === 'incomplete' && details && typeof details === 'object' && !Array.isArray(details) && details.reason === 'interrupted')
+    return { status: 'cancelled', code: 'interrupted' };
   return status === 'completed' ? { status } : { status, code: status === 'failed' ? 'upstream_error' : 'incomplete' };
 }
 

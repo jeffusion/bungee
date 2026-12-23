@@ -29,6 +29,30 @@ afterEach(() => {
 });
 
 describe('RequestLogSession facts and observation barriers', () => {
+  test.each([
+    [{ closeCode: 1000, closedBy: 'client' }, 'cancelled', 'websocket_client_closed'],
+    [{ closeCode: 1006, clientDisconnected: true }, 'cancelled', 'websocket_client_disconnected'],
+    [{ closeCode: 1011 }, 'failed', 'websocket_closed_1011'],
+    [{ closeCode: 1000 }, 'unknown', undefined],
+  ] as const)('settles unfinished passthrough attempts on close (%j)', async (close, outcome, code) => {
+    const context = { method: 'GET', path: '/responses', transportType: 'websocket' } as const;
+    const attempts: AccessLogEntry[] = [];
+    const session = new RequestLogSession(responses.websocket!(context)!, context, 'connection', '/responses',
+      { captureBody: false, accessLogWriter: factWriter(entry => attempts.push(entry)) }, undefined, undefined,
+      { requestId: 'connection', ownerId: 'worker:boot', observationOwnerId: 'worker:boot' });
+    const create = createWebSocketMessageView(JSON.stringify({ type: 'response.create', model: 'fixture', input: 'hello' }));
+    session.prepareWebSocket({ kind: 'websocket', direction: 'client', message: create });
+    session.dispatchWebSocket(create, 'dispatching', 'wss://upstream/responses');
+    const opening = session.prepareWebSocket({ kind: 'websocket', direction: 'upstream', message: createWebSocketMessageView(
+      JSON.stringify({ type: 'response.created', response: { object: 'response', id: 'response', status: 'in_progress' } })) });
+    expect(opening).toBeDefined();
+    await session.observeWebSocket(opening!, () => true);
+    expect(attempts.at(-1)?.transportOutcome).toBe('unknown');
+    session.close('complete', close);
+    expect(attempts.at(-1)?.transportOutcome).toBe(outcome);
+    expect(attempts.at(-1)?.transportCode).toBe(code);
+    expect(attempts.at(-1)?.protocolOutcome).toBeUndefined();
+  });
   test('keeps HTTP and WebSocket attempts in the wall-clock stats window while timing them monotonically', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'bungee-req-log-clock-'));
     const db = new Database(join(dir, 'access.db'));
@@ -720,6 +744,8 @@ describe('RequestLogger.complete', () => {
     const cleanup = native.startPhase('attempt_cleanup');
     expect(native.transitionPhase(wait, 'response_processing')).toBeUndefined();
     native.endPhase(cleanup);
+    native.recordUpstreamResponse(200);
+    expect(native.getUpstreamResponse()).toBeUndefined();
     await native.complete(200);
     expect(attempts.at(-1)).toMatchObject({operationId:'operation',accessId:'connection',transportType:'websocket',method:'WS',status:null});
     expect(attempts.at(-1).protocolOutcome).toBeUndefined();
@@ -731,6 +757,20 @@ describe('RequestLogger.complete', () => {
     known.recordWebSocketProtocol('incomplete');
     await known.complete(200,{protocolOutcome:'completed'});
     expect(attempts.at(-1)).toMatchObject({transportType:'websocket',status:null,protocolOutcome:'incomplete'});
+    const cancelled = new RequestLogger(request, options, dependencies);
+    cancelled.beginExecution('websocket');
+    cancelled.recordWebSocketProtocol('cancelled', 'interrupted');
+    await cancelled.complete(200, { protocolOutcome: 'completed' });
+    expect(attempts.at(-1)).toMatchObject({ status: null, protocolOutcome: 'cancelled', protocolCode: 'interrupted' });
+    expect(attempts.at(-1)?.errorMessage).toBeUndefined();
+    expect(files.at(-1)).toMatchObject({ protocolOutcome: 'cancelled', protocolCode: 'interrupted' });
+    const handshake = new RequestLogger(request, options, dependencies);
+    handshake.beginExecution('websocket');
+    handshake.recordUpstreamResponse(401);
+    handshake.recordWebSocketProtocol('failed', '401');
+    expect(handshake.getUpstreamResponse()).toEqual({ attemptId: handshake.getRequestId(), httpStatus: 401 });
+    await handshake.complete(499, { protocolOutcome: 'cancelled' });
+    expect(attempts.at(-1)).toMatchObject({ status: 401, protocolOutcome: 'failed', protocolCode: '401' });
     const http = new RequestLogger(request, {...options,attemptNumber:2}, dependencies);
     http.beginExecution('http');
     http.recordUpstreamResponse(502);

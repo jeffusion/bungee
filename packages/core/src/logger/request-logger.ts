@@ -122,7 +122,7 @@ export class RequestLogger {
   private attemptRevision = 0;
 
   recordUpstreamResponse(status: number): void {
-    if (this.transportType === 'http') this.upstreamHttpStatus = status;
+    if (this.transportType === 'http' || (this.transportType === 'websocket' && status >= 400)) this.upstreamHttpStatus = status;
   }
 
   getUpstreamResponse(): { attemptId: string; httpStatus: number } | undefined {
@@ -148,6 +148,7 @@ export class RequestLogger {
   private websocketCaptureFinished = false;
   private originalWebSocketCapture?: Promise<void>;
   private websocketProtocol?: RequestLogCompletionOptions['protocolOutcome'];
+  private websocketProtocolCode?: string;
 
   private path: string;
   private transformedPath: string | null = null;  // 转换后的路径（经过 pathRewrite）
@@ -237,10 +238,11 @@ export class RequestLogger {
     this.executionStarted = true;
   }
 
-  recordWebSocketProtocol(outcome: NonNullable<RequestLogCompletionOptions['protocolOutcome']>): void {
+  recordWebSocketProtocol(outcome: NonNullable<RequestLogCompletionOptions['protocolOutcome']>, code?: string): void {
     if (this.websocketProtocol) return;
     this.websocketProtocol = outcome;
-    this.updateProtocolOutcome(outcome, outcome === 'completed');
+    this.websocketProtocolCode = code;
+    this.updateProtocolOutcome(outcome, outcome === 'completed', code);
   }
 
   captureOriginalWebSocket(message: WebSocketMessageView, maxBytes: number): void {
@@ -831,7 +833,7 @@ export class RequestLogger {
       attemptNumber: this.attemptNumber || undefined,
       attemptUpstream: this.attemptUpstream || undefined,
       requestType: this.requestType,
-      protocolCode: this.websocketProtocol ? undefined : protocolCode,
+      protocolCode: this.websocketProtocol ? this.websocketProtocolCode : protocolCode,
       routePath: options?.routePath,
       upstream,
       transformer: options?.transformer,
@@ -882,7 +884,7 @@ export class RequestLogger {
       attemptUpstream: this.attemptUpstream || undefined,
       requestType: this.requestType,
       protocolOutcome,
-      protocolCode: this.websocketProtocol ? undefined : protocolCode,
+      protocolCode: this.websocketProtocol ? this.websocketProtocolCode : protocolCode,
       transportOutcome: this.transportOutcome,
       transportCode: this.transportCode,
     };
@@ -1034,7 +1036,7 @@ export class RequestLogger {
   ): void {
     if (error?.source === 'transport') this.recordExecutionCause({ kind: 'transport_error', code: error.code ?? 'upstream_stream_failed' });
     if (this.transportType === 'websocket') {
-      if (this.websocketProtocol) { outcome = this.websocketProtocol; code = undefined; }
+      if (this.websocketProtocol) { outcome = this.websocketProtocol; code = this.websocketProtocolCode; }
       else if (outcome === 'completed') return;
     }
     if (!this.attemptProtocolObservation) this.observedProtocol = { protocolOutcome: outcome, protocolCode: code };
@@ -1048,7 +1050,8 @@ export class RequestLogger {
       this.protocolOutcomeErrorMessage = `Response stream ${outcome}${code ? ` (${code})` : ''}`;
     }
     const errorMessage = this.explicitErrorMessage ?? this.protocolOutcomeErrorMessage;
-    if (this.attemptEntry) this.writeAttempt({ ...this.attemptEntry, ...(this.attemptProtocolObservation ? this.attemptProtocol : this.observedProtocol),
+    if (this.attemptEntry) this.writeAttempt({ ...this.attemptEntry, ...(this.websocketProtocol ? { protocolOutcome: this.websocketProtocol, protocolCode: this.websocketProtocolCode }
+      : this.attemptProtocolObservation ? this.attemptProtocol : this.observedProtocol),
       errorMessage: errorMessage ?? this.attemptEntry.errorMessage });
     if (this.fileLogEntry && errorMessage) this.fileLogEntry.errorMessage = errorMessage;
     if (this.clientTransportObserved && errorMessage) this.publishMetadata({ errorMessage });

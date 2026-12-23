@@ -19,11 +19,12 @@ function streamId(body: JsonObject, response?: JsonObject): StreamId | null {
   return value === undefined ? undefined : identifier(value) ?? null;
 }
 
-function responseResult(status: unknown): Result | undefined {
+function responseResult(status: unknown, response?: JsonObject): Result | undefined {
   switch (status) {
     case 'completed': return { state: 'succeeded' };
     case 'failed': return { state: 'failed', code: 'upstream_protocol_error' };
-    case 'incomplete': return { state: 'incomplete', code: 'incomplete' };
+    case 'incomplete': return object(response?.incomplete_details)?.reason === 'interrupted'
+      ? { state: 'cancelled', code: 'interrupted' } : { state: 'incomplete', code: 'incomplete' };
     case 'cancelled': return { state: 'cancelled' };
   }
 }
@@ -31,7 +32,7 @@ function responseResult(status: unknown): Result | undefined {
 function eventResult(type: unknown, response?: JsonObject): Result | undefined {
   if (type === 'error') return responseResult('failed');
   if (typeof type !== 'string' || !type.startsWith('response.') || !response) return;
-  const result = responseResult(type.slice('response.'.length));
+  const result = responseResult(type.slice('response.'.length), response);
   if (response.status === undefined || response.status === type.slice('response.'.length)) {
     return result;
   }
@@ -321,7 +322,7 @@ export const responses: LogProtocol = {
         return confirmed ? 'accepted' : 'invalid';
       },
       observe(body, event) {
-        if (!streaming) return responseResult(body.object === 'response' ? body.status : 'failed');
+        if (!streaming) return responseResult(body.object === 'response' ? body.status : 'failed', body.object === 'response' ? body : undefined);
         return eventResult(body.type ?? event, object(body.response));
       },
     };

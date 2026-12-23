@@ -40,6 +40,15 @@ describe('SSE terminal outcome at the client boundary', () => {
     }
   });
 
+  test('explicit interruption stays cancelled at clean EOF or transport cancellation', () => {
+    const observer = new SSETerminalOutcome();
+    observer.push(new TextEncoder().encode('data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"interrupted"}}}\n\n'));
+    expect(observer.resolve({ status: 'completed' })).toEqual({ status: 'cancelled', code: 'interrupted' });
+    expect(observer.resolve({ status: 'cancelled' })).toEqual({ status: 'cancelled', code: 'interrupted' });
+    const failure = { status: 'failed', code: 'stream_read_failed' } as const;
+    expect(observer.resolve(failure)).toEqual(failure);
+  });
+
   test('a Responses DONE without its required terminal remains incomplete', () => {
     const observer = new SSETerminalOutcome();
     observer.push(encoder.encode('data: {"type":"response.created"}\n\ndata: [DONE]\n\n'));

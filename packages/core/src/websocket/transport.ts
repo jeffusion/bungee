@@ -86,7 +86,8 @@ export interface WebSocketResponsesRequestOptions {
   readonly signal: AbortSignal;
   readonly onExecution?: () => void;
   readonly onDispatch?: () => void;
-  readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status']) => void;
+  readonly onMessage?: (direction: 'client' | 'upstream', message: WebSocketMessageView, protocolOutcome?: RawResponseCompletion['status'], protocolCode?: string) => void;
+  readonly onHandshakeRejected?: (status: number) => void;
   /** Receives the control-frame sender while a generation is running, and undefined once it ends. */
   readonly onControl?: (send: ((payload: Record<string, unknown>) => boolean) | undefined) => void;
   /** A control acknowledgement that arrives after the turn's terminal event. */
@@ -590,7 +591,7 @@ class ResponsesSession implements TransportSession {
   response: Promise<Response>;
   readonly #bridge: WebSocketBridge;
   readonly #limits: Readonly<Limits>;
-  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage' | 'onControl' | 'onLateControl' | 'onTransfer'>;
+  #options: Pick<WebSocketResponsesRequestOptions, 'headers' | 'signal' | 'onExecution' | 'onDispatch' | 'onMessage' | 'onHandshakeRejected' | 'onControl' | 'onLateControl' | 'onTransfer'>;
   readonly #url: URL;
   #message: string | undefined;
   #pendingBytes: number;
@@ -627,7 +628,7 @@ class ResponsesSession implements TransportSession {
 
   constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string, private readonly persistent = false) {
     this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal,
-      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onControl: options.onControl, onTransfer: options.onTransfer };
+      onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onHandshakeRejected: options.onHandshakeRejected, onControl: options.onControl, onTransfer: options.onTransfer };
     this.#onLateControl = options.onLateControl;
     this.#url = url; this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.response = new Promise((resolve) => { this.#resolve = resolve; });
@@ -840,6 +841,9 @@ class ResponsesSession implements TransportSession {
         this.#fail('Invalid Responses event'); return;
       }
     }
+    const interruptedIncomplete = type === 'response.incomplete'
+      && Boolean(response?.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+        && (response.incomplete_details as Record<string, unknown>).reason === 'interrupted');
     let observed = false;
     let protocolOutcome: RawResponseCompletion['status'] | undefined;
     if (type === 'error') {
@@ -865,12 +869,12 @@ class ResponsesSession implements TransportSession {
             this.#responseIds.add(responseId!); this.#responseIdBytes += bytes; this.refreshBuffered();
           }
           this.#responseId ??= responseId;
-          if (terminal) protocolOutcome = status;
+          if (terminal) protocolOutcome = interruptedIncomplete ? 'cancelled' : status;
         }
       } else observed = Boolean(this.#responseId) || interruptControl;
     }
     if (observed) {
-      observe(this.#options.onMessage && (() => this.#options.onMessage!('upstream', createWebSocketMessageView(buffer.toString('utf8')), protocolOutcome)));
+      observe(this.#options.onMessage && (() => this.#options.onMessage!('upstream', createWebSocketMessageView(buffer.toString('utf8')), protocolOutcome, protocolOutcome === 'cancelled' && interruptedIncomplete ? 'interrupted' : undefined)));
     }
     if (this.persistent && !observed && !metadata && !notification) { this.#fail('Invalid Responses event'); return; }
     if (this.persistent && terminal && !(observed && (associated || initialTerminal) && type.startsWith('response.')
@@ -878,9 +882,6 @@ class ResponsesSession implements TransportSession {
       this.#fail('WebSocket Responses upstream failed'); return;
     }
     // An interrupted response is committed like a completed one: clients continue the conversation from its ID.
-    const interruptedIncomplete = type === 'response.incomplete'
-      && Boolean(response?.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
-        && (response.incomplete_details as Record<string, unknown>).reason === 'interrupted');
     if (this.persistent && observed && associated && response?.status === status
       && (type === 'response.completed' || type === 'response.incomplete' || type === 'response.cancelled')) {
       const digest = createHash('sha256').update(JSON.stringify(event)).digest('hex');
@@ -935,6 +936,11 @@ class ResponsesSession implements TransportSession {
 
   #rejected(response: IncomingMessage): void {
     if (this.#handshakeFinished) { response.destroy(); return; }
+    const candidate = response.statusCode;
+    const status = candidate !== undefined && candidate >= 200 && candidate <= 599 ? candidate : 502;
+    if (candidate !== undefined && candidate >= 400 && candidate <= 599) {
+      observe(() => this.#options.onHandshakeRejected?.(candidate));
+    }
     const chunks: Buffer[] = [];
     response.on('data', (chunk: Buffer) => {
       if (this.#handshakeFinished) return;
@@ -947,8 +953,6 @@ class ResponsesSession implements TransportSession {
     response.on('aborted', () => this.cancelHandshake(502, 'WebSocket upstream rejection aborted'));
     response.on('end', () => {
       if (this.#handshakeFinished) return;
-      const candidate = response.statusCode ?? 502;
-      const status = candidate >= 200 && candidate <= 599 ? candidate : 502;
       const body = [204, 205, 304].includes(status) ? null : Buffer.concat(chunks);
       this.#rejectionBytes = 0; this.refreshBuffered();
       this.#finishHandshake(new Response(body, { status, headers: downstreamHeaders(response, true) }));
@@ -1687,6 +1691,7 @@ class BridgeSession {
     if (this.#committed) {
       const metrics = Object.freeze({
         ...(this.#clientDisconnected ? { clientDisconnected: true as const } : {}),
+        ...(this.#closedBy ? { closedBy: this.#closedBy } : {}),
         durationMs: this.#openedAt === undefined ? 0 : Math.max(0, performance.now() - this.#openedAt),
         clientMessages: this.#clientMessages, upstreamMessages: this.#upstreamMessages,
         clientBytes: this.#clientBytes, upstreamBytes: this.#upstreamBytes,

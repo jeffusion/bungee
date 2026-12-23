@@ -165,7 +165,14 @@ export class WebSocketGatewayPlugin implements Plugin {
       };
       const closeRequestLog = async (code: number, reason: string, metrics: import('./websocket-contracts').WebSocketSessionMetrics) => {
         try { await protocolObservers?.close({ phase: 'close', code, reason, metrics }); }
-        finally { requestLogApplication?.close('complete'); closeConnection(); }
+        finally {
+          requestLogApplication?.close('complete', {
+            closeCode: code,
+            ...(metrics.clientDisconnected ? { clientDisconnected: true as const } : {}),
+            ...(metrics.closedBy ? { closedBy: metrics.closedBy } : {}),
+          });
+          closeConnection();
+        }
       };
       if(sessionMode==='responses'){
         for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
