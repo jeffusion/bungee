@@ -56,6 +56,8 @@ export interface RequestLogCloseOptions {
   readonly observationDetail?: WebSocketObservationFailureDetail;
   readonly observationMessage?: RequestLogWebSocketEvent['message'];
   readonly closeCode?: number;
+  readonly clientDisconnected?: true;
+  readonly closedBy?: 'client';
   readonly executionCause?: LogExecutionCause;
   readonly finalUpstreamResponse?: { readonly attemptId: string; readonly httpStatus: number };
 }
@@ -108,6 +110,7 @@ export class RequestLogSession {
   private readonly bodies?: RequestLogWebSocketBodies;
   private stopped = false;
   private closing?: 'complete' | 'lost';
+  private closeDisposition?: Pick<RequestLogCloseOptions, 'closeCode' | 'clientDisconnected' | 'closedBy'>;
   private lostDiagnosed = false;
   private readonly pending = new Set<Promise<void>>();
   private httpStarted = false;
@@ -590,6 +593,11 @@ export class RequestLogSession {
       this.root.metadata = { settled: false, responseOrigin: this.root.metadata?.responseOrigin ?? 'gateway',
         executionCause: options.executionCause, finalUpstreamResponse: options.finalUpstreamResponse };
     }
+    const { closeCode, clientDisconnected, closedBy } = options;
+    if (closeCode !== undefined || clientDisconnected || closedBy) {
+      this.closeDisposition = { ...this.closeDisposition,
+        ...(closeCode !== undefined && { closeCode }), ...(clientDisconnected && { clientDisconnected }), ...(closedBy && { closedBy }) };
+    }
     if (this.closing) { if (observation === 'lost') this.closing = 'lost'; return; }
     this.closing = observation;
     if (this.pending.size) {
@@ -657,7 +665,20 @@ export class RequestLogSession {
     const execution = this.executions.get(id);
     if (execution) {
       this.executions.delete(id);
-      if (!execution.ended) { execution.entry.duration = Math.max(0, requestLogNow() - execution.monotonicStartedAt); execution.ended = true; }
+      if (!execution.ended) {
+        if (execution.entry.transportOutcome === 'unknown' && this.closeDisposition) {
+          const { closeCode, clientDisconnected, closedBy } = this.closeDisposition;
+          if (clientDisconnected || closedBy === 'client') {
+            execution.entry.transportOutcome = 'cancelled';
+            execution.entry.transportCode = clientDisconnected ? 'websocket_client_disconnected' : 'websocket_client_closed';
+          } else if (closeCode !== undefined && closeCode !== 1000 && closeCode !== 1001) {
+            execution.entry.transportOutcome = 'failed';
+            execution.entry.transportCode = `websocket_closed_${closeCode}`;
+          }
+        }
+        execution.entry.duration = Math.max(0, requestLogNow() - execution.monotonicStartedAt);
+        execution.ended = true;
+      }
       this.writeExecution(execution.entry);
     }
     operation.closed = { observation, observationEndedAt: endedAt };

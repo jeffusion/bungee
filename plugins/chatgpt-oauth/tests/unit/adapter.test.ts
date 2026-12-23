@@ -806,6 +806,21 @@ describe('ChatGPT OAuth adapter', () => {
     }
   });
 
+  test('native Responses preserves the interrupted frame and reports protocol cancellation', async () => {
+    const adapter = new ChatgptOauthAdapter();
+    const context = request(CODEX_RESPONSES_PATH, true);
+    adapter.beforeRequest(context);
+    const event = { type: 'response.incomplete', response: { status: 'incomplete', output: [], incomplete_details: { reason: 'interrupted' } } };
+    const proofs: Array<Parameters<NonNullable<RawResponseContext['reportUpstreamProtocol']>>[0]> = [];
+    const result = await adapter.rawResponse({ response: responseStream(`data: ${JSON.stringify(event)}\n\n`), completion: completion() }, {
+      ...rawContext(context), upstreamUrl: context.url.href, reportUpstreamProtocol: proof => proofs.push(proof),
+    });
+    const wire = await result.response.text();
+    expect(JSON.parse(wire.split('\n').find(line => line.startsWith('data: '))!.slice(6))).toEqual(event);
+    await expect(result.completion).resolves.toEqual({ status: 'cancelled', code: 'interrupted' });
+    expect(proofs).toEqual([{ kind: 'terminal', outcome: 'cancelled', code: 'interrupted' }]);
+  });
+
   test('cancelled body completion wins without waiting for an upstream completion', async () => {
     const adapter = new ChatgptOauthAdapter();
     const context = request(CHAT_COMPLETIONS_PATH, true);

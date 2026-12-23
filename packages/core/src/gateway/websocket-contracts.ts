@@ -19,6 +19,7 @@ export interface WebSocketSessionContext {
 
 export interface WebSocketSessionMetrics {
   readonly clientDisconnected?: true;
+  readonly closedBy?: 'client';
   readonly durationMs: number;
   readonly clientMessages: number;
   readonly upstreamMessages: number;

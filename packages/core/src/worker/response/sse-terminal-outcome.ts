@@ -29,9 +29,12 @@ export class SSETerminalOutcome {
       if (typeof type === 'string' && type.startsWith('response.')) this.responsesProtocol = true;
       if (type === 'error' || type === 'response.failed' || body.error || body.response?.status === 'failed') {
         this.terminal = { status: 'failed', code: 'upstream_protocol_error' };
-      } else if (type === 'response.incomplete' || body.response?.status === 'incomplete'
-        || (Array.isArray(body.choices) && body.choices.some((choice: any) =>
-          ['max_tokens', 'max_output_tokens', 'content_filter'].includes(choice?.native_finish_reason)))) {
+      } else if (type === 'response.incomplete' || body.response?.status === 'incomplete') {
+        const details = body.response?.incomplete_details;
+        this.terminal = details && typeof details === 'object' && !Array.isArray(details) && details.reason === 'interrupted'
+          ? { status: 'cancelled', code: 'interrupted' } : { status: 'incomplete', code: 'incomplete' };
+      } else if (Array.isArray(body.choices) && body.choices.some((choice: any) =>
+        ['max_tokens', 'max_output_tokens', 'content_filter'].includes(choice?.native_finish_reason))) {
         // The OAuth Responses-to-Chat conversion preserves incompleteness here,
         // even though its outbound stream still ends with a normal [DONE] frame.
         this.terminal = { status: 'incomplete', code: 'incomplete' };
@@ -65,7 +68,8 @@ export class SSETerminalOutcome {
   /** Protocol errors win; a complete terminal frame only replaces transport cancellation. */
   resolve(outcome: RawResponseCompletion): RawResponseCompletion {
     if (outcome.status === 'failed' || outcome.status === 'incomplete') return outcome;
-    if (this.terminal?.status === 'failed' || this.terminal?.status === 'incomplete') return this.terminal;
+    if (this.terminal?.status === 'failed' || this.terminal?.status === 'incomplete'
+      || (this.terminal?.status === 'cancelled' && this.terminal.code === 'interrupted')) return this.terminal;
     return outcome.status === 'cancelled' ? this.terminal ?? outcome : outcome;
   }
 }

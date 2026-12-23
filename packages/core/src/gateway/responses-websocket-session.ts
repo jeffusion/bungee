@@ -324,8 +324,11 @@ export class ResponsesWebSocketSession {
       const wire=response.body && bodySourceFor(response.body)===source ? response.body : source.take() as ReadableStream<Uint8Array>|null;
       const handle:BodyHandle=controlledBodyHandle(source,wire,source.handle(),signal);
       if(!response.ok){
-        if (inner.responseOrigin === 'gateway') {
-          executionCause ??= inner.executionCause ?? { kind: 'rejected', code: 'gateway_response_rejected' };
+        if (!inner.finalUpstreamResponse && !signal.aborted && response.status !== 499) {
+          executionCause ??= inner.executionCause ?? {
+            kind: 'rejected',
+            code: inner.responseOrigin === 'gateway' ? 'gateway_response_rejected' : 'upstream_response_rejected',
+          };
           publish();
         }
         let error=generationError(undefined);

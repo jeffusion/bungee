@@ -995,7 +995,9 @@ async function executeHttpRequestInternal(
       () => undefined,
     );
     const cancellationOutcome = (): ProtocolOutcome => resolveOutcome(
-      protocolCompletionOutcome?.status === 'failed' || protocolCompletionOutcome?.status === 'incomplete' || (result.protocolCompletion !== undefined && protocolCompletionOutcome?.status === 'completed')
+      protocolCompletionOutcome?.status === 'failed' || protocolCompletionOutcome?.status === 'incomplete'
+        || (protocolCompletionOutcome?.status === 'cancelled' && protocolCompletionOutcome.code !== undefined)
+        || (result.protocolCompletion !== undefined && protocolCompletionOutcome?.status === 'completed')
         ? protocolCompletionOutcome
         : { status: 'cancelled' },
     );
@@ -1919,7 +1921,7 @@ async function executeHttpRequestInternal(
         const localHookFailure = outcome.status === 'failed' && outcome.code === 'response_plugin_failed';
         const retryableUpstreamFailure = finalBranch.ownRetryable || outcome.status === 'failed' && outcome.code === 'upstream_http_error';
         if((!localHookFailure || retryableUpstreamFailure) && !result.shortCircuitedByPlugin && !isNeutralClientError(result.response.status,outcome,!!statusMatcher?.(result.response.status))
-          && (outcome.status!=='cancelled' || !req.signal.aborted && !result.streamCompletionState?.clientCancelled)){
+          && (outcome.status!=='cancelled' || (!req.signal.aborted && !result.streamCompletionState?.clientCancelled && outcome.code !== 'interrupted'))){
           if(retryableUpstreamFailure)settleUpstreamFailure(endpoint,'upstream_http_error',layer);
           else settleStreamHealth(endpoint,outcome.status==='completed',result.response.status,layer);
         }
