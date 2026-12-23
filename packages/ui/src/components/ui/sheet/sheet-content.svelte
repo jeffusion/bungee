@@ -8,13 +8,14 @@
 
 	type Props = SheetPrimitive.ContentProps & {
 		side?: Side;
+		showClose?: boolean;
 		closeLabel?: string;
 		closeClass?: string;
 		onClosed?: () => void;
 		children?: Snippet;
 	};
 	let {
-		class: className, side = 'right', closeLabel = 'Close', closeClass, onClosed, children,
+		class: className, side = 'right', showClose = true, closeLabel = 'Close', closeClass, onClosed, children,
 		inTransition = sheetSlide, inTransitionConfig,
 		outTransition = sheetSlide, outTransitionConfig,
 		...restProps
@@ -46,11 +47,13 @@
 		{...restProps}
 	>
 		{@render children?.()}
-		<SheetPrimitive.Close
-			class={cn('ring-offset-carbon-900 focus-visible:ring-nexus-500 absolute right-4 top-4 opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:pointer-events-none', closeClass)}
-		>
-			<X class="h-4 w-4" />
-			<span class="sr-only">{closeLabel}</span>
-		</SheetPrimitive.Close>
+		{#if showClose}
+			<SheetPrimitive.Close
+				class={cn('ring-offset-carbon-900 focus-visible:ring-nexus-500 absolute right-4 top-4 opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:pointer-events-none', closeClass)}
+			>
+				<X class="h-4 w-4" />
+				<span class="sr-only">{closeLabel}</span>
+			</SheetPrimitive.Close>
+		{/if}
 	</SheetPrimitive.Content>
 </SheetPortal>

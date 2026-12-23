@@ -1653,8 +1653,7 @@
     "resultExplanation": {
       "unconfirmedWithReason": "Unconfirmed: {reason}",
       "unconfirmed": "Request result cannot be confirmed",
-      "running": "In progress",
-      "basis": "Basis: {basis}"
+      "running": "In progress"
     },
     "connectionExplanation": {
       "running": "Connection active",
@@ -1681,6 +1680,8 @@
       "unavailable": "Unavailable"
     },
     "content": {
+      "normalizedView": "Content view",
+      "rawView": "Raw payload",
       "input": "Input",
       "output": "Output",
       "group": "Content group",
@@ -1689,11 +1690,13 @@
       "nativeEvidence": "Native evidence",
       "loadNative": "View native body",
       "nativeUnavailable": "Native evidence unavailable",
-      "emptyNotice": "No displayable content",
+      "emptyNotice": "Empty body",
       "noParts": "No displayable content parts",
       "partialNotice": "Partially structured content",
-      "jsonPart": "JSON Part {index}",
-      "textPart": "Text Part {index}"
+      "jsonPart": "JSON {index}",
+      "textPart": "Text {index}",
+      "textContent": "Text",
+      "jsonContent": "Structured JSON"
     },
     "transportResult": "Transport outcome",
     "observationIncomplete": "Result unconfirmed",
@@ -1774,6 +1777,10 @@
     "resetFilters": "Reset filters",
     "moreFilters": "More",
     "detail": {
+      "copyId": "Copy ID",
+      "copyPath": "Copy path",
+      "copyHeaders": "Copy headers",
+      "headersCount": "{count} items",
       "transportCode": "Transport diagnostic code",
       "cancelSourceUnknown": "Request cancelled; cancellation source unknown.",
       "requestTimeout": "Request execution or response transport exceeded the request deadline.",
@@ -1830,7 +1837,7 @@
       "clickToExpand": "Click to expand",
       "headers": "headers",
       "noHeaders": "No data",
-      "noBody": "No body data",
+      "noBody": "Body not recorded",
       "overview": "Overview",
       "routeAndUpstream": "Route & Upstream",
       "processingTimeline": "Processing Timeline",
@@ -1867,7 +1874,13 @@
       "sseMessageCount": "SSE messages {captured}/{total}",
       "sseDroppedMessages": "{count} more not stored",
       "sseDoneSignal": "Done",
-      "sseDataTruncated": "Truncated"
+      "sseDataTruncated": "Truncated",
+      "noRequestBody": "Request body not recorded",
+      "noResponseBody": "Response body not recorded",
+      "noUpstreamRequestBody": "Upstream request body not recorded",
+      "noUpstreamResponseBody": "Upstream response body not recorded",
+      "recordedSpan": "Recorded step span {duration}",
+      "mainRequestTotal": "Main request duration {duration}"
     },
     "steps": {
       "outbound_redaction": "Outbound body redaction",
@@ -1918,17 +1931,26 @@
     },
     "chain": {
       "attemptsSummary": "{count} attempts total",
-      "detailTitle": "Chain Detail",
+      "detailTitle": "Request Detail",
+      "prevRecord": "Previous record",
+      "nextRecord": "Next record",
+      "sectionTabs": "Detail sections",
       "overview": "Overview",
       "attemptsCount": "Attempts",
-      "chainId": "Chain ID",
+      "chainId": "Request ID",
       "timelineTitle": "Upstream attempts",
-      "clientRequest": "Client request",
+      "clientRequest": "Client payload",
       "connectionDetail": "Connection details",
       "requestDuration": "Total request duration",
       "totalDurationHelp": "Recorded duration of the main request, not the sum of attempt durations. Asynchronous cleanup may finish later.",
       "noUpstreamAttempts": "No upstream attempts",
-      "onlyRetries": "Only retries"
+      "onlyRetries": "Only retries",
+      "wideView": "Expand width",
+      "narrowView": "Restore width",
+      "failedAttemptsCount": "{count} failed",
+      "role_final": "Final",
+      "role_retry": "Retry",
+      "role_recovery": "Recovery"
     },
     "statusSuccess": "Success",
     "statusMerged": "Merged",

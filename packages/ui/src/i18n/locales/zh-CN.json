@@ -1682,8 +1682,7 @@
     "resultExplanation": {
       "unconfirmedWithReason": "无法确认：{reason}",
       "unconfirmed": "无法确认请求结果",
-      "running": "请求仍在进行",
-      "basis": "依据：{basis}"
+      "running": "请求仍在进行"
     },
     "connectionExplanation": {
       "running": "连接进行中",
@@ -1710,6 +1709,8 @@
       "unavailable": "内容不可用"
     },
     "content": {
+      "normalizedView": "内容视图",
+      "rawView": "原始报文",
       "input": "输入",
       "output": "输出",
       "group": "内容组",
@@ -1718,11 +1719,13 @@
       "nativeEvidence": "原生证据",
       "loadNative": "查看原生正文",
       "nativeUnavailable": "原生证据不可用",
-      "emptyNotice": "无可展示内容",
+      "emptyNotice": "正文内容为空",
       "noParts": "无可展示的内容部件",
       "partialNotice": "结构化展示不完整",
-      "jsonPart": "JSON 部件 {index}",
-      "textPart": "文本部件 {index}"
+      "jsonPart": "结构化参数 {index}",
+      "textPart": "文本 {index}",
+      "textContent": "文本内容",
+      "jsonContent": "结构化参数"
     },
     "transportResult": "传输结果",
     "observationIncomplete": "结果未确认",
@@ -1803,6 +1806,10 @@
     "resetFilters": "重置筛选",
     "moreFilters": "更多",
     "detail": {
+      "copyId": "复制 ID",
+      "copyPath": "复制路径",
+      "copyHeaders": "复制头信息",
+      "headersCount": "{count} 项",
       "transportCode": "传输诊断码",
       "cancelSourceUnknown": "请求已取消；取消来源未知。",
       "requestTimeout": "请求执行或响应传输超过请求超时期限。",
@@ -1859,7 +1866,7 @@
       "clickToExpand": "点击展开",
       "headers": "个请求头",
       "noHeaders": "暂无数据",
-      "noBody": "暂无 Body 数据",
+      "noBody": "未记录正文内容",
       "overview": "概览",
       "routeAndUpstream": "路由与上游",
       "processingTimeline": "处理时间线",
@@ -1896,7 +1903,13 @@
       "sseMessageCount": "SSE 消息 {captured}/{total}",
       "sseDroppedMessages": "另有 {count} 条未保存",
       "sseDoneSignal": "结束信号",
-      "sseDataTruncated": "已截断"
+      "sseDataTruncated": "已截断",
+      "noRequestBody": "未记录请求正文",
+      "noResponseBody": "未记录响应正文",
+      "noUpstreamRequestBody": "未记录上游请求正文",
+      "noUpstreamResponseBody": "未记录上游响应正文",
+      "recordedSpan": "已记录步骤跨度 {duration}",
+      "mainRequestTotal": "主请求总耗时 {duration}"
     },
     "steps": {
       "outbound_redaction": "出站正文脱敏",
@@ -1947,17 +1960,26 @@
     },
     "chain": {
       "attemptsSummary": "共尝试 {count} 次",
-      "detailTitle": "Chain 详情",
+      "detailTitle": "请求详情",
+      "prevRecord": "上一条",
+      "nextRecord": "下一条",
+      "sectionTabs": "详情分区",
       "overview": "概述",
       "attemptsCount": "尝试次数",
-      "chainId": "Chain ID",
+      "chainId": "请求 ID",
       "timelineTitle": "上游尝试",
-      "clientRequest": "客户端请求",
+      "clientRequest": "客户端报文",
       "connectionDetail": "连接详情",
       "requestDuration": "请求总耗时",
       "totalDurationHelp": "主请求记录的耗时，不等于各次尝试耗时之和；异步清理可能在其后完成。",
       "noUpstreamAttempts": "无上游尝试记录",
-      "onlyRetries": "仅显示有重试"
+      "onlyRetries": "仅显示有重试",
+      "wideView": "展开宽屏",
+      "narrowView": "还原宽度",
+      "failedAttemptsCount": "含 {count} 次失败",
+      "role_final": "最终",
+      "role_retry": "重试",
+      "role_recovery": "恢复"
     },
     "statusSuccess": "成功",
     "statusMerged": "合并",

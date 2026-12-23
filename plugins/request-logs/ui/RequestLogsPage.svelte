@@ -74,6 +74,14 @@ function onExportSelect(format: string) {
 
   // 详情模态框
   let selectedChain: ChainEntry | null = $state(null);
+  const detailIndex = $derived(logs.findIndex((entry) => entry.chainId === selectedChain?.chainId));
+
+  function navigateDetail(offset: number) {
+    if (detailIndex < 0) return;
+    const next = logs[detailIndex + offset];
+    if (next) selectedChain = next;
+  }
+
   let showDetailModal = $state(false);
   let detailTrigger: HTMLElement | null = null;
   let mobileActionsOpen = $state(false);
@@ -1028,6 +1036,11 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
 {#if showDetailModal && selectedChain}
   <ChainDetailModal
     chain={selectedChain}
+    hasPrev={detailIndex > 0}
+    hasNext={detailIndex >= 0 && detailIndex + 1 < logs.length}
+    onPrev={() => navigateDetail(-1)}
+    onNext={() => navigateDetail(1)}
+    positionLabel={detailIndex >= 0 ? `${detailIndex + 1} / ${logs.length}` : ''}
     onClose={async () => {
       const trigger = detailTrigger;
       showDetailModal = false;
