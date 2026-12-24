@@ -268,7 +268,10 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
     observationAdapter:namespace=>adapters.get(namespace),
     observe:(namespace,operation,args)=>transport.call('observe',[namespace,operation,args]),
     configureLogging,
-    endRequestLogOwner:(fact:ConfirmedLogOwnerEnd)=>transport.call<void>('endRequestLogOwner',[fact]),
+    endRequestLogOwner: async (fact: ConfirmedLogOwnerEnd) => {
+      if (cleanupClose) await cleanupClose.catch(() => undefined);
+      await transport.call<void>('endRequestLogOwner', [fact]);
+    },
     startCleanup() {
       if (cleanupStopped) return;
       return cleanupStart ??= callCleanup('startCleanup').then(() => {
@@ -317,7 +320,14 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
       closed = true;
       stopCleanup();
       closePromise = (async () => {
-        const [statsResult, cleanupResult] = await Promise.allSettled([transport.close(), cleanupClose]);
+        const cleanupResult = await Promise.resolve(cleanupClose).then(
+          () => ({ status: 'fulfilled' as const }),
+          reason => ({ status: 'rejected' as const, reason }),
+        );
+        const statsResult = await transport.close().then(
+          () => ({ status: 'fulfilled' as const }),
+          reason => ({ status: 'rejected' as const, reason }),
+        );
         if (statsResult.status === 'rejected' && cleanupResult.status === 'rejected') {
           throw Object.assign(new AggregateError([statsResult.reason, cleanupResult.reason], 'Observability close failed'), {
             resourceUnreleased: true,
@@ -332,8 +342,20 @@ export async function createAsyncMasterStats(path:string,options:{workerUrl?:str
 }
 /** Selection and migrations run in a short-lived leaf before any observation connection. */
 export async function migrateAccessDatabaseAsync(path:string,workerUrl=resolveObservabilityWorkerUrl(import.meta.url)):Promise<void> {
-   const transport=new ObservationTransport(workerUrl,'migration');
-  try {await transport.call('migrate',[path]);}finally{transport.terminate();}
+  const transport=new ObservationTransport(workerUrl,'migration');
+  let migrationError: unknown;
+  try { await transport.call('migrate',[path]); }
+  catch (error) { migrationError = error; }
+  try { await transport.terminateAndWaitForExit(); }
+  catch (closeError) {
+    if (migrationError !== undefined) {
+      throw Object.assign(new AggregateError([migrationError, closeError], 'Access database migration cleanup failed'), {
+        resourceUnreleased: true,
+      });
+    }
+    throw closeError;
+  }
+  if (migrationError !== undefined) throw migrationError;
 }
 
 function openAbortError(signal: AbortSignal): Error {

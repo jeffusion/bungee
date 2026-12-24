@@ -32,9 +32,9 @@ async function sampleRequestLogBootId(): Promise<string | undefined> {
   try { return await readKernelBootSessionId(); }
   catch { console.warn('Request log kernel boot identity unavailable'); }
 }
-function openAccessLog(path: string, directory: string, optional = false, label = 'Ingress', kernelBootId?: string, fileStorage = true) {
+function openAccessLog(databaseOrPath: Database | string, directory: string, optional = false, label = 'Ingress', kernelBootId?: string, fileStorage = true, ownsDatabase = typeof databaseOrPath === 'string') {
   accessLogLabel = label;
-  try { accessLog = new AccessLogWriter(path, 4096, kernelBootId); }
+  try { accessLog = new AccessLogWriter(databaseOrPath, 4096, kernelBootId, ownsDatabase); }
   catch (error) {
     if (!optional) throw error;
     console.error(`${label} request log database unavailable`);
@@ -111,7 +111,7 @@ async function execute(method: string, args: readonly any[]): Promise<unknown> {
     catch (error) { database = null; throw error; }
     try {
       const bootId = args[1] === true ? await sampleRequestLogBootId() : undefined;
-      openAccessLog(args[0], process.env.BUNGEE_FILE_LOG_DIR ?? dirname(args[0]));
+      openAccessLog(database, process.env.BUNGEE_FILE_LOG_DIR ?? dirname(args[0]), false, 'Ingress', undefined, true, false);
       if (bootId !== undefined) accessLog?.recoverKernelBoot(bootId);
     }
     catch { console.error('Request log owner settlement storage unavailable'); }
