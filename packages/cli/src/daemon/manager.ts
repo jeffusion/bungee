@@ -182,10 +182,12 @@ function canonicalLaunchDescriptor(descriptor: LaunchDescriptor): LaunchDescript
   catch (error) { throw new Error(`Daemon entrypoint cannot be canonicalized: ${errorText(error)}`); }
 }
 
-export async function resolveCoreLaunchDescriptor(options: Pick<StartOptions, 'directLaunch' | 'launchDescriptor'> = {}): Promise<LaunchDescriptor> {
+export async function resolveCoreLaunchDescriptor(options: Pick<StartOptions, 'directLaunch' | 'launchDescriptor'> & { installIfMissing?: boolean; http?: typeof fetch } = {}): Promise<LaunchDescriptor> {
   const direct = options.directLaunch ?? options.launchDescriptor;
   if (direct !== undefined) return canonicalLaunchDescriptor(direct);
-  const binaryPath = await BinaryManager.ensureBinary();
+  const binaryPath = options.installIfMissing
+    ? await BinaryManager.ensureInstalled({ http: options.http })
+    : await BinaryManager.ensureBinary();
   try { return { executable: realpathSync.native(binaryPath), entrypoint: null }; }
   catch (error) { throw new Error(`Daemon executable cannot be canonicalized: ${errorText(error)}`); }
 }

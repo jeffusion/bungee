@@ -49,8 +49,7 @@ services:
       #   bind:
       #     create_host_path: false
 
-      # Optional: Mount .env file for secrets
-      # - ./.env:/usr/app/.env:ro
+      # Compose .env is for interpolation; runtime variables go in environment above.
 
     restart: unless-stopped
     # Allow the default 5-minute drain plus worker exit and storage shutdown.

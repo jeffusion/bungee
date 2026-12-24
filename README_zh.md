@@ -23,7 +23,7 @@
 | 访问与隐私 | [管理认证](plugins/user-auth/README.md)、[API Key 访问控制](plugins/key-access/manifest.json)、[按 Key 限速](plugins/key-rate-limit/manifest.json)、[请求体脱敏](plugins/request-body-redaction/README.md) |
 | 可观测性 | [请求日志与上游尝试时间线](plugins/request-logs/README.md) |
 
-完整清单及各插件的职责见[插件索引](docs/README.md#bundled-plugins)。
+完整清单及各插件的职责见[插件索引](docs/README.md#随项目交付的插件)。
 
 ## AI / LLM 网关核心插件
 
@@ -39,52 +39,99 @@
 
 ## 快速开始
 
+只选一种方式：用 CLI 在 Linux 或 macOS 上运行，用 Docker Compose 部署容器，或从源码启动开发实例。
+
 ### CLI
 
-npm CLI 管理 Linux 和 macOS 上的本机运行时。容器部署使用下方独立的 Docker Compose 流程。
+准备 Node.js 22 或更高版本。npm 安装的是 `bungee` 命令，不是代理服务本身。首次运行 `bungee init` 时，它会从 GitHub Releases 下载适合本机的最新稳定版运行时和随附插件，再初始化本地存储。已有可用运行时时，`init` 会离线复用，不会升级。首次安装运行时及执行 `bungee upgrade` 需要 `tar`；`bungee logs --follow` 需要 `tail`。
+
+首次部署按顺序执行；上一步报错时先排查，不要继续：
 
 ```bash
-npx @jeffusion/bungee@latest upgrade
-npx @jeffusion/bungee@latest init
-npx @jeffusion/bungee@latest start
-npx @jeffusion/bungee@latest status
+# 1. 安装 bungee 命令（不下载代理服务）
+npm install -g @jeffusion/bungee@latest
+
+# 2. 按需安装运行时，初始化配置库和插件状态库，并保存密钥（默认在 ~/.bungee/data/）
+bungee init
+
+# 3. 在后台启动已安装的运行时，不会再次下载
+bungee start
+
+# 4. 查看实际运行版本，确认 management 和 data 都显示 ready
+bungee status
+
+# 5. 确认就绪后打开管理界面
+bungee ui
 ```
 
-`upgrade` 安装并选择运行时发行版，日常启动不会下载发行版。`init` 建立配置库和插件状态库，并持久化私有的插件加密密钥。初始化、导入导出和守护命令见 [CLI 参考](docs/reference/cli.md)。
+不想全局安装时，跳过第 1 步，把后续每条命令开头的 `bungee` 换成 `npx @jeffusion/bungee@latest`，例如 `npx @jeffusion/bungee@latest init`。
+
+**日常操作速查**（不是安装步骤）：
+
+| 你想做什么 | 命令 |
+| --- | --- |
+| 查看版本、监听地址和就绪状态 | `bungee status`。`Health: unavailable` 不代表服务已就绪，先查日志。 |
+| 跟踪普通日志，或查看错误日志 | `bungee logs -f`（需要 `tail`）；`bungee logs -e`。 |
+| 打开管理界面 | `bungee ui`。默认打开 `http://localhost:8089/`，打开器不可用时打印 URL。自定义监听时查看 `bungee status` 的 `Management URL`，手动打开或传入 `--host`、`--port`。 |
+| 重启或停止服务 | `bungee restart` 或 `bungee stop`。服务已停止、只想再次启动时，用 `bungee start`。 |
+| 更新运行时 | `bungee upgrade` 更新到最新稳定版；已是该版本时可加 `--force` 重装。已运行的实例可能重启并短暂中断，请安排维护窗口。 |
+| 导出或导入配置快照 | `bungee config export --file bungee-config.json`；`bungee config import --file bungee-config.json`。快照不包含插件状态或密钥。 |
+
+选项、平台要求和恢复命令见 [CLI 参考](docs/reference/cli.md)。
 
 ### Docker Compose
 
-初始化前设置稳定、私密的 `BUNGEE_PLUGIN_SECRETS_KEY`：
+在已安装 Docker 和 Compose 的机器上，从仓库根目录执行。没有 `.env` 时才从 `.env.example` 创建，不要覆盖已有文件：
 
 ```bash
-docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
-docker compose up -d
+if [ ! -e .env ] && [ ! -L .env ]; then
+  (umask 077; cp .env.example .env)
+fi
 ```
 
-卷路径、健康检查和容器内二进制更新行为见 [Docker 指南](README.docker.md)。
+新实例用 `openssl rand -base64 32` 生成一次密钥，将结果填入 `.env` 的 `BUNGEE_PLUGIN_SECRETS_KEY` 并妥善保存。复用已有数据卷时必须沿用原密钥。
+
+```bash
+# 1. 首次部署：在数据卷上初始化配置库
+docker compose run --rm --no-deps bungee ./docker-entrypoint.sh --initialize-config /usr/app/data/bungee.db
+
+# 2. 在后台启动服务，并查看状态，直到显示 healthy
+docker compose up -d
+docker compose ps
+```
+
+日常操作：`docker compose logs -f bungee` 跟踪日志，`docker compose restart bungee` 重启，`docker compose down` 停止并移除容器（保留命名卷，不加 `-v`）。完整配置、健康检查和镜像切换见 [Docker Compose 部署指南](docs/guides/deployment.md#docker-compose)。
 
 ### 从源码运行
 
-使用 [package.json](package.json) 固定的 Bun 版本。首次运行源码前先完整构建。以下示例使用独立数据目录及环回监听；请私密保存生成的密钥。再次使用这份数据时沿用原密钥。如果所用端口已被占用，先为开发实例另选端口。
+使用 [package.json](package.json) 指定的 Bun 版本，并准备 `openssl`。下面的命令创建独立的开发数据目录，只监听本机。保留生成的密钥；再次使用这份数据时要沿用原密钥。如果端口已被占用，先为开发实例另选端口。
 
 ```bash
+# 1. 安装依赖并构建必要产物
 bun install --frozen-lockfile
 bun run build
 
+# 2. 准备独立数据目录、加密密钥和环回监听
 export BUNGEE_DEV_DIR="$(mktemp -d)"
 export BUNGEE_PLUGIN_SECRETS_KEY="$(openssl rand -base64 32)"
 export BUNGEE_CONFIG_DB_PATH="$BUNGEE_DEV_DIR/data/bungee.db"
 export BUNGEE_ACCESS_DB_PATH="$BUNGEE_DEV_DIR/logs/access.db"
 export HOST=127.0.0.1 BUNGEE_MANAGEMENT_HOST=127.0.0.1
+
+# 3. 初始化开发实例的配置库
 bun packages/core/src/main.ts --initialize-config "$BUNGEE_CONFIG_DB_PATH"
+
+# 4. 启动开发服务（前台运行）
 bun run dev
 ```
 
-### 监听、访问与存储
+### 启动后做什么
 
-- 在 `http://127.0.0.1:8089/` 打开仪表板。公共代理默认使用 `8088`，不提供管理路由。独立运行时，代理默认监听所有接口，管理监听默认绑定环回；随仓 Compose 配置也默认仅在宿主环回发布管理端口。
-- 管理默认匿名，新路由默认公开。对外开放管理前，启用 [`user-auth`](docs/guides/authentication.md) 并创建或验证管理员。数据面访问由 `key-access` 单独控制；路由是否受保护与每个 Key 获准访问的范围分别配置，撤销最后一个 Key 不会使受保护路由公开。
-- `bungee.db` 保存带修订号的配置，`plugin-state.db` 保存插件状态和加密凭据，`access.db` 保存遥测。CLI 默认把前两者放在 `~/.bungee/data/`，把遥测放在 `~/.bungee/logs/`。备份数据库时也要保留加密密钥。导入导出使用经校验的配置快照，不把 YAML 或 JSON 当作运行时配置文件。详见[存储架构](docs/architecture/storage.md)与[部署指南](docs/guides/deployment.md)。
+1. **打开管理界面。** 默认访问 `http://127.0.0.1:8089/`，新实例默认无需登录。代理端口 `8088` 只转发业务流量，不提供管理界面；默认对外监听，请先在可信环境中试用。
+2. **创建并验证第一条路由。** 在「网关管理 → 路由管理」新增路由（例如 `/demo`），选择一个 Bungee 已能访问的 HTTP 上游。保存后等配置发布生效，再访问 `http://127.0.0.1:8088/demo`，与直接访问上游的预期响应核对。页面操作详见[管理界面指南](docs/guides/dashboard.md#配置路由与服务)。
+3. **对外开放前设置访问控制。** 在「插件管理」启用 [`user-auth`](docs/guides/authentication.md) 并创建或验证管理员。需要用 API Key 保护代理路由时，单独启用 `key-access`，分别设置路由保护和 Key 授权；撤销最后一个 Key 不会使路由公开。
+
+**备份提醒：** `bungee.db` 保存配置，`plugin-state.db` 保存插件状态和加密凭据，`access.db` 保存观测数据。备份数据库时须保留匹配的加密密钥；配置快照不能代替[完整备份](docs/guides/deployment.md#备份与恢复)。库的职责与路径见[存储架构](docs/architecture/storage.md)。
 
 ## 界面展示
 
