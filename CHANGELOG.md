@@ -1,3 +1,10 @@
+## [6.36.4](https://github.com/jeffusion/bungee/compare/v6.36.3...v6.36.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** 串行化观测 Worker 关闭顺序并复用主观测数据库连接 ([91dc560](https://github.com/jeffusion/bungee/commit/91dc5603371801023037286f8288d14fad95e168))
+
 ## [6.36.3](https://github.com/jeffusion/bungee/compare/v6.36.2...v6.36.3) (2026-12-23)
 
 
