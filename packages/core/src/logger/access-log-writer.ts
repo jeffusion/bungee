@@ -90,7 +90,7 @@ export class AccessLogWriter {
   private projected = new Set<string>();
   private correctionCursor = '';
   private correctionsPending = false;
-  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = 4096, private readonly kernelBootId?: string) {
+  constructor(databaseOrPath: Database | string, private readonly maxQueuedEntries = 4096, private readonly kernelBootId?: string, private readonly ownsDatabase = true) {
     if (typeof databaseOrPath === 'string') fs.mkdirSync(path.dirname(databaseOrPath), { recursive: true });
     this.db = typeof databaseOrPath === 'string' ? new Database(databaseOrPath) : databaseOrPath;
     try {
@@ -99,7 +99,7 @@ export class AccessLogWriter {
       this.db.query('SELECT record_json,result_state,main_request,scope,revision FROM access_logs LIMIT 0').all();
       this.retentionWatermark();
       this.armDeadline();
-    } catch (error) { this.db.close(true); throw error; }
+    } catch (error) { if (this.ownsDatabase) this.db.close(true); throw error; }
   }
   beginRequest(value: LogRequestInit): boolean { return this.enqueue({ kind: 'init', value }); }
   bindObservation(value: LogObservationBinding): boolean { return this.enqueue({ kind: 'binding', value }); }
@@ -607,7 +607,7 @@ export class AccessLogWriter {
     this.closed = true;
     if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
     try { await this.flush(); await Promise.all(this.notifications); }
-    finally { this.db.close(true); }
+    finally { if (this.ownsDatabase) this.db.close(true); }
   }
 }
 let defaultWriter: AccessLogWriter | undefined;

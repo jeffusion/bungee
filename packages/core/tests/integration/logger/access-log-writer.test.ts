@@ -36,6 +36,26 @@ async function fixture(kernelBootId?: string, journal: 'production' | 'delete' =
   return {writer,dbPath,db:writer.getDatabase(),query:new LogQueryService(writer.getDatabase())};
 }
 describe('AccessLogWriter persistent fact reducer', () => {
+  test('closing a writer that borrows a database leaves the connection open', async () => {
+    const root = makeCanonicalTempDir('bungee-access-writer-borrowed'); roots.push(root);
+    const dbPath = join(root, 'access.db');
+    await copyFile(templatePath, dbPath);
+    const database = new Database(dbPath);
+    try {
+      const writer = new AccessLogWriter(database, 4096, undefined, false);
+      await writer.close();
+      expect(database.query('SELECT COUNT(*) AS count FROM access_logs').get()).toEqual({ count: 0 });
+    } finally { database.close(); }
+  });
+  test('failed writer initialization does not close a borrowed database', async () => {
+    const root = makeCanonicalTempDir('bungee-access-writer-borrowed-invalid'); roots.push(root);
+    const database = new Database(join(root, 'invalid.db'));
+    try {
+      expect(() => new AccessLogWriter(database, 4096, undefined, false)).toThrow();
+      database.run('CREATE TABLE external_connection_survived (id INTEGER)');
+      expect(database.query("SELECT name FROM sqlite_master WHERE name='external_connection_survived'").get()).toEqual({ name: 'external_connection_survived' });
+    } finally { database.close(); }
+  });
   test.each([true, false])('hosted operation metadata preserves ingress ownership across init order (metadata first=%s)', async metadataFirst => {
     const {writer,db,query}=await fixture();
     const connectionId=crypto.randomUUID(), operationId=crypto.randomUUID();

@@ -28,6 +28,135 @@ function beginHttp(writer:RequestLogFactWriter,requestId:string,ownerId:string,o
   writer.bindObservation({requestId,ownerId,observationOwnerId});
 }
 
+test.each(['endRequestLogOwner', 'close'] as const)('master stats waits for cleanup exit before %s', async operation => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-observe-close-order-'));
+  const script = join(root, 'gated-close-worker.ts');
+  const events: string[] = [];
+  const workers: Worker[] = [];
+  let resolveCleanupClose!: () => void;
+  const cleanupCloseGate = new Promise<void>(resolve => { resolveCleanupClose = resolve; });
+  let resolveCleanupClosePosted!: () => void;
+  const cleanupClosePosted = new Promise<void>(resolve => { resolveCleanupClosePosted = resolve; });
+  const NativeWorker = globalThis.Worker;
+  globalThis.Worker = class extends NativeWorker {
+    constructor(...args: ConstructorParameters<typeof NativeWorker>) {
+      super(...args);
+      if (workers.push(this) === 2) this.addEventListener('close', () => events.push('cleanup:exit'));
+    }
+  };
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  let gate: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    gate = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === '/cleanup-close-wait') {
+        resolveCleanupClosePosted();
+        await cleanupCloseGate;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === '/event') events.push(url.searchParams.get('name')!);
+      return new Response(null, { status: 204 });
+    } });
+    const eventUrl = new URL('/event?name=', gate.url).href;
+    await writeFile(script, `
+      let cleanup = false;
+      onmessage = async ({ data: { id, method } }) => {
+        if (method === 'openCleanup') cleanup = true;
+        if (cleanup && method === 'close') {
+          await fetch(${JSON.stringify(new URL('/cleanup-close-wait', gate.url).href)});
+          await fetch(${JSON.stringify(eventUrl)} + 'cleanup:close-ack');
+          postMessage({ id, value: null });
+          return;
+        }
+        if (method === 'close' || method === 'endRequestLogOwner') {
+          await fetch(${JSON.stringify(eventUrl)} + method);
+          postMessage({ id, value: null });
+        } else if (method === 'open' || method === 'openCleanup' || method === 'startCleanup') postMessage({ id, value: null });
+        else throw new Error('unexpected request: ' + method);
+      };
+      postMessage({ type: 'ready' });
+    `);
+    stats = await createAsyncMasterStats('/unused', { workerUrl: new URL(`file://${script}`) });
+    await stats.startCleanup!();
+    if (operation === 'endRequestLogOwner') stats.stopCleanup!();
+    const completion = operation === 'close'
+      ? stats.close()
+      : stats.endRequestLogOwner!({ ownerId: 'worker:boot', endedAt: Date.now(), reason: 'process_exit' });
+    await cleanupClosePosted;
+    expect(events).toEqual([]);
+    resolveCleanupClose();
+    await completion;
+    expect(events).toEqual(['cleanup:close-ack', 'cleanup:exit', operation]);
+    if (operation === 'endRequestLogOwner') await stats.close();
+  } finally {
+    resolveCleanupClose();
+    await gate?.stop(true);
+    globalThis.Worker = NativeWorker;
+    for (const worker of workers) NativeWorker.prototype.terminate.call(worker);
+    await stats?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('migration resolves or rejects only after its Worker exits', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-migration-exit-'));
+  const workers: Worker[] = [];
+  const exited: boolean[] = [];
+  const NativeWorker = globalThis.Worker;
+  globalThis.Worker = class extends NativeWorker {
+    constructor(...args: ConstructorParameters<typeof NativeWorker>) {
+      super(...args);
+      const index = workers.push(this) - 1;
+      exited[index] = false;
+      this.addEventListener('close', () => { exited[index] = true; });
+    }
+  };
+  try {
+    const successful = join(root, 'migration-success.ts');
+    await writeFile(successful, `onmessage=({data:{id,method}})=>{if(method!=='migrate')throw Error('unexpected');postMessage({id,value:null});};postMessage({type:'ready'});`);
+    await migrateAccessDatabaseAsync(join(root, 'unused.db'), new URL(`file://${successful}`));
+    expect(exited[0]).toBe(true);
+
+    const failed = join(root, 'migration-failure.ts');
+    await writeFile(failed, `onmessage=({data:{id,method}})=>{if(method!=='migrate')throw Error('unexpected');postMessage({id,error:{message:'migration failed'}});};postMessage({type:'ready'});`);
+    await expect(migrateAccessDatabaseAsync(join(root, 'unused.db'), new URL(`file://${failed}`))).rejects.toThrow('migration failed');
+    expect(exited[1]).toBe(true);
+  } finally {
+    globalThis.Worker = NativeWorker;
+    for (const worker of workers) NativeWorker.prototype.terminate.call(worker);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('DELETE journal observation closes its cleanup and shared writer connections in order', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bungee-observe-delete-'));
+  const path = join(root, 'access.db');
+  let stats: Awaited<ReturnType<typeof createAsyncMasterStats>> | undefined;
+  try {
+    await copyFile(templateDb, path);
+    const database = new Database(path);
+    try { database.run('PRAGMA journal_mode = DELETE'); } finally { database.close(); }
+    const writer = await createAsyncAccessLog(path, root, { fileStorage: false });
+    beginHttp(writer, 'delete-close-request', 'ingress:boot', 'worker:boot');
+    await writer.close();
+    stats = await createAsyncMasterStats(path);
+    await stats.startCleanup!();
+    expect((await stats.handle(new Request('http://localhost/api/stats'))).status).toBe(200);
+    stats.stopCleanup!();
+    await stats.endRequestLogOwner!({ ownerId: 'worker:boot', endedAt: Date.now(), reason: 'process_exit' });
+    await stats.close();
+    stats = undefined;
+    const verify = new Database(path, { readonly: true });
+    try {
+      expect(verify.query('SELECT owner_id FROM request_log_owner_ends WHERE owner_id=?').get('worker:boot')).toEqual({ owner_id: 'worker:boot' });
+    } finally { verify.close(); }
+    expect(['-journal', '-wal', '-shm'].some(suffix => existsSync(path + suffix))).toBe(false);
+  } finally {
+    await stats?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('the token-stats adapter prices attempts through the real observation Worker without writing back',async()=>{
   const root=await mkdtemp(join(tmpdir(),'bungee-observe-token-'));const path=join(root,'access.db');
   let stats:Awaited<ReturnType<typeof createAsyncMasterStats>>|undefined;
