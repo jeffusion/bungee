@@ -1,10 +1,10 @@
 const MAX_DEPTH = 5;
 const MAX_ERRORS = 8;
 const MAX_TEXT = 512;
-const SENSITIVE_KEYS = '(?:access_token|refresh_token|accessToken|refreshToken|authorization|api_key|apiKey|password|cookie|set-cookie|shutdown_secret|shutdownSecret|secret)';
+const SENSITIVE_KEYS = '(?:access_token|refresh_token|accessToken|refreshToken|id_token|idToken|authorization|api_key|apiKey|api-key|x-api-key|password|cookie|set-cookie|shutdown_secret|shutdownSecret|secret)';
 const SENSITIVE_ASSIGNMENT = new RegExp(
   `((?<![A-Za-z0-9_-])(?:["']${SENSITIVE_KEYS}["']|${SENSITIVE_KEYS})\\s*[:=]\\s*)` +
-  `("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s&,;}]+)`,
+  `("(?:\\\\.|[^"\\\\])*(?:"|$)|'(?:\\\\.|[^'\\\\])*(?:'|$)|[^\\s&,;}]+)`,
   'gi',
 );
 
@@ -18,13 +18,14 @@ export type SafeErrorChain = {
 };
 
 function redact(value: string): string {
-  return value.slice(0, MAX_TEXT)
-    .replace(/\bBearer\s+[^\s"'&,;}]+/gi, 'Bearer [REDACTED]')
+  return value.slice(0, 16_384)
+    .replace(/\b(Bearer|Basic)\s+[^\s"'&,;}]+/gi, '$1 [REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)+|eyJ[A-Za-z0-9_-]{16,})/g, '[REDACTED]')
     .replace(SENSITIVE_ASSIGNMENT, (_match, prefix: string, rawValue: string) => {
-      const quote = rawValue[0] === rawValue.at(-1) && (rawValue[0] === '"' || rawValue[0] === "'")
-        ? rawValue[0] : '';
+      const quote = rawValue[0] === '"' || rawValue[0] === "'" ? rawValue[0] : '';
       return `${prefix}${quote}[REDACTED]${quote}`;
-    });
+    })
+    .slice(0, MAX_TEXT);
 }
 
 function safeCode(value: unknown): string | undefined {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { createServer, type Socket } from 'node:net';
 import { createWebSocketBridge, type WebSocketBridge, type WebSocketBridgeOptions, type WebSocketResponsesRequestOptions } from '../../../src/websocket';
 import { NativeResponsesConnection, type NativeResponsesTurn } from '../../../src/websocket/transport';
 
@@ -39,13 +40,14 @@ const terminal = (type = 'response.completed') => ({ type, response: { object:'r
 const sse = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 
 /** Native TCP fixture lets tests violate the handshake/frame protocol deliberately. */
-function rawUpstream(onHandshake: (socket: Bun.Socket<{ headers: string; upgraded: boolean }>, accept: string) => void) {
+function rawUpstream(onHandshake: (socket: Bun.Socket<{ headers: string; upgraded: boolean }>, accept: string) => void,
+  onData?: (socket: Bun.Socket<{ headers: string; upgraded: boolean }>, data: Buffer) => void) {
   const peers = new Set<Bun.Socket<{ headers: string; upgraded: boolean }>>();
   const listener = Bun.listen<{ headers: string; upgraded: boolean }>({
     hostname: '127.0.0.1', port: 0, socket: {
       open(socket) { socket.data = { headers: '', upgraded: false }; peers.add(socket); },
       data(socket, data) {
-        if (socket.data.upgraded) return;
+        if (socket.data.upgraded) { onData?.(socket, data); return; }
         socket.data.headers += data.toString();
         if (!socket.data.headers.includes('\r\n\r\n')) return;
         const key = /sec-websocket-key:\s*([^\r\n]+)/i.exec(socket.data.headers)?.[1];
@@ -311,6 +313,209 @@ const incomplete = (id: string, reason: string) => ({ type: 'response.incomplete
   response: { object: 'response', id, status: 'incomplete', incomplete_details: { reason }, output: [] } });
 const digestOf = (event: unknown) => createHash('sha256').update(JSON.stringify(event)).digest('hex');
 const INTERRUPT = { type: 'response.interrupt', response_id: 'resp_2', mode: 'discard_partial_items' };
+
+function rawFrames(onFrame: (opcode: number, payload: Buffer) => void): (data: Buffer) => void {
+  let pending = Buffer.alloc(0);
+  return data => {
+    pending = Buffer.concat([pending, data]);
+    while (pending.length >= 2) {
+      const opcode = pending[0]! & 0x0f;
+      const marker = pending[1]! & 0x7f;
+      expect(marker).not.toBe(127);
+      expect(pending[1]! & 0x80).toBe(0x80);
+      const offset = marker === 126 ? 4 : 2;
+      if (pending.length < offset + 4) return;
+      const length = marker === 126 ? pending.readUInt16BE(2) : marker;
+      if (pending.length < offset + 4 + length) return;
+      const payload = Buffer.from(pending.subarray(offset + 4, offset + 4 + length));
+      for (let i = 0; i < length; i++) payload[i] = payload[i]! ^ pending[offset + i % 4]!;
+      pending = pending.subarray(offset + 4 + length);
+      onFrame(opcode, payload);
+    }
+  };
+}
+
+function serverFrame(opcode: number, payload: Buffer): Buffer {
+  const header = payload.length < 126 ? Buffer.from([0x80 | opcode, payload.length])
+    : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 0xff]);
+  return Buffer.concat([header, payload]);
+}
+
+function nativeFixture(gate: WebSocketBridge, url: URL) {
+  const notifications: (import('../../../src/websocket/transport').UpstreamCloseInfo | undefined)[] = [];
+  const connection = new NativeResponsesConnection(gate, info => notifications.push(info));
+  const headers = new Headers({Authorization: 'Bearer fixture'});
+  const signal = new AbortController().signal;
+  const read = async (index: number, previousId?: string) => {
+    const turnId = `turn-${index}`;
+    const id = `resp_${index}`;
+    const body = {model: 'fixture', input: 'test', ...(previousId ? {previous_response_id: previousId} : {})};
+    const response = await connection.request({url, headers, signal, body}, 'scope', {
+      connection, turnId, sourceModel: 'fixture', previousId,
+      reference: previousId ? connection.reference(previousId, 'fixture') : undefined, inboundHeaders: headers,
+    });
+    expect(await response.text()).toBe(sse(openingOf(id)) + sse(completed(id)));
+    return async () => {
+      expect(connection.markHostCompleted(turnId)).toBe(true);
+      await connection.finish(turnId, true, digestOf(completed(id)));
+    };
+  };
+  return {connection, notifications, read};
+}
+
+test('idle keepalive can be disabled and requires a positive integer interval otherwise', () => {
+  expect(bridge({keepaliveIntervalMs: null}).stats.connections).toBe(0);
+  for (const keepaliveIntervalMs of [0, -1, 1.5, NaN]) {
+    expect(() => bridge({keepaliveIntervalMs})).toThrow(/keepaliveIntervalMs/);
+  }
+});
+
+for (const respond of [true, false]) test(`idle keepalive ${respond ? 'preserves a socket that answers ping' : 'invalidates a socket that misses pong'}`, async () => {
+  let handshakes = 0;
+  let pings = 0;
+  const creates: unknown[] = [];
+  const parsers = new WeakMap<object, (data: Buffer) => void>();
+  const url = rawUpstream((socket, accept) => {
+    handshakes++;
+    socket.write(handshake(accept));
+    parsers.set(socket, rawFrames((opcode, payload) => {
+      if (opcode === 9) {
+        pings++;
+        if (respond) socket.write(serverFrame(10, payload));
+      } else if (opcode === 1) {
+        creates.push(JSON.parse(payload.toString()));
+        const id = `resp_${creates.length}`;
+        for (const event of [openingOf(id), completed(id)]) socket.write(serverFrame(1, Buffer.from(JSON.stringify(event))));
+      } else {
+        expect(opcode).toBe(8);
+        socket.write(serverFrame(8, payload));
+        socket.end();
+      }
+    }));
+  }, (socket, data) => parsers.get(socket)!(data));
+  const gate = bridge({keepaliveIntervalMs: 60});
+  const {connection, notifications, read} = nativeFixture(gate, url);
+  try {
+    await (await read(1))();
+    expect(connection.hasReference('resp_1')).toBe(true);
+    if (respond) {
+      await until(() => pings >= 2 || notifications.length > 0);
+      expect(pings).toBeGreaterThanOrEqual(2);
+      expect(notifications).toEqual([]);
+      await (await read(2, 'resp_1'))();
+      expect(handshakes).toBe(1);
+      expect(creates[1]).toMatchObject({type: 'response.create', previous_response_id: 'resp_1'});
+    } else {
+      await until(() => notifications.length > 0);
+      expect(pings).toBe(1);
+      expect(notifications).toEqual([{code: 1001, reason: 'Upstream Responses keepalive timed out'}]);
+      expect(connection.hasReference('resp_1')).toBe(false);
+      await until(() => gate.stats.connections === 0);
+      expect(creates).toHaveLength(1);
+    }
+  } finally { await connection.dispose(); }
+  expect(gate.stats.connections).toBe(0);
+  expect(gate.stats.processBufferedBytes).toBe(0);
+});
+
+test('idle Responses tails preserve valid continuation but invalidate unexpected generation data', async () => {
+  const diagnostics: string[] = [];
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(data => { diagnostics.push(String(data)); return true; });
+  let peer: Bun.ServerWebSocket<unknown> | undefined;
+  let creates = 0;
+  const up = upstream(socket => {
+    peer = socket;
+    const id = `resp_${++creates}`;
+    send(socket, openingOf(id)); send(socket, completed(id));
+  });
+  const gate = bridge();
+  const {connection, notifications, read} = nativeFixture(gate, up.url);
+  const tails = () => diagnostics.filter(line => line.includes('websocket_responses_post_terminal_event')).map(line => JSON.parse(line));
+  try {
+    await (await read(1))();
+    send(peer!, {type: 'responsesapi.websocket_timing', note: 'must-not-leak-tail'});
+    send(peer!, {type: 'response.metadata', note: 'must-not-leak-tail'});
+    send(peer!, {type: 'response.metadata', response_id: 'resp_1', note: 'must-not-leak-tail'});
+    await until(() => tails().length >= 3);
+    expect(tails().map(({eventType, ignored}) => [eventType, ignored])).toEqual([
+      ['responsesapi.websocket_timing', true], ['response.metadata', true], ['response.metadata', true],
+    ]);
+    await (await read(2, 'resp_1'))();
+    expect(up.headers).toHaveLength(1);
+    expect(up.received[1]).toMatchObject({type: 'response.create', previous_response_id: 'resp_1'});
+    send(peer!, {type: 'response.output_text.delta', response_id: 'resp_2', delta: 'must-not-leak-invalid'});
+    await until(() => notifications.length > 0);
+    expect(notifications).toEqual([{code: 1011, reason: 'Responses event after terminal'}]);
+    expect(connection.hasReference('resp_2')).toBe(false);
+    expect(tails().at(-1)).toMatchObject({eventType: 'response.output_text.delta', ignored: false});
+    expect(diagnostics.join('')).not.toContain('must-not-leak-');
+    await until(() => gate.stats.connections === 0);
+  } finally { stderr.mockRestore(); await connection.dispose(); }
+  expect(gate.stats.processBufferedBytes).toBe(0);
+});
+
+test('an upstream close frame invalidates continuation before TCP FIN confirms the close code', async () => {
+  let acknowledged = false;
+  let releaseFin: (() => void) | undefined;
+  const peers = new Set<Socket>();
+  // Keep the server's write half open after the client's FIN until the test releases it.
+  const server = createServer({allowHalfOpen: true}, socket => {
+    peers.add(socket);
+    socket.once('close', () => peers.delete(socket));
+    releaseFin = () => socket.end();
+    const parse = rawFrames((opcode, payload) => {
+      if (opcode === 8) {
+        expect(payload.readUInt16BE(0)).toBe(1012);
+        acknowledged = true;
+        return;
+      }
+      expect(opcode).toBe(1);
+      expect(JSON.parse(payload.toString())).toMatchObject({type: 'response.create', model: 'fixture'});
+      socket.write(Buffer.concat([
+        ...[openingOf('resp_1'), completed('resp_1')].map(event => serverFrame(1, Buffer.from(JSON.stringify(event)))),
+        serverFrame(8, Buffer.concat([Buffer.from([0x03, 0xf4]), Buffer.from('provider private detail')])),
+      ]));
+    });
+    let headers: Buffer | undefined = Buffer.alloc(0);
+    socket.on('data', (data: Buffer) => {
+      if (!headers) { parse(data); return; }
+      headers = Buffer.concat([headers, data]);
+      const end = headers.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const key = /sec-websocket-key:\s*([^\r\n]+)/i.exec(headers.subarray(0, end).toString())?.[1];
+      expect(key).toBeDefined();
+      const accept = createHash('sha1').update(key! + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(handshake(accept));
+      const remaining = headers.subarray(end + 4);
+      headers = undefined;
+      if (remaining.length) parse(remaining);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  cleanups.push(async () => {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected local test listener');
+  const url = new URL(`ws://127.0.0.1:${address.port}`);
+  const gate = bridge({closeTimeoutMs: 1500});
+  const {connection, notifications, read} = nativeFixture(gate, url);
+  try {
+    const finish = await read(1);
+    await until(() => acknowledged);
+    await finish();
+    expect(notifications).toEqual([undefined]);
+    expect(connection.hasReference('resp_1')).toBe(false);
+    releaseFin!();
+    await until(() => notifications.length >= 2 && gate.stats.connections === 0);
+    expect(notifications).toEqual([undefined, {code: 1012, reason: 'Upstream Responses connection closed'}]);
+    expect(gate.stats.processBufferedBytes).toBe(0);
+  } finally { await connection.dispose(); }
+});
 
 /** Drives the persistent connection through scripted turns on one real upstream socket. */
 test('a persistent Responses connection forwards interrupts and keeps references across unfinished terminals', async () => {

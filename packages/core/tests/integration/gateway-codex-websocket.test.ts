@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createServer, type Socket } from 'node:net';
 import { registerRequestLogs, requestLogWriter } from '../helpers/request-log';
 import {afterEach,expect,spyOn,test} from 'bun:test';
 import {ScopedPluginRegistry,setScopedPluginRegistry,getScopedPluginRegistry} from '../../src/scoped-plugin-registry';
@@ -22,10 +24,15 @@ import capturedPreferences from '../../../../tests/fixtures/codex-requests/captu
 const path=new URL('../fixtures/codex-dispatch-plugin.ts',import.meta.url).pathname;
 const previous=getScopedPluginRegistry();afterEach(()=>{setScopedPluginRegistry(previous);setWorkerAdmissionSession(null);});
 async function waitUntil(predicate:()=>boolean){for(let i=0;i<200;i++){if(predicate())return;await Bun.sleep(10);}throw new Error('Timeout');}
-async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDependencies, authenticated=false){
+async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDependencies, authenticated=false, bridgeOptions?: {closeTimeoutMs?: number}){
   const config:any={logging:{body:{enabled:!!logging?.bodyStorage}},routes:[{id:'e',path:'/codex',websocket:{enabled:true},path_rewrite:{'^/codex':''},plugins:[{name:'codex-router',path,options:{models:!bindModels?[]:endpoints.map((endpoint,index)=>({source:`m${index}`,provider:endpoint.provider??'p',model:endpoint.model ?? `m${index}`,capabilityOverrides:endpoint.capabilityOverrides,allowLossyContinuation:endpoint.allowLossyContinuation,target:{type:'route',id:`t${index}`,protocol:endpoint.protocol}}))}}],endpoints:[{target:endpoints[0].target}]},...endpoints.map((endpoint,index)=>({id:`t${index}`,path:`/target${index}`,plugins:endpoint.plugins??[],path_rewrite:{[`^/target${index}`]:''},websocket:{enabled:endpoint.ws===true},endpoints:[{id:`u${index}`,target:endpoint.target}]}))]};
   const registry=new ScopedPluginRegistry(import.meta.dir);expect((await registry.initializeFromConfig(config)).failed).toBe(0);if(logging)registerRequestLogs(registry.getGatewayHooks());setScopedPluginRegistry(registry);
-  const bridge=createWebSocketBridge({closeTimeoutMs:200});const completions=new Set<Promise<void>>();
+  const bridge=createWebSocketBridge({closeTimeoutMs:200,...bridgeOptions});const completions=new Set<Promise<void>>();
+  let serverMessages = 0;
+  const websocket: typeof bridge.websocket = {...bridge.websocket, message(socket, data) {
+    serverMessages++;
+    return bridge.websocket.message!(socket, data);
+  }};
   const transportSecret=authenticated || logging ? generateWorkerTransportSecret() : undefined;
   if(logging && !authenticated)setWorkerAdmissionSession({async admission(operation){
     if(operation==='inspect')return {policyVersion:1,requirements:{}};
@@ -34,7 +41,7 @@ async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDep
     if(operation==='release')return null;
     throw new Error(`Unexpected fixture admission operation: ${operation}`);
   }});
-  const server=Bun.serve({hostname:'127.0.0.1',port:0,websocket:bridge.websocket,async fetch(nativeRequest,server){
+  const server=Bun.serve({hostname:'127.0.0.1',port:0,websocket,async fetch(nativeRequest,server){
     const websocket=isWebSocketUpgradeRequest(nativeRequest);
     let request=nativeRequest;
     if(transportSecret){
@@ -59,7 +66,7 @@ async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDep
   const client=new WebSocket(`ws://127.0.0.1:${server.port}/codex/responses`);const events:any[]=[];
   client.onmessage=event=>events.push(JSON.parse(String(event.data)));
   await new Promise<void>((resolve,reject)=>{client.onopen=()=>resolve();client.onerror=()=>reject(new Error('client connect'));});
-  return {url:`http://127.0.0.1:${server.port}/codex/responses`,client,events,bridge,
+  return {url:`http://127.0.0.1:${server.port}/codex/responses`,client,events,bridge,get serverMessages(){return serverMessages;},
     async terminal(start=0){await waitUntil(()=>events.slice(start).some(e=>['response.completed','response.failed','response.incomplete','error'].includes(e.type)));return events.slice(start);},async close(){client.close();await waitUntil(()=>bridge.stats.connections===0 && completions.size===0);await bridge.stop();server.stop(true);await registry.destroy();}};
 }
 const chat=(text:string)=>[{choices:[{index:0,delta:{content:text},finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:'stop'}]},{choices:[],usage:{prompt_tokens:2,completion_tokens:1}}];
@@ -900,6 +907,152 @@ test('a native WebSocket terminal allows immediate continuation with completed h
       await env.close();
     }
   } finally { upstream.stop(true); }
+});
+
+for (const closeAfterTerminal of [false, true]) test(`native upstream close reaches the hosted client ${closeAfterTerminal ? 'after an idle turn' : 'right after the terminal frame'}`, async () => {
+  let peer: Bun.ServerWebSocket<unknown> | undefined;
+  const calls: unknown[] = [];
+  const response = {id: 'resp_closing', object: 'response', status: 'completed', model: 'm0', output: []};
+  const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request, server) {
+    if (new URL(request.url).pathname === '/responses' && server.upgrade(request)) return;
+    return new Response('Expected /responses WebSocket', {status: 400});
+  }, websocket: {message(socket, raw) {
+    peer = socket;
+    calls.push(JSON.parse(String(raw)));
+    socket.send(JSON.stringify({type: 'response.created', response: {...response, status: 'in_progress'}}));
+    socket.send(JSON.stringify({type: 'response.completed', response}));
+    if (!closeAfterTerminal) socket.close(1012, 'fixture private reason');
+  }}});
+  try {
+    const env = await setup([{protocol: 'responses', target: `http://127.0.0.1:${upstream.port}`, ws: true}], false, {});
+    try {
+      let closed: {code: number; reason: string; eventTypes: string[]} | undefined;
+      env.client.addEventListener('close', event => {
+        closed = {code: event.code, reason: event.reason, eventTypes: env.events.map(frame => frame.type)};
+      }, {once: true});
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'first'}));
+      expect((await env.terminal()).at(-1)).toMatchObject({type: 'response.completed', response});
+      if (closeAfterTerminal) {
+        expect(env.client.readyState).toBe(WebSocket.OPEN);
+        expect(env.bridge.stats.connections).toBe(2);
+        expect(peer).toBeDefined();
+        peer!.close(1012, 'fixture private reason');
+      }
+      await waitUntil(() => closed !== undefined);
+      expect(closed).toEqual({code: 1012, reason: 'Upstream Responses connection closed', eventTypes: ['response.created', 'response.completed']});
+      expect(env.events.at(-1)).toMatchObject({type: 'response.completed', response});
+      expect(calls).toEqual([expect.objectContaining({type: 'response.create', model: 'm0'})]);
+    } finally { await env.close(); }
+  } finally { upstream.stop(true); }
+});
+
+test('a non-reusable native terminal closes only the upstream connection', async () => {
+  const response = {id: 'resp_failed', object: 'response', status: 'failed', model: 'm0', output: []};
+  const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request, server) {
+    if (new URL(request.url).pathname === '/responses' && server.upgrade(request)) return;
+    return new Response('Expected /responses WebSocket', {status: 400});
+  }, websocket: {message(socket, raw) {
+    expect(JSON.parse(String(raw))).toMatchObject({type: 'response.create', model: 'm0'});
+    socket.send(JSON.stringify({type: 'response.created', response: {...response, status: 'in_progress'}}));
+    socket.send(JSON.stringify({type: 'response.failed', response}));
+  }}});
+  try {
+    const env = await setup([{protocol: 'responses', target: `http://127.0.0.1:${upstream.port}`, ws: true}], false, {});
+    try {
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'first'}));
+      expect((await env.terminal()).at(-1)).toMatchObject({type: 'response.failed', response});
+      await waitUntil(() => env.bridge.stats.connections <= 1);
+      expect(env.bridge.stats.connections).toBe(1);
+      expect(env.client.readyState).toBe(WebSocket.OPEN);
+    } finally { await env.close(); }
+  } finally { upstream.stop(true); }
+});
+
+function serverFrame(opcode: number, payload: Buffer): Buffer {
+  const header = payload.length < 126 ? Buffer.from([0x80 | opcode, payload.length])
+    : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 0xff]);
+  return Buffer.concat([header, payload]);
+}
+
+test('a continuation arriving before upstream TCP FIN is not dispatched or rejected as missing history', async () => {
+  const response = {id: 'resp_race', object: 'response', status: 'completed', model: 'm0', output: []};
+  const text = (value: unknown) => serverFrame(1, Buffer.from(JSON.stringify(value)));
+  const detail = Buffer.from('fixture private reason');
+  const close = serverFrame(8, Buffer.concat([Buffer.from([0x03, 0xf4]), detail]));
+  const creates: unknown[] = [];
+  let acknowledged = false;
+  let peer: Socket | undefined;
+  const peers = new Set<Socket>();
+  const upstream = createServer({allowHalfOpen: true}, socket => {
+    peer = socket;
+    peers.add(socket);
+    socket.once('close', () => peers.delete(socket));
+    let upgraded = false;
+    let pending = Buffer.alloc(0);
+    socket.on('data', data => {
+      pending = Buffer.concat([pending, data]);
+      if (!upgraded) {
+        const end = pending.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const request = pending.subarray(0, end).toString();
+        expect(request.startsWith('GET /responses HTTP/1.1\r\n')).toBe(true);
+        const key = /sec-websocket-key:\s*([^\r\n]+)/i.exec(request)?.[1];
+        expect(key).toBeDefined();
+        const accept = createHash('sha1').update(key! + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        pending = pending.subarray(end + 4);
+        upgraded = true;
+      }
+      while (pending.length >= 2) {
+        const opcode = pending[0]! & 0x0f;
+        const marker = pending[1]! & 0x7f;
+        expect(marker).not.toBe(127);
+        expect(pending[1]! & 0x80).toBe(0x80);
+        const offset = marker === 126 ? 4 : 2;
+        if (pending.length < offset + 4) return;
+        const length = marker === 126 ? pending.readUInt16BE(2) : marker;
+        if (pending.length < offset + 4 + length) return;
+        const payload = Buffer.from(pending.subarray(offset + 4, offset + 4 + length));
+        for (let index = 0; index < length; index++) payload[index] = payload[index]! ^ pending[offset + index % 4]!;
+        pending = pending.subarray(offset + 4 + length);
+        if (opcode === 8) { acknowledged = payload.readUInt16BE(0) === 1012; continue; }
+        expect(opcode).toBe(1);
+        creates.push(JSON.parse(payload.toString()));
+        socket.write(Buffer.concat([
+          text({type: 'response.created', response: {...response, status: 'in_progress'}}),
+          text({type: 'response.completed', response}), close,
+        ]));
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    upstream.once('error', reject);
+    upstream.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const address = upstream.address();
+    if (!address || typeof address === 'string') throw new Error('Expected local test listener');
+    const env = await setup([{protocol: 'responses', target: `http://127.0.0.1:${address.port}`, ws: true}], false, {}, false, {closeTimeoutMs: 1500});
+    try {
+      let closed: CloseEvent | undefined;
+      env.client.addEventListener('close', event => { closed = event; }, {once: true});
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'first'}));
+      expect((await env.terminal()).at(-1)).toMatchObject({type: 'response.completed', response});
+      await waitUntil(() => acknowledged);
+      expect(env.client.readyState).toBe(WebSocket.OPEN);
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', previous_response_id: response.id, input: 'next'}));
+      await waitUntil(() => env.serverMessages === 2);
+      expect(env.events.map(frame => frame.type)).toEqual(['response.created', 'response.completed']);
+      peer!.end();
+      await waitUntil(() => closed !== undefined);
+      expect(closed).toMatchObject({code: 1012, reason: 'Upstream Responses connection closed'});
+      expect(env.events.map(frame => frame.type)).toEqual(['response.created', 'response.completed']);
+      expect(creates).toEqual([expect.objectContaining({type: 'response.create', model: 'm0'})]);
+    } finally { await env.close(); }
+  } finally {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()));
+  }
 });
 
 test('response.interrupt reaches a native upstream and only cancels a non-native generation',async()=>{

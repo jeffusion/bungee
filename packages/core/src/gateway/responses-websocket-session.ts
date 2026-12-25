@@ -13,7 +13,7 @@ import type {DispatchRequestPreparationInput} from './contracts';
 import type { RequestLogExecutionMetadata } from './request-log';
 import type { BodySettlementOutcome } from './body-observation-stream';
 import type { LogExecutionCause } from './request-log-contracts';
-import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeResponsesTurn } from '../websocket/transport';
+import { MANAGED_WEBSOCKET_PEER_CLOSED, NativeResponsesConnection, type NativeResponsesTurn, type UpstreamCloseInfo } from '../websocket/transport';
 
 // Connection-scoped continuation state: it lives exactly as long as the client connection.
 interface History {model:string;items:unknown[];bytes:number}
@@ -105,8 +105,28 @@ export class ResponsesWebSocketSession {
   private readonly historyLease=new BodyBufferLease();
   private historyBytes=0;
   private native:NativeResponsesConnection|undefined;
+  private transport: ManagedWebSocketSession | undefined;
+  private sendingTerminal = false;
+  private pendingClose: UpstreamCloseInfo | 'awaiting' | undefined;
+  private disposed = false;
+
+  private handleUpstreamClose(info?: UpstreamCloseInfo): void {
+    if (this.disposed || this.transport?.signal.aborted) return;
+    if (info && (!this.pendingClose || this.pendingClose === 'awaiting')) this.pendingClose = info;
+    else this.pendingClose ??= 'awaiting';
+    this.flushPendingClose();
+  }
+
+  private flushPendingClose(): void {
+    const pending = this.pendingClose;
+    if (this.disposed || !pending || pending === 'awaiting' || this.active || this.sendingTerminal) return;
+    this.pendingClose = undefined;
+    if (this.transport && !this.transport.signal.aborted) this.transport.close(pending.code, pending.reason);
+  }
+
   constructor(private readonly input:GatewayWebSocketInput,private readonly hooks:PluginHooks){}
   async dispose():Promise<void> {
+    this.disposed = true; this.pendingClose = undefined; this.sendingTerminal = false;
     this.active?.abort();
     // Settle every accepted turn against the real transport instead of racing
     // it: a generation still owning an upstream body cannot be dropped silently.
@@ -127,6 +147,9 @@ export class ResponsesWebSocketSession {
     return send({type:'error',status,error:{type,code,message:safe?.message ?? code,...(safe?.param ? {param:safe.param}:{})}},outcome,onQueued);
   }
   onMessage(session:ManagedWebSocketSession,message:WebSocketMessageView,requestId:string,observe?:ObserveResponse,operationId?:string,connectionId?:string,onExecutionMetadata?:(metadata:RequestLogExecutionMetadata)=>void):void|Promise<void> {
+    this.transport = session;
+    this.native?.pollUpstreamClose();
+    if (this.pendingClose || session.signal.aborted) { this.flushPendingClose(); return; }
     const send: SendResponse = (payload, failure, onQueued) => {
       const wire = JSON.stringify(payload);
       const callback = observe || onQueued ? (sequence: number) => {
@@ -308,7 +331,7 @@ export class ResponsesWebSocketSession {
       headers.set('content-type','application/json');headers.set('accept','text/event-stream');
       const request=new Request(this.input.request.url,{method:'POST',headers,body:JSON.stringify(body),signal});
       deriveWorkerRequestIdentity(this.input.request,request,requestId);
-      if(identity)nativeTurn={connection:this.native ??= new NativeResponsesConnection(this.input.bridge),turnId:requestId,
+      if(identity)nativeTurn={connection:this.native ??= new NativeResponsesConnection(this.input.bridge, info => this.handleUpstreamClose(info)),turnId:requestId,
         sourceModel:body.model,previousId:body.previous_response_id,reference:nativeReference,inboundHeaders:new Headers(headers)};
       stage = 'gateway_request';
       gatewayRequested = true;
@@ -395,17 +418,23 @@ export class ResponsesWebSocketSession {
         ? {id, items: [...logicalInput, ...output]} : undefined;
       await settleSource('websocket terminal read');
       stage = 'client_send';
-      await send(terminalEvent, undefined, () => {
-        terminalSent = true;
-        if (terminalDigest !== undefined) {
-          delivered = terminalDigest;
-          completed = !signal.aborted && nativeTurn?.connection.hostCompleted(nativeTurn.turnId) === true;
-        }
-        try {
-          if (terminalHistory) this.remember(terminalHistory.id, body.model, terminalHistory.items);
-        } finally { finishTerminal(); }
-        flushLateControls();
-      });
+      this.sendingTerminal = true;
+      try {
+        await send(terminalEvent, undefined, () => {
+          terminalSent = true;
+          if (terminalDigest !== undefined) {
+            delivered = terminalDigest;
+            completed = !signal.aborted && nativeTurn?.connection.hostCompleted(nativeTurn.turnId) === true;
+          }
+          try {
+            if (terminalHistory) this.remember(terminalHistory.id, body.model, terminalHistory.items);
+          } finally { finishTerminal(); }
+          flushLateControls();
+        });
+      } finally {
+        this.sendingTerminal = false;
+        this.flushPendingClose();
+      }
     }catch(error){
       const innerCause = inner.executionCause;
       const callerCancelled = signal.reason === RESPONSE_CANCELLED || signal.reason === RESPONSE_INTERRUPTED;
@@ -435,6 +464,7 @@ export class ResponsesWebSocketSession {
       lateControls = undefined;
       owning = false;
       releaseActive();
+      this.flushPendingClose();
       outerFinished = true; publish();
     }
   }
