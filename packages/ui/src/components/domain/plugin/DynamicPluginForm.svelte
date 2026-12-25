@@ -1,5 +1,6 @@
 <script lang="ts">
   import { _ } from '$i18n';
+  import ConditionKeyPicker from './ConditionKeyPicker.svelte';
   import { createParser, createFormatter, isVirtualField } from '$utils/field-transform';
   import CollaborationRelayEditor from '$components/domain/codex-router/CollaborationRelayEditor.svelte';
   import CodexModelsEditor from '$components/domain/codex-router/CodexModelsEditor.svelte';
@@ -145,14 +146,14 @@
       }
 
       if (min !== undefined) {
-        const numVal = typeof val === 'number' ? val : (typeof val === 'string' ? val.length : 0);
+        const numVal = typeof val === 'number' ? val : (typeof val === 'string' || Array.isArray(val) ? val.length : 0);
         if (numVal < min) {
           return message || `${$_(field.label)} must be at least ${min}`;
         }
       }
 
       if (max !== undefined) {
-        const numVal = typeof val === 'number' ? val : (typeof val === 'string' ? val.length : 0);
+        const numVal = typeof val === 'number' ? val : (typeof val === 'string' || Array.isArray(val) ? val.length : 0);
         if (numVal > max) {
           return message || `${$_(field.label)} must be at most ${max}`;
         }
@@ -210,7 +211,7 @@
       <div class="space-y-1.5">
         {#if pluginName === 'codex-router' && field.name === 'models'}
           <div class="font-mono text-label uppercase tracking-command text-zinc-400">// {$_(field.label)}</div>
-        {:else if field.type !== 'boolean' && !(pluginName === 'codex-router' && field.name === 'collaborationRelay')}
+        {:else if field.type !== 'boolean' && !(field.type === 'array' && field.items?.type === 'string') && !(pluginName === 'codex-router' && field.name === 'collaborationRelay')}
           <label class="font-mono text-label uppercase tracking-command text-zinc-400 block" for={field.name}>
             // {$_(field.label)}
             {#if field.required}
@@ -268,6 +269,11 @@
             placeholder={$_('common.select')}
             onchange={(v) => { handleChange(field.name, v); handleBlur(field); }}
           />
+
+        {:else if field.type === 'array' && field.items?.type === 'string'}
+          <ConditionKeyPicker {pluginName} label={$_(field.label)} required={field.required}
+            values={Array.isArray(formattedValues[field.name]) ? formattedValues[field.name] : []}
+            onchange={(keys) => { handleChange(field.name, keys); handleBlur(field); }} />
 
         {:else if field.type === 'textarea'}
           <Textarea

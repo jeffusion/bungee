@@ -52,6 +52,7 @@ export interface PluginMetadata {
       execution: 'control';
     }>;
     resourceExtensions?: Array<{resource:string;component:string;path:string}>;
+    conditionCatalog?: string;
     settings?: string;
     nativeSettingsComponent?: string;
   };

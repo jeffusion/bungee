@@ -957,6 +957,10 @@ the resource's plugin section. Neither action uninstalls the plugin.
   and `nx-label-sm` for metadata, not form titles. See the form text roles in §2.3.
 - **Match status colour to canonical meaning:** orange = primary /
   focus, emerald = ok, amber = caution, red = fault, sky = info.
+- **Deliver action feedback via the triggering control or top-right toast.**
+  Use dynamic control feedback (e.g. button icon or pending state) or
+  `toast.show(...)` (`$stores/toast` / `ToastContainer`) for save, delete,
+  copy, and toggle outcomes.
 - **Review affected pages in a real browser.**
   See §8.
 - **Guard every `$_()` call with `$isLoading`.** See §7.
@@ -964,6 +968,9 @@ the resource's plugin section. Neither action uninstalls the plugin.
 
 ### 6.2 ❌ DON'T
 
+- **Don't render in-page feedback elements for action outcomes unless
+  explicitly authorized.** Never insert page-level banners, status strips,
+  or placeholder blocks into the layout to announce action results.
 - **Don't reintroduce cyan / blue / purple as a "second brand colour".**
   The single accent is orange.
 - **Don't use rounded corners.** Default radius is 2px and stays 2px.

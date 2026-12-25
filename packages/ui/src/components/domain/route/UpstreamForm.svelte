@@ -4,6 +4,7 @@
   import { isLoading } from 'svelte-i18n';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import DirectionalModificationEditor from './DirectionalModificationEditor.svelte';
+  import ConditionInput from './ConditionInput.svelte';
   import PluginEditor from '$components/domain/plugin/PluginEditor.svelte';
   import {
     listProviderEndpoints, providerManageHref, resolveProviderEndpoint,
@@ -222,21 +223,16 @@
 
     <!-- Condition -->
     <div class="space-y-1.5">
-      <label class="block space-y-1.5">
-        <span class="nx-label">// {$_('upstream.condition')}</span>
-        <Input
-          type="text"
-          placeholder={$_('upstream.conditionPlaceholder')}
-          value={upstream.condition ?? ''}
-          oninput={(e) => {
-            const condition = (e.target as HTMLInputElement).value;
-            if (condition.trim()) upstream.condition = condition;
-            else delete upstream.condition;
-          }}
-          data-testid="upstream-condition-input"
-        />
-      </label>
-      <span class="font-mono text-2xs uppercase tracking-command text-zinc-500">{$_('upstream.conditionHelp')}</span>
+      <span id="upstream-condition-label" class="nx-label">// {$_('upstream.condition')}</span>
+      <ConditionInput
+        value={upstream.condition ?? ''}
+        testid="upstream-condition-input"
+        ariaLabelledBy="upstream-condition-label"
+        onchange={(condition) => {
+          if (condition.trim()) upstream.condition = condition;
+          else delete upstream.condition;
+        }}
+      />
     </div>
 
     <!-- Disabled toggle -->

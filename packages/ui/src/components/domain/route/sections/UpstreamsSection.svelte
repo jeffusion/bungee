@@ -1,5 +1,6 @@
 <script lang="ts">
   import UpstreamTargetList from './UpstreamTargetList.svelte';
+  import RoutingConditionsNotice from '../RoutingConditionsNotice.svelte';
   import type { Route, Service } from '$api/routes';
   import type { ValidationError } from '$validation';
   import { validateUpstreamSync } from '$validation';
@@ -252,6 +253,7 @@
 
   <UpstreamTargetList bind:owner={route} {services} stateKey={ownerId ?? route._uid ?? ''} searchTerm={upstreamSearchTerm} providerIndex={providerIndex}
     onedit={onEdit} onremove={onRemove} onduplicate={onDuplicate} ontogglestatus={onToggleStatus} onupdateweight={onUpdateWeight} />
+  <RoutingConditionsNotice />
   {#each errors.filter(error => error.field === 'service_references') as error}
     <p role="alert" class="text-red-300 text-sm">{error.message}</p>
   {/each}

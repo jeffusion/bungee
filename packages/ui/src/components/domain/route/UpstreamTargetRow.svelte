@@ -13,6 +13,7 @@
   import RuntimeStatus from '$components/domain/service/RuntimeStatus.svelte';
   import ServiceReferenceStatus from '$components/domain/service/ServiceReferenceStatus.svelte';
   import RelationshipLink from '$components/domain/service/RelationshipLink.svelte';
+  import ConditionInput from './ConditionInput.svelte';
 
   let { target, services, stateKey, providerIndex, onedit, onremove, onduplicate, ontogglestatus, onupdateweight, onreferenceupdate }: {
     target: TargetRow; services: Service[]; stateKey: string; providerIndex?: EndpointProviderIndex;
@@ -28,6 +29,7 @@
   const providerName = $derived($isLoading ? '' : providerEntry
     ? getPluginText(providerEntry.provider.contribution.label, providerEntry.provider.plugin.name, $_) : (providerRef?.plugin ?? ''));
   let expanded = $state(false);
+  const conditionLabelId = $props.id();
 
   function toggle(enabled: boolean) {
     if (target.kind === 'endpoint') ontogglestatus?.();
@@ -71,6 +73,8 @@
       {#if target.kind === 'endpoint'}
         {#if target.endpoint.description}<div class="truncate font-mono text-2xs text-zinc-400" title={target.endpoint.description}>{target.endpoint.description}</div>{/if}
         {#if target.endpoint.condition}<code class="block truncate font-mono text-label text-nexus-300" title={target.endpoint.condition}>{target.endpoint.condition}</code>{/if}
+      {:else if target.reference.condition && !expanded}
+        <code class="block truncate font-mono text-label text-nexus-300" title={target.reference.condition}>{target.reference.condition}</code>
       {/if}
     </div>
     <div class="ml-auto flex shrink-0 items-center gap-3">
@@ -89,7 +93,7 @@
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
           </IconButton>
         {:else}
-          <Button variant="ghost" size="icon-sm" disabled={!service} aria-label={$_('serviceReferences.details')} aria-expanded={expanded} onclick={() => expanded = !expanded}>
+          <Button variant="ghost" size="icon-sm" aria-label={$_('serviceReferences.details')} aria-expanded={expanded} onclick={() => expanded = !expanded}>
             <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 transition-transform {expanded ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
           </Button>
         {/if}
@@ -99,10 +103,26 @@
       </div>
     </div>
   </div>
-  {#if expanded && service}
+  {#if expanded && target.kind === 'service'}
     <div class="border-t border-carbon-600 px-3 py-2 space-y-2 text-xs text-zinc-400" data-testid="service-reference-details">
-      {#each service.endpoints as endpoint}<div class="flex items-center gap-2"><RuntimeStatus stateKey={service._uid ?? ''} upstream={endpoint} /><span class="nx-label-sm">EP</span><span class="font-mono break-all">{endpointDisplayLabel(endpoint, providerIndex)}</span></div>{/each}
-      {#each service.service_references ?? [] as reference}<div class="flex items-center gap-2"><ServiceReferenceStatus {reference} {services} /><span class="nx-label-sm">SVC</span><span class="break-all">{services.find(item => item._uid === reference.service_id)?.name ?? reference.service_id}</span></div>{/each}
+      <div class="space-y-1">
+        <span id={`${conditionLabelId}-condition`} class="nx-field-label">{$_('serviceReferences.condition')}</span>
+        <ConditionInput
+          value={target.reference.condition ?? ''}
+          testid="service-reference-condition-input"
+          ariaLabelledBy={`${conditionLabelId}-condition`}
+          onchange={(condition) => {
+            const next = { ...target.reference };
+            if (condition.trim()) next.condition = condition;
+            else delete next.condition;
+            onreferenceupdate(next);
+          }}
+        />
+      </div>
+      {#if service}
+        {#each service.endpoints as endpoint}<div class="flex items-center gap-2"><RuntimeStatus stateKey={service._uid ?? ''} upstream={endpoint} /><span class="nx-label-sm">EP</span><span class="font-mono break-all">{endpointDisplayLabel(endpoint, providerIndex)}</span></div>{/each}
+        {#each service.service_references ?? [] as reference}<div class="flex items-center gap-2"><ServiceReferenceStatus {reference} {services} /><span class="nx-label-sm">SVC</span><span class="break-all">{services.find(item => item._uid === reference.service_id)?.name ?? reference.service_id}</span></div>{/each}
+      {/if}
     </div>
   {/if}
 </div>

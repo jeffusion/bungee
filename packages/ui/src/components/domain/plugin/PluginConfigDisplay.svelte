@@ -158,6 +158,7 @@
    * 根据字段类型格式化显示值
    */
   function formatFieldValue(field: any, value: any): string {
+    if (Array.isArray(value) && value.every(item => typeof item === 'string')) return value.join(', ');
     if (pluginName === 'codex-router' && field.name === 'models') {
       return displayModelBindings(value, displayTarget, mode => translate(mode === 'add' ? 'editor.addModel' : 'editor.replaceModel'));
     }
