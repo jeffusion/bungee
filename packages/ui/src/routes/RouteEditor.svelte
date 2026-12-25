@@ -596,7 +596,6 @@
               <div class="space-y-3" data-testid="route-websocket-setting">
                 <BSwitch checked={route.websocket?.enabled ?? false} onchange={(enabled) => (route.websocket = { enabled })} label={$_('routeEditor.enableWebsocket')} />
                 <p class="text-xs text-zinc-500">{$_('routeEditor.websocketHelp')}</p>
-                <p class="text-xs text-zinc-500">{$_('routeEditor.websocketBudgetHelp')}</p>
               </div>
             </PanelCard>
             <PanelCard title={$_('routeEditor.timeoutSettings')} tag="TO-01">
