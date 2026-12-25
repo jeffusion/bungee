@@ -21,9 +21,10 @@ export const WEBSOCKET_BRIDGE_DEFAULTS = Object.freeze({
   maxFragments: 1024,
   maxRejectedBodyBytes: 64 * 1024,
   closeTimeoutMs: 1000,
+  keepaliveIntervalMs: 30_000 as number | null,
 });
 
-type Limits = { [K in keyof typeof WEBSOCKET_BRIDGE_DEFAULTS]: K extends 'maxConnections' | 'maxHandshakes' ? number | null : number };
+type Limits = { [K in keyof typeof WEBSOCKET_BRIDGE_DEFAULTS]: K extends 'maxConnections' | 'maxHandshakes' | 'keepaliveIntervalMs' ? number | null : number };
 export type WebSocketBridgeOptions = Partial<Limits> & {
   /** Ingress reads the active admission policy for each new client connection. */
   readonly connectionLimit?: () => number | null;
@@ -164,11 +165,28 @@ function transportDiagnostic(event: 'websocket_message_too_large' | 'websocket_a
   } catch { /* Diagnostics never own transport. */ }
 }
 
+export interface UpstreamCloseInfo {
+  readonly code: number;
+  readonly reason: string;
+}
+const UPSTREAM_RESPONSES_CLOSED = 'Upstream Responses connection closed';
+const UPSTREAM_RESPONSES_KEEPALIVE_TIMEOUT = 'Upstream Responses keepalive timed out';
+const UPSTREAM_RESPONSES_INVALID_TAIL = 'Responses event after terminal';
+
+function responsesDiagnostic(event: 'websocket_responses_upstream_closed' | 'websocket_responses_post_terminal_event',
+  fields: { closeCode: number; stage: 'handshake' | 'active_stream' | 'idle' } | { eventType: string; ignored: boolean }): void {
+  const role = process.env.BUNGEE_ROLE;
+  try {
+    process.stderr.write(`${JSON.stringify({ event, level: 'warn', timestamp: new Date().toISOString(),
+      role: role === 'ingress' || role === 'worker' ? role : 'standalone', pid: process.pid, ...fields })}\n`);
+  } catch { /* Diagnostics never own transport. */ }
+}
+
 function resolveLimits(options: WebSocketBridgeOptions): Limits {
   const { connectionLimit: _connectionLimit, messageLimit: _messageLimit, onNativeLimitsChanged: _onNativeLimitsChanged, ...overrides } = options;
   const limits = { ...WEBSOCKET_BRIDGE_DEFAULTS, ...overrides } as Limits;
   for (const [name, value] of Object.entries(limits)) {
-    if (value === null && (name === 'maxConnections' || name === 'maxHandshakes')) continue;
+    if (value === null && (name === 'maxConnections' || name === 'maxHandshakes' || name === 'keepaliveIntervalMs')) continue;
     if (!Number.isSafeInteger(value) || value === null || value <= 0
       || value > (name === 'maxBufferedBytes' || name === 'maxTotalBufferedBytes' ? Number.MAX_SAFE_INTEGER : 0x7fffffff)) {
       throw new TypeError(`Invalid WebSocket bridge limit: ${name}`);
@@ -371,7 +389,7 @@ export class WebSocketBridge {
   }
 
   /** @internal Core-owned lifetime; ordinary callers still get one-shot sessions. */
-  openResponses(options: WebSocketResponsesRequestOptions, persistent = false): ResponsesSession | Response {
+  openResponses(options: WebSocketResponsesRequestOptions, persistent = false, onUpstreamClose?: (info: UpstreamCloseInfo) => void): ResponsesSession | Response {
     if (!this.#accepting) return new Response('WebSocket bridge is stopping', { status: 503 });
     const capacityRejection = this.#capacityRejection('requestResponses');
     if (capacityRejection) return capacityRejection;
@@ -392,7 +410,7 @@ export class WebSocketBridge {
       return new Response('WebSocket Responses request too large', { status: 413 });
     }
     this.refreshMessagePolicy();
-    const session = new ResponsesSession(this, options, url, message, persistent);
+    const session = new ResponsesSession(this, options, url, message, persistent, onUpstreamClose);
     this.#sessions.set(session.token, session); PROCESS_SESSIONS.add(session); this.#handshakes++;
     return session;
   }
@@ -467,6 +485,8 @@ export interface NativeResponsesTurn {
 
 export class NativeResponsesConnection {
   #session: ResponsesSession | undefined;
+  readonly #closingSessions = new Set<ResponsesSession>();
+  readonly #resettingSessions = new Set<ResponsesSession>();
   #profile: string | undefined;
   #references = new Map<string, { token: object; model: string; session: ResponsesSession }>();
   #turn: string | undefined;
@@ -475,7 +495,37 @@ export class NativeResponsesConnection {
   #unchanged = true;
   #hostCompleted = false;
 
-  constructor(private readonly bridge: WebSocketBridge) {}
+  constructor(private readonly bridge: WebSocketBridge, private readonly onUpstreamClose?: (info?: UpstreamCloseInfo) => void) {}
+
+  /** A missing close info blocks new turns pending native confirmation. */
+  pollUpstreamClose(): boolean {
+    if (this.#disposed || this.#turn !== undefined || !this.#references.size || !this.#session?.upstreamClosing) return false;
+    this.#detachClosingSession(this.#session);
+    return true;
+  }
+
+  #detachClosingSession(session: ResponsesSession): void {
+    this.#references.clear(); this.#profile = undefined;
+    this.#session = undefined;
+    this.#closingSessions.add(session);
+    observe(() => this.onUpstreamClose?.(session.upstreamClose));
+    void session.awaitUpstreamClose().finally(() => this.#closingSessions.delete(session));
+  }
+
+  #handleSessionUpstreamClose(session: ResponsesSession, info: UpstreamCloseInfo): void {
+    if (this.#disposed) return;
+    if (this.#closingSessions.has(session)) {
+      observe(() => this.onUpstreamClose?.(info));
+      return;
+    }
+    if (this.#session !== session || this.#turn !== undefined) return;
+    const hadReferences = this.#references.size > 0;
+    this.#references.clear(); this.#profile = undefined; this.#session = undefined;
+    // Locally detected invalidation may notify before native close confirmation.
+    this.#closingSessions.add(session);
+    void session.awaitUpstreamClose().finally(() => this.#closingSessions.delete(session));
+    if (hadReferences) observe(() => this.onUpstreamClose?.(info));
+  }
   ownsTurn(turnId: string): boolean { return this.#turn === turnId; }
   disqualify(turnId: string): void { if (this.ownsTurn(turnId)) this.#unchanged = false; }
   hasReference(id: string): boolean { return this.#references.has(id); }
@@ -539,7 +589,9 @@ export class NativeResponsesConnection {
   }
 
   #start(options: WebSocketResponsesRequestOptions, profile: string): Promise<Response> {
-    const session = this.bridge.openResponses(options, true);
+    const session = this.bridge.openResponses(options, true, info => {
+      if (!(session instanceof Response)) this.#handleSessionUpstreamClose(session, info);
+    });
     if (session instanceof Response) return Promise.resolve(session);
     this.#session = session; this.#profile = profile;
     session.start();
@@ -566,6 +618,11 @@ export class NativeResponsesConnection {
       }
       return;
     }
+    if (!this.#disposed && successful && this.#hostCompleted && this.#unchanged && delivered
+      && session?.upstreamClosing && (this.#references.size > 0 || session.hasClosingProof(delivered))) {
+      this.#detachClosingSession(session);
+      return;
+    }
     // A delivered completion releases the turn, not the still-tracked closing socket.
     const closed = this.reset();
     if (!delivered) await closed;
@@ -575,14 +632,24 @@ export class NativeResponsesConnection {
     this.#references.clear(); this.#profile = undefined;
     const session = this.#session;
     if (!session) return;
-    session.close(1000, 'Responses connection disposed');
-    await session.closed;
-    if (this.#session === session) this.#session = undefined;
+    this.#session = undefined;
+    this.#resettingSessions.add(session);
+    try {
+      session.close(1000, 'Responses connection disposed');
+      await session.closed;
+    } finally {
+      this.#resettingSessions.delete(session);
+    }
   }
 
   async dispose(): Promise<void> {
     this.#disposed = true;
     await this.reset();
+    while (this.#closingSessions.size > 0 || this.#resettingSessions.size > 0) {
+      const pending = [...this.#closingSessions, ...this.#resettingSessions];
+      for (const session of pending) session.close(1000, 'Responses connection disposed');
+      await Promise.allSettled(pending.map(session => session.closed));
+    }
   }
 }
 
@@ -607,6 +674,12 @@ class ResponsesSession implements TransportSession {
   #demand = false;
   #terminal = false;
   #terminalError = false;
+  #localReset = false;
+  #awaitingUpstreamClose = false;
+  #upstreamClose: UpstreamCloseInfo | undefined;
+  #notifiedUpstreamClose = false;
+  #keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  #awaitingPong = false;
   #responseId: string | undefined;
   readonly #responseIds = new Set<string>();
   #responseIdBytes = 0;
@@ -626,13 +699,15 @@ class ResponsesSession implements TransportSession {
   #closeTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #abort: () => void;
 
-  constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string, private readonly persistent = false) {
+  constructor(bridge: WebSocketBridge, options: WebSocketResponsesRequestOptions, url: URL, message: string,
+    private readonly persistent = false, private readonly onUpstreamClose?: (info: UpstreamCloseInfo) => void) {
     this.#bridge = bridge; this.#limits = bridge.sessionLimits(); this.#options = { headers: new Headers(options.headers), signal: options.signal,
       onExecution: options.onExecution, onDispatch: options.onDispatch, onMessage: options.onMessage, onHandshakeRejected: options.onHandshakeRejected, onControl: options.onControl, onTransfer: options.onTransfer };
     this.#onLateControl = options.onLateControl;
     this.#url = url; this.#message = message; this.#pendingBytes = Buffer.byteLength(message) + 14;
     this.response = new Promise((resolve) => { this.#resolve = resolve; });
     this.#abort = () => {
+      if (!this.upstreamClosing) this.#localReset = true;
       if (!this.#handshakeFinished) this.cancelHandshake(499, 'WebSocket request cancelled');
       else {
         if (this.persistent) this.#resolve(new Response('WebSocket request cancelled', { status: 499 }));
@@ -648,6 +723,64 @@ class ResponsesSession implements TransportSession {
   get proof(): { id: string; digest: string } | undefined { return this.live && this.#consumed ? this.#proof : undefined; }
   get reusableDigest(): string | undefined { return this.live && this.#consumed ? this.#reusableDigest : undefined; }
 
+  hasClosingProof(digest: string): boolean {
+    return this.#consumed && this.#reusableDigest === digest && this.upstreamClosing;
+  }
+
+  get upstreamClose(): UpstreamCloseInfo | undefined { return this.#upstreamClose; }
+  get upstreamClosing(): boolean {
+    return !this.#localReset && !this.#terminalError && this.#handshakeFinished
+      && (this.#upstreamClose !== undefined || this.#awaitingUpstreamClose || this.#gone
+        || (this.#socket !== undefined && this.#socket.readyState !== WebSocket.OPEN));
+  }
+
+  awaitUpstreamClose(): Promise<void> {
+    this.#awaitingUpstreamClose = true;
+    this.#stopKeepalive();
+    if (!this.#closeTimer && !this.#finished && !this.#gone) {
+      this.#closeTimer = setTimeout(() => this.#terminateNative(), this.#limits.closeTimeoutMs);
+      this.#closeTimer.unref?.();
+    }
+    if (!this.#gone) {
+      try { this.#socket?.resume(); } catch { /* wait for native close */ }
+    }
+    return this.closed;
+  }
+
+  #recordUpstreamClose(code: number, reason: string): void {
+    this.#upstreamClose ??= Object.freeze({ code: code === 1006 ? 1001 : wireCloseCode(code), reason });
+  }
+
+  #notifyUpstreamClose(): void {
+    const info = this.#upstreamClose;
+    if (!this.persistent || !info || this.#notifiedUpstreamClose) return;
+    this.#notifiedUpstreamClose = true;
+    observe(() => this.onUpstreamClose?.(info));
+  }
+
+  #stopKeepalive(): void {
+    if (this.#keepaliveTimer) clearInterval(this.#keepaliveTimer);
+    this.#keepaliveTimer = undefined;
+    this.#awaitingPong = false;
+  }
+
+  #startKeepalive(): void {
+    this.#stopKeepalive();
+    const interval = this.#limits.keepaliveIntervalMs;
+    if (!this.persistent || interval === null || !this.live) return;
+    this.#keepaliveTimer = setInterval(() => {
+      if (!this.live || !this.#socket) { this.#stopKeepalive(); return; }
+      if (!this.#awaitingPong) {
+        this.#awaitingPong = true;
+        try { this.#socket.ping(); return; } catch { /* Treat a failed ping as loss of liveness. */ }
+      }
+      this.#recordUpstreamClose(1001, UPSTREAM_RESPONSES_KEEPALIVE_TIMEOUT);
+      this.#beginClose(1001, UPSTREAM_RESPONSES_KEEPALIVE_TIMEOUT);
+      this.#notifyUpstreamClose();
+    }, interval);
+    this.#keepaliveTimer.unref?.();
+  }
+
   /** Detach the completed turn's cancellation before retaining an idle socket. */
   finish(digest: string): boolean {
     if (!this.persistent || this.reusableDigest !== digest) return false;
@@ -658,6 +791,7 @@ class ResponsesSession implements TransportSession {
     this.#controller = undefined;
     this.#resolve = () => {};
     this.#socket?.resume();
+    this.#startKeepalive();
     return true;
   }
 
@@ -683,6 +817,7 @@ class ResponsesSession implements TransportSession {
     if (!this.live || !this.#consumed || !this.#reusableDigest || options.signal.aborted) throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
     const message = JSON.stringify({ ...options.body, type: 'response.create' });
     if (Buffer.byteLength(message) > this.#limits.maxMessageBytes) throw new DataAdmissionError(413, 'request_body_too_large');
+    this.#stopKeepalive();
     this.#options = options;
     this.#reused = true;
     this.#onLateControl = options.onLateControl ?? this.#onLateControl;
@@ -716,6 +851,7 @@ class ResponsesSession implements TransportSession {
       });
       socket.on('unexpected-response', (_request, response) => this.#rejected(response));
       socket.on('open', () => this.#open());
+      socket.on('pong', () => { this.#awaitingPong = false; });
       socket.on('message', (data, binary) => {
         if (this.#closing) return;
         if (binary) { this.#fail('Binary WebSocket Responses message'); return; }
@@ -729,10 +865,17 @@ class ResponsesSession implements TransportSession {
       });
       socket.on('close', (code) => {
         if (code === 1006 && !this.#closing) transportDiagnostic('websocket_abnormal_close', 'upstream', this.#limits.maxMessageBytes);
+        const stage = !this.#handshakeFinished ? 'handshake' : !this.#terminal && !this.#streamDone ? 'active_stream' : 'idle';
+        if (!this.#localReset && !this.#terminalError && (this.persistent || stage === 'active_stream')) {
+          responsesDiagnostic('websocket_responses_upstream_closed', { closeCode: code, stage });
+          if (this.persistent && this.#handshakeFinished) this.#recordUpstreamClose(code, UPSTREAM_RESPONSES_CLOSED);
+        }
+        this.#stopKeepalive();
         this.#gone = true;
         if (!this.#handshakeFinished) this.cancelHandshake(502, 'WebSocket upstream closed before upgrade');
         else if (!this.#terminal && !this.#streamDone) this.#fail('WebSocket Responses stream truncated before terminal event');
         this.refreshBuffered(); this.#maybeFinish();
+        this.#notifyUpstreamClose();
       });
       if (this.#options.signal.aborted) this.#abort();
     } catch {
@@ -773,7 +916,10 @@ class ResponsesSession implements TransportSession {
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => { this.#controller = controller; },
       pull: () => this.#pull(),
-      cancel: () => { this.#streamDone = true; this.#discard(); this.#beginClose(1000, 'Response consumer cancelled'); this.#maybeFinish(); },
+      cancel: () => {
+        if (!this.upstreamClosing) this.#localReset = true;
+        this.#streamDone = true; this.#discard(); this.#beginClose(1000, 'Response consumer cancelled'); this.#maybeFinish();
+      },
     }, { highWaterMark: 0 });
     const response = new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } });
     if (this.#handshakeFinished) this.#resolve(response);
@@ -823,8 +969,6 @@ class ResponsesSession implements TransportSession {
         || (metadata && responseId !== undefined && !associated)) {
         this.#fail('Invalid Responses event'); return;
       }
-      // There is no idle SSE consumer: connection metadata must not spill into the next turn.
-      if (this.#terminal && metadata) return;
       // The client may keep the turn open until the interruption is acknowledged, even after its terminal event.
       if (this.#terminal && interruptControl && this.#interruptSent
         && (!responseId || responseId === this.#responseId || responseId === this.#lastInterruptedResponseId)) {
@@ -833,8 +977,16 @@ class ResponsesSession implements TransportSession {
         return;
       }
       if (this.#terminal) {
+        const responseMetadata = type === 'response.metadata' && response === undefined && event.item === undefined
+          && event.delta === undefined && event.output_index === undefined && event.content_index === undefined
+          && event.error === undefined && event.status === undefined && (responseId === undefined || associated);
+        const ignored = metadata || notification || responseMetadata;
+        responsesDiagnostic('websocket_responses_post_terminal_event', { eventType: type.slice(0, 128), ignored });
+        if (ignored) return;
         this.#proof = undefined; this.#reusableDigest = undefined;
-        this.#beginClose(1011, 'Responses event after terminal');
+        this.#recordUpstreamClose(1011, UPSTREAM_RESPONSES_INVALID_TAIL);
+        this.#beginClose(1011, UPSTREAM_RESPONSES_INVALID_TAIL);
+        this.#notifyUpstreamClose();
         return;
       }
       if (opening && responseId && this.#responseIds.has(responseId) && !associated) {
@@ -907,7 +1059,10 @@ class ResponsesSession implements TransportSession {
     this.#terminal = this.#terminalError || ['response.completed', 'response.incomplete', 'response.failed'].includes(event.type as string)
       || ((this.persistent || this.#interruptSent) && type === 'response.cancelled');
     if (this.#demand) this.#pull();
-    if (this.#terminal && (!this.persistent || !this.#reusableDigest)) this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
+    if (this.#terminal && (!this.persistent || !this.#reusableDigest)) {
+      if (!this.upstreamClosing) this.#localReset = true;
+      this.#beginClose(this.#terminalError ? 1011 : 1000, 'Response terminal event');
+    }
   }
 
   #pull(): void {
@@ -956,6 +1111,7 @@ class ResponsesSession implements TransportSession {
       const body = [204, 205, 304].includes(status) ? null : Buffer.concat(chunks);
       this.#rejectionBytes = 0; this.refreshBuffered();
       this.#finishHandshake(new Response(body, { status, headers: downstreamHeaders(response, true) }));
+      this.#localReset = true;
       this.#beginClose(1011, 'Upstream rejected upgrade');
     });
   }
@@ -970,7 +1126,9 @@ class ResponsesSession implements TransportSession {
       return;
     }
     this.#rejectionBytes = 0; this.#message = undefined; this.#pendingBytes = 0; this.refreshBuffered();
-    this.#finishHandshake(response()); this.#beginClose(1011, reason);
+    this.#finishHandshake(response());
+    if (!this.upstreamClosing) this.#localReset = true;
+    this.#beginClose(1011, reason);
   }
 
   #finishHandshake(response: Response): void {
@@ -1003,7 +1161,8 @@ class ResponsesSession implements TransportSession {
   #beginClose(code: number, reason: string): void {
     if (this.#closing || this.#finished) return;
     this.#closing = true;
-    this.#closeTimer = setTimeout(() => this.#terminateNative(), this.#limits.closeTimeoutMs);
+    this.#stopKeepalive();
+    this.#closeTimer ??= setTimeout(() => this.#terminateNative(), this.#limits.closeTimeoutMs);
     this.#closeTimer.unref?.();
     try {
       if (this.#socket?.readyState === WebSocket.CONNECTING) this.#socket.terminate();
@@ -1013,6 +1172,7 @@ class ResponsesSession implements TransportSession {
   }
 
   close(code: number, reason: string): void {
+    if (!this.upstreamClosing) this.#localReset = true;
     if (!this.#handshakeFinished) this.cancelHandshake(503, reason);
     else this.#fail(reason || 'WebSocket Responses session closed', code);
   }
@@ -1030,6 +1190,7 @@ class ResponsesSession implements TransportSession {
     if (this.#closeTimer) clearTimeout(this.#closeTimer);
     this.#options.signal.removeEventListener('abort', this.#abort);
     try { this.#options.onControl?.(undefined); } catch { /* control registration never owns transport */ }
+    this.#stopKeepalive();
     this.#responseIds.clear(); this.#responseIdBytes = 0;
     this.#discard(); this.#bridge.confirmGone(this);
     this.#resolveClosed();

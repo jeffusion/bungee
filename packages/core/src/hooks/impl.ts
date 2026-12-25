@@ -9,6 +9,29 @@
  */
 
 import { logger } from '../plugin-logger';
+import { serializeErrorChain } from '../master-runtime/error-chain';
+
+const NON_CANCELLATION_ERROR_NAMES = new Set(['TimeoutError', 'UpstreamTimeoutError', 'BodyProcessingError', 'DataAdmissionError']);
+function collectAbortSignals(args: readonly unknown[]): AbortSignal[] {
+  const signals: AbortSignal[] = [];
+  for (const arg of args) {
+    if (arg instanceof Request) signals.push(arg.signal);
+    else if (arg instanceof AbortSignal) signals.push(arg);
+    else if (arg && typeof arg === 'object') {
+      const candidate = arg as { signal?: unknown; clientSignal?: unknown };
+      if (candidate.signal instanceof AbortSignal) signals.push(candidate.signal);
+      if (candidate.clientSignal instanceof AbortSignal) signals.push(candidate.clientSignal);
+    }
+  }
+  return signals;
+}
+function expectedCancellation(error: unknown, args: readonly unknown[]): boolean {
+  if (error instanceof Error || error instanceof DOMException) {
+    if (NON_CANCELLATION_ERROR_NAMES.has(error.name)) return false;
+    if (error.name === 'AbortError' || (error instanceof Error && error.name === 'Error' && error.message === 'Request cancelled')) return true;
+  }
+  return collectAbortSignals(args).some(signal => signal.aborted && signal.reason !== undefined && signal.reason === error);
+}
 /** Host-supplied view refresh, run between every waterfall tap. */
 export const WATERFALL_VIEW_TRANSFORM = Symbol('waterfall-view-transform');
 import type {
@@ -117,6 +140,12 @@ abstract class BaseHook<T extends any[]> {
   /**
    * 执行单个 tap
    */
+  protected logTapError(tap: Tap<any, any>, args: readonly unknown[], error: unknown): void {
+    const context = { error: serializeErrorChain(error), hookName: this.name, pluginName: tap.info.name };
+    if (expectedCancellation(error, args)) logger.debug(context, 'Hook callback cancelled');
+    else logger.error(context, 'Error in hook callback');
+  }
+
   protected async executeTap<R>(
     tap: Tap<T, R>,
     args: T
@@ -137,10 +166,7 @@ abstract class BaseHook<T extends any[]> {
         });
       }
     } catch (error) {
-      logger.error(
-        { error, hookName: this.name, pluginName: tap.info.name },
-        'Error in hook callback'
-      );
+      this.logTapError(tap, args, error);
       throw error;
     }
   }
@@ -186,10 +212,6 @@ export class AsyncParallelHook<T extends any[] = []>
             await this.executeTap(tap, args);
           } catch (error) {
             // 并行 Hook 中单个回调的错误不应影响其他回调
-            logger.error(
-              { error, hookName: this.name, pluginName: tap.info.name },
-              'Error in parallel hook callback (ignored)'
-            );
           }
         })
       );
@@ -316,10 +338,7 @@ export class AsyncSeriesMapHook<T, A extends any[] = []>
     try {
       return tap.fn(...args);
     } catch (error) {
-      logger.error(
-        { error, hookName: this.name, pluginName: tap.info.name },
-        'Error in hook callback'
-      );
+      this.logTapError(tap, args, error);
       throw error;
     }
   }
@@ -366,10 +385,6 @@ export class AsyncSeriesMapHook<T, A extends any[] = []>
             }
           } catch (error) {
             // 单个 chunk 处理失败，记录错误并原样输出
-            logger.error(
-              { error, hookName: this.name, pluginName: tap.info.name },
-              'Error in AsyncSeriesMapHook callback'
-            );
             if ((args[0] as { strict?: boolean } | undefined)?.strict) {
               throw error;
             }
