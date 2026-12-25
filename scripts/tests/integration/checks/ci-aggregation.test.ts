@@ -1,40 +1,48 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 
-const workflow = Bun.YAML.parse(readFileSync(new URL('../../../../.github/workflows/ci.yml', import.meta.url), 'utf8')) as any;
-const testGateScript = workflow.jobs.test.steps.find((step: any) => step.name === 'Require all planned jobs to succeed').run;
-const proofGateScript = workflow.jobs.proof.steps.find((step: any) => step.name === 'Require all planned validation jobs to succeed').run;
-async function accepted(script: string, needs: object): Promise<boolean> {
-  const child = Bun.spawn(['bash','-c',script], { env: { ...process.env, NEEDS: JSON.stringify(needs) }, stdout: 'ignore', stderr: 'pipe' });
-  const [status] = await Promise.all([child.exited,new Response(child.stderr).text()]); return status === 0;
+function workflow(name: string) {
+  return Bun.YAML.parse(readFileSync(new URL(`../../../../.github/workflows/${name}.yml`, import.meta.url), 'utf8')) as any;
 }
-test('CI summary rejects failed, cancelled and unexpectedly skipped tasks', async () => {
-  const complete = { plan: { result:'success', outputs: { mode:'full',integration:'3' } }, build:{result:'success'},integration:{result:'success'} };
-  expect(await accepted(testGateScript, complete)).toBe(true);
-  for (const job of ['plan','build','integration']) for (const result of ['failure','cancelled','skipped']) {
-    const needs=structuredClone(complete); (needs as any)[job].result=result;
-    expect(await accepted(testGateScript, needs)).toBe(false);
-  }
-  expect(await accepted(testGateScript, { plan:{result:'success',outputs:{mode:'none',integration:'0'}},build:{result:'skipped'},integration:{result:'skipped'} })).toBe(true);
-  expect(await accepted(testGateScript, { plan:{result:'success',outputs:{mode:'affected',integration:'0'}},build:{result:'success'},integration:{result:'skipped'} })).toBe(true);
+
+test('PR checks use one Linux job and gate every Docker step on the selected paths', () => {
+  const ci = workflow('ci');
+  expect(ci.on).toEqual({ pull_request: { branches: ['main'] } });
+  expect(Object.keys(ci.jobs)).toEqual(['test']);
+  expect(ci.jobs.test['runs-on']).toBe('ubuntu-24.04');
+  const dockerSteps = ci.jobs.test.steps.filter((step: any) => step.uses?.startsWith('docker/') || step.run?.includes('docker run') || step.run?.includes('docker-interrupted-publication'));
+  expect(dockerSteps).toHaveLength(4);
+  for (const step of dockerSteps) expect(step.if).toBe("steps.plan.outputs.docker == 'true'");
 });
-test('CI proof gate requires docker build on code changes and skipped docker on doc-only changes', async () => {
-  const complete = { plan: { result:'success', outputs: { mode:'full' } }, test:{result:'success'}, docker:{result:'success'} };
-  expect(await accepted(proofGateScript, complete)).toBe(true);
-  expect(await accepted(proofGateScript, { plan:{result:'success',outputs:{mode:'affected'}},test:{result:'success'},docker:{result:'success'} })).toBe(true);
-  for (const job of ['plan','test','docker']) for (const result of ['failure','cancelled','skipped']) {
-    const needs=structuredClone(complete); (needs as any)[job].result=result;
-    expect(await accepted(proofGateScript, needs)).toBe(false);
+
+test('manual publishing requires full validation on both platforms and the container check', () => {
+  const release = workflow('release');
+  expect(release.on).toEqual({ workflow_dispatch: {} });
+  expect(release.permissions).toEqual({ contents: 'read' });
+  expect(release.jobs.verify.strategy.matrix.os).toEqual(['ubuntu-latest', 'macos-latest']);
+  for (const name of ['verify', 'docker']) {
+    const job = release.jobs[name];
+    expect(job.needs).toBeUndefined();
+    expect(job.environment).toBeUndefined();
+    expect(job.permissions).toBeUndefined();
+    expect(job.steps[0].run).toBe('test "$GITHUB_REF" = refs/heads/main');
+    expect(job.steps[1].with.ref).toBe('${{ github.sha }}');
+    expect(job.steps.some((step: any) => step.uses?.includes('create-github-app-token') || step.run?.includes('semantic-release'))).toBe(false);
   }
-  expect(await accepted(proofGateScript, { plan:{result:'success',outputs:{mode:'none'}},test:{result:'success'},docker:{result:'skipped'} })).toBe(true);
-  expect(await accepted(proofGateScript, { plan:{result:'success',outputs:{mode:'none'}},test:{result:'success'},docker:{result:'success'} })).toBe(false);
-});
-test('Release downstream publish jobs guard against transitive skipped full-tests', () => {
-  const releaseWorkflow = Bun.YAML.parse(readFileSync(new URL('../../../../.github/workflows/release.yml', import.meta.url), 'utf8')) as any;
-  for (const jobName of ['publish-docker', 'publish-binaries']) {
-    const job = releaseWorkflow.jobs[jobName];
+  const steps = release.jobs.verify.steps;
+  expect(steps.find((step: any) => step.name === 'Build full test plan').run).toContain('--committed --full');
+  for (const phase of ['unit', 'integration']) {
+    const execution = steps.find((step: any) => step.run?.includes(`--phase ${phase}`));
+    expect(execution.run).toContain('--record');
+    expect(execution.if).toBeUndefined();
+  }
+  expect(release.jobs.release.needs).toEqual(['verify', 'docker']);
+  expect(release.jobs.release.if).toBe("needs.verify.result == 'success' && needs.docker.result == 'success'");
+  expect(release.jobs.release.environment).toBe('release');
+  expect(release.jobs.release.steps[1].with.ref).toBe('${{ github.sha }}');
+  for (const name of ['publish-docker', 'publish-binaries']) {
+    const job = release.jobs[name];
     expect(job.needs).toBe('release');
-    expect(job.if).toContain('always()');
     expect(job.if).toContain('!cancelled()');
     expect(job.if).toContain("needs.release.result == 'success'");
     expect(job.if).toContain("needs.release.outputs.published == 'true'");

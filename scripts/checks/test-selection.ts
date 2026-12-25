@@ -9,7 +9,7 @@ export interface TestPlan {
   base: string;
   testCommit: string;
   tree: string;
-  head?: string; // Source metadata, independent of the tested commit and local Git objects.
+  docker: boolean;
   mode: 'none' | 'affected' | 'full';
   reasons: string[];
   build: boolean;
@@ -112,9 +112,12 @@ export function reverseClosure(roots: Iterable<string>, relations: Relations): S
   for (const module of modules) for (const consumer of relations.reversePlugins.get(module) ?? []) modules.add(consumer);
   return modules;
 }
+export function isDockerRelated(file: string): boolean {
+  return file === 'Dockerfile' || file === '.dockerignore' || file.startsWith('scripts/runtime/') || file.startsWith('tests/manual/docker-');
+}
 export function selectTests(input: {
   paths: readonly string[]; changed: readonly string[]; relations: Relations;
-  base: string; testCommit: string; tree: string; head?: string; full?: boolean;
+  base: string; testCommit: string; tree: string; full?: boolean;
 }): TestPlan {
   const all = discoverTests(input.paths);
   const selected: Record<Phase, Set<string>> = { unit: new Set(), integration: new Set() };
@@ -165,17 +168,16 @@ export function selectTests(input: {
   if (active) for (const file of all.unit) selected.unit.add(file);
   return {
     version: 1, base: input.base, testCommit: input.testCommit, tree: input.tree,
-    ...(input.head ? { head: input.head } : {}), mode: full ? 'full' : active ? 'affected' : 'none',
+    docker: input.changed.some(isDockerRelated), mode: full ? 'full' : active ? 'affected' : 'none',
     reasons: [...reasons].sort(), build: active,
     files: Object.fromEntries(phases.map(phase => [phase, full ? all[phase] : [...selected[phase]].sort()])) as Record<Phase, string[]>,
   };
 }
 export function validatePlan(value: unknown, paths: readonly string[]): TestPlan {
   const plan = value as TestPlan;
-  if (!plan || plan.version !== 1 || !['none','affected','full'].includes(plan.mode) || typeof plan.build !== 'boolean' ||
+  if (!plan || plan.version !== 1 || !['none','affected','full'].includes(plan.mode) || typeof plan.build !== 'boolean' || typeof plan.docker !== 'boolean' ||
     !/^[a-f0-9]{40,64}$/.test(plan.base) || !/^[a-f0-9]{40,64}$/.test(plan.testCommit) || !/^[a-f0-9]{40,64}$/.test(plan.tree) ||
     !Array.isArray(plan.reasons) || !plan.reasons.every(reason => typeof reason === 'string') || !plan.files) throw new Error('Invalid test plan');
-  if (plan.head !== undefined && (typeof plan.head !== 'string' || !/^[a-f0-9]{40}$/.test(plan.head))) throw new Error('Invalid source head SHA: expected 40 lowercase hexadecimal characters');
   const existing = new Set(paths), seen = new Set<string>();
   for (const phase of phases) {
     if (!Array.isArray(plan.files[phase])) throw new Error(`Missing plan phase: ${phase}`);
@@ -185,7 +187,7 @@ export function validatePlan(value: unknown, paths: readonly string[]): TestPlan
       seen.add(file);
     }
   }
-  if (plan.mode === 'none' && (plan.build || seen.size)) throw new Error('Invalid empty test plan');
+  if (plan.mode === 'none' && (plan.build || plan.docker || seen.size)) throw new Error('Invalid empty test plan');
   if (plan.mode !== 'none' && !plan.build) throw new Error('Selected test plan requires build');
   const all = discoverTests(paths);
   for (const phase of phases) {
