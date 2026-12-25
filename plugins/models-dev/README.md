@@ -25,7 +25,7 @@
 
 - `status()`：`empty|ready|stale|failed`、版本、抓取时间、provider/model 计数、错误。
 - `providers()`：provider 列表，含 `provider.api`。
-- `modelOptions({provider,search,page,pageSize})`：有界分页模型列表。
+- `modelOptions({provider,search,page,pageSize,pricedOnly})`：有界分页模型列表；`pricedOnly: true` 仅返回有可用价格的模型，并在筛选后计算总数与分页。
 - `resolveModel({ model, pricingProvider?, url?, mode? })`：解析一个目录模型；没有匹配时返回 `null`。
   - `mode: "exact"`（默认）：区分大小写。显式 `pricingProvider` 优先；未显式指定时，依次尝试上游 URL 匹配的提供商、已知提供商前缀和全目录唯一的精确模型名。
   - `mode: "estimate"`：用于参考定价，还可匹配归一化名称、原始模型提供商和同系列带日期的版本。显式提供商 ID 仍限定查找范围；URL 仅作为提示。估算匹配不用于确认模型能力。
@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | GET | `/catalog/status` | 状态、设置、上次尝试/成功、下次刷新、错误、计数、版本 |
 | GET | `/catalog/providers` | provider 列表 |
-| GET | `/catalog/models?provider=&search=&page=` | 有界分页模型 |
+| GET | `/catalog/models?provider=&search=&page=&pricedOnly=` | 有界分页模型；`pricedOnly=true` 仅返回有价格的模型（也接受 `1`、`false`、`0`） |
 | PUT | `/catalog/settings` | `{autoRefresh, intervalHours, timeoutSeconds}` |
 | POST | `/catalog/refresh` | 触发一次刷新（异步） |
 

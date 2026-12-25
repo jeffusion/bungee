@@ -174,7 +174,7 @@ test('the token-stats adapter prices attempts through the real observation Worke
     const window={asOfMs:now+1,range:'1h',groupBy:'model'};
     const {models,throughRow}=await adapter.queryPricingModels(window);
     expect(models).toEqual(['ObserverModel']);
-    const priced=await adapter.queryWindowSnapshot({...window,pricing:{throughRow,prices:[['ObserverModel',{
+    const priced=await adapter.queryWindowSnapshot({...window,pricing:{throughRow,prices:[['ObserverModel',null,{
       provider:'openai',model:'ObserverModel',input:1,output:2,cacheRead:null,cacheWrite:null,tiered:false,
     }]]}});
     expect(priced.all).toMatchObject({upstreamAttempts:1,estimatedCostUsd:0.000018});

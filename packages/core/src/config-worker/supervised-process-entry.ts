@@ -338,6 +338,7 @@ export async function runSupervisedWorkerProcess(
         recordAttempt:(row:any)=>invoke('recordAttempt',[row,kernelMonotonicNowMs()+WORKER_RPC_ATTEMPT_TIMEOUT_MS]),
         queryWindowSnapshot:(input:any)=>invoke('queryWindowSnapshot',[input]),
         listClientModels:(input:any)=>invoke('listClientModels',[input]),
+        listPricingProviders:()=>invoke('listPricingProviders',[]),
       }) as import('../plugin.types').TokenStatsMeteringStorage;
       const capability=Object.freeze({...kv,metering,uncached:()=>capability});
       originalStorage.set(capability,()=>{revoked=true;remoteStorage.revoke(kv);});return capability;

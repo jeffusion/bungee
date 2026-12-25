@@ -197,7 +197,7 @@ test('recovery writes the original finalized snapshot after caller mutation', as
     expect(f.state.inserts).toHaveLength(1);
     expect(f.state.inserts[0]).toEqual([
       original.attempt_id, original.request_id, original.finished_at_ms, original.route_id, original.upstream_id,
-      original.provider, original.outcome, original.model, null, original.input_tokens, original.output_tokens,
+      original.provider, null, original.outcome, original.model, null, original.input_tokens, original.output_tokens,
       original.input_source, original.output_source, null, null, null, 0,
     ]);
   });

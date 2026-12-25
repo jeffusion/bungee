@@ -11,7 +11,7 @@ export type OverviewTrend = { metric: SummaryMetric; percent: number | null; cha
 /** Compare adjacent completed server buckets. Missing traffic is zero; missing metering stays unknown. */
 export function overviewTrends(snapshot: StatsResponse | null, metrics: readonly SummaryMetric[] = OVERVIEW_METRICS): OverviewTrend[] {
   const { asOfMs, bucketMs } = snapshot ?? {};
-  let valid = snapshot?.groupBy === 'time' && Number.isSafeInteger(asOfMs) && Number.isSafeInteger(bucketMs) && bucketMs! > 0;
+  let valid = (snapshot?.groupBy === 'time' || snapshot?.groupBy === 'provider-time' || snapshot?.groupBy === 'key-time') && Number.isSafeInteger(asOfMs) && Number.isSafeInteger(bucketMs) && bucketMs! > 0;
   let currentStart = valid ? Math.floor(asOfMs! / bucketMs!) * bucketMs! - bucketMs! : NaN;
   let previousStart = currentStart - bucketMs!;
   if (valid && snapshot?.bucketStarts) {

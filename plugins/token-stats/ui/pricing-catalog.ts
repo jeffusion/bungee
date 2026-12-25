@@ -4,15 +4,17 @@ import { createModelSearch, type ModelPage, type ModelSearchState } from './mode
 export type PricingModelPage = ModelPage<PriceModelOption>;
 export type PricingModelSearchState = ModelSearchState<PriceModelOption>;
 
-/** Fetches only the requested provider/search page, never the full catalog. */
 export function createPricingModelSearch(
   load: (path: string, signal: AbortSignal) => Promise<PricingModelPage>,
   publish: (state: PricingModelSearchState) => void,
   delayMs = 250,
   catalogPath = '/pricing/models',
+  options: { pricedOnly?: boolean; pageSize?: number } = {},
 ) {
   return createModelSearch(load, publish, (query: { provider: string; search: string }, page) => {
-    const params = new URLSearchParams({ provider: query.provider, search: query.search, page: String(page), pageSize: '50' });
+    const params = new URLSearchParams({ search: query.search, page: String(page), pageSize: String(options.pageSize ?? 50) });
+    if (query.provider) params.set('provider', query.provider);
+    if (options.pricedOnly) params.set('pricedOnly', 'true');
     return `${catalogPath}?${params}`;
   }, delayMs);
 }

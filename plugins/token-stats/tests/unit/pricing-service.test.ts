@@ -75,3 +75,22 @@ test('pricing cache is bounded and retains consistent concurrent in-flight resul
   expect((await service.price(result())).costUsd).toBe(3);
   expect(f.inputs).toHaveLength(2050);
 });
+
+test('pricing service cache key distinguishes upstream context and persists pricing_provider', async () => {
+  const f = pricingFixture();
+  const resolvePricing = (input: TokenStatsPricingInput) => ({
+    cost: input.upstreamId === 'corp-ep' ? 0.5 : 2,
+    pricingProvider: input.upstreamId === 'corp-ep' ? 'custom:corp' : 'catalog:openai',
+  });
+  const pricing = {
+    async ready() {},
+    resolve: resolvePricing,
+    estimate: (input: TokenStatsPricingInput) => resolvePricing(input).cost,
+  } as unknown as TokenStatsPricing;
+  const service = new TokenStatsPricingService(pricing);
+  expect(await service.resolveAttempt(result({ upstreamId: 'corp-ep' })))
+    .toEqual({ costUsd: 0.5, costNanoUsd: 500_000_000, pricingProvider: 'custom:corp' });
+  expect(await service.resolveAttempt(result({ upstreamId: 'official-ep' })))
+    .toEqual({ costUsd: 2, costNanoUsd: 2_000_000_000, pricingProvider: 'catalog:openai' });
+  expect(await service.canPrice({ model: 'gpt-6.1-sol', upstreamId: 'corp-ep' })).toBe(true);
+});

@@ -371,18 +371,21 @@ class ModelsDevControl implements PluginControl {
   }
 }
 
-function parseModelQuery(request: Request): { provider?: string; search?: string; page?: number } | null {
+function parseModelQuery(request: Request): { provider?: string; search?: string; page?: number; pricedOnly?: boolean } | null {
   const params = new URL(request.url).searchParams;
   const encoder = new TextEncoder();
-  for (const key of ['provider', 'search', 'page']) if (params.getAll(key).length > 1) return null;
+  for (const key of ['provider', 'search', 'page', 'pricedOnly']) if (params.getAll(key).length > 1) return null;
   const provider = params.get('provider') ?? undefined;
   const search = params.get('search') ?? undefined;
   const rawPage = params.get('page');
   const page = rawPage === null ? 1 : Number(rawPage);
-  if ((provider !== undefined && encoder.encode(provider).byteLength > MAX_QUERY_BYTES)
+  const rawPricedOnly = params.get('pricedOnly');
+  const pricedOnly = rawPricedOnly === null ? undefined : rawPricedOnly === 'true' || rawPricedOnly === '1' ? true
+    : rawPricedOnly === 'false' || rawPricedOnly === '0' ? false : null;
+  if (pricedOnly === null || (provider !== undefined && encoder.encode(provider).byteLength > MAX_QUERY_BYTES)
     || (search !== undefined && encoder.encode(search).byteLength > MAX_QUERY_BYTES)
     || !Number.isSafeInteger(page) || page < 1 || page > MAX_PAGE) return null;
-  return { provider, search, page };
+  return { provider, search, page, ...(pricedOnly === undefined ? {} : { pricedOnly }) };
 }
 
 export function createControl(context: ControlHostContext, options?: ModelsDevCatalogManagerOptions): PluginControl {

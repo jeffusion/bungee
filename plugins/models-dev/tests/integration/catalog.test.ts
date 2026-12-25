@@ -99,7 +99,7 @@ describe('models-dev catalog index', () => {
   test('provider/search pagination preserves order, exact values and last-page clamping', () => {
     const models = Object.fromEntries(Array.from({ length: 121 }, (_, i) => {
       const id = `MixedCase-${String(i).padStart(3, '0')}`;
-      return [id, { id, name: i % 2 === 0 ? 'Match' : 'Other' }];
+      return [id, { id, name: i % 2 === 0 ? 'Match' : 'Other', ...(i % 2 === 0 ? { cost: { input: 0, output: 1 } } : {}) }];
     }));
     const paged = buildCatalogIndex({ version: 1, fetchedAt: 1, catalog: {
       first: { id: 'first', models }, second: { id: 'second', models: { Tail: { id: 'Tail' } } },
@@ -110,6 +110,9 @@ describe('models-dev catalog index', () => {
     expect(second.models[0]?.model).toBe('MixedCase-050');
     expect(second.models.every(model => model.provider === 'first')).toBe(true);
     const searched = modelOptions(paged, { provider: 'first', search: 'MATCH', page: 2, pageSize: 50 });
+    const priced = modelOptions(paged, { pricedOnly: true, page: 2, pageSize: 50 });
+    expect(priced).toMatchObject({ total: 61, page: 2 });
+    expect(priced.models.map(model => model.model)).toEqual(Array.from({ length: 11 }, (_, i) => `MixedCase-${100 + i * 2}`));
     expect(searched.total).toBe(61);
     expect(searched.models.map(model => model.model)).toEqual(Array.from({ length: 11 }, (_, i) => `MixedCase-${100 + i * 2}`));
     const last = modelOptions(paged, { page: 999, pageSize: 50 });

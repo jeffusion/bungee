@@ -716,6 +716,13 @@ export const TOKEN_PRICING_SERVICE_ID = 'token-stats.pricing.v1';
 export const TOKEN_PRICING_CONTRACT_VERSION = 1;
 /** Costs are quantized to safe integer nanoUSD (1 USD = 1e9 nanoUSD); unknown remains null. */
 export interface TokenPricingService {
-  canPrice(input: Readonly<{ model?: string; pricingProvider?: string }>): Promise<boolean>;
+  canPrice(input: Readonly<{
+    model?: string;
+    pricingProvider?: string;
+    routeId?: string;
+    serviceIds?: readonly string[];
+    upstreamId?: string;
+    upstreamHost?: string;
+  }>): Promise<boolean>;
   price(result: TokenMeteringResult): Promise<Readonly<{ costUsd: number | null; costNanoUsd: number | null }>>;
 }

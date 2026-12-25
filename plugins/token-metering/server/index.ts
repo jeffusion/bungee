@@ -64,8 +64,24 @@ function detectModel(body: JsonRecord, url?: URL): string | undefined {
  * a host-only hint would lose information. A relative/fixture URL carries no real
  * origin and therefore no provider identity.
  */
-function pricingProviderFromUrl(url: URL): string | undefined {
-  return url.origin === 'http://token-metering-observation.invalid' ? undefined : url.href;
+function pricingProviderFromRequest(rawUrl: string, upstreamHost?: string): string | undefined {
+  try {
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl);
+    if (hasScheme) {
+      const parsed = new URL(rawUrl);
+      if (parsed.origin === 'http://token-metering-observation.invalid' || parsed.hostname.endsWith('.invalid')) return undefined;
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    if (upstreamHost) {
+      const path = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
+      const parsed = new URL(path, `https://${upstreamHost}`);
+      if (parsed.hostname.endsWith('.invalid')) return undefined;
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function createAttempt(event: AttemptObservationEvent): AttemptState {
@@ -310,7 +326,7 @@ export const TokenMeteringPlugin = definePlugin(
           if (this.droppedAttempts.has(input.attemptId) || (!this.attempts.has(input.attemptId) && this.attempts.size >= MAX_ACTIVE_ATTEMPTS)) return Object.freeze({ supported: false });
           const attempt = getAttempt(this.attempts, { ...input, phase: 'selected', isActive: () => true }, this.logger, dropped => this.dropAttempt(dropped));
           attempt.llm = true; attempt.model = detectModel(body, url);
-          attempt.pricingProvider = pricingProviderFromUrl(url);
+          attempt.pricingProvider = pricingProviderFromRequest(input.url);
           attempt.streaming = body.stream === true || /:streamgeneratecontent/i.test(url.pathname);
           ensureSession(attempt, classification.provider);
           // This prepared session is reused by the framework request event, never parsed twice.
@@ -402,7 +418,7 @@ export const TokenMeteringPlugin = definePlugin(
         let url: URL;
         try { url = new URL(event.url, 'http://token-metering-observation.invalid'); }
         catch { return; }
-        attempt.pricingProvider = pricingProviderFromUrl(url);
+        attempt.pricingProvider = pricingProviderFromRequest(event.url, event.upstreamHost);
         if (attempt.session) return;
         const body = parseRequestBody(event.body);
         if (!body) return;
