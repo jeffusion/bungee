@@ -3,6 +3,7 @@
   import { getPluginText } from '$utils/plugin-i18n';
   import { createFormatter, isVirtualField } from '$utils/field-transform';
   import { agyBindingId } from '@plugins/agy-router/server/config';
+  import { resolveAgyModelIconDetails } from '@plugins/agy-router/server/icons';
   import { AGY_TARGET_PROTOCOLS } from '@plugins/agy-router/ui/model-bindings';
   import { loadCodexGatewayTargets, type CodexGatewayTarget } from '$components/domain/codex-router/gateway-targets';
   import {
@@ -73,6 +74,7 @@
         modeLabel: mode => translate(mode === 'replace' ? 'editor.modeReplaceTag' : 'editor.modeAddTag'),
         roleLabels: { planner: translate('editor.rolePlannerShort'), executor: translate('editor.roleExecutorShort') },
         invalidLabel: $_('plugin.invalidItem'),
+        resolveIconUri: binding => resolveAgyModelIconDetails(binding).darkUri,
       });
       return preview ? [{ ...preview, label: translate(schema.find(field => field.name === 'models')?.label || 'models.label') }] : [];
     }
@@ -224,6 +226,7 @@
           {#each item.rows.slice(0, 2) as row}
             <span class="inline-flex max-w-[14rem] items-center gap-1 border border-carbon-600 bg-carbon-900 px-2 py-0.5 font-mono text-2xs text-zinc-300">
               {#if row.tag}<span class="shrink-0 text-zinc-500">{row.tag}</span>{/if}
+              {#if row.iconUri}<img src={row.iconUri} alt="" class="h-3.5 w-3.5 shrink-0" />{/if}
               <span class="truncate" title={row.primary}>{row.primary}</span>
             </span>
           {/each}
@@ -256,6 +259,7 @@
                   {#if row.tag}
                     <span class={`shrink-0 px-1.5 py-0.5 font-mono text-2xs ${row.tagTone === 'add' ? 'bg-emerald-500/10 text-emerald-300' : row.tagTone === 'replace' ? 'bg-nexus-500/10 text-nexus-300' : 'bg-carbon-800 text-zinc-300'}`}>{row.tag}</span>
                   {/if}
+                  {#if row.iconUri}<img src={row.iconUri} alt="" class="h-4 w-4 shrink-0" />{/if}
                   <span class="min-w-0 break-words font-mono text-xs font-medium text-zinc-100 [overflow-wrap:anywhere]">{row.primary}</span>
                   {#if row.secondary}<span class="min-w-0 text-xs text-zinc-400 [overflow-wrap:anywhere]">{row.secondary}</span>{/if}
                   {#each row.badges ?? [] as badge}

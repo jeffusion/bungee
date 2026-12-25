@@ -15,6 +15,8 @@ CLOUD_CODE_URL=http://127.0.0.1:8088 agy --model agy-ext-example
 
 新增模型会自动分配 `agy-ext-*` ID，上例使用的是 `agy-ext-example`。替换时输入 `agy models` 中区分大小写的原生模型 ID。目录保留该 ID 和所在位置，生成请求按绑定转给 Bungee。同一个客户端 ID 只能绑定一次。目录中找不到替换 ID 时不会追加条目。
 
+每个提供给 AGY 的模型都会携带 `iconDetails`，包括新增模型、替换模型和思考档位变体。插件优先使用高级设置中的显式图标，其次按上游模型名和单厂商提供商自动匹配内置彩色品牌图标，无法识别时默认使用 Gemini 图标。模型绑定编辑器和路由配置展示会同步显示图标；清空显式图标即可恢复自动识别。
+
 从模型目录选择上游时，插件会填入显示名称和上下文窗口，并按提供商、模型和接收协议自动发布可用的思考档位。用 `agy models` 查看档位对应的完整模型 ID，也可以对分组使用 `--effort`。显式绑定优先占用同名 ID。替换原生档位时，插件会从原生分组目录移除该档位的声明，并保留可直接调用的完整模型 ID。替换目标的档位列在该 ID 后。手动输入模型或目录没有可用档位时，客户端只显示一个条目。缺少目录上下文时，填写该模型实际支持的窗口。
 
 在模型绑定里勾选「可作为规划者」或「可作为执行者」，可将该模型及其可用档位加入原版 CLI 的对应角色列表。两个选项默认关闭。Google 账号需已开启 Orchestrator 模型选择，原有候选和默认模型仍由 Google 和客户端提供。
@@ -37,3 +39,8 @@ Chat 和 Responses 转换支持文本和可映射的函数工具。Responses 请
 Responses 回包中的可读推理摘要映射为 AGY 的思考内容。转换在输出时省略上游的加密推理和原始推理字段，正文、函数调用和终态继续按 Gemini 协议发送。此行为参考 [CLIProxyAPI 的 Codex 到 Gemini 转换](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/translator/codex/gemini/codex_gemini_response.go)。
 
 Cloud Code 请求封套、模型目录和流式响应形状参考 [AGY Lab](https://github.com/Fanch-hui/agy-lab/tree/c935d28863304d93ded07459263477c57fdd2a0e)。
+
+
+## 图标来源
+
+内置品牌矢量图标参考 [@lobehub/icons-static-svg](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg)（MIT）与 [AGY Lab](https://github.com/Fanch-hui/agy-lab)。

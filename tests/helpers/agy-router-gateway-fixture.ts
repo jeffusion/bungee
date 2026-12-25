@@ -1,5 +1,6 @@
 import { expect } from 'bun:test';
 import { randomUUID } from 'node:crypto';
+import { AGY_MODEL_ICONS } from '../../plugins/agy-router/server/icons';
 const nativeId = 'gemini-4-neon-low';
 const replacedId = 'gemini-4-neon-high';
 const unavailableId = 'gemini-fixture-removed';
@@ -96,7 +97,7 @@ export function createAgyRouterGatewayFixture() {
       rate_limit: { enabled: true, burst: 100, requests_per_second: 100, key_expression: '{{ headers.authorization }}' },
       plugins: [{ id: randomUUID(), position: 0, name: 'agy-router', enabled: true, options: { models: [
         model({ alias: 'chat-fixture' }, 'Bungee Chat Fixture', 'fixture-chat', 'chat_completions'),
-        model({ alias: 'gemini-fixture' }, 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'),
+        { ...model({ alias: 'gemini-fixture' }, 'Bungee Gemini Fixture', 'fixture-gemini', 'gemini_generate_content'), icon: 'deepseek' },
         { ...model({ source: replacedId }, 'Bungee Replacement Fixture', 'fixture-replacement', 'chat_completions'), provider: 'fixture',
           target: { type: 'route', id: routeId, protocol: 'chat_completions' } },
         { ...model({ source: unavailableId }, 'Unavailable Fixture', 'fixture-unavailable', 'chat_completions'),
@@ -121,6 +122,9 @@ export function createAgyRouterGatewayFixture() {
       defaultAgentModelId: replacedId,
     });
     expect(published.models[nativeId]).toEqual(catalog.models[nativeId]);
+    expect(published.models[chatId].iconDetails).toEqual(AGY_MODEL_ICONS.gemini.iconDetails);
+    expect(published.models[replacedId].iconDetails).toEqual(AGY_MODEL_ICONS.gemini.iconDetails);
+    expect(published.models[geminiId].iconDetails).toEqual(AGY_MODEL_ICONS.deepseek.iconDetails);
     expect(Object.keys(published.models)).toEqual([nativeId, replacedId, chatId, geminiId]);
     expect(published.agentModelSorts).toEqual([
       { displayName: 'Recommended', groups: [{ modelIds: [nativeId, chatId, geminiId] }, { modelIds: [replacedId] }] },

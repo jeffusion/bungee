@@ -93,6 +93,19 @@
             }
           },
           {
+            "name": "icon",
+            "type": "select",
+            "label": "editor.icon",
+            "options": [
+              { "value": "gemini", "label": "Gemini" }, { "value": "claude", "label": "Claude" }, { "value": "openai", "label": "OpenAI" },
+              { "value": "deepseek", "label": "DeepSeek" }, { "value": "grok", "label": "Grok" }, { "value": "qwen", "label": "Qwen" },
+              { "value": "zai", "label": "Z.AI" }, { "value": "kimi", "label": "Kimi" }, { "value": "minimax", "label": "MiniMax" },
+              { "value": "doubao", "label": "Doubao" }, { "value": "meta", "label": "Meta" }, { "value": "mistral", "label": "Mistral" },
+              { "value": "cohere", "label": "Cohere" }, { "value": "perplexity", "label": "Perplexity" }, { "value": "stepfun", "label": "StepFun" },
+              { "value": "hunyuan", "label": "Hunyuan" }
+            ]
+          },
+          {
             "name": "model",
             "type": "string",
             "label": "editor.model",
@@ -141,6 +154,11 @@
       "editor.alias": "客户端 ID 后缀",
       "editor.label": "显示名称（可选）",
       "editor.model": "上游模型 ID",
+      "editor.icon": "模型图标",
+      "editor.iconHint": "默认按上游模型与提供商自动匹配，未匹配时使用 Gemini 图标。",
+      "editor.iconInvalid": "请选择有效的内置模型图标。",
+      "editor.iconAutoMatched": "自动识别（当前：{name}）",
+      "editor.iconAutoDefault": "自动识别（默认：{name}）",
       "editor.modelRequired": "请填写上游模型 ID。",
       "editor.context": "上下文窗口（Token）",
       "editor.contextInvalid": "请输入正安全整数。",
@@ -267,6 +285,11 @@
       "editor.alias": "Client model ID suffix",
       "editor.label": "Display name (optional)",
       "editor.model": "Upstream model ID",
+      "editor.icon": "Model icon",
+      "editor.iconHint": "Automatically matches the upstream model or provider; defaults to Gemini when unmatched.",
+      "editor.iconInvalid": "Select a valid built-in model icon.",
+      "editor.iconAutoMatched": "Auto (Current: {name})",
+      "editor.iconAutoDefault": "Auto (Default: {name})",
       "editor.modelRequired": "Enter the upstream model ID.",
       "editor.context": "Context window (tokens)",
       "editor.contextInvalid": "Enter a positive safe integer.",
