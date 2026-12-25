@@ -49,3 +49,15 @@ test('redacts daemon shutdown secrets from lifecycle diagnostics', () => {
   const serialized = serializeErrorChain(new Error('shutdown_secret=daemon-secret secret=another-secret'));
   expect(serialized.message).toBe('shutdown_secret=[REDACTED] secret=[REDACTED]');
 });
+
+
+test('unprintable values and throwing accessors cannot break error diagnostics', () => {
+  const fallback = {name: 'Error', message: '[unserializable]'};
+  const unprintable = Object.create(null);
+  expect(serializeErrorChain(unprintable)).toEqual(fallback);
+  expect(serializeErrorChain({toString() { throw new TypeError('fixture'); }})).toEqual(fallback);
+  expect(serializeErrorChain(new Error('outer', {cause: unprintable}))).toMatchObject({message: 'outer', cause: fallback});
+  const error = Object.defineProperty(new Error('outer'), 'cause', {get() { throw new TypeError('fixture'); }});
+  expect(serializeErrorChain(error)).toMatchObject({name: 'Error', message: 'outer'});
+  expect(serializeErrorChain(error).cause).toBeUndefined();
+});

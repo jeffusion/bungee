@@ -94,3 +94,23 @@ for (const asyncTap of [false, true]) test(`map logs a ${asyncTap ? 'promise' : 
   await expect(map.promise('fixture', { strict: true })).rejects.toBe(error);
   expect(logs.map(log => log.level)).toEqual(['error', 'error']);
 });
+
+
+test('hook diagnostics preserve the exact rejection for an unprintable error or cause', async () => {
+  const unprintable = Object.create(null);
+  const error = new Error('outer', {cause: unprintable});
+  await expect(failingHook(error).promise(null)).rejects.toBe(error);
+  await expect(failingHook(unprintable).promise(null)).rejects.toBe(unprintable);
+  expect(logs.map(log => log.context.error)).toEqual([
+    expect.objectContaining({message: 'outer', cause: {name: 'Error', message: '[unserializable]'}}),
+    {name: 'Error', message: '[unserializable]'},
+  ]);
+});
+
+test('a failing log sink cannot replace the tap rejection', async () => {
+  let attempted = false;
+  installPluginLogSink({...sink, error() { attempted = true; throw new Error('sink failure'); }});
+  const error = new Error('tap failure');
+  await expect(failingHook(error).promise(null)).rejects.toBe(error);
+  expect(attempted).toBe(true);
+});

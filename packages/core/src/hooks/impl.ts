@@ -141,9 +141,11 @@ abstract class BaseHook<T extends any[]> {
    * 执行单个 tap
    */
   protected logTapError(tap: Tap<any, any>, args: readonly unknown[], error: unknown): void {
-    const context = { error: serializeErrorChain(error), hookName: this.name, pluginName: tap.info.name };
-    if (expectedCancellation(error, args)) logger.debug(context, 'Hook callback cancelled');
-    else logger.error(context, 'Error in hook callback');
+    try {
+      const context = { error: serializeErrorChain(error), hookName: this.name, pluginName: tap.info.name };
+      if (expectedCancellation(error, args)) logger.debug(context, 'Hook callback cancelled');
+      else logger.error(context, 'Error in hook callback');
+    } catch { /* Diagnostic logging must never replace the original tap error. */ }
   }
 
   protected async executeTap<R>(
