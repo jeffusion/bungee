@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import type { AttemptObservationEvent, WebSocketObservationEvent } from '@jeffusion/bungee-core/plugin';
+import type { AttemptObservationEvent, TokenMeteringResult, WebSocketObservationEvent } from '@jeffusion/bungee-core/plugin';
 
 type JsonRecord = Record<string, unknown>;
 type LogicalResponse = { requestId: string; attemptId: string; stream?: string; model?:string; bound?:boolean };
@@ -19,6 +19,7 @@ export interface ResponsesWebSocketMeteringCallbacks {
 export interface WebSocketMeteringSettlement {
   readonly accountingUsageIncomplete?: boolean;
   readonly generationResponse?: JsonRecord;
+  readonly onMeteringResult?: (result: TokenMeteringResult) => void;
 }
 const MAX_CONNECTIONS = 128;
 const MAX_RESPONSES = 1024;
@@ -57,7 +58,7 @@ export class ResponsesWebSocketMetering {
   private async observeActive(event: WebSocketObservationEvent): Promise<void> {
     if (this.closed || !event.isActive()) return;
     if (event.phase === 'open') {
-      if (!responsesUrl(event.upstreamUrl) || !this.callbacks.hasDemand() || this.connections.has(event.connectionId) || this.connections.size >= MAX_CONNECTIONS) return;
+      if (!responsesUrl(event.upstreamUrl) || !(this.callbacks.hasDemand() || event.onMeteringResult) || this.connections.has(event.connectionId) || this.connections.size >= MAX_CONNECTIONS) return;
       this.connections.set(event.connectionId, { metadata: metadata(event), pending: [], active: new Map(), finished: new Set(), disabled: false });
       return;
     }
@@ -152,7 +153,7 @@ export class ResponsesWebSocketMetering {
   }
   private async emit(response: LogicalResponse, event: WebSocketObservationEvent, phase: Record<string, unknown>, settlement?: WebSocketMeteringSettlement): Promise<boolean> {
     if (this.closed || !event.isActive()) { this.callbacks.discardRequest(response.requestId, response.attemptId); return false; }
-    await this.callbacks.emit({ requestId: response.requestId, attemptId: response.attemptId, observedAtMonotonicMs:event.observedAtMonotonicMs, keyId: event.keyId, routeId: event.routeId, upstreamId: event.upstreamId, isActive: event.isActive, ...phase } as AttemptObservationEvent, settlement);
+    await this.callbacks.emit({ requestId: response.requestId, attemptId: response.attemptId, observedAtMonotonicMs:event.observedAtMonotonicMs, keyId: event.keyId, routeId: event.routeId, serviceIds: event.serviceIds, upstreamId: event.upstreamId, isActive: event.isActive, ...phase } as AttemptObservationEvent, settlement);
     if (this.closed || !event.isActive()) { this.callbacks.discardRequest(response.requestId, response.attemptId); return false; }
     return true;
   }
@@ -160,7 +161,10 @@ export class ResponsesWebSocketMetering {
     this.responseCount--;
     if (incomplete && !await this.emit(response, event, { phase: 'incomplete', reason: 'raw-response-incomplete' },
       { accountingUsageIncomplete: generationResponse !== undefined })) return;
-    if (!await this.emit(response, event, { phase: 'end', sent: true, outcome }, { generationResponse })) return;
+    const onMeteringResult = response.bound && event.onMeteringResult
+      ? (result: TokenMeteringResult) => event.onMeteringResult!(result, response.model)
+      : undefined;
+    if (!await this.emit(response, event, { phase: 'end', sent: true, outcome }, { generationResponse, onMeteringResult })) return;
     await this.emit(response, event, { phase: 'request-end' });
   }
   private async interrupt(connection: Connection, event: WebSocketObservationEvent, outcome: 'failed' | 'cancelled'): Promise<void> {

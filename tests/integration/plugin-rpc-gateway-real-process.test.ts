@@ -19,7 +19,7 @@ import {pluginStateFixturePath} from '../helpers/plugin-state-fixture';
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
@@ -390,29 +390,50 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
   test('real protected requests prepare and settle the budget through peer Host RPC', async () => {
     if (!fixture || !lease || !master) throw new Error('fixture unavailable');
     preserveFixtureOnFailure = true;
-    const currentFixture = fixture, currentLease = lease;
+    const currentFixture = fixture, currentLease = lease, currentMaster = master;
     const management = `http://127.0.0.1:${lease.base}`;
     let upstreamCalls = 0, heldEntered = false, releaseHold = () => {};
     const holdGate = new Promise<void>(resolve => { releaseHold = resolve; });
+    let drainingSocket: WebSocket | undefined;
     let heldRequest: Promise<{status: number; text: string}> | undefined;
-    const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: async request => {
+    const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: async (request, server) => {
+      if (request.headers.get('upgrade') === 'websocket') {
+        if (new URL(request.url).pathname === '/v1/responses' && server.upgrade(request)) return;
+        return new Response(null, {status: 400});
+      }
+      if (request.method === 'GET' && new URL(request.url).pathname.endsWith('/models')) return Response.json({data: []});
+      if (request.headers.get('content-type') === 'application/octet-stream') return new Response(request.body);
       await request.json(); upstreamCalls++;
       if (request.headers.get('x-hold') === '1') { heldEntered = true; await holdGate; }
       return Response.json({id: 'chatcmpl-budget', object: 'chat.completion', model: 'gpt-4o-mini', choices: [{index: 0, message: {role: 'assistant', content: 'ok'}, finish_reason: 'stop'}], usage: {prompt_tokens: 4, completion_tokens: 6, total_tokens: 10}});
+    }, websocket: {
+      message(socket, message) {
+        const { model, input } = JSON.parse(String(message));
+        const response = { id: 'resp_' + input, object: 'response', model, output: [] };
+        socket.send(JSON.stringify({ type: 'response.created', response }));
+        const terminal = JSON.stringify({ type: 'response.completed', response: { ...response, status: 'completed', usage: { input_tokens: 2, output_tokens: 3 } } });
+        socket.send(terminal);
+        socket.send(terminal);
+      },
     }});
     try {
-      const initial = await requestJson(`${management}/api/config`, {}, currentFixture);
-      const aggregate = {
-        plugin_activations: ['token-budget', 'token-metering', 'token-stats', 'models-dev', 'key-access'].map(plugin_name => ({plugin_name})),
-        logical_configuration: {plugins: [], services: [{id: SERVICE_ID, position: 1, name: 'budget-rpc', plugins: [], endpoints: [{id: UPSTREAM_ID, position: 1, target: `http://127.0.0.1:${upstream.port}/v1/`, weight: 100, priority: 1, is_disabled: false, plugins: []}]}], routes: [{id: ROUTE_ID, position: 1, path: '/budget-rpc', service_references: [{ id: crypto.randomUUID(), position: 0, service_id: SERVICE_ID, weight: 100, priority: 1, is_disabled: false }], plugins: []}]},
+      const publishAggregate = async (aggregate: ConfigurationAggregate) => {
+        const initial = await requestJson(`${management}/api/config`, {}, currentFixture);
+        expect(initial.response.status).toBe(200);
+        const revision = Number((initial.body as { revision: number }).revision);
+        const mutationId = randomUUID();
+        const changed = await requestJson(`${management}/api/config`, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({expected_revision: revision, mutation_id: mutationId, aggregate})}, currentFixture);
+        expect(changed.response.status, changed.text).toBe(202);
+        await waitForOperation(management, mutationId, currentFixture);
+        const workers = await waitForWorkers(management, revision + 1, currentFixture);
+        await recordOwnedWorkers(currentMaster, workers);
+        return { revision: revision + 1, workers };
       };
-      const mutationId = randomUUID();
-      const changed = await requestJson(`${management}/api/config`, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({expected_revision: (initial.body as any).revision, mutation_id: mutationId, aggregate})}, currentFixture);
-      expect(changed.response.status).toBe(202);
-      await waitForOperation(management, mutationId, currentFixture);
-      const revision = Number((initial.body as any).revision) + 1;
-      const servingWorkers = await waitForWorkers(management, revision, currentFixture);
-      await recordOwnedWorkers(master, servingWorkers);
+      const aggregate: ConfigurationAggregate = {
+        plugin_activations: ['token-budget', 'token-metering', 'token-stats', 'models-dev', 'key-access'].map(plugin_name => ({plugin_name})),
+        logical_configuration: {plugins: [], services: [{id: SERVICE_ID, position: 1, name: 'budget-rpc', plugins: [], endpoints: [{id: UPSTREAM_ID, position: 1, target: `http://127.0.0.1:${upstream.port}/v1/`, weight: 100, priority: 1, is_disabled: false, plugins: []}]}], routes: [{id: ROUTE_ID, position: 1, path: '/budget-rpc', path_rewrite: {'^/budget-rpc': ''}, websocket: { enabled: true }, service_references: [{ id: crypto.randomUUID(), position: 0, service_id: SERVICE_ID, weight: 100, priority: 1, is_disabled: false }], plugins: []}]},
+      };
+      await publishAggregate(aggregate);
       const issued = await requestJson(`${management}/api/plugins/key-access/control/credentials`, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({name: 'Peer Budget'})}, currentFixture);
       expect(issued.response.status).toBe(201);
       const keyId = (issued.body as any).key.id, token = (issued.body as any).token;
@@ -421,22 +442,75 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
       const protection = await requestJson(`${management}/api/plugins/key-access/control/routes`, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({protectedRouteIds: [ROUTE_ID]})}, currentFixture);
       expect(protection.response.status).toBe(200);
       expect((protection.body as any).protectedRouteIds).toEqual([ROUTE_ID]);
-      const policyUrl = `${management}/api/plugins/token-budget/control/keys/${keyId}`;
-      const policy = await requestJson(policyUrl, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({mode: 'cumulative', limit: 10})}, currentFixture);
-      expect(policy.response.status).toBe(200);
+      const rulesUrl = `${management}/api/plugins/token-budget/control/rules`;
+      const ruleId = 'peer-budget';
+      const ruleUrl = `${rulesUrl}/${ruleId}`;
+      const rulePayload = (limit: number, models: string[] | null = ['gpt-4o-mini']) => ({
+        id: ruleId, name: 'Peer Budget', enabled: true, match: { routes: [ROUTE_ID], services: [SERVICE_ID], models },
+        subject: { scope: 'keys', keyIds: [keyId], isolation: 'per_key' }, unit: 'tokens', mode: 'cumulative', limit,
+      });
+      const created = await requestJson(rulesUrl, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(rulePayload(30))}, currentFixture);
+      expect(created.response.status, created.text).toBe(201);
+      const createdVersion = Number((created.body as { version: number }).version);
+      const route = aggregate.logical_configuration.routes[0]!;
+      const boundRoute = { ...route, plugins: [{ id: randomUUID(), position: 0, name: 'token-budget', options: { ruleIds: [ruleId] }, enabled: true }] };
+      const publishBoundRoute = (description?: string) => publishAggregate({
+        ...aggregate,
+        logical_configuration: {
+          ...aggregate.logical_configuration, routes: [boundRoute],
+          services: aggregate.logical_configuration.services.map(service => ({
+            ...service, endpoints: service.endpoints.map(endpoint => ({ ...endpoint, ...(description === undefined ? {} : { description }) })),
+          })),
+        },
+      });
+      await publishBoundRoute();
       const publicUrl = `http://127.0.0.1:${currentLease.block.ports[1]}/budget-rpc/chat/completions`;
       const input = {method: 'POST', headers: {'content-type': 'application/json', authorization: `Bearer ${token}`}, body: JSON.stringify({model: 'gpt-4o-mini', messages: [{role: 'user', content: 'hello'}]})};
-      const response = await fetch(publicUrl, input);
-      const text = await response.text();
-      if (response.status !== 200) throw new Error(`budget request failed status=${response.status} body=${text}; ${await master.diagnostics?.()}`);
+      const modelsUrl = publicUrl.replace('chat/completions', 'models');
+      const models = await fetch(modelsUrl, { headers: input.headers });
+      expect(models.status).toBe(200);
+      expect(await models.json()).toEqual({data: []});
+      const binary = await fetch(publicUrl, { ...input, headers: { ...input.headers, 'content-type': 'application/octet-stream' }, body: 'opaque' });
+      expect(binary.status).toBe(200);
+      expect(await binary.text()).toBe('opaque');
+      const malformed = await fetch(publicUrl, {...input, body: '{'});
+      expect(malformed.status).toBe(400);
+      await malformed.text();
+      const socket = new WebSocket(publicUrl.replace('http:', 'ws:').replace('chat/completions', 'responses'),
+        { headers: { authorization: input.headers.authorization } });
+      try {
+        await waitUntil(() => socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CLOSED, 'budget WS handshake did not finish', 3000);
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+        for (const id of ['first', 'second']) socket.send(JSON.stringify({type: 'response.create', model: 'gpt-4o-mini', input: id}));
+        await waitUntil(async () => {
+          const ledger = await requestJson(ruleUrl + '/usage', {}, currentFixture);
+          const usage = ledger.body as { attempts?: {status: string}[]; buckets?: {cumulative: number}[] };
+          return usage.buckets?.[0]?.cumulative === 10 && usage.attempts?.length === 2 && usage.attempts.every(a => a.status === 'settled');
+        }, 'two WS responses should settle once each', 5000);
+      } finally { socket.close(); }
+      const concurrent = await Promise.all([fetch(publicUrl, input), fetch(publicUrl, input)]);
+      for (const response of concurrent) {
+        const text = await response.text();
+        expect(response.status, text).toBe(200);
+      }
       await waitUntil(async () => {
-        const ledger = await requestJson(policyUrl, {}, currentFixture);
-        return (ledger.body as any).value?.cumulative === 10 && (ledger.body as any).usage?.attempts?.[0]?.status === 'settled';
+        const ledger = await requestJson(`${ruleUrl}/usage`, {}, currentFixture);
+        const usage = ledger.body as { version?: number; buckets?: { bucketKey: string; cumulative: number }[]; attempts?: { status: string }[] };
+        return ledger.response.ok && Number(usage.version) > createdVersion
+          && usage.buckets?.find(bucket => bucket.bucketKey === keyId)?.cumulative === 30
+          && usage.attempts?.[0]?.status === 'settled';
       }, 'peer budget settlement did not become durable', 10000);
-      expect(upstreamCalls).toBe(1);
+      expect(upstreamCalls).toBe(2);
+      // New workers reconcile in bootstrap before these single-shot budget checks.
+      const allModels = await requestJson(ruleUrl, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(rulePayload(30, null))}, currentFixture);
+      expect(allModels.response.status).toBe(200);
+      await publishBoundRoute('budget-exhausted-check');
+      const catalog = await fetch(modelsUrl, { headers: input.headers });
+      expect(catalog.status).toBe(200);
+      expect(await catalog.json()).toEqual({data: []});
       const denied = await fetch(publicUrl, input);
       expect(denied.status).toBe(429); await denied.text();
-      expect(upstreamCalls).toBe(1);
+      expect(upstreamCalls).toBe(2);
       // Independent transports are no longer installed on master-control.
       for (const path of ['/__bungee/internal/plugin-state/v1', '/__bungee/internal/plugin-control/v1', '/__bungee/internal/worker-state/v1']) {
         const old = await fetch(`http://127.0.0.1:${currentLease.block.ports[3]}${path}`, {method: 'POST', body: '{}'});
@@ -445,8 +519,12 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
 
       // ---- a newer request is held upstream while its credential is revoked
       // and the budget's only control generation is asked to stop.
-      const raised = await requestJson(policyUrl, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify({mode: 'cumulative', limit: 30})}, currentFixture);
-      expect(raised.response.status).toBe(200);
+      const raised = await requestJson(ruleUrl, {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(rulePayload(40))}, currentFixture);
+      expect(raised.response.status, raised.text).toBe(200);
+      const { workers: servingWorkers } = await publishBoundRoute('budget-raised-check');
+      drainingSocket = new WebSocket(publicUrl.replace('http:', 'ws:').replace('chat/completions', 'responses'),
+        { headers: { authorization: input.headers.authorization } });
+      await once(drainingSocket, 'open', { signal: AbortSignal.timeout(3000) });
       const held = fetch(publicUrl, {...input, headers: {...input.headers, 'x-hold': '1'}})
         .then(async response => ({status: response.status, text: await response.text()}));
       // Observe only: the main path still awaits the original promise and propagates failures.
@@ -459,7 +537,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
       expect(revoked.body).toMatchObject({deleted: true, id: keyId, published: true, ready: true});
       const revokedAttempt = await fetch(publicUrl, input);
       expect(revokedAttempt.status).toBe(401); await revokedAttempt.text();
-      expect(upstreamCalls).toBe(2);
+      expect(upstreamCalls).toBe(3);
 
       const disableSnapshot = await requestJson(`${management}/api/config`, {}, currentFixture);
       const disableRevision = Number((disableSnapshot.body as any).revision);
@@ -477,25 +555,29 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
         enabled: false, lifecycle: 'draining', blockedReason: 'in_flight_requests',
       });
 
+      expect(drainingSocket.readyState).toBe(WebSocket.OPEN);
+      drainingSocket.send(JSON.stringify({type: 'response.create', model: 'gpt-4o-mini', input: 'draining'}));
       releaseHold();
       const heldResult = await held;
       expect(heldResult.status).toBe(200);
-      const durableKey = `key:${createHash('sha256').update(keyId).digest('hex')}`;
       const durableDb = new Database(pluginStateFixturePath(currentFixture.configDbPath), {readonly: true});
       let durableCumulative = -1, durableSettled = 0;
       try {
         await waitUntil(() => {
-          const record = durableDb.query<{value_json: string}, [string, string]>('SELECT value_json FROM plugin_durable_records WHERE namespace = ? AND key = ?').get('token-budget', durableKey);
+          const record = durableDb.query<{value_json: string}, [string, string]>(`SELECT value_json FROM plugin_durable_records
+            WHERE namespace = 'token-budget' AND key LIKE 'bucket:%'
+            AND json_extract(value_json, '$.ruleId') = ? AND json_extract(value_json, '$.bucketKey') = ?`).get(ruleId, keyId);
           if (!record) return false;
-          durableCumulative = (JSON.parse(record.value_json) as {ledger?: {cumulative?: number}}).ledger?.cumulative ?? -1;
+          durableCumulative = (JSON.parse(record.value_json) as {cumulative?: number}).cumulative ?? -1;
           durableSettled = durableDb.query<{value_json: string}, []>("SELECT value_json FROM plugin_durable_records WHERE namespace = 'token-budget' AND key LIKE 'attempt:%'").all()
-            .map(row => JSON.parse(row.value_json) as {keyId?: string; status?: string})
-            .filter(attempt => attempt.keyId === keyId && attempt.status === 'settled').length;
-          return durableCumulative === 20 && durableSettled === 2;
-        }, 'held request did not settle through the draining control generation', 10_000);
+            .map(row => JSON.parse(row.value_json) as { snapshot?: { principal?: { keyId?: string } }; status?: string })
+            .filter(attempt => attempt.snapshot?.principal?.keyId === keyId && attempt.status === 'settled').length;
+          return durableCumulative === 45 && durableSettled === 6;
+        }, 'in-flight HTTP and WS usage did not both settle during drain', 10_000);
       } finally { durableDb.close(); }
-      expect(durableCumulative).toBe(20);
-      expect(durableSettled).toBe(2);
+      drainingSocket.close();
+      expect(durableCumulative).toBe(45);
+      expect(durableSettled).toBe(6);
 
       await waitForOperation(management, disableId, currentFixture);
       const stoppedCatalog = await requestJson(`${management}/api/plugins`, {}, currentFixture);
@@ -533,6 +615,7 @@ describe('plugin RPC gateway real-process integration (control provider ↔ supe
       }
       expect((await requestJson(configUrl, {}, currentFixture)).body).toEqual(beforeProtectionChecks);
     } finally {
+      drainingSocket?.close();
       releaseHold();
       await heldRequest?.catch(() => undefined);
       await upstream.stop(true);

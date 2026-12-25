@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {openRecoveryInputFile} from '../../../src/commands/recovery-file';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {runRecoveryInTerminal, identityRecoveryAnswers} from '../../../../../tests/helpers/recovery-terminal';
-import {setPolicy,publication,stateRpc,readKey} from '../../../../../plugins/token-budget/server/ledger';
+import {upsertRule,publication,stateRpc,readRuleUsage} from '../../../../../plugins/token-budget/server/ledger';
 import {createIngress} from '../../../../../plugins/token-budget/server/policy';
 import {PluginDurableStateStore} from '../../../../core/src/plugin-durable-state';
 import {initializePluginSecretsKey} from '../../../src/config/plugin-secrets-key';
@@ -159,20 +159,27 @@ test('CLI reconciles plugin state from a file and uses the instance key for term
   try{
     const budget=new PluginDurableStateStore(storage).forNamespace('token-budget');
     const target={requestId:'request',attemptId:'attempt',principal:{domain:'data' as const,keyId:'key',credentialVersion:1},routeId:'route',serviceId:null,upstreamId:'upstream',url:'https://example.test',model:null,now:Date.UTC(2026,0,31)};
-    await setPolicy(budget,'key',{mode:'monthly',limit:100});
+    await upsertRule(budget,{id:'pool',name:'Pool',enabled:true,match:{},subject:{scope:'per_key'},unit:'tokens',mode:'monthly',limit:100});
     const snapshot=createIngress().plan(target,(await publication(budget)).value,null).snapshot!;
     await stateRpc('prepare',{snapshot},{state:budget,...target});
   }finally{storage.close();}
-  await writeFile(file,JSON.stringify({kind:'plugin-state',plugin:'token-budget',payload:{keyId:'key',requestId:'request',attemptId:'attempt',inputTokens:3,outputTokens:4,reason:'Verified upstream usage'}}),{mode:0o600});
+  await writeFile(file,JSON.stringify({kind:'plugin-state',plugin:'token-budget',payload:{requestId:'request',attemptId:'attempt',inputTokens:3,outputTokens:4,reason:'Verified upstream usage'}}),{mode:0o600});
   await secureRecoveryInput(file);
   await withRecoveryEnv(env,()=>recoverCommand({file,directLaunch}));
   const settled=new Database(join(dir,'plugin-state.db'),{readonly:true});
   try{
     const get=settled.query<{version:number;value_json:string},[string,string]>('SELECT version,value_json FROM plugin_durable_records WHERE namespace = ? AND key = ?');
-    expect(await readKey({async get(key){
-      const row=get.get('token-budget',key);
-      return row ? {key,version:row.version,value:JSON.parse(row.value_json)} : null;
-    }},'key')).toMatchObject({cumulative:7,monthly:{'2026-01':7},unresolved:{}});
+    const list=settled.query<{key:string;version:number;value_json:string},[string]>('SELECT key,version,value_json FROM plugin_durable_records WHERE namespace = ? ORDER BY key');
+    const usage=await readRuleUsage({
+      async get(key){
+        const row=get.get('token-budget',key);
+        return row ? {key,version:row.version,value:JSON.parse(row.value_json)} : null;
+      },
+      async list(){
+        return list.all('token-budget').map(({key,version,value_json})=>({key,version,value:JSON.parse(value_json)}));
+      },
+    },'pool');
+    expect(usage?.buckets).toMatchObject([{bucketKey:'key',cumulative:7,monthly:{'2026-01':7},unresolvedCount:0}]);
   }finally{settled.close();}
   const checkedEntry=join(dir,'checked-recovery.ts');
   await writeFile(checkedEntry,`if(process.env.BUNGEE_PLUGIN_SECRETS_KEY!==await Bun.file(${JSON.stringify(join(dir,'plugin-secrets.key'))}).text())throw new Error('Recovery did not use the instance key');

@@ -60,11 +60,15 @@ describe('SDK 3 plugin body demands', () => {
     expect(result.url.pathname).toBe('/v1beta/models/new:generateContent');
     expect(body.model).toBe('conflicting');
   });
-  test('effective budget policy alone requires mandatory JSON; anonymous and no-policy remain opaque', () => {
+  test('matched per-key budget requests JSON only when present and leaves unmatched requests opaque', () => {
     const ingress = budgetIngress();
-    expect(ingress.bodyRequirements(target(), { byKey: {} }).request).toBe('none');
-    const publication = { byKey: { key: { policy: { mode: 'daily', limit: 10 } } } };
-    expect(ingress.bodyRequirements(target(), publication).request).toBe('json-read');
+    const empty = { version: 1, rules: [], buckets: [] };
+    expect(ingress.bodyRequirements(target(), empty).request).toBe('none');
+    const publication = { ...empty, rules: [{
+      id: 'key-daily', name: 'Key Daily', enabled: true, match: {}, subject: { scope: 'per_key' },
+      unit: 'tokens', mode: 'daily', limit: 10,
+    }] };
+    expect(ingress.bodyRequirements(target(), publication).request).toBe('json-if-present');
     expect(ingress.bodyRequirements(target(undefined, 'anonymous'), publication).request).toBe('none');
   });
   test('model access restrictions prefer the URL and do not inspect public routes', () => {
