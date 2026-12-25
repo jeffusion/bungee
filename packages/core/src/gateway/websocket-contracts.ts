@@ -1,3 +1,5 @@
+import type { TokenMeteringResult } from '../plugin-services';
+
 /** Read-only WebSocket SDK. HTTP bodies and WebSocket messages have separate owners. */
 export interface WebSocketMessageView {
   readonly kind: 'text' | 'binary';
@@ -15,6 +17,7 @@ export interface WebSocketSessionContext {
   readonly upstreamId: string;
   readonly upstreamUrl: string;
   readonly servingRevision?: number;
+  readonly serviceIds?: readonly string[];
 }
 
 export interface WebSocketSessionMetrics {
@@ -32,6 +35,8 @@ export type WebSocketObservationEvent = Readonly<WebSocketSessionContext & {
   readonly observedAtMonotonicMs?: number;
   /** Delivery lease expires when the observer returns or exceeds its deadline. */
   readonly isActive: () => boolean;
+  /** Submit an identified response to admission accounting during the metering provider's delivery lease. */
+  readonly onMeteringResult?: (result: TokenMeteringResult, clientModel?: string) => void;
 } & (
   | { readonly phase: 'open' }
   | { readonly phase: 'message'; readonly direction: 'client' | 'upstream'; readonly message: WebSocketMessageView; readonly messageSequence?: number }

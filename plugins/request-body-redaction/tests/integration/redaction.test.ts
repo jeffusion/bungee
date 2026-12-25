@@ -75,6 +75,10 @@ test('redacts compressed JSON on the bound route and records the completed run',
     const previousRegistry = getScopedPluginRegistry();
     cleanup.unshift(() => setScopedPluginRegistry(previousRegistry));
     setScopedPluginRegistry({
+      collectRoutingConditionBodyDemand: () => 'none',
+      evaluateRouteConditions: () => ({ allowed: true }),
+      evaluateRoutingCondition: () => false,
+      shouldIncludeRoutingCandidate: () => true,
       getPrecompiledHooks(routeId: string) {
         const routePhase = routeId === '/redacted' ? redactedPhase : emptyPhase;
         return { routePhase, routePrecompiled: routePhase, upstreamPhase: emptyPhase, servicePhase: null, globalPrecompiled: null, inbound };
@@ -205,6 +209,10 @@ test('redacts on a service binding and cascades route rules into the service pha
     const previousRegistry = getScopedPluginRegistry();
     cleanup.unshift(() => setScopedPluginRegistry(previousRegistry));
     setScopedPluginRegistry({
+      collectRoutingConditionBodyDemand: () => 'none',
+      evaluateRouteConditions: () => ({ allowed: true }),
+      evaluateRoutingCondition: () => false,
+      shouldIncludeRoutingCandidate: () => true,
       getPrecompiledHooks(routeId: string, _upstreamId?: string, serviceName?: string | readonly string[]) {
         const serviceNames = typeof serviceName === 'string' ? [serviceName] : [...(serviceName ?? [])];
         const servicePhases = serviceNames.filter(name => name === 'svc-redacted').map(() => servicePhase);

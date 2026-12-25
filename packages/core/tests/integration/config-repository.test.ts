@@ -19,8 +19,8 @@ import {
 import { isSqliteBusyError } from '../../src/config-storage/sqlite-errors';
 import { canonicalJson } from '../../src/config-storage/content-hash';
 import { replaceActiveMaterialization } from '../../src/config-storage/materialize';
-import { auditConfigurationTables } from '../../src/config-storage/cross-table-audit';
-import { readRawActiveAggregate } from '../../src/config-storage/read-materialization';
+import { auditConfigurationTables, verifyActiveRequestIdentity } from '../../src/config-storage/cross-table-audit';
+import { readActiveAggregate, readRawActiveAggregate } from '../../src/config-storage/read-materialization';
 import { readRepositorySnapshot, verifyAndReadRepositorySnapshot, verifyRepositoryIntegrity } from '../../src/config-storage/repository-snapshot';
 import { appendServingSnapshot, getServingSnapshot } from '../../src/config-storage/serving-snapshot';
 import { claimPublicationTarget } from '../../src/config-storage/active-publication';
@@ -40,6 +40,16 @@ const EMPTY_AGGREGATE: ConfigurationAggregate = {
   logical_configuration: { services: [], routes: [], plugins: [] },
   plugin_activations: [],
 };
+
+function readHistoricalFixtureSnapshot(db: Database, schema: 17 | 18 | 19) {
+  verifySchemaFingerprint(db, schema);
+  const audited = auditConfigurationTables(db);
+  const { revision, content_hash } = audited.activeRevisionRow;
+  const aggregate = readActiveAggregate(db);
+  verifyActiveRequestIdentity(audited, aggregate);
+  expect(hashConfigurationContent(aggregate)).toBe(content_hash);
+  return { revision, content_hash, aggregate };
+}
 
 const tempRoots: string[] = [];
 const repositories: ConfigRepository[] = [];
@@ -548,7 +558,7 @@ describe('ConfigRepository initialization and migration', () => {
     (binding.options as { actions: BoundAction[] }).actions;
 
   /**
-   * A schema 13 database. Inline rule bindings are still the persisted format; `owner` leaves a claimed
+   * A schema 17 database. Inline rule bindings are still the persisted format; `owner` leaves a claimed
    * publication behind: `current` froze a revision without inline rules, `historical` one that still had them.
    */
   function inlineRedactionFixture(state: { routeOptions?: Record<string, unknown> | null; routeEnabled?: boolean;
@@ -563,7 +573,7 @@ describe('ConfigRepository initialization and migration', () => {
         return parsed.value;
       };
       const commit = (input: unknown, mutationId: string, targetSlots: readonly number[], offline = false) => {
-        const current = readRepositorySnapshot(db);
+        const current = readHistoricalFixtureSnapshot(db, 17);
         const prepared = prepareCommitCommand({ mutation_id: mutationId, expected_revision: current.revision,
           aggregate: compile(input), kind: 'config', created_at: current.revision, target_worker_slots: targetSlots });
         // An offline commit records its offline identity beside the request hash.
@@ -622,19 +632,19 @@ describe('ConfigRepository initialization and migration', () => {
       };
       if (state.owner === 'current') {
         commit(pendingInput, 'claimed-before', [0]);
-        claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 2);
+        claimPublicationTarget(db, readHistoricalFixtureSnapshot(db, 17), REDACTION_CATALOG_HASH, 2);
         commit(inlineInput, 'inline-after', []);
       } else if (state.owner === 'historical') {
         commit(inlineInput, 'inline-redaction', [0]);
         // The claim persists its ledger rows and only refuses to hand a historical snapshot out; this is the
         // state an executable that still loaded the old format leaves behind.
-        expect(() => claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 1))
+        expect(() => claimPublicationTarget(db, readHistoricalFixtureSnapshot(db, 17), REDACTION_CATALOG_HASH, 1))
           .toThrow('current configuration schema');
         commit(pendingInput, 'pending-after', [], true);
       } else {
         commit(inlineInput, 'inline-redaction', []);
       }
-      const beforeUpgrade = readRepositorySnapshot(db);
+      const beforeUpgrade = readHistoricalFixtureSnapshot(db, 17);
       appendServingSnapshot(db, beforeUpgrade, REDACTION_CATALOG_HASH);
       return { db, beforeUpgrade };
     } catch (error) {
@@ -650,7 +660,7 @@ describe('ConfigRepository initialization and migration', () => {
       const snapshots = db.query('SELECT * FROM configuration_serving_snapshots').all();
       migrateConfigurationDatabase(db);
       const upgraded = readRepositorySnapshot(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 21 });
       expect(upgraded.revision).toBe(3);
       expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
       const { services, routes, logging } = upgraded.aggregate.logical_configuration;
@@ -711,18 +721,18 @@ describe('ConfigRepository initialization and migration', () => {
     try {
       db.run('PRAGMA foreign_keys=ON');
       migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 17));
-      const before = readRepositorySnapshot(db);
+      const before = readHistoricalFixtureSnapshot(db, 17);
       const prepared = prepareCommitCommand({ mutation_id: 'pending-setup', expected_revision: before.revision, kind: 'config',
         created_at: 1, target_worker_slots: [0], aggregate: { ...EMPTY_AGGREGATE, plugin_activations: [{ plugin_name: 'request-body-redaction' }],
           logical_configuration: { services: [], plugins: [], routes: [{ id: IDS.serviceRoute, position: 0, path: '/service',
             endpoints: [{ id: IDS.routeUpstream, position: 0, target: 'https://route.example.com' }],
             plugins: [{ id: IDS.routeBinding, position: 0, name: 'request-body-redaction', enabled: false }] }] } } });
       db.transaction(() => commitTransaction(db, prepared, {}, before)).immediate();
-      const claimed = claimPublicationTarget(db, readRepositorySnapshot(db), REDACTION_CATALOG_HASH, 2);
+      const claimed = claimPublicationTarget(db, readHistoricalFixtureSnapshot(db, 17), REDACTION_CATALOG_HASH, 2);
 
       // A disabled binding without rules is pending setup in every format, never a historical one.
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 21 });
       expect(readRepositorySnapshot(db)).toEqual(claimed!.snapshot);
       expect(getServingSnapshot(db, { revision: 2, content_hash: claimed!.snapshot.content_hash, plugin_catalog_hash: REDACTION_CATALOG_HASH })!.aggregate)
         .toEqual(claimed!.snapshot.aggregate);
@@ -734,7 +744,7 @@ describe('ConfigRepository initialization and migration', () => {
     try {
       db.run('PRAGMA foreign_keys=ON');
       migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 17));
-      const before = readRepositorySnapshot(db);
+      const before = readHistoricalFixtureSnapshot(db, 17);
       const aggregate = parseNormalizeCompileAggregate({ plugin_activations: [], logical_configuration: {
         logging: { body: { enabled: true, max_size: 2048, retention_days: 3 } },
         services: [{ id: IDS.service, position: 0, name: 'primary',
@@ -772,7 +782,7 @@ describe('ConfigRepository initialization and migration', () => {
       expect(() => migrateConfigurationDatabase(db, undefined, { faultInjection(stage) { if (stage === 'after_targets') throw new Error('conversion interrupted'); } }))
         .toThrow('configuration migration failed');
       expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
-      expect(readRepositorySnapshot(db)).toEqual(beforeUpgrade);
+      expect(readHistoricalFixtureSnapshot(db, 17)).toEqual(beforeUpgrade);
       const options = db.query<{ options_json: string }, []>("SELECT options_json FROM plugin_bindings WHERE plugin_name='request-body-redaction' AND options_json IS NOT NULL").all();
       expect(options).toHaveLength(4);
       expect(options.every(row => row.options_json.includes('"rules"'))).toBe(true);
@@ -791,24 +801,24 @@ describe('ConfigRepository initialization and migration', () => {
       try {
         expect(() => migrateConfigurationDatabase(unusable.db)).toThrow('binding 41000000-0000-4000-8000-000000000003');
         expect(unusable.db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
-        expect(readRepositorySnapshot(unusable.db)).toEqual(unusable.beforeUpgrade);
+        expect(readHistoricalFixtureSnapshot(unusable.db, 17)).toEqual(unusable.beforeUpgrade);
       } finally { unusable.db.close(true); }
     }
     const claimed = inlineRedactionFixture({ owner: 'current' });
     try {
       expect(() => migrateConfigurationDatabase(claimed.db)).toThrow('publication claimed-before (committed)');
       expect(claimed.db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
-      expect(readRepositorySnapshot(claimed.db)).toEqual(claimed.beforeUpgrade);
+      expect(readHistoricalFixtureSnapshot(claimed.db, 17)).toEqual(claimed.beforeUpgrade);
     } finally { claimed.db.close(true); }
   });
 
   test('refuses to resume a publication whose frozen snapshot predates the rule catalog', () => {
     const { db } = inlineRedactionFixture({ owner: 'historical' });
     try {
-      expect(readRepositorySnapshot(db).revision).toBe(3);
+      expect(readHistoricalFixtureSnapshot(db, 17).revision).toBe(3);
       expect(() => migrateConfigurationDatabase(db)).toThrow('publication inline-redaction (committed)');
       expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 17 });
-      expect(readRepositorySnapshot(db).revision).toBe(3);
+      expect(readHistoricalFixtureSnapshot(db, 17).revision).toBe(3);
     } finally { db.close(true); }
   });
 
@@ -827,7 +837,7 @@ describe('ConfigRepository initialization and migration', () => {
       const frozen = db.query(`SELECT state,runtime_epoch FROM configuration_operations WHERE mutation_id='claimed-before'`).get();
       const retirement = db.query(`SELECT state FROM configuration_retirements WHERE mutation_id='claimed-before'`).get();
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 21 });
       const upgraded = readRepositorySnapshot(db);
       expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
       expect(upgraded.aggregate.logical_configuration.logging!.redaction!.rules).toHaveLength(7);
@@ -853,7 +863,7 @@ describe('ConfigRepository initialization and migration', () => {
           { id: `40000000-0000-4000-8000-00000000002${i}`, name: 'llm-tps', position: 0, enabled: i === 0 },
           ...route.plugins,
         ] }));
-        const initial = readRepositorySnapshot(db);
+        const initial = readHistoricalFixtureSnapshot(db, 19);
         const prepared = prepareCommitCommand({ mutation_id: 'route-tps', expected_revision: initial.revision,
           aggregate: { ...expected, logical_configuration: { ...logical, routes } },
           kind: 'config', created_at: 1, target_worker_slots: [] });
@@ -861,7 +871,7 @@ describe('ConfigRepository initialization and migration', () => {
           commitTransaction(db, prepared, {}, initial);
           finalizeOfflineOperation(db, 'route-tps', 1);
         }).immediate();
-        const before = readRepositorySnapshot(db);
+        const before = readHistoricalFixtureSnapshot(db, 19);
         expect(() => assertCompatibleScopedPluginBindings(before.aggregate.logical_configuration, scopes)).toThrow('llm-tps');
         const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
         if (active) {
@@ -869,7 +879,7 @@ describe('ConfigRepository initialization and migration', () => {
             if (stage === 'after_targets') throw new Error('interrupted');
           } })).toThrow('configuration migration failed');
           expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
-          expect(readRepositorySnapshot(db)).toEqual(before);
+          expect(readHistoricalFixtureSnapshot(db, 19)).toEqual(before);
         }
         migrateConfigurationDatabase(db);
         const after = verifyAndReadRepositorySnapshot(db);
@@ -887,7 +897,7 @@ describe('ConfigRepository initialization and migration', () => {
     const db = new Database(':memory:', { strict: true });
     try {
       migrateConfigurationDatabase(db, CONFIG_MIGRATIONS.slice(0, 19));
-      const initial = readRepositorySnapshot(db);
+      const initial = readHistoricalFixtureSnapshot(db, 19);
       const pending = prepareCommitCommand({ mutation_id: 'publishing-tps', expected_revision: initial.revision,
         kind: 'config', created_at: 1, target_worker_slots: [0], aggregate: {
           plugin_activations: [{ plugin_name: 'llm-tps' }],
@@ -896,7 +906,7 @@ describe('ConfigRepository initialization and migration', () => {
             plugins: [{ id: IDS.routeBinding, position: 0, name: 'llm-tps', enabled: true }] }] },
         } });
       db.transaction(() => commitTransaction(db, pending, {}, initial)).immediate();
-      const frozen = readRepositorySnapshot(db);
+      const frozen = readHistoricalFixtureSnapshot(db, 19);
       claimPublicationTarget(db, frozen, REDACTION_CATALOG_HASH, 2);
       expect(() => migrateConfigurationDatabase(db)).toThrow('cannot resume publication');
       const stopped = Database.deserialize(db.serialize());
@@ -917,7 +927,7 @@ describe('ConfigRepository initialization and migration', () => {
       db.transaction(() => commitTransaction(db, next, {}, frozen)).immediate();
       expect(() => migrateConfigurationDatabase(db)).toThrow('cannot resume publication');
       expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 19 });
-      expect(readRepositorySnapshot(db).aggregate).toEqual(EMPTY_AGGREGATE);
+      expect(readHistoricalFixtureSnapshot(db, 19).aggregate).toEqual(EMPTY_AGGREGATE);
       migrateStoppedDockerCutover(db, 'b'.repeat(64), 4);
       expect(readRepositorySnapshot(db).revision).toBe(frozen.revision + 1);
     } finally { db.close(true); }
@@ -960,7 +970,7 @@ describe('ConfigRepository initialization and migration', () => {
           managedBefore: db.query<{ count: number }, []>("SELECT count(*) AS count FROM upstreams WHERE json_extract(policy_json,'$.managedBy') IS NOT NULL").get()!.count };
       };
       const commitRaw = (aggregate: unknown, mutationId: string, targetSlots: readonly number[] = []) => {
-        const current = readRepositorySnapshot(db);
+        const current = readHistoricalFixtureSnapshot(db, 18);
         const typed = aggregate as ConfigurationAggregate;
         const prepared = {
           managementProvider: null, mutationId, expectedRevision: current.revision, aggregate: typed,
@@ -1044,7 +1054,7 @@ describe('ConfigRepository initialization and migration', () => {
       expect(beforeUpgrade.managedBefore).toBe(4);
       const history = db.query('SELECT * FROM configuration_revisions ORDER BY revision').all();
       migrateConfigurationDatabase(db);
-      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
+      expect(db.query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 21 });
       const upgraded = readRepositorySnapshot(db);
       expect(upgraded.revision).toBe(beforeUpgrade.revision + 1);
       expect(upgraded.content_hash).toBe(hashConfigurationContent(upgraded.aggregate));
@@ -1091,7 +1101,7 @@ describe('ConfigRepository initialization and migration', () => {
     const upgraded = ConfigRepository.open(dbPath);
     let expected: ReturnType<ConfigRepository['getSnapshot']>;
     try {
-      expect(upgraded.getDatabase().query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 20 });
+      expect(upgraded.getDatabase().query('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({ version: 21 });
       const { services } = upgraded.getSnapshot().aggregate.logical_configuration;
       expect(services[0]!.endpoints.map(({ provider }) => provider?.profile)).toEqual(['codex', 'siwc', 'codex']);
       expected = upgraded.getSnapshot();

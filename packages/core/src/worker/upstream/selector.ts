@@ -12,7 +12,7 @@ import type { LoadBalancingConfig } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../../expression-engine';
 import { processDynamicValue } from '../../expression-engine';
 import { getEffectiveWeight } from '../utils/slow-start';
-import { filterByCondition } from './condition-filter';
+import { filterByCondition, type CandidateConditionContextFactory, type CandidatePluginFilter } from './condition-filter';
 import type { RuntimeStateStore } from '../state/runtime-state';
 
 function getTrimmedString(value: unknown): string | undefined {
@@ -135,14 +135,16 @@ export function selectUpstream<T extends RuntimeCandidate>(
   route?: EffectiveRouteConfig,
   context?: ExpressionContext,
   runtimeState?: RuntimeStateStore,
+  candidateContext?: CandidateConditionContextFactory,
+  candidateFilter?: CandidatePluginFilter,
 ): T | undefined {
   if (upstreams.length === 0) return undefined;
 
   let filteredUpstreams = upstreams.filter(u => !u.is_disabled);
   if (filteredUpstreams.length === 0) return undefined;
 
-  if (context) {
-    filteredUpstreams = filterByCondition(filteredUpstreams, context);
+  if (candidateContext || context || candidateFilter) {
+    filteredUpstreams = filterByCondition(filteredUpstreams, candidateContext ?? context!, candidateFilter);
     if (filteredUpstreams.length === 0) return undefined;
   }
 

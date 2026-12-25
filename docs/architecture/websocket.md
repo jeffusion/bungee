@@ -30,7 +30,9 @@
 
 Ingress 清除外部伪造的内部头，签名 requestId、principal、原始 URL 和可信 peer。Worker 使用还原后的 Request 执行业务，但保留原始 Bun Request 完成 native Upgrade。匿名/Key 的保护范围由现有 admission 策略决定。连接获准后保持原授予身份及 revision，撤销与配置更新影响新连接；已有连接遵守旧 worker 的有限排空。
 
-握手不使用 URL 中的 token，也不新增浏览器 ticket。现有 admission 的 inspect/preview/admit 保持原顺序；若有效 Token 预算需要读取请求 JSON，握手以 `422 websocket_budget_unsupported` 拒绝，绝不先 debit 或建立上游连接。其他需要读取 JSON 的策略同样失败关闭。不提供逐生成的硬预算预留，不能用消息统计代替预算授权。
+握手不使用 URL 中的 token，也不新增浏览器 ticket。握手按 inspect、preview、admit 顺序完成鉴权和限流，不为连接本身记 Token 账。必须读取 JSON 的准入策略在无正文握手时仍返回 422。
+
+托管 Responses 会话按每次实际发送的上游尝试计量。直通 Responses 连接复用握手授权，按已关联的上游 response ID 结算，不重复扣除握手限流额度。连接排空期间，Ingress 仍可依据未释放的握手授权，为已关联的响应签发有效期 15 秒的观测凭证。Master 校验 Worker 身份、连接、请求、插件和计量快照后，只允许该次观测入账，不创建新请求租约。连接释放后不能再签发凭证。直通计量受观察队列和可识别协议范围限制，无法据此在同一连接上逐帧预扣额度或拦截已发送的生成。详见 [Token Budget 集成契约](../../plugins/token-budget/INTEGRATION.md)。
 
 托管凭据保持 endpointId、contributionId、bindingId、revision 和 attemptId 的精确绑定；签发前后校验目标 HTTPS origin/path/GET 白名单，先剥离客户端凭据，再应用声明的出站头和 credential lease，不跟随重定向。ChatGPT OAuth 插件提供 `/v1/responses` → `/backend-api/codex/responses` 的握手映射，以及 Codex/SIWC Responses 的独立 GET profile。它不把 Chat Completions 消息转换成 Responses WS 消息；客户端需要发送对应的 Responses 协议。
 

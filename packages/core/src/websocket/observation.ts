@@ -1,7 +1,7 @@
 import type { PluginHooks } from '../hooks';
 import type { WebSocketObservationEvent, WebSocketSessionContext } from '../gateway/websocket-contracts';
 
-type Detail = WebSocketObservationEvent extends infer E ? E extends WebSocketObservationEvent ? Omit<E, keyof WebSocketSessionContext | 'isActive' | 'observedAtMonotonicMs'> : never : never;
+type Detail = WebSocketObservationEvent extends infer E ? E extends WebSocketObservationEvent ? Omit<E, keyof WebSocketSessionContext | 'isActive' | 'observedAtMonotonicMs' | 'onMeteringResult'> : never : never;
 type TimedDetail = Detail & { readonly observedAtMonotonicMs: number };
 export type WebSocketObservationIncompleteReason = Extract<Detail, { phase: 'incomplete' }>['reason'];
 export interface WebSocketObservationFailureDetail {
@@ -19,6 +19,7 @@ type Owner = {
   hooks: Pick<PluginHooks['onWebSocketObservation'], 'hasCallbacks' | 'promise'>;
   onIncomplete?: (reason: WebSocketObservationIncompleteReason, detail?: WebSocketObservationFailureDetail, message?: Extract<Detail, { phase: 'message' }>['message']) => void;
   recoverClientTimeout?: (message: Extract<Detail, { phase: 'message' }>['message'], detail: WebSocketObservationFailureDetail) => boolean;
+  onMeteringResult?: WebSocketObservationEvent['onMeteringResult'];
   /** Per-owner hook budget; owners that serialize large frames inline raise it. */
   readonly deadlineMs?: number;
 };
@@ -93,7 +94,12 @@ class Branch {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let hookEnterMs: number | undefined;
       let timerFiredMs: number | undefined;
-      const event = Object.freeze({...this.context,...detail,isActive:()=>active}) as WebSocketObservationEvent;
+      const onMeteringResult = this.owner.onMeteringResult;
+      const event = Object.freeze({...this.context,...detail,isActive:()=>active,
+        ...(onMeteringResult && { onMeteringResult: (...args: Parameters<typeof onMeteringResult>) => {
+          if (active) onMeteringResult(...args);
+        } }),
+      }) as WebSocketObservationEvent;
       const deadlineMs = this.owner.deadlineMs ?? DEADLINE_MS;
       const hook = Promise.resolve().then(() => { hookEnterMs = performance.now() - startedAt; return this.owner.hooks.promise(event); }).then(()=>'ok' as const,()=> 'observer-error' as const);
       const outcome = await Promise.race([

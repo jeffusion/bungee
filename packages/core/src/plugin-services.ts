@@ -123,6 +123,9 @@ export class PluginServiceHost {
     const owner = this.owners.get(this.key(plugin, scope));
     return !!owner?.ready && !owner.retiring && !owner.revoked;
   }
+  hasLocalService(plugin: string, scope: string, id: string, version: number): boolean {
+    return this.isReady(plugin, scope) && this.publications.get(this.publicationKey(plugin, scope, id, version))?.kind === 'local';
+  }
   /** Trusted runtime entry; not exposed through PluginServices. */
   runInInvocation<T>(context: PluginServices, invocation: PluginServiceInvocation, run: () => T): T {
     const owner = this.contexts.get(context);
@@ -676,7 +679,7 @@ export const TOKEN_METERING_CONTRACT_VERSION = 1;
 export type TokenMeteringSource = 'official' | 'estimated' | 'partial' | 'none';
 export type TokenMeteringAuthority = 'official' | 'local' | 'heuristic' | 'partial' | 'none';
 export interface TokenMeteringResult {
-  readonly requestId: string; readonly attemptId: string; readonly routeId: string; readonly upstreamId: string;
+  readonly requestId: string; readonly attemptId: string; readonly routeId: string; readonly serviceIds?: readonly string[]; readonly upstreamId: string;
   /** Actual outbound URL.host, including a non-default port; never a full URL. */
   readonly upstreamHost?: string;
   readonly keyId?: string | null;

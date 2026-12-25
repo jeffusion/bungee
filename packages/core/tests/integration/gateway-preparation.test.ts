@@ -41,9 +41,28 @@ test('preparation follows access checks, runs once, and both calls have independ
     expect(env.settlements).toHaveLength(2);expect(env.settlements.every(value=>value.sent&&value.outcome==='completed')).toBe(true);
   }finally{await env.close();}
 });
-for(const [name,options] of [['denied final',{deniedRoute:'final'}],['WS hard budget',{wsBudget:true}]] as const)test(`${name} prevents preparation and all upstream calls`,async()=>{
-  const env=gatewayPreparationFixture({...options,prepare:async()=>{throw Error('must not prepare');}});
-  try{const response=await env.send(options.wsBudget?'websocket':undefined);expect(response.status).toBe(options.wsBudget?422:403);await response.text();expect(env.prepares).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);}finally{await env.close();}
+for (const transport of [undefined, 'websocket'] as const) test(`denied ${transport ?? 'HTTP'} target prevents preparation and all upstream calls`, async () => {
+  const env = gatewayPreparationFixture({deniedRoute: 'final', prepare: async () => { throw Error('must not prepare'); }});
+  try {
+    const response = await env.send(transport);
+    expect(response.status).toBe(403);
+    await response.text();
+    expect(env.prepares).toBe(0);
+    expect(env.calls).toHaveLength(0);
+    expect(env.budgets).toHaveLength(0);
+  } finally { await env.close(); }
+});
+test('WS generation with a budget prepares and settles the actual attempt once', async () => {
+  const env = gatewayPreparationFixture({wsBudget: true, prepare: async () => ({})});
+  try {
+    const response = await env.send('websocket');
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(env.prepares).toBe(1);
+    expect(env.calls).toHaveLength(1);
+    expect(env.budgets).toHaveLength(1);
+    expect(env.settlements).toMatchObject([{requestId: env.budgets[0].requestId, sent: true, outcome: 'completed'}]);
+  } finally { await env.close(); }
 });
 test('undeclared target and denied auxiliary target cannot call network or final upstream',async()=>{
   for(const deniedRoute of [undefined,'aux']){

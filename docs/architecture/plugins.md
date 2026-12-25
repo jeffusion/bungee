@@ -28,11 +28,11 @@ Bungee 的基础层负责个人反代的 Route、Service、上游及通用插件
 | --- | --- |
 | 仅启用 token-metering | 注册计量服务并等待消费者；没有消费者时不扫描请求，不建用量账本，不限流，也不生成统计页面 |
 | 启用 token-stats | 自动启用 token-metering，订阅计量结果并生成统计；被预算插件依赖时不能单独停用 |
-| 启用 token-budget 并配置 Key 预算 | 自动启用 key-access、token-metering 与提供定价服务的 token-stats（及其依赖），为预算请求建立可靠计量订阅，预算插件执行准入和账务 |
+| 启用 token-budget 并配置预算 | 自动启用 token-metering 与提供定价服务的 token-stats（及其依赖），账本记录匹配用量，条件或插件绑定决定如何应用额度 |
 | 同时启用统计和预算 | 同一个 worker 内同一 attempt 只解析一次，两个消费者独立接收结果，拥有不同的持久化和失败策略 |
 | 只有消费者启用，但未设置实际预算 | 统计按自身配置消费；预算插件对无预算 Key 不施加额度限制 |
 
-全局是实例与服务可用性的范围，不表示所有请求必须无条件计量。消费者在请求接纳前声明需求，计量插件按这些需求开始观察实际 attempt。普通 HTTP 请求无可识别 token 时，统计可记为未知；预算请求必须满足预算插件要求的可计量条件。
+全局是实例与服务可用性的范围，不表示所有请求必须无条件计量。消费者在请求接纳前声明需求，计量插件按这些需求开始观察实际 attempt。普通 HTTP 请求无可识别 token 时，统计可记为未知；预算账本保留未知用量供尝试明细排查，但未知记录不计入额度、不改变规则或计账桶主状态，也不影响流量；额度与状态仅按已确认用量判定。
 
 统计范围由消费者负责，不应在计量插件建立多套 route/service 实例。Key 预算覆盖受保护路由上以 Key 接纳的调用；公开路由即使携带 Key，也解析为匿名主体，不扣该 Key 的预算。预算不能因某条受保护路由没有绑定计量插件而被绕过。
 
@@ -44,7 +44,7 @@ Bungee 的基础层负责个人反代的 Route、Service、上游及通用插件
 | key-access | 全局策略插件，control/worker/ingress | 无业务依赖 | 数据面 Key 生命周期、保护路由集合及路由／最终模型授权 |
 | key-rate-limit | 全局策略插件，control/ingress | key-access | 每个 Key 的全实例速率策略 |
 | token-metering | 全局服务插件，worker | 无业务依赖 | 一次解析、规范化 usage、计量来源和不完整结果 |
-| token-budget | 全局策略插件，control/worker/ingress | key-access、token-metering、token-stats | Key 额度、周期、准入、可靠账本与恢复 |
+| token-budget | 全局提供者与显式绑定，control/worker/ingress | token-metering、token-stats | 多维预算、条件判断、账本与恢复 |
 | token-stats | 全局观测插件，worker/control | token-metering、models-dev | 统计、费用展示和可降级报表 |
 
 以上插件全部按需启用，官方随发行版提供不等于自动开启。model-mapping 使用 scoped 模型；llm-protocol-adapter 使用 global-and-scoped，同时提供自动全局服务与显式协议转换绑定。路由级限流与可选的 Key 限速分别生效。
@@ -107,7 +107,6 @@ manifest 的 `services` 声明提供和消费的服务 ID、整数契约版本�
 {
   "name": "token-budget",
   "dependencies": {
-    "key-access": "^1.0.0",
     "token-metering": "^1.0.0",
     "token-stats": "^4.0.0"
   },
@@ -130,7 +129,7 @@ Host 在 provider 就绪后将只读、可撤销的服务句柄注入消费者�
 
 worker 中的 token-metering 接收框架提供的最终请求与原始上游响应流，先于响应转换观察 usage。服务输出稳定的 request/attempt ID、实际模型、规范化 input/output、来源、完整性及结算版本。
 
-输入和输出各自优先采用官方 usage，缺失时接受可用的本地估算，并分别标记来源和完整性。后续官方结果替换对应估算，不能重复累加。无法计量或估算的部分输出为 unknown，不填零；预算消费者据此阻止受影响 Key 的新预算请求，统计消费者按不完整展示。
+输入和输出各自优先采用官方 usage，缺失时接受可用的本地估算，并分别标记来源和完整性。后续官方结果替换对应估算，不能重复累加。无法计量或估算的部分输出为 unknown，不填零；预算消费者保留未知记录供排查，但不计入额度、不改变规则主状态，也不影响流量；统计消费者按不完整展示。
 
 消费者在接纳前注册需求：token-stats 使用可降级订阅；token-budget 使用必需订阅。存在必需订阅时，协议能力检查、attempt 观察准备及失败反馈必须可确认。一个消费者慢或失败不应阻塞另一个消费者；预算故障必须回到预算插件的状态机，而不是被报表 Hook 吞掉。
 
@@ -179,7 +178,7 @@ Key 访问范围等策略从 master 发布到 ingress，worker 只提供实际�
 
 ## 状态与持久化
 
-Key 真值与生命周期由 key-access 插件的耐久状态及发布协议负责。该插件保存凭证摘要、撤销状态、保护集合和每 Key 授权；key-rate-limit 与 token-budget 按稳定 Key ID 保存各自策略。管理员、会话与预算账本归相应插件。
+Key 真值与生命周期由 key-access 插件的耐久状态及发布协议负责。该插件保存凭证摘要、撤销状态、保护集合和每 Key 授权；key-rate-limit 按稳定 Key ID 保存策略；token-budget 按规则与计账桶保存用量，支持共享桶和单 Key 桶。管理员、会话与预算账本归相应插件。
 
 core 提供 collection 和 resource extension 的通用只读 Host：按 manifest 声明加载 DTO reader，只传入 `get/list`，不启动已停用插件，不授予写权限。创建和撤销 Key 属于插件 API。配置 Worker 原子持久化管理强制认证 guard 和 provider 激活选择；guard 不进入普通配置导入导出。平台另行持久化受保护路由要求，catalog 目录缺失或读取异常不能抹掉这些保护。
 
@@ -199,7 +198,7 @@ Host 维护命名空间和版本，插件声明业务记录 schema。命名空�
 
 停用保留插件状态，重新启用不清零额度；卸载代码不自动删除数据。显式清理命名空间需要通过 lifecycle guard，不能有未结算记录或引用该状态的运行租约。Key 撤销不删除尚需结算的对象身份；Key ID 永不复用。
 
-停用期间保留的策略不作用于新请求，重新启用恢复原策略与账务，不追溯计入停用期间接纳的流量。未知账务不阻止明确停用，但必须保留恢复证据；重新启用预算时，受影响 Key 在恢复完成前不能接纳新的预算请求。
+停用期间保留的策略不作用于新请求，重新启用恢复原策略与账务，不追溯计入停用期间接纳的流量。存在未知用量记录不阻止明确停用，且相关记录保留供排查；重新启用预算后继续按已确认用量与[预算规则](../../plugins/token-budget/INTEGRATION.md)执行。
 
 普通代理配置导入导出不替换管理身份、Key 或插件耐久运行状态，也不包含管理强制认证 guard。对于身份插件选择、激活集合和引用安全状态的配置，导入必须经过相同授权与 lifecycle 校验；已保护的 provider 不能通过在线替换、停用或导入解除。
 
@@ -230,10 +229,10 @@ Host 维护命名空间和版本，插件声明业务记录 schema。命名空�
 | 关闭 key-rate-limit，但仍有有效策略 | 允许切换，新请求取消限速；保留策略，原请求使用原快照 |
 | 关闭 key-access，但仍有受保护路由或启用依赖者 | 拒绝，须先解除全部保护并停用依赖者 |
 | key-access 故障、保护状态读取失败或目录缺失 | 持久 guard 保留已有保护，不能变为公开 |
-| 账务不完整时明确关闭预算，再重新启用 | 停用后新请求无预算限制；恢复证据保留，重新启用时受影响 Key 仍须恢复账务 |
+| 存在未知用量记录时明确关闭预算，再重新启用 | 停用后新请求无预算限制；未知记录与已确认用量均保留，重新启用后继续按已确认用量判断规则状态 |
 | user-auth 故障或候选初始化失败 | 保持管理认证模式，不自动恢复匿名管理 |
 | 计量失败，只有统计消费 | 统计标为不完整，不因报表故障终止代理流 |
-| 计量失败，有预算消费 | 已发送流继续；预算插件阻止新的预算请求并进入恢复 |
+| 计量失败，有预算消费 | 已发送流继续；预算插件将对应尝试记录为未知用量供排查，不计入已确认额度，后续请求按已确认用量判断 |
 | master 不可用 | 无需 durable prepare 的既有策略按可信 ingress 状态继续；需要耐久登记的新预算 attempt 拒绝 |
 | provider 原进程崩溃 | 不承诺流连接存活；重新服务前恢复版本及必要状态 |
 
@@ -271,7 +270,7 @@ Host 维护命名空间和版本，插件声明业务记录 schema。命名空�
 
 代理默认按 opaque 字节流传输。所有 runtime 插件/handler 必须实现 `bodyRequirements(context)`；manifest schema 为 3，缺方法明确初始化失败，不使用旧插件或兼容声明回退。需求按当前方法、URL、路由和已选择的 Service/Upstream 求值，未选中的 endpoint 插件不能要求读体。
 
-请求需求区分 `none`、`json-read`、`json-write`：只读视图保留原始 wire，只有显式改写才序列化；响应需求为 `('json' | 'sse-json')[]`，重放通过独立 `replay` 声明。功能关闭、元数据操作、模型从 URL 可取得时不因 Hook 存在读取内容。有效预算和模型授权通过准入策略声明必需 JSON，无策略不会触发强制解析。
+请求需求区分 `none`、`json-read`、`json-write`：只读视图保留原始 wire，只有显式改写才序列化；响应需求为 `('json' | 'sse-json')[]`，重放通过独立 `replay` 声明。功能关闭、元数据操作、模型从 URL 可取得时不因 Hook 存在读取内容。预算模型筛选通过 `json-if-present` 请求解析已有正文，模型授权按准入策略声明 JSON 需求，无策略不会触发强制解析。
 
 统计的 optional observe 独立于强制内容需求。token-metering 无消费者时不解析，有消费者时通过 BodyHandle 复用 wire、decoded、JSON 和 SSE 事件缓存；日志与 Token 可分别关闭，消费者的积压、期限、失败及取消互相隔离。HTTP body_parser_limit、worker 并发资源预算、日志保存配额是三个边界，不把日志保存上限变成统计或 HTTP 内容上限。gzip/zstd 在中央按需解码，同一表示正常计算只解析一次。超限、解码失败、不支持编码和慢消费者标记 incomplete 并继续主流；未知用量不填零。预算强制准入和可靠结算仍失败关闭。
 

@@ -114,6 +114,7 @@ export type AttemptObservationEvent = Readonly<{
   observedAtMonotonicMs?: number;
   requestId: string;
   routeId: string;
+  serviceIds?: readonly string[];
   attemptId: string;
   upstreamId: string;
   /** Identifies the independent observation branch and the exact body version. */

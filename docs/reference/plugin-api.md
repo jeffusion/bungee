@@ -44,6 +44,7 @@
 | `dynamicRuntimeLoad` | 所有 runtime 插件必需，不代表可动态注入原生 UI 组件。 |
 | `controlPlane` | 当且仅当声明 `control` 入口时使用。 |
 | `requestLogging` | 同时要求 `runtimeScope: "global"`、`hooks` 和 `ingress.entry`；见[请求日志扩展](#请求日志扩展)。 |
+| `routingConditions` | 全局插件（`global` 或 `global-and-scoped`）且包含 `hooks` 时可声明，用于在选路阶段向核心提供同步的 `evaluateConditionOutcome`（或布尔 `evaluateCondition`）、`getBoundConditionKeys` 与 `conditionBodyDemand`。 |
 
 完整可运行例子见[最小插件](../guides/plugin-development.md#创建插件)。严格字段和组合约束由 [manifest parser](../../packages/core/src/plugin-manifest-catalog/manifest-parser.ts)维护。声明能力是 Host 授权边界，不是 JavaScript 代码安全沙箱。iframe 的权限标记如何对应宿主动作，见[沙箱策略](../../packages/core/src/ui/plugin-sandbox-policy.ts)。
 
@@ -291,11 +292,16 @@ Stream 的读信用 `creditBytes` 和 duplex 的 `readCreditBytes` 均以字节�
 | `contributes` 字段 | 声明与限制 |
 | --- | --- |
 | `endpointProviders` | 插件提供的端点来源。每项含唯一 `id`、`label`、`listEndpoints` 和至少一个 `profiles.{id}`（`origin` 必须是精确 HTTPS Origin，`credentialPolicy` 见下文）；可选 `icon` 与 `managePath`。`listEndpoints` 引用 `contributes.api` 中已声明的 GET control handler，返回 `{ items: [{ ref, label, subtitle?, badge?, profile, available, status?, reason? }] }`，不能另外指定路径；`managePath` 必须指向本插件已声明的导航或设置页。声明后插件不可绑定（`bindingScopes` 为空），见[端点提供方](#端点提供方)。 |
+| `conditionCatalog` | 引用 `contributes.api` 中已声明的 GET control handler，返回 `{ items: [{ plugin, key, label, description?, expression, enabled, status? }] }`；要求同时声明 `routingConditions`、`api` 与 `control` 入口，供管理端选择绑定规则，或在 Endpoint / ServiceReference 条件编辑器中插入 `{{ pluginCondition(plugin, key) }}`。 |
 | `nativeWidgets` | `id`、`title`、`size`（`small`、`medium`、`large` 或 `full`）和 `component`，可选 `presentation: "kpi"` 与 `props`。组件名来自 `ui.components`，要求 `native-static`。 |
 | `nativeSettingsComponent` | 设置页组件名，必须同时声明 `contributes.settings`、`builtin: true` 和 `native-static`，并在 `ui.components` 注册组件。 |
 | `commands` | 命令元数据：`command`、`title`，可选 `category`、`icon`。声明不等于注册可执行处理器。 |
 
 公开 `CredentialPolicy` 声明端点提供方可使用凭据的精确 HTTPS origin（`allowedOrigins`）、路径与方法组合（`allowedRequests`）及凭据请求头名称（`allowedHeaderNames`）。目标必须符合声明；请求条目可提供 `outboundHeaders`，指定透传头 `passthrough` 和宿主设置的固定头 `set`。配置只保存 `endpoint.provider` 引用与 profile origin，不携带秘密值；账号类资源的具体实现见 [ChatGPT OAuth manifest](../../plugins/chatgpt-oauth/manifest.json)。
+
+### 条件提供者与应用绑定
+
+全局条件提供者用 `evaluateConditionOutcome(input)` 返回是否允许，并可在拒绝时附带 `429` / `503` 状态和错误码。表达式 `pluginCondition(plugin, key)` 只取 `allowed`。`global-and-scoped` 插件的 Route、Service、Endpoint 实例可用 `getBoundConditionKeys()` 声明消费同一全局提供者的条件；Route 及显式全局绑定在选路前拒绝请求，Service 与 Endpoint 在选路时过滤候选。自动全局提供者不自带绑定。`conditionBodyDemand` 可依据表达式和宿主按插件汇总的 `boundKeys` 声明动态 JSON 读取需求。
 
 ### 端点提供方
 

@@ -202,4 +202,56 @@ describe('FailoverCoordinator', () => {
     expect(result!.upstream.status).toBe('UNHEALTHY');
     expect(result!.shouldTransitionToHalfOpen).toBe(true);
   });
+
+  it('should evaluate ServiceReference condition, pluginCondition, and plugin candidateFilter', () => {
+    const refA = {
+      kind: 'service' as const,
+      id: 'ref-a',
+      service_id: 'svc-a',
+      position: 0,
+      weight: 100,
+      priority: 1,
+      is_disabled: false,
+      condition: "{{ pluginCondition('test-budget', 'pool-a') }}",
+      upstream_id: 'ref-a',
+      status: 'HEALTHY' as const,
+      consecutive_failures: 0,
+      consecutive_successes: 0,
+      recovery_attempt_count: 0,
+    };
+    const epB = createMockUpstream({
+      upstream_id: 'ep-b',
+      target: 'http://ep-b.com',
+      priority: 1,
+      status: 'HEALTHY',
+    });
+    const epC = createMockUpstream({
+      upstream_id: 'ep-c',
+      target: 'http://ep-c.com',
+      priority: 2,
+      status: 'HEALTHY',
+    });
+    const baseContext: ExpressionContext = {
+      headers: {},
+      body: {},
+      url: { pathname: '/test', search: '', host: 'localhost', protocol: 'http:' },
+      method: 'POST',
+      env: {},
+    };
+    const coordinator = new FailoverCoordinator<any>(
+      [refA, epB, epC],
+      createMockRoute(),
+      5000,
+      baseContext,
+      runtimeState,
+      candidate => ({
+        ...baseContext,
+        pluginCondition: (plugin, key) => plugin === 'test-budget' && key === 'pool-a' && candidate.upstream_id !== 'ref-a',
+      }),
+      candidate => candidate.upstream_id !== 'ep-b',
+    );
+    const chosen = coordinator.selectNext();
+    expect(chosen?.upstream.upstream_id).toBe('ep-c');
+    expect(coordinator.hasNext()).toBe(false);
+  });
 });

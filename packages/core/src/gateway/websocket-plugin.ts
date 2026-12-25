@@ -1,11 +1,12 @@
 import { PhysicalRequestBudget, serviceById, serviceLayer, layerEndpoints, layerReferences } from '../worker/upstream/service-execution';
-import { resolveReachableEndpoints } from '../utils/endpoint-resolver';
+import { resolveReachableEndpoints, resolveReachableServices } from '../utils/endpoint-resolver';
 import { createStatusCodeMatcher } from '../worker/utils/status-code-matcher';
-import type { EffectiveRouteConfig } from '../worker/types';
+import { isServiceReference, type EffectiveRouteConfig, type RuntimeCandidate } from '../worker/types';
+import { ANONYMOUS_PRINCIPAL } from '../plugin-extensions';
 import type { PrecompiledHooks } from '../scoped-plugin-registry';
 import { randomUUID } from 'node:crypto';
 import type { Plugin, PluginHooks } from '@jeffusion/bungee-core/plugin';
-import type { GatewayWebSocketInput, GatewayWebSocketResult, WebSocketHandshakeContext, WebSocketMessageView } from './websocket-contracts';
+import type { GatewayWebSocketInput, GatewayWebSocketResult, WebSocketHandshakeContext, WebSocketMessageView, WebSocketObservationEvent } from './websocket-contracts';
 import { gatewayHooks, requireGatewayResult } from './runtime';
 import { getScopedPluginRegistry } from '../scoped-plugin-registry';
 import { getTrustedDataIdentity, getTrustedWorkerPeer } from '../config-worker/private-transport';
@@ -26,9 +27,12 @@ import type { RequestLogWebSocketEvent, LogExecutionCause } from './request-log-
 import type { AccessLogEntry } from '../logger/access-log-writer';
 import { createWebSocketMessageView } from '../websocket/message';
 import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
+import { logger } from '../logger';
+import { TOKEN_METERING_SERVICE_ID, TOKEN_METERING_CONTRACT_VERSION } from '../plugin-services';
 
 /** Hosted request-log observers serialize large client frames inline; allow them to outlive the admission RPC. */
 export const REQUEST_LOG_WS_OBSERVER_DEADLINE_MS = 2_500;
+const WS_METERING_PENDING_LIMIT = 64;
 
 function headerRecord(headers:Headers):Record<string,string> {const result:Record<string,string>={};headers.forEach((value,name)=>{result[name]=value;});return result;}
 /** WebSocket is a registered gateway provider, with handshake and read-only message hooks. */
@@ -79,6 +83,7 @@ export class WebSocketGatewayPlugin implements Plugin {
       if (!leases.has(key) && registry?.serviceHost) leases.set(key,registry.serviceHost.acquireLease(plugin,scope));
     };
     let admission: WorkerRequestAdmission | undefined;
+    const pendingMetering = new Map<string, Promise<void>>();
     const frames:Array<{phase:PrecompiledHooks|null;id:string;kind:'service'|'endpoint';release:()=>void;closed:boolean}>=[];
     const closeFrame=async(frame:typeof frames[number],ok:boolean)=>{
       if(frame.closed)return;frame.closed=true;
@@ -95,6 +100,7 @@ export class WebSocketGatewayPlugin implements Plugin {
     const finish = async () => {
       if (settled) return; settled=true;
       try {
+        await Promise.all(pendingMetering.values());
         for(const frame of [...frames].reverse()){
           try { await closeFrame(frame,committed); } catch (error) { settleFailure ??= error; }
         }
@@ -125,7 +131,13 @@ export class WebSocketGatewayPlugin implements Plugin {
       }
       const expressionContext = (): ExpressionContext => ({headers:headerRecord(headers),body:undefined,request:{headers:headerRecord(headers)},
         url:{pathname:url.pathname,search:url.search,host:url.host,protocol:url.protocol},method:'GET',env:process.env as Record<string,string>});
-      if (analyzeExpressionDependencies({request:route.request,selection:resolveReachableEndpoints(effective,config.services).map(e=>e.condition),hash:effective.load_balancing?.hash_policy?.expression,rate:route.rate_limit?.key_expression},'request').requestBody || hasBodyModification(route.request?.body)) return reject(422,'websocket_body_rules_unsupported');
+      const reachableServices = resolveReachableServices(effective, config.services);
+      const wsConditions = [
+        ...resolveReachableEndpoints(effective,config.services).map(e=>e.condition),
+        ...(effective.service_references ?? []).map(ref=>ref.condition),
+        ...reachableServices.flatMap(service => (service.service_references ?? []).map(ref=>ref.condition)),
+      ];
+      if (analyzeExpressionDependencies({request:route.request,selection:wsConditions,hash:effective.load_balancing?.hash_policy?.expression,rate:route.rate_limit?.key_expression},'request').requestBody || hasBodyModification(route.request?.body)) return reject(422,'websocket_body_rules_unsupported');
       const rate = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route,trustedPeer:getTrustedWorkerPeer(request),context:expressionContext(),servingRevision,signal}),'onGatewayAdmission');
       if (!rate.allowed) { connectionCause = { kind: 'rejected', code: rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited' }; return {response:Response.json({error:rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited'},{status:rate.retryAfterMs===undefined?503:429,
         headers:rate.retryAfterMs===undefined?{}:{'retry-after':String(Math.max(1,Math.ceil(rate.retryAfterMs/1000)))}})};
@@ -174,14 +186,23 @@ export class WebSocketGatewayPlugin implements Plugin {
           closeConnection();
         }
       };
+      const routeId = route.id ?? route.path;
+      const handlers = registry?.getGlobalAdmissionHandlers() ?? [];
+      const serviceHost = registry?.serviceHost;
+      const declarations = serviceHost?.serviceDeclarations();
+      const meteringProviders = new Set(handlers.filter(handler => handler.prepareAdmissionAttempt).flatMap(handler =>
+        (declarations?.get(handler.pluginName)?.consumes ?? []).filter(service => service.process === 'worker'
+          && service.id === TOKEN_METERING_SERVICE_ID && service.version === TOKEN_METERING_CONTRACT_VERSION).map(service => service.plugin)));
+      if (identity && hasWorkerAdmissionSession()) {
+        for (const handler of handlers) retain(handler.pluginName);
+        admission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({
+          handlers, identity: { requestId: connectionId, principal: identity.principal, routeId, serviceId: null },
+          invoke: (plugin, method, payload, target, proof) => registry!.invokeAdmissionRpc(plugin, method, payload, target, leases.get(`${plugin}\0global`)!, proof),
+        }), 'onGatewayAdmissionSession');
+      }
       if(sessionMode==='responses'){
         for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
-        const handlers=registry?.getGlobalAdmissionHandlers() ?? [];
-        if(identity && hasWorkerAdmissionSession()){
-          for(const handler of handlers)retain(handler.pluginName);
-          admission=requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({handlers,identity:{requestId:connectionId,principal:identity.principal,routeId:route.id ?? route.path,
-            serviceId:null},
-            invoke:(plugin,method,payload,target)=>registry!.invokeAdmissionRpc(plugin,method,payload,target,leases.get(`${plugin}\0global`)!)}),'onGatewayAdmissionSession');
+        if(admission){
           const endpoint=resolveReachableEndpoints(effective,config.services)[0];
           if(!endpoint)return reject(503,'upstream_unavailable');
           await admission.prepare({attemptId:connectionId,upstreamId:endpoint.id ?? '0',url:endpoint.target,model:null,body:undefined,transport:'websocket'},signal);
@@ -217,12 +238,6 @@ export class WebSocketGatewayPlugin implements Plugin {
         }
         committed=true;return {};
       }
-      const handlers=registry?.getGlobalAdmissionHandlers() ?? [];
-      if(identity && hasWorkerAdmissionSession()){
-        for(const handler of handlers)retain(handler.pluginName);
-        admission=requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({handlers,identity:{requestId:connectionId,principal:identity.principal,routeId:route.id ?? route.path,serviceId:null},
-          invoke:(plugin,method,payload,target)=>registry!.invokeAdmissionRpc(plugin,method,payload,target,leases.get(`${plugin}\0global`)!)}),'onGatewayAdmissionSession');
-      }
       const budget=new PhysicalRequestBudget(config,effective,signal);
       const clientId = normalizeTopologyClientId(getTrustedWorkerPeer(request));
       let attemptNumber = 0;
@@ -234,12 +249,32 @@ export class WebSocketGatewayPlugin implements Plugin {
         url:{pathname:context.url.pathname,search:context.url.search,host:context.url.host,protocol:context.url.protocol},method:'GET',env:process.env as Record<string,string>});
       const dial=async(layer:EffectiveRouteConfig,parent:WebSocketHandshakeContext,ids:string[]):Promise<Response|undefined>=>{
         const upstreams=layerEndpoints(layer,runtimeState);
+        const baseContext=contextFor(parent);
+        const inputFor=(candidate:RuntimeCandidate)=>({
+          routeId:route.id ?? route.path,
+          entryRouteId:route.id,
+          serviceIds:ids,
+          candidateKind:isServiceReference(candidate)?'service' as const:'endpoint' as const,
+          candidateId:isServiceReference(candidate)?candidate.service_id:candidate.upstream_id,
+          principal:identity?.principal ?? ANONYMOUS_PRINCIPAL,
+          headers:baseContext.headers,
+          body:undefined,
+          url:baseContext.url,
+          method:'GET',
+          now:Date.now(),
+        });
+        const candidateContext=(candidate:RuntimeCandidate):ExpressionContext=>({
+          ...baseContext,
+          pluginCondition:(pluginName,conditionKey)=>registry?.evaluateRoutingCondition(pluginName,{key:conditionKey,...inputFor(candidate)}) ?? false,
+        });
+        const candidateFilter=(candidate:RuntimeCandidate):boolean=>
+          registry?.shouldIncludeRoutingCandidate(route.path, inputFor(candidate)) ?? true;
         const coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,runtimeState,references:layerReferences(config,layer,runtimeState),
-          route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,context:contextFor(parent)}),'onGatewayFailover');
+          route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,context:baseContext,candidateContext,candidateFilter}),'onGatewayFailover');
         let last:Response|undefined;
         while(coordinator.hasNext()){
           signal.throwIfAborted();
-          const selected=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,runtimeState,context:contextFor(parent),coordinator}),'onGatewaySelect');
+          const selected=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,runtimeState,context:baseContext,candidateContext,candidateFilter,coordinator}),'onGatewaySelect');
           if(!selected.upstream && !selected.reference)break;
           let frame:typeof frames[number]|undefined;
           let release:()=>void=()=>{};
@@ -284,8 +319,38 @@ export class WebSocketGatewayPlugin implements Plugin {
               const target=new URL(current.url);
               if(!['http:','https:','ws:','wss:'].includes(target.protocol)||target.username||target.password||target.hash)throw new DataAdmissionError(422,'websocket_target_invalid');
               target.protocol=target.protocol==='https:'?'wss:':target.protocol==='http:'?'ws:':target.protocol;
+              const upstreamUrl = current.url.href.replace(/^wss:/,'https:').replace(/^ws:/,'http:');
+              const connectionAdmission = admission;
+              const onMeteringResult: WebSocketObservationEvent['onMeteringResult'] =
+                connectionAdmission && meteringProviders.size ? (result, clientModel) => {
+                  if (pendingMetering.has(result.requestId)) return;
+                  if (pendingMetering.size >= WS_METERING_PENDING_LIMIT) {
+                    if (!settleFailure) logger.warn({ connectionId }, 'WebSocket metering limit reached');
+                    settleFailure ??= new Error('websocket_metering_capacity');
+                    return;
+                  }
+                  const task = (async () => {
+                    const model = result.model ?? null;
+                    const prepared = await connectionAdmission.prepare({
+                      attemptId: result.attemptId, upstreamId: upstream.upstream_id, url: upstreamUrl, model, clientModel: clientModel ?? null,
+                      serviceId: ids.at(-1) ?? null, serviceIds: ids, body: { model, stream: true },
+                      observedMetering: { ...result, routeId, upstreamId: upstream.upstream_id, serviceIds: ids },
+                    }, AbortSignal.timeout(bridge.limits.handshakeTimeoutMs));
+                    const outcome = result.outcome === 'aborted' ? 'cancelled' : result.outcome;
+                    const results = await Promise.allSettled(prepared.map(entry => entry.onResult?.({ sent: true, outcome })));
+                    for (const entry of results) if (entry.status === 'rejected') throw entry.reason;
+                  })().catch(error => {
+                    settleFailure ??= error;
+                    logger.warn({ connectionId, requestId: result.requestId,
+                      code: normalizeAdmissionError(error)?.code ?? 'websocket_metering_failed' }, 'WebSocket metering settlement failed');
+                  }).finally(() => { pendingMetering.delete(result.requestId); });
+                  pendingMetering.set(result.requestId, task);
+                } : undefined;
               const attemptObservers=new WebSocketObservers({connectionId,keyId:identity?.principal.domain==='data'?identity.principal.keyId:null,routeId:route.path,
-                upstreamId:upstream.upstream_id,upstreamUrl:current.url.href.replace(/^wss:/,'https:').replace(/^ws:/,'http:'),servingRevision},owners);
+                upstreamId:upstream.upstream_id,upstreamUrl,servingRevision,serviceIds:Object.freeze([...ids])},
+              owners.map(owner => onMeteringResult && meteringProviders.has(owner.pluginName)
+                && serviceHost?.hasLocalService(owner.pluginName, owner.scopeKey, TOKEN_METERING_SERVICE_ID, TOKEN_METERING_CONTRACT_VERSION)
+                ? { ...owner, onMeteringResult } : owner));
               budget.take();
               let attempt: AccessLogEntry | undefined;
               let attemptCause: LogExecutionCause | undefined;
@@ -353,6 +418,16 @@ export class WebSocketGatewayPlugin implements Plugin {
         }
         return last ?? Response.json({error:'upstream_unavailable'},{status:503});
       };
+      const routeContext = contextFor(handshake);
+      const routeCondition = registry?.evaluateRouteConditions(route.path, {
+        routeId: route.id ?? route.path, entryRouteId: route.id,
+        serviceIds: [], candidateKind: 'route', candidateId: route.id ?? route.path,
+        principal: identity?.principal ?? ANONYMOUS_PRINCIPAL,
+        headers: routeContext.headers, body: undefined, url: routeContext.url, method: 'GET', now: Date.now(),
+      });
+      if (routeCondition?.allowed === false) {
+        throw new DataAdmissionError(routeCondition.status ?? 429, routeCondition.error ?? 'routing_condition_denied');
+      }
       const response=await dial(effective,handshake,[]);
       if(response){connectionCause ??= { kind: 'rejected', code: 'websocket_handshake_rejected' };return {response};}
       committed=true;return {};

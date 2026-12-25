@@ -5,6 +5,29 @@ import { createWebSocketMessageView } from '../../../src/websocket';
 import type { WebSocketObservationEvent } from '../../../src/gateway/websocket-contracts';
 const context={connectionId:'conn',routeId:'/v1/responses',upstreamId:'up',upstreamUrl:'ws://localhost/v1/responses'};
 const close={phase:'close' as const,code:1000,reason:'',metrics:{durationMs:1,clientMessages:1,upstreamMessages:0,clientBytes:2,upstreamBytes:0}};
+test('metering submission is scoped to the selected owner and its delivery lease', async () => {
+  const provider = createPluginHooks();
+  const other = createPluginHooks();
+  const result = { requestId: 'request', attemptId: 'attempt', routeId: context.routeId, upstreamId: context.upstreamId,
+    provider: 'openai', inputSource: 'official', outputSource: 'official', inputAuthority: 'official', outputAuthority: 'official',
+    complete: true, observationIncomplete: false, outcome: 'completed', finishedAtMs: 1, settlementVersion: 1 } as const;
+  const submissions: string[] = [];
+  let retained: WebSocketObservationEvent['onMeteringResult'];
+  provider.onWebSocketObservation.tap('provider', event => {
+    retained = event.onMeteringResult;
+    retained?.(result);
+  });
+  other.onWebSocketObservation.tap('other', event => { expect(event.onMeteringResult).toBeUndefined(); });
+  const observers = new WebSocketObservers(context, [
+    { pluginName: 'provider', hooks: provider.onWebSocketObservation, onMeteringResult: value => { submissions.push(value.requestId); } },
+    { pluginName: 'other', hooks: other.onWebSocketObservation },
+  ]);
+  await observers.close(close);
+  expect(retained).toBeDefined();
+  retained?.(result);
+  expect(submissions).toEqual(['request']);
+});
+
 test('slow observer expires independently and close survives timeout with queued terminal',async()=>{
   const slow=createPluginHooks(),fast=createPluginHooks();
   const slowEvents:WebSocketObservationEvent[]=[];const fastEvents:WebSocketObservationEvent[]=[];

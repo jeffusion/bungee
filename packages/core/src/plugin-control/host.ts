@@ -72,6 +72,12 @@ export type PluginControlHostOptions = {
   readonly allowPreparedWrites?: (name: string) => boolean;
   readonly runActivationEffect?: (name: string, effect: () => Promise<void>) => Promise<void>;
   readonly validateRouteReferences?: (name: string, routeIds: readonly string[]) => boolean | Promise<boolean>;
+  readonly validateRoutingReferences?: (name: string, refs: {
+    readonly routeIds?: readonly string[];
+    readonly serviceIds?: readonly string[];
+    readonly endpointIds?: readonly string[];
+    readonly keyIds?: readonly string[];
+  }) => boolean | Promise<boolean>;
   readonly readResourceExtensions?: (keyId: string) => Promise<unknown>;
   readonly validateKeyPolicyReferences?: (name: string, keyId: string, policy: unknown) => boolean | Promise<boolean>;
   readonly publishPolicy?: (name: string, policy: PluginPolicyPublication) => Promise<void>;
@@ -512,7 +518,10 @@ export function createPluginControlHost(options: PluginControlHostOptions): Plug
           effects.push(effect);
         } } : {}),
         runAdmissionOperation: options.runAdmissionOperation ? (method: string, payload: unknown, callee: unknown, task: (target: import('../plugin-extensions').AdmissionTarget) => unknown | Promise<unknown>) => options.runAdmissionOperation!(name, method, payload, callee, task) : undefined,
-        durableState: contextDurable, validateRouteReferences: options.validateRouteReferences ? (routeIds: readonly string[]) => options.validateRouteReferences!(name, routeIds) : undefined, readResourceExtensions: options.readResourceExtensions, validateKeyPolicyReferences: options.validateKeyPolicyReferences ? (keyId: string, policy: unknown) => options.validateKeyPolicyReferences!(name, keyId, policy) : undefined, publishPolicy: options.publishPolicy ? (policy: PluginPolicyPublication) => options.publishPolicy!(name, policy) : undefined });
+        durableState: contextDurable,
+        validateRouteReferences: options.validateRouteReferences ? (routeIds: readonly string[]) => options.validateRouteReferences!(name, routeIds) : undefined,
+        validateRoutingReferences: options.validateRoutingReferences ? (refs: Parameters<NonNullable<ControlHostContext['validateRoutingReferences']>>[0]) => options.validateRoutingReferences!(name, refs) : undefined,
+        readResourceExtensions: options.readResourceExtensions, validateKeyPolicyReferences: options.validateKeyPolicyReferences ? (keyId: string, policy: unknown) => options.validateKeyPolicyReferences!(name, keyId, policy) : undefined, publishPolicy: options.publishPolicy ? (policy: PluginPolicyPublication) => options.publishPolicy!(name, policy) : undefined });
       control = runBootstrap(() => module.createControl(context));
       assertPending(activation);
     } catch (error) {

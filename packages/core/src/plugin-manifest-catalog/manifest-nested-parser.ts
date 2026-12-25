@@ -14,7 +14,7 @@ import {
 } from './parse-utils';
 
 const CONTRIBUTION_FIELDS = new Set([
-  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'endpointProviders', 'resourceExtensions',
+  'nativeWidgets', 'nativeSettingsComponent', 'api', 'widgets', 'navigation', 'settings', 'commands', 'endpointProviders', 'resourceExtensions', 'conditionCatalog',
 ]);
 const NATIVE_WIDGET_FIELDS = new Set(['id', 'title', 'size', 'component', 'props', 'presentation']);
 const API_FIELDS = new Set(['path', 'methods', 'handler', 'execution', 'capability', 'methodCapabilities']);
@@ -299,6 +299,8 @@ export function parseContributions(value: PluginConfigValue | undefined, path: s
     ...optionalProperty('nativeSettingsComponent', object.nativeSettingsComponent === undefined ? undefined
       : safeIdentifier(string(object.nativeSettingsComponent, `${path}.nativeSettingsComponent`), `${path}.nativeSettingsComponent`)),
     ...optionalProperty('commands', commands),
+    ...optionalProperty('conditionCatalog', object.conditionCatalog === undefined ? undefined
+      : safeIdentifier(string(object.conditionCatalog, `${path}.conditionCatalog`), `${path}.conditionCatalog`)),
   };
 }
 

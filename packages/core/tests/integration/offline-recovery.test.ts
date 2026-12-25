@@ -9,7 +9,7 @@ import {ConfigRepository} from '../../src/config-storage';
 import {PluginStateClient} from '../../src/plugin-state/client';
 import {PluginDurableStateStore, type PluginDurableState} from '../../src/plugin-durable-state';
 import {initializeConfigurationDatabase} from '../../src/master-runtime/initialize-configuration';
-import {setPolicy,publication,stateRpc,readKey} from '../../../../plugins/token-budget/server/ledger';
+import {upsertRule,publication,stateRpc,readRuleUsage} from '../../../../plugins/token-budget/server/ledger';
 import {createIngress} from '../../../../plugins/token-budget/server/policy';
 import {createControl,recoverIdentity} from '../../../../plugins/user-auth/server/control';
 
@@ -116,16 +116,17 @@ test('offline identity recovery shares master lock and uses immutable selected p
    expect((await plugin.durableState('user-auth').get('credential:'+result.id))?.value).toMatchObject({schema:3,credential:{passwordHash:expect.stringContaining('$argon2id$')}});
    const state=plugin.durableState('token-budget');
    const target={requestId:'request',attemptId:'attempt',principal:{domain:'data' as const,keyId:'key',credentialVersion:1},routeId:'route',serviceId:null,upstreamId:'upstream',url:'https://example.test',model:null,now:Date.UTC(2026,0,31)};
-   await setPolicy(state,'key',{mode:'monthly',limit:100});
+   await upsertRule(state,{id:'pool',name:'Pool',enabled:true,match:{},subject:{scope:'per_key'},unit:'tokens',mode:'monthly',limit:100});
    const snapshot=createIngress().plan(target,(await publication(state)).value,null).snapshot!;
    await stateRpc('prepare',{snapshot},{state,...target});
    } finally { await plugin.close(); }
   }finally{reopened.close();}
-  const recovery={kind:'plugin-state',plugin:'token-budget',payload:{keyId:'key',requestId:'request',attemptId:'attempt',inputTokens:3,outputTokens:4,reason:'Verified upstream usage'}};
+  const recovery={kind:'plugin-state',plugin:'token-budget',payload:{requestId:'request',attemptId:'attempt',inputTokens:3,outputTokens:4,reason:'Verified upstream usage'}};
   await recoverOffline(path,recovery);
   await recoverOffline(path,recovery);
   const checked=ConfigRepository.open(path);try{
-   expect(await readKey({async get(key){return readDurableGet(dir,'token-budget',key);}},'key')).toMatchObject({cumulative:7,monthly:{'2026-01':7},unresolved:{}});
+   const usage=await readRuleUsage({async get(key){return readDurableGet(dir,'token-budget',key);},async list(){return readDurableList(dir,'token-budget');}},'pool');
+   expect(usage?.buckets).toMatchObject([{bucketKey:'key',cumulative:7,monthly:{'2026-01':7},unresolvedCount:0}]);
    expect(checked.getSnapshot().aggregate.plugin_activations.map(x=>x.plugin_name)).not.toContain('token-budget');
   }finally{checked.close();}
  }finally{process.env.PLUGINS_DIR=tempPluginsDir;await rm(dir,{recursive:true,force:true});}

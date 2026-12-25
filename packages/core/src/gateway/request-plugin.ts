@@ -18,12 +18,13 @@ import { DEFAULT_BODY_LOG_MAX_BYTES } from '@jeffusion/bungee-types';
 import { trackBodyLogTask } from '../logger/body-capture';
 import type { AppConfig, RouteConfig, Service } from '@jeffusion/bungee-types';
 import type { ExpressionContext } from '../expression-engine';
-import type { EffectiveRouteConfig, RuntimeUpstream } from '../worker/types';
+import { isServiceReference, type EffectiveRouteConfig, type RuntimeCandidate, type RuntimeUpstream } from '../worker/types';
+import { ANONYMOUS_PRINCIPAL } from '../plugin-extensions';
 import { selectUpstream } from '../worker/upstream/selector';
 import type { RuntimeStateStore } from '../worker/state/runtime-state';
 import type { TopologyEdgeObservation } from '../logger/access-log-writer';
 import { getScopedPluginRegistry, type AttemptObservationOwner, type PrecompiledHooks } from '../scoped-plugin-registry';
-import { createRequestSnapshot, deriveRequestSnapshot, readSnapshotJson, RequestBodyTooLargeError } from '../worker/request/snapshot';
+import { createRequestSnapshot, deriveRequestSnapshot, hasJsonBody, readSnapshotJson, RequestBodyTooLargeError } from '../worker/request/snapshot';
 import {
   AttemptCleanupError, UpstreamResponseValidationError,
   isUpstreamNetworkError,
@@ -1120,6 +1121,17 @@ async function executeHttpRequestInternal(
     return cloneResponseWithBody(response, wrappedBody);
   };
 
+  const withCloseIfUnconsumedRequestBody = (response: Response): Response => {
+    if (runtimeContext?.transport === 'websocket' || response.status === 101) return response;
+    const method = req.method.toUpperCase();
+    const hasUnconsumedBody = method !== 'GET' && method !== 'HEAD'
+      && (requestBodySource ? requestBodySource.mode !== 'empty' && !requestBodySource.reachedEOF : req.body !== null);
+    if (!hasUnconsumedBody || response.headers.get('connection')?.toLowerCase().split(',').some(token => token.trim() === 'close')) return response;
+    const headers = new Headers(response.headers);
+    headers.set('connection', 'close');
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  };
+
   const finalizeRootStreamingResponse = (response: Response): Response => {
     transport.responseOrigin = 'gateway';
     transport.finalUpstreamResponse = undefined;
@@ -1136,7 +1148,7 @@ async function executeHttpRequestInternal(
     const observed = responseLogger.observeBody(response.body, 'response', response.headers, config.logging?.body, req.signal, response.status);
     if (observed !== response.body) response = cloneResponseWithBody(response, observed as ReadableStream<Uint8Array>);
     response = observeApplicationResponse(response);
-    if (!isStreamingResponse(response) || !response.body) return response;
+    if (!isStreamingResponse(response) || !response.body) return withCloseIfUnconsumedRequestBody(response);
 
     deferFinallyToStream = true;
     const reader = response.body.getReader();
@@ -1174,11 +1186,11 @@ async function executeHttpRequestInternal(
       },
     }, { highWaterMark: 0 });
 
-    return cloneResponseWithBody(response, wrappedBody);
+    return withCloseIfUnconsumedRequestBody(cloneResponseWithBody(response, wrappedBody));
   };
 
   const finalizeLocalResponse = (response: Response): Response =>
-    logging && config.logging?.body?.enabled ? finalizeRootStreamingResponse(response) : response;
+    logging && config.logging?.body?.enabled ? finalizeRootStreamingResponse(response) : withCloseIfUnconsumedRequestBody(response);
 
   const prepareProcessingErrorResponse = (error: DataAdmissionError | BodyProcessingError): Response => {
     if (error instanceof DataAdmissionError) return finalizeLocalResponse(Response.json({ error: error.code, ...error.details }, {
@@ -1374,10 +1386,24 @@ async function executeHttpRequestInternal(
     const routeDemand = collectPluginBodyRequirements([demandHooks?.routePhase,demandHooks?.servicePhase,demandHooks?.dispatchAdapter], {
       requestId,method:req.method,url:demandContext.url,routeId:currentRouteId,serviceId:routeServiceName,stage:'route',
     });
+    const selectionConditionValues = [
+      ...effectiveRoute.endpoints.map(endpoint=>endpoint.condition),
+      ...(effectiveRoute.service_references ?? []).map(reference=>reference.condition),
+    ];
+    const principalForSelection = trustedIdentity?.principal ?? ANONYMOUS_PRINCIPAL;
     const selectionNeedsBody = analyzeExpressionDependencies({
-      conditions:effectiveRoute.endpoints.map(endpoint=>endpoint.condition),hash:effectiveRoute.load_balancing?.hash_policy?.expression,
+      conditions:selectionConditionValues,hash:effectiveRoute.load_balancing?.hash_policy?.expression,
       rate:route.rate_limit?.key_expression,
-    },'request').requestBody;
+    },'request').requestBody
+      || requestRegistry?.collectRoutingConditionBodyDemand(currentRouteId, {
+        routeId: route.id ?? currentRouteId,
+        entryRouteId: dispatch.entryRouteId ?? entryRoute.id,
+        serviceIds: [],
+        principal: principalForSelection,
+        conditions: selectionConditionValues,
+        candidateServiceIds: (effectiveRoute.service_references ?? []).map(ref => ref.service_id),
+        candidateEndpointIds: effectiveRoute.endpoints.flatMap(endpoint => endpoint.id ? [endpoint.id] : []),
+      }) === 'json-read' && await hasJsonBody(requestSnapshot);
     const routeRequestDemand = isJsonMediaType(requestSnapshot.content_type) || requestBodySource?.mode === 'empty'
       ? route.request : {headers:route.request?.headers,query:route.request?.query};
     const routeNeedsBody = analyzeExpressionDependencies(routeRequestDemand,'request').requestBody
@@ -1471,6 +1497,32 @@ async function executeHttpRequestInternal(
     }
 
     const phase1and2Context = cloneMutableRequestContext(phaseContext);
+    const checkRouteConditions = (scopeKey: string, id: string, context: Pick<ExpressionContext, 'headers' | 'body' | 'url' | 'method'>, includeGlobal = true) => {
+      const outcome = scopedRegistry?.evaluateRouteConditions(scopeKey, {
+        routeId: id, entryRouteId: dispatch.entryRouteId ?? entryRoute.id,
+        serviceIds: [], candidateKind: 'route', candidateId: id,
+        principal: principalForSelection, headers: context.headers, body: context.body, url: context.url,
+        method: context.method, now: Date.now(),
+      }, includeGlobal);
+      if (outcome?.allowed === false) throw new DataAdmissionError(outcome.status ?? 429, outcome.error ?? 'routing_condition_denied');
+    };
+    const dispatchedAcrossRoutes = !!dispatch.target && entryRoute.path !== currentRouteId;
+    if (dispatchedAcrossRoutes) checkRouteConditions(entryRoute.path, entryRoute.id ?? entryRoute.path, entryExpressionContext);
+    checkRouteConditions(currentRouteId, route.id ?? currentRouteId, {
+      headers: phase1and2Context.headers, body: phase1and2Context.body, method: phase1and2Context.method,
+      url: { pathname: phase1and2Context.url.pathname, search: phase1and2Context.url.search,
+        host: phase1and2Context.url.hostname, protocol: phase1and2Context.url.protocol },
+    }, !dispatchedAcrossRoutes);
+    const clientRequestModel = (() => {
+      if (typeof phase1and2Context.body?.model === 'string' && phase1and2Context.body.model.length > 0) {
+        return phase1and2Context.body.model;
+      }
+      const match = /\/models\/([^/:]+):(?:stream)?generatecontent$/i.exec(phase1and2Context.url.pathname);
+      if (match?.[1]) {
+        try { return decodeURIComponent(match[1]); } catch { return match[1]; }
+      }
+      return null;
+    })();
 
     const settleStreamHealth = (selected: RuntimeUpstream, protocolOk: boolean, status: number, healthRoute:EffectiveRouteConfig): void => {
       if (!healthRoute.failover?.enabled) return;
@@ -1593,7 +1645,7 @@ async function executeHttpRequestInternal(
         for (const owner of owners) retainOwner(owner.pluginName, owner.scopeKey);
         for (const owner of scopedRegistry?.getBoundControlOwners?.(currentRouteId, selectedUpstream.upstream_id) ?? []) retainOwner(owner.pluginName, owner.scopeKey);
         let preparedAdmission: PreparedAdmissionAttempt[] = [];
-        const identity = { requestId, keyId, routeId: currentRouteId, attemptId, upstreamId: selectedUpstream.upstream_id };
+        const identity = { requestId, keyId, routeId: currentRouteId, serviceIds, attemptId, upstreamId: selectedUpstream.upstream_id };
         if (owners.length > 0) observationStates.set(attemptId, { owners, identity, disabled: new Set(), incompleteReasons: new Set() });
         const selectedEvent: AttemptObservationEvent = Object.freeze({ ...identity, phase: 'selected', observedAtMonotonicMs:performance.now(), isActive: () => true });
         for (const owner of owners) {
@@ -1654,7 +1706,11 @@ async function executeHttpRequestInternal(
                 return runtimeContext.auxiliary!.onIdentity(identity);
               } : undefined,
               beforeSend: dataAdmission ? async (target) => {
-                preparedAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionPrepare.promise({session:dataAdmission!,target:{...target,transport:runtimeContext?.transport,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},signal:processingSignal,readBody:()=>requestOverride ? Promise.resolve(requestOverride.body):readSnapshotJson(branchSnapshot,'admission-body')}), 'onGatewayAdmissionPrepare');
+                preparedAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionPrepare.promise({session:dataAdmission!,target:{...target,clientModel:clientRequestModel,transport:runtimeContext?.transport,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null,serviceIds},signal:processingSignal,readBody:async optional => {
+                  if (requestOverride) return requestOverride.body;
+                  if (optional && !await hasJsonBody(branchSnapshot)) return undefined;
+                  return readSnapshotJson(branchSnapshot, 'admission-body');
+                }}), 'onGatewayAdmissionPrepare');
               } : undefined,
               onRequestDispatch: () => { sent = true; },
               onUpstreamExecution: () => dispatchedAttempts.set(currentLogger, Date.now()),
@@ -1759,6 +1815,19 @@ async function executeHttpRequestInternal(
     const expressionFor=(context:MutableRequestContext):ExpressionContext=>({headers:context.headers,body:context.body,
       request:{headers:context.headers,body:context.body},url:{pathname:context.url.pathname,search:context.url.search,
       host:context.url.hostname,protocol:context.url.protocol},method:context.method,env:process.env as Record<string,string>});
+    const routingInputFor=(context:MutableRequestContext,serviceIds:readonly string[],candidate:RuntimeCandidate)=>({
+      routeId: route.id ?? currentRouteId,
+      entryRouteId: dispatch.entryRouteId ?? entryRoute.id,
+      serviceIds,
+      candidateKind: isServiceReference(candidate) ? 'service' as const : 'endpoint' as const,
+      candidateId: isServiceReference(candidate) ? candidate.service_id : candidate.upstream_id,
+      principal: principalForSelection,
+      headers: context.headers,
+      body: context.body,
+      url: { pathname: context.url.pathname, search: context.url.search, host: context.url.hostname, protocol: context.url.protocol },
+      method: context.method,
+      now: Date.now(),
+    });
     const discardBranch=async(branch:Branch,error?:unknown)=>{
       try {
         if(branch.result.drainRetryObservation)await branch.result.drainRetryObservation();
@@ -1794,12 +1863,20 @@ async function executeHttpRequestInternal(
     const executeLayer=async(layer:EffectiveRouteConfig,context:MutableRequestContext,serviceIds:string[],ancestorCanSwitch=false):Promise<Branch>=>{
       processingSignal.throwIfAborted();
       const upstreams=layerEndpoints(layer,runtimeState);
+      const baseExpression = expressionFor(context);
+      const candidateContext = (candidate: RuntimeCandidate): ExpressionContext => ({
+        ...baseExpression,
+        pluginCondition: (pluginName: string, conditionKey: string) =>
+          scopedRegistry?.evaluateRoutingCondition(pluginName, { key: conditionKey, ...routingInputFor(context, serviceIds, candidate) }) ?? false,
+      });
+      const candidateFilter = (candidate: RuntimeCandidate): boolean =>
+        scopedRegistry?.shouldIncludeRoutingCandidate(currentRouteId, routingInputFor(context, serviceIds, candidate)) ?? true;
       const failoverPhase=attemptLoggerCreated ? reqLogger.startPhase('failover_coordination') : undefined;
       let coordinator: NonNullable<Awaited<ReturnType<typeof hooks.onGatewayFailover.promise>>>;
       try {
         coordinator=requireGatewayResult(await gatewayHooks().onGatewayFailover.promise({upstreams,
           runtimeState,references:layerReferences(config,layer,runtimeState),route:layer,recoveryIntervalMs:layer.failover?.recovery?.backoff_base_ms ?? 5000,
-          context:expressionFor(context)}),'onGatewayFailover');
+          context:baseExpression,candidateContext,candidateFilter}),'onGatewayFailover');
       } finally { if(failoverPhase)reqLogger.endPhase(failoverPhase); }
       const useCustomSelector=upstreamSelector!==selectUpstream && !layer.service_references?.length && !layer.failover?.enabled;
       let lastError:unknown;
@@ -1809,7 +1886,7 @@ async function executeHttpRequestInternal(
         let choice: NonNullable<Awaited<ReturnType<typeof hooks.onGatewaySelect.promise>>>;
         try {
           choice=requireGatewayResult(await gatewayHooks().onGatewaySelect.promise({upstreams,route:layer,
-            runtimeState,context:expressionFor(context),coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
+            runtimeState,context:baseExpression,candidateContext,candidateFilter,coordinator:useCustomSelector?undefined:coordinator,selector:upstreamSelector}),'onGatewaySelect');
         } finally { if(selectionPhase)reqLogger.endPhase(selectionPhase); }
         if(!choice.upstream && !choice.reference)break;
         let branch:Branch|undefined;
@@ -1826,7 +1903,20 @@ async function executeHttpRequestInternal(
             const demand=collectPluginBodyRequirements([phase],{requestId,method:req.method,url:childContext.url,
               routeId:currentRouteId,serviceId:service.id,stage:'route'});
             if(demand.replay)await requestSnapshot.bodySource?.buffer('service-replay');
-            const selectionNeedsBody=analyzeExpressionDependencies({conditions:service.endpoints.map(endpoint=>endpoint.condition),hash:service.load_balancing?.hash_policy?.expression},'request').requestBody;
+            const serviceConditions = [
+              ...service.endpoints.map(endpoint=>endpoint.condition),
+              ...(service.service_references ?? []).map(ref=>ref.condition),
+            ];
+            const selectionNeedsBody=analyzeExpressionDependencies({conditions:serviceConditions,hash:service.load_balancing?.hash_policy?.expression},'request').requestBody
+              || scopedRegistry?.collectRoutingConditionBodyDemand(currentRouteId, {
+                routeId: route.id ?? currentRouteId,
+                entryRouteId: dispatch.entryRouteId ?? entryRoute.id,
+                serviceIds: [...serviceIds, service.id],
+                principal: principalForSelection,
+                conditions: serviceConditions,
+                candidateServiceIds: (service.service_references ?? []).map(ref => ref.service_id),
+                candidateEndpointIds: service.endpoints.flatMap(endpoint => endpoint.id ? [endpoint.id] : []),
+              }) === 'json-read' && (childContext.body !== undefined || await hasJsonBody(requestSnapshot));
             if(childContext.body===undefined && (demand.request!=='none'||selectionNeedsBody))childContext.body=structuredClone(await readSnapshotJson(requestSnapshot,'service-body-demand',demand.request==='json-write'));
             childContext.bodyWrite=childContext.bodyWrite || demand.request==='json-write';
             childContext.bodyRequirements=collectPluginBodyRequirements([...(scopedRegistry?.getPrecompiledHooks(currentRouteId,undefined,serviceIds).servicePhases ?? []),phase,requestPhaseHooks?.routePhase,requestPhaseHooks?.dispatchAdapter],

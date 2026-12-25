@@ -34,7 +34,11 @@ export function buildRouteBodyPlans(aggregate: ConfigurationAggregate) {
     const retry=Boolean(route.retry?.enabled || route.failover?.enabled || services.some(service=>service.failover?.enabled));
     return {
       route_id: route.id, path: route.path,
-      ...directionPlan(route.request ?? {}, route.response ?? {}, { rate_limit: route.rate_limit, load_balancing: route.load_balancing }),
+      ...directionPlan(route.request ?? {}, route.response ?? {}, {
+        conditions: (route.service_references ?? []).map(reference => reference.condition),
+        rate_limit: route.rate_limit,
+        load_balancing: route.load_balancing,
+      }),
       replay: retry, dynamic_plugins: pluginNames(logical.plugins,route.plugins,...services.map(service=>service.plugins)),
       endpoints: endpoints.map(endpoint => {
         const owners=services.filter(service=>service.endpoints.some(value=>value.id===endpoint.id));
@@ -42,7 +46,15 @@ export function buildRouteBodyPlans(aggregate: ConfigurationAggregate) {
         const response = deepMergeRules(endpoint.response ?? {}, route.response ?? {}) as ResponseModificationRules;
         response.body_formats = route.response?.body_formats ?? endpoint.response?.body_formats;
         return { upstream_id: endpoint.id,
-          ...directionPlan(request, response, { condition: endpoint.condition, rate_limit: route.rate_limit, load_balancing:owners.map(service=>service.load_balancing) }),
+          ...directionPlan(request, response, {
+            condition: endpoint.condition,
+            reference_conditions: [
+              ...(route.service_references ?? []).map(reference => reference.condition),
+              ...owners.flatMap(service => (service.service_references ?? []).map(reference => reference.condition)),
+            ],
+            rate_limit: route.rate_limit,
+            load_balancing:owners.map(service=>service.load_balancing),
+          }),
           replay: retry, dynamic_plugins: pluginNames(logical.plugins,route.plugins,...services.map(service=>service.plugins),endpoint.plugins,providerNames(endpoint)) };
       }),
     };

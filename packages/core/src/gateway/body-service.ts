@@ -123,6 +123,7 @@ export class BodySource {
     if(!source) {this.eof = true; this.resolveEOF();}
   }
   get replayable(): boolean { return this.mode === 'empty' || this.bytes !== undefined; }
+  get reachedEOF(): boolean { return this.eof; }
   get hasMandatoryConsumers():boolean {return this.mandatoryConsumers.size>0;}
   get hasActiveConsumers():boolean {return this.activeConsumers.size>0;}
   private get readSignal():AbortSignal {return this.signal?AbortSignal.any([this.signal,this.lifecycle.signal]):this.lifecycle.signal;}

@@ -8,7 +8,7 @@ import type { EffectiveRouteConfig, RuntimeUpstream, RuntimeCandidate } from '..
 import type { ExpressionContext } from '../../expression-engine';
 import type { RuntimeStateStore } from '../state/runtime-state';
 import { PriorityGroup } from './priority-group';
-import { filterByCondition } from './condition-filter';
+import { filterByCondition, type CandidateConditionContextFactory, type CandidatePluginFilter } from './condition-filter';
 
 /**
  * Failover Coordinator
@@ -60,9 +60,11 @@ export class FailoverCoordinator<T extends RuntimeCandidate = RuntimeUpstream> {
     recoveryIntervalMs: number,
     context?: ExpressionContext,
     runtimeState?: RuntimeStateStore,
+    candidateContext?: CandidateConditionContextFactory,
+    candidateFilter?: CandidatePluginFilter,
   ) {
     // 1. Group upstreams by priority (with condition filtering)
-    this.priorityGroups = this.groupByPriority(upstreams, route, recoveryIntervalMs, context, runtimeState);
+    this.priorityGroups = this.groupByPriority(upstreams, route, recoveryIntervalMs, context, runtimeState, candidateContext, candidateFilter);
 
     // 2. Sort priorities (ascending order: lower number = higher priority)
     this.sortedPriorities = sortBy(Array.from(this.priorityGroups.keys()));
@@ -192,16 +194,18 @@ export class FailoverCoordinator<T extends RuntimeCandidate = RuntimeUpstream> {
     recoveryIntervalMs: number,
     context?: ExpressionContext,
     runtimeState?: RuntimeStateStore,
+    candidateContext?: CandidateConditionContextFactory,
+    candidateFilter?: CandidatePluginFilter,
   ): Map<number, PriorityGroup<T>> {
     const groups = new Map<number, PriorityGroup<T>>();
 
     // Filter out disabled upstreams
     const enabledUpstreams = upstreams.filter(u => !u.is_disabled);
 
-    // Filter by condition expression (if context provided)
+    // Filter by condition expression and plugin routing filters
     let filteredUpstreams = enabledUpstreams;
-    if (context) {
-      filteredUpstreams = filterByCondition(enabledUpstreams, context);
+    if (candidateContext || context || candidateFilter) {
+      filteredUpstreams = filterByCondition(enabledUpstreams, candidateContext ?? context!, candidateFilter);
     }
 
     filteredUpstreams.forEach(upstream => {

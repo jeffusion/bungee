@@ -1,3 +1,4 @@
+import type { PluginCandidateFilterInput, PluginConditionDemandInput, PluginConditionInput, PluginConditionOutcome } from './plugin.types';
 import { declaredDispatchTargets } from './gateway/dispatch-targets';
 import { bindingRedactionRecorder } from './worker/request/context';
 import { redactionRuleName } from './logger/body-log-redaction';
@@ -172,6 +173,11 @@ function toPluginScopeInfo(scope: PluginScope): PluginScopeInfo {
  */
 export interface PluginHandler extends WorkerAdmissionPlugin {
   bodyRequirements(ctx: PluginBodyRequirementContext): PluginBodyRequirements;
+  evaluateCondition?: import('./plugin.types').Plugin['evaluateCondition'];
+  evaluateConditionOutcome?: import('./plugin.types').Plugin['evaluateConditionOutcome'];
+  getBoundConditionKeys?: import('./plugin.types').Plugin['getBoundConditionKeys'];
+  shouldIncludeCandidate?: import('./plugin.types').Plugin['shouldIncludeCandidate'];
+  conditionBodyDemand?: import('./plugin.types').Plugin['conditionBodyDemand'];
   /** 插件名称 */
   readonly pluginName: string;
 
@@ -366,8 +372,8 @@ export class ScopedPluginRegistry {
 
 
   /** Execute async admission work under the original retained request lease. */
-  invokeAdmissionRpc(plugin: string, method: string, payload: unknown, target: import('./plugin-extensions').AdmissionTarget, lease: () => void): Promise<unknown> {
-    return this.invokeBusinessRpc(plugin, 'global', 'admissionRpcContract', method, payload, {kind: 'admission', target}, lease);
+  invokeAdmissionRpc(plugin: string, method: string, payload: unknown, target: import('./plugin-extensions').AdmissionTarget, lease: () => void, proof?: import('./data-admission/rpc').ObservationProof): Promise<unknown> {
+    return this.invokeBusinessRpc(plugin, 'global', 'admissionRpcContract', method, payload, {kind: 'admission', target, ...(proof && {proof})}, lease);
   }
 
   /** Binding caller identity remains separate from the global control provider. */
@@ -1619,6 +1625,86 @@ export class ScopedPluginRegistry {
   }
 
   getGlobalAdmissionHandlers(): readonly PluginHandler[] { return this.globalInstances.map(instance => instance.handler); }
+
+  private routingConditionHandlers(): readonly PluginHandler[] {
+    return this.globalInstances
+      .map(instance => instance.handler)
+      .filter(handler => this.dependencies?.hasCapability(handler.pluginName, 'routingConditions')
+        || typeof handler.evaluateCondition === 'function'
+        || typeof handler.evaluateConditionOutcome === 'function'
+        || typeof handler.shouldIncludeCandidate === 'function'
+        || typeof handler.conditionBodyDemand === 'function');
+  }
+
+  evaluateRoutingConditionOutcome(pluginName: string, input: PluginConditionInput): PluginConditionOutcome {
+    const unavailable = { allowed: false, status: 503, error: `${pluginName}.unavailable` } as const;
+    const handler = this.globalInstances.find(instance => instance.handler.pluginName === pluginName)?.handler;
+    try {
+      if (handler?.evaluateConditionOutcome) return handler.evaluateConditionOutcome(input);
+      if (handler?.evaluateCondition) return handler.evaluateCondition(input) ? { allowed: true } : { allowed: false };
+    } catch { return unavailable; }
+    return unavailable;
+  }
+
+  evaluateRoutingCondition(pluginName: string, input: PluginConditionInput): boolean {
+    return this.evaluateRoutingConditionOutcome(pluginName, input).allowed;
+  }
+
+  private evaluateBoundConditions(instances: readonly ScopedPluginInstance[], input: PluginCandidateFilterInput): PluginConditionOutcome {
+    for (const { handler } of instances) {
+      for (const key of handler.getBoundConditionKeys?.() ?? []) {
+        const outcome = this.evaluateRoutingConditionOutcome(handler.pluginName, { ...input, key });
+        if (!outcome.allowed) return outcome;
+      }
+    }
+    return { allowed: true };
+  }
+
+  evaluateRouteConditions(routeScopeKey: string, input: PluginCandidateFilterInput, includeGlobal = true): PluginConditionOutcome {
+    return this.evaluateBoundConditions([...(includeGlobal ? this.globalInstances : []), ...(this.routeInstances.get(routeScopeKey) ?? [])], input);
+  }
+
+  shouldIncludeRoutingCandidate(routeScopeKey: string, input: PluginCandidateFilterInput): boolean {
+    const scoped = input.candidateKind === 'service' ? this.serviceInstances : this.upstreamInstances;
+    if (!this.evaluateBoundConditions(scoped.get(`${routeScopeKey}#${input.candidateId}`) ?? [], input).allowed) return false;
+    for (const handler of this.routingConditionHandlers()) {
+      if (typeof handler.shouldIncludeCandidate !== 'function') continue;
+      try {
+        if (!handler.shouldIncludeCandidate(input)) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  collectRoutingConditionBodyDemand(routeScopeKey: string, input: PluginConditionDemandInput & {
+    readonly candidateServiceIds?: readonly string[];
+    readonly candidateEndpointIds?: readonly string[];
+  }): 'none' | 'json-read' {
+    const instances = [
+      ...(input.serviceIds.length === 0 ? [...this.globalInstances, ...(this.routeInstances.get(routeScopeKey) ?? [])] : []),
+      ...[...input.serviceIds, ...input.candidateServiceIds ?? []]
+        .flatMap(id => this.serviceInstances.get(`${routeScopeKey}#${id}`) ?? []),
+      ...(input.candidateEndpointIds ?? []).flatMap(id => this.upstreamInstances.get(`${routeScopeKey}#${id}`) ?? []),
+    ];
+    const keys = new Map<string, Set<string>>();
+    for (const { handler } of instances) {
+      if (!handler.getBoundConditionKeys) continue;
+      const set = keys.get(handler.pluginName) ?? new Set<string>();
+      for (const key of handler.getBoundConditionKeys()) set.add(key);
+      keys.set(handler.pluginName, set);
+    }
+    for (const handler of this.routingConditionHandlers()) {
+      if (typeof handler.conditionBodyDemand !== 'function') continue;
+      try {
+        if (handler.conditionBodyDemand({ ...input, boundKeys: [...keys.get(handler.pluginName) ?? []] }) === 'json-read') return 'json-read';
+      } catch {
+        return 'json-read';
+      }
+    }
+    return 'none';
+  }
 
   /** Entry plugins retained across dispatch/session work even when the final route differs. */
   getRoutePluginOwners(routeId:string,dispatchOnly=false):Array<{pluginName:string;scopeKey:string}> {

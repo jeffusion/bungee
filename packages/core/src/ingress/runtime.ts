@@ -113,7 +113,7 @@ export async function startIngressProcess(options: IngressRuntimeOptions): Promi
       identity: { role: 'ingress' as const, process_instance_id: options.credential.identity.process_instance_id, boot_nonce: options.credential.identity.boot_nonce },
       authorizeWorker: registry.authorizeRateLimitWorker.bind(registry),
     };
-    const admissionRpc = createDataAdmissionRpcServer({ ...rpcOptions, host: dataAdmission });
+    const admissionRpc = createDataAdmissionRpcServer({ ...rpcOptions, host: dataAdmission, observationKey: options.credential.process_key });
     const requestLogRpc = createSignedWorkerRpcServer({ ...rpcOptions,
       handle: (operation, payload, worker) => operation === 'request-log-active' && payload === null
         && registry.requestLoggingEnabled && registry.authorizeRateLimitWorker(worker) === 'active',

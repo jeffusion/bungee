@@ -27,7 +27,6 @@ export interface RuntimeTargetState {
 export interface RuntimeUpstream extends Endpoint, RuntimeTargetState {}
 export interface RuntimeServiceReference extends ServiceReference, RuntimeTargetState {
   readonly kind: 'service';
-  readonly condition?: never;
   readonly target?: never;
 }
 export type RuntimeCandidate = RuntimeUpstream | RuntimeServiceReference;

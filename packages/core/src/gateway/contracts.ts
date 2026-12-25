@@ -102,12 +102,16 @@ export interface GatewaySelectInput {
   readonly runtimeState?: RuntimeStateStore;
   readonly references?: RuntimeServiceReference[];
   readonly coordinator?: FailoverCoordinator<RuntimeCandidate>;
+  readonly candidateContext?: (candidate: RuntimeCandidate) => ExpressionContext;
+  readonly candidateFilter?: (candidate: RuntimeCandidate) => boolean;
 }
 export interface GatewaySelectDecision { readonly reference?: RuntimeServiceReference; readonly upstream?: RuntimeUpstream; readonly shouldTransitionToHalfOpen?: boolean }
 export interface GatewayFailoverInput {
   readonly runtimeState?: RuntimeStateStore;
   readonly references?: RuntimeServiceReference[];
   readonly upstreams: RuntimeUpstream[]; readonly route: EffectiveRouteConfig; readonly recoveryIntervalMs: number; readonly context: ExpressionContext;
+  readonly candidateContext?: (candidate: RuntimeCandidate) => ExpressionContext;
+  readonly candidateFilter?: (candidate: RuntimeCandidate) => boolean;
 }
 export interface GatewayRetryInput {
   readonly snapshot: RequestSnapshot; readonly route: RouteConfig; readonly signal: AbortSignal;
