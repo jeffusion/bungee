@@ -8,6 +8,14 @@ const SENSITIVE_ASSIGNMENT = new RegExp(
   'gi',
 );
 
+function safeString(value: unknown, fallback = '[unserializable]'): string {
+  if (typeof value === 'string') return value;
+  try { return String(value); } catch { return fallback; }
+}
+function safeRead<T>(read: () => T): T | undefined {
+  try { return read(); } catch { return undefined; }
+}
+
 export type SafeErrorChain = {
   readonly name: string;
   readonly message: string;
@@ -34,26 +42,29 @@ function safeCode(value: unknown): string | undefined {
 }
 
 function serialize(value: unknown, depth: number, seen: Set<unknown>): SafeErrorChain {
-  if (depth >= MAX_DEPTH || seen.has(value)) {
-    return { name: 'Error', message: '[truncated]' };
-  }
-  seen.add(value);
+  const trackable = (typeof value === 'object' && value !== null) || typeof value === 'function';
+  if (depth >= MAX_DEPTH || (trackable && seen.has(value))) return { name: 'Error', message: '[truncated]' };
+  if (trackable) seen.add(value);
   if (value instanceof Error) {
+    const name = safeRead(() => value.name);
+    const message = safeRead(() => value.message);
     const result: { name: string; message: string; code?: string; stack?: string; cause?: SafeErrorChain; errors?: readonly SafeErrorChain[] } = {
-      name: redact(value.name || 'Error'),
-      message: redact(value.message),
+      name: redact(typeof name === 'string' && name ? name : 'Error'),
+      message: redact(message === undefined ? '' : safeString(message)),
     };
-    const code = safeCode((value as Error & { readonly code?: unknown }).code);
+    const code = safeCode(safeRead(() => (value as Error & { readonly code?: unknown }).code));
     if (code !== undefined) result.code = code;
-    if (value.stack !== undefined) result.stack = redact(value.stack);
-    const cause = (value as Error & { readonly cause?: unknown }).cause;
+    const stack = safeRead(() => value.stack);
+    if (typeof stack === 'string') result.stack = redact(stack);
+    const cause = safeRead(() => (value as Error & { readonly cause?: unknown }).cause);
     if (cause !== undefined) result.cause = serialize(cause, depth + 1, seen);
     if (value instanceof AggregateError) {
-      result.errors = value.errors.slice(0, MAX_ERRORS).map((error) => serialize(error, depth + 1, seen));
+      const errors = safeRead(() => value.errors);
+      if (Array.isArray(errors)) result.errors = errors.slice(0, MAX_ERRORS).map((error) => serialize(error, depth + 1, seen));
     }
     return result;
   }
-  return { name: 'Error', message: redact(typeof value === 'string' ? value : String(value)) };
+  return { name: 'Error', message: redact(safeString(value)) };
 }
 
 export function serializeErrorChain(value: unknown): SafeErrorChain {

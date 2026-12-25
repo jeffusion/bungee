@@ -91,6 +91,7 @@ export interface HandleRequestRuntimeContext {
   onNativeExecutionMetadata?: (metadata: RequestLogExecutionMetadata) => void;
   /** The running native generation's control-frame sender; undefined once the generation ends. */
   onNativeControl?: (send: ((payload: Record<string, unknown>) => boolean) | undefined) => void;
+  onBeforeDispatch?: () => void;
   onNativeLateControl?: (event: Record<string, unknown>) => void;
   crossModelHistory?: import('./contracts').DispatchRequestPreparationInput['crossModelHistory'];
   skipEntryRate?: boolean;
@@ -1640,6 +1641,7 @@ async function executeHttpRequestInternal(
               nativeWebSocket: runtimeContext?.transport === 'websocket' && route.websocket?.enabled === true && (dispatch.protocol ?? 'responses') === 'responses',
               nativeResponses: nativePath && trustedIdentity ? nativeResponses : undefined,
               onNativeControl: runtimeContext?.onNativeControl, onNativeLateControl: runtimeContext?.onNativeLateControl,
+              onBeforeDispatch: runtimeContext?.onBeforeDispatch,
               nativeResponsesScope: nativePath && trustedIdentity ? JSON.stringify([
                 dispatch.entryRouteId ?? entryRoute.id ?? entryRoute.path, route.id ?? currentRouteId,
                 serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,

@@ -946,6 +946,59 @@ for (const closeAfterTerminal of [false, true]) test(`native upstream close reac
   } finally { upstream.stop(true); }
 });
 
+for (const mode of ['native-reference', 'full-input'] as const) test(`upstream loss during second-turn admission stops ${mode} dispatch`, async () => {
+  let peer: Bun.ServerWebSocket<unknown> | undefined;
+  let upstreamConnections = 0;
+  let creates = 0;
+  let entered = false;
+  const gate = Promise.withResolvers<void>();
+  const response = {id: 'resp_admission_race', object: 'response', status: 'completed', model: 'm0',
+    output: [{type: 'reasoning', summary: [], encrypted_content: 'fixture-cipher'}]};
+  const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request, server) {
+    if (new URL(request.url).pathname === '/responses' && server.upgrade(request)) return;
+    return new Response('Expected /responses WebSocket', {status: 400});
+  }, websocket: {
+    open() { upstreamConnections++; },
+    message(socket, raw) {
+      peer = socket;
+      expect(JSON.parse(String(raw))).toMatchObject({type: 'response.create', model: 'm0'});
+      creates++;
+      socket.send(JSON.stringify({type: 'response.created', response: {...response, status: 'in_progress', output: []}}));
+      socket.send(JSON.stringify({type: 'response.completed', response}));
+    },
+  }});
+  try {
+    const env = await setup([{protocol: 'responses', target: `http://127.0.0.1:${upstream.port}`, ws: true}], false, {});
+    try {
+      let closed: CloseEvent | undefined;
+      env.client.addEventListener('close', event => { closed = event; }, {once: true});
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'first'}));
+      expect((await env.terminal()).at(-1)).toMatchObject({type: 'response.completed', response});
+      expect(env.bridge.stats.connections).toBe(2);
+      setWorkerAdmissionSession({async admission(operation) {
+        if (operation === 'inspect') return {policyVersion: 1, requirements: {}};
+        if (operation === 'authorize') return {policyVersion: 1};
+        if (operation === 'release') return null;
+        if (operation === 'admit') { entered = true; await gate.promise; }
+        if (operation === 'preview' || operation === 'admit') return {version: 1, principal: ANONYMOUS_PRINCIPAL, snapshots: {}};
+        throw new Error(`Unexpected fixture admission operation: ${operation}`);
+      }});
+      env.client.send(JSON.stringify({type: 'response.create', model: 'm0', input: 'next',
+        ...(mode === 'native-reference' ? {previous_response_id: response.id} : {})}));
+      await waitUntil(() => entered || env.events.length > 2);
+      expect(entered).toBe(true);
+      peer!.close(1012, 'fixture private reason');
+      await waitUntil(() => env.bridge.stats.connections <= 1);
+      gate.resolve();
+      await waitUntil(() => closed !== undefined);
+      expect(closed).toMatchObject({code: 1012, reason: 'Upstream Responses connection closed'});
+      expect(env.events.map(frame => frame.type)).toEqual(['response.created', 'response.completed']);
+      expect(upstreamConnections).toBe(1);
+      expect(creates).toBe(1);
+    } finally { gate.resolve(); await env.close(); }
+  } finally { upstream.stop(true); }
+});
+
 test('a non-reusable native terminal closes only the upstream connection', async () => {
   const response = {id: 'resp_failed', object: 'response', status: 'failed', model: 'm0', output: []};
   const upstream = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request, server) {

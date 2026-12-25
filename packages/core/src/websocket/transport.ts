@@ -487,6 +487,7 @@ export class NativeResponsesConnection {
   #session: ResponsesSession | undefined;
   readonly #closingSessions = new Set<ResponsesSession>();
   readonly #resettingSessions = new Set<ResponsesSession>();
+  #upstreamInvalidated = false;
   #profile: string | undefined;
   #references = new Map<string, { token: object; model: string; session: ResponsesSession }>();
   #turn: string | undefined;
@@ -505,6 +506,7 @@ export class NativeResponsesConnection {
   }
 
   #detachClosingSession(session: ResponsesSession): void {
+    this.#upstreamInvalidated = true;
     this.#references.clear(); this.#profile = undefined;
     this.#session = undefined;
     this.#closingSessions.add(session);
@@ -524,7 +526,10 @@ export class NativeResponsesConnection {
     // Locally detected invalidation may notify before native close confirmation.
     this.#closingSessions.add(session);
     void session.awaitUpstreamClose().finally(() => this.#closingSessions.delete(session));
-    if (hadReferences) observe(() => this.onUpstreamClose?.(info));
+    if (hadReferences) {
+      this.#upstreamInvalidated = true;
+      observe(() => this.onUpstreamClose?.(info));
+    }
   }
   ownsTurn(turnId: string): boolean { return this.#turn === turnId; }
   disqualify(turnId: string): void { if (this.ownsTurn(turnId)) this.#unchanged = false; }
@@ -550,6 +555,9 @@ export class NativeResponsesConnection {
   }
 
   request(options: WebSocketResponsesRequestOptions, scope: string, turn: NativeResponsesTurn): Promise<Response> {
+    this.pollUpstreamClose();
+    options.signal.throwIfAborted();
+    if (this.#upstreamInvalidated) throw new Error(UPSTREAM_RESPONSES_CLOSED);
     const url = new URL(options.url);
     if (url.protocol === 'http:') url.protocol = 'ws:';
     if (url.protocol === 'https:') url.protocol = 'wss:';

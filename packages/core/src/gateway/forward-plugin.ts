@@ -91,6 +91,7 @@ export interface ProxyAttemptOptions {
   readonly trackBackgroundSettlement?: (work: Promise<unknown>) => void;
   readonly beforeReuse?:(identity:import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
   readonly beforeSend?: (target: { url: string; model: string | null; body: unknown }) => Promise<void>;
+  readonly onBeforeDispatch?: () => void;
   readonly onRequestDispatch?: () => void;
   readonly onUpstreamExecution?: () => void;
   readonly onTransfer?: (txBytes: number, rxBytes: number) => void;
@@ -1261,6 +1262,7 @@ export async function executeForward(
         fetchOptions.body = observeBodyStream(observerSource,observer); observationCompletions.push(observer.completion);
         void transportCompletion.promise.then(() => observer.finish());
       }
+      attemptOptions?.onBeforeDispatch?.();
       throwIfAttemptCannotDispatch();
       let persistentNative = false;
       const nativeTurn = attemptOptions?.nativeWebSocket ? attemptOptions.nativeResponses : undefined;
