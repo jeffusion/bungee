@@ -55,7 +55,7 @@ Stop the instance first. Supply one JSON object via stdin or bungee recover --fi
 Reset identity: bungee recover --plugin user-auth --action reset
 Release required authentication locally: bungee recover --plugin user-auth --action release-auth
 These actions require a terminal. Plugins declare the questions for each action; secret fields are hidden.
-Unresolved usage: {"kind":"plugin-state","plugin":"token-budget","payload":{"keyId":"KEY_ID","requestId":"REQUEST_ID","attemptId":"ATTEMPT_ID","inputTokens":100,"outputTokens":200,"reason":"Verified usage evidence"}}
+Unresolved usage: {"kind":"plugin-state","plugin":"token-budget","payload":{"requestId":"REQUEST_ID","attemptId":"ATTEMPT_ID","inputTokens":100,"outputTokens":200,"reason":"Verified usage evidence"}}
 Usage counts are replacement totals for the specified attempt, applied to its original period.
 `)
     .action(async options => {

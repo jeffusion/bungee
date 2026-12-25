@@ -19,7 +19,7 @@ import ModelsDevSettings from '@plugins/models-dev/ui/ModelsDevSettings.svelte';
 import RequestBodyRedactionStats from '@plugins/request-body-redaction/ui/RequestBodyRedactionStats.svelte';
 import RequestLogsPage from '@plugins/request-logs/ui/RequestLogsPage.svelte';
 import RequestLogsSettings from '@plugins/request-logs/ui/RequestLogsSettings.svelte';
-import TokenBudgetKeyPolicy from '@plugins/token-budget/ui/KeyPolicy.svelte';
+import TokenBudgetPage from '@plugins/token-budget/ui/TokenBudgetPage.svelte';
 import TokenStatsChart from '@plugins/token-stats/ui/TokenStatsChart.svelte';
 import TokenStatsSettings from '@plugins/token-stats/ui/TokenStatsSettings.svelte';
 import TokenStatsMetric from '@plugins/token-stats/ui/TokenStatsMetric.svelte';
@@ -44,7 +44,7 @@ export const generatedWidgetRegistry: Record<string, ComponentType<SvelteCompone
   RequestBodyRedactionStats,
   RequestLogsPage,
   RequestLogsSettings,
-  TokenBudgetKeyPolicy,
+  TokenBudgetPage,
   TokenStatsChart,
   TokenStatsSettings,
   TokenStatsMetric,
@@ -70,7 +70,7 @@ export const componentSourceMap: Record<string, string> = {
   RequestBodyRedactionStats: 'request-body-redaction',
   RequestLogsPage: 'request-logs',
   RequestLogsSettings: 'request-logs',
-  TokenBudgetKeyPolicy: 'token-budget',
+  TokenBudgetPage: 'token-budget',
   TokenStatsChart: 'token-stats',
   TokenStatsSettings: 'token-stats',
   TokenStatsMetric: 'token-stats',

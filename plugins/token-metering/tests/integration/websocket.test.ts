@@ -10,7 +10,7 @@ import type { WebSocketObservationEvent } from '../../../../packages/core/src/ga
 import type { PluginStorage } from '../../../../packages/core/src/plugin.types.ts';
 import { PluginServiceHost, TOKEN_METERING_SERVICE_ID, type TokenMeteringService, type TokenMeteringResult } from '../../../../packages/core/src/plugin-services';
 
-async function fixture(url = 'https://api.openai.com/v1/responses') {
+async function fixture(url = 'https://api.openai.com/v1/responses', onMeteringResult?: (result: TokenMeteringResult, clientModel?: string) => void) {
   const host = new PluginServiceHost();
   const provider = new TokenMeteringPlugin();
   await provider.init({ config: {}, storage: {} as PluginStorage, logger: { debug() {}, info() {}, warn() {}, error() {} }, services: host.createContext('token-metering') });
@@ -20,8 +20,8 @@ async function fixture(url = 'https://api.openai.com/v1/responses') {
   const services = host.createContext('stats', 'global', { 'token-metering': '^1.0.0' }); host.markReady('stats');
   const service = services.consume<TokenMeteringService>('token-metering', TOKEN_METERING_SERVICE_ID, 1);
   const results: TokenMeteringResult[] = [];
-  service.subscribe({ onResult: result => { results.push(result); } });
-  const base = { connectionId: 'connection', keyId: 'trusted-key', routeId: 'route', upstreamId: 'upstream', upstreamUrl: url, servingRevision: 3, isActive: () => true };
+  if (!onMeteringResult) service.subscribe({ onResult: result => { results.push(result); } });
+  const base = { connectionId: 'connection', keyId: 'trusted-key', routeId: 'route', upstreamId: 'upstream', upstreamUrl: url, servingRevision: 3, isActive: () => true, onMeteringResult };
   const send = async (phase: Record<string, unknown>) => { await hooks.onWebSocketObservation.promise({ ...base, ...phase } as WebSocketObservationEvent); await Promise.resolve(); };
   const client = (body: Record<string, unknown>) => send({ phase: 'message', direction: 'client', message: { kind: 'text', byteLength: 1, json: () => body } });
   const upstream = (body: Record<string, unknown>) => send({ phase: 'message', direction: 'upstream', message: { kind: 'text', byteLength: 1, json: () => body } });
@@ -33,6 +33,23 @@ async function fixture(url = 'https://api.openai.com/v1/responses') {
 }
 
 describe('Responses WebSocket metering through the shared service', () => {
+  test('admission receives the observed response once with client and actual model even without a statistics subscriber', async () => {
+    const settlements: Array<{ result: TokenMeteringResult; clientModel?: string }> = [];
+    const f = await fixture(undefined, (result, clientModel) => settlements.push({ result, clientModel }));
+    await f.create('client-alias');
+    await f.response('accounted', 'response.created', undefined, undefined, 'actual-model');
+    for (let i = 0; i < 2; i++) {
+      await f.response('accounted', 'response.completed', { input_tokens: 10, output_tokens: 5 }, undefined, 'actual-model');
+    }
+    await f.create('unbound');
+    await f.close();
+    expect(settlements).toEqual([{
+      clientModel: 'client-alias',
+      result: expect.objectContaining({ model: 'actual-model', inputTokens: 10, outputTokens: 5, complete: true }),
+    }]);
+    await f.provider.onDestroy();
+  });
+
   test.each(['https://api.openai.com/v1/responses', 'https://chatgpt.com/backend-api/codex/responses'])('multiple turns have logical UUIDs and preserve official identity on %s', async url => {
     const f = await fixture(url);
     for (const id of ['first', 'second']) {

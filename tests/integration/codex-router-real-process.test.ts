@@ -366,7 +366,7 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       {provider: 'deepseek', source: CODEX_MODELS[4], model: CODEX_DEEPSEEK_MODEL, target: {type: 'service', id: CHAT, protocol: 'chat_completions'}},
     ];
     aggregate = {
-      plugin_activations: ['models-dev', 'llm-protocol-adapter', 'agy-router', 'codex-router', 'key-access', 'token-metering', 'token-stats', 'request-logs', CODEX_PROCESS_PROBE].map(plugin_name => ({plugin_name})),
+      plugin_activations: ['models-dev', 'llm-protocol-adapter', 'agy-router', 'codex-router', 'key-access', 'token-metering', 'token-stats', 'token-budget', 'request-logs', CODEX_PROCESS_PROBE].map(plugin_name => ({plugin_name})),
       logical_configuration: {
         plugins: [binding(CODEX_PROCESS_PROBE, 22)],
         services: [
@@ -753,6 +753,13 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
     }finally{await socket.close();}
   },60000);
   test('public WS generations switch Chat/service → Anthropic/route with exact tool history and native WS transport, each metered once', async () => {
+    const rules = '/api/plugins/token-budget/control/rules';
+    const ruleId = 'hosted-generations';
+    const created = await control(rules, 'POST', {
+      id: ruleId, name: 'Hosted generations', enabled: true, match: { routes: [ENTRY] },
+      subject: {scope: 'all'}, unit: 'tokens', mode: 'cumulative', limit: 100,
+    });
+    expect(created.response.status).toBe(201);
     const socket = await openSocket(); const start = calls.length;
     try {
       const warm = await socket.create({generate: false, model: 'org/chat', input: smallHistory});
@@ -785,6 +792,11 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
       expect(calls.slice(start)).toHaveLength(4);
       expect(new Set(calls.slice(start).map(c => c.pid)).size).toBe(1);
       await assertMetered(calls.slice(start));
+      await waitUntil(async () => {
+        const usage = (await control(rules + '/' + ruleId + '/usage')).body as { attempts: {status: string}[]; buckets: {cumulative: number}[] };
+        return usage.buckets[0]?.cumulative === 24 && usage.attempts.length === 4 && usage.attempts.every(a => a.status === 'settled');
+      }, 'hosted WS should charge each upstream generation once and skip warmup', 5000);
+      expect((await control(rules + '/' + ruleId, 'DELETE')).response.ok).toBe(true);
       // A new connection restores another connection's response through shared control history.
       const other = await openSocket();
       try {

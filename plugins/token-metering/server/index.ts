@@ -17,6 +17,7 @@ interface AttemptState {
   requestId: string;
   keyId?: string | null;
   routeId: string;
+  serviceIds?: readonly string[];
   upstreamId: string;
   upstreamHost?: string;
   provider: SupportedProvider | 'unknown';
@@ -73,6 +74,7 @@ function createAttempt(event: AttemptObservationEvent): AttemptState {
     requestId: event.requestId,
     keyId: event.keyId ?? null,
     routeId: event.routeId || 'unknown',
+    serviceIds: event.serviceIds ? [...event.serviceIds] : undefined,
     upstreamId: event.upstreamId || 'unknown',
     timing:new GenerationTiming(), provider: 'unknown', sent: false, llm: false, streaming: false, responseSeen: false, responseFailed: false,
     observationIncomplete: false, generationObservationIncomplete: false, incompleteReasonLogged: false,
@@ -96,6 +98,7 @@ function getAttempt(attempts: Map<string, AttemptState>, event: AttemptObservati
   }
   if (event.keyId !== undefined) attempt.keyId = event.keyId;
   attempt.routeId = event.routeId || attempt.routeId;
+  if (event.serviceIds !== undefined) attempt.serviceIds = [...event.serviceIds];
   attempt.upstreamId = event.upstreamId || attempt.upstreamId;
   if (event.phase === 'request') attempt.upstreamHost = event.upstreamHost;
   return attempt;
@@ -161,6 +164,7 @@ interface FinalizationTaskInput {
   requestId: string;
   keyId?: string | null;
   routeId: string;
+  serviceIds?: readonly string[];
   upstreamId: string;
   upstreamHost?: string;
   provider: string;
@@ -235,7 +239,9 @@ function finalizeAttempt(input: FinalizationTaskInput): TokenMeteringResult {
   const source = (value: number | undefined, authority: string | undefined) =>
     value === undefined || authority === 'none' ? 'none' : authority === 'official' ? 'official' : authority === 'partial' ? 'partial' : 'estimated';
   return Object.freeze({
-    requestId: input.requestId, keyId: input.keyId ?? null, attemptId: input.attemptId, routeId: input.routeId, upstreamId: input.upstreamId,
+    requestId: input.requestId, keyId: input.keyId ?? null, attemptId: input.attemptId, routeId: input.routeId,
+    ...(input.serviceIds ? { serviceIds: Object.freeze([...input.serviceIds]) } : {}),
+    upstreamId: input.upstreamId,
     upstreamHost: input.upstreamHost,
     provider: input.provider, model: input.model, pricingProvider: input.pricingProvider,
     inputTokens: event?.inputTokens, outputTokens: event?.outputTokens,
@@ -381,7 +387,7 @@ export const TokenMeteringPlugin = definePlugin(
       }
       if (this.droppedAttempts.has(event.attemptId)) return;
       if (!this.requests.has(event.requestId)) this.prepareRequest(event.requestId);
-      if (!(this.requests.get(event.requestId)?.length)) return;
+      if (!websocket && !(this.requests.get(event.requestId)?.length)) return;
       if (event.phase === 'selected') {
         getAttempt(this.attempts, event, this.logger, dropped => this.dropAttempt(dropped));
         return;
@@ -483,6 +489,7 @@ export const TokenMeteringPlugin = definePlugin(
           requestId: attempt.requestId,
           keyId: attempt.keyId ?? null,
           routeId: attempt.routeId,
+          serviceIds: attempt.serviceIds,
           upstreamId: attempt.upstreamId,
           upstreamHost: attempt.upstreamHost,
           provider: attempt.provider,
@@ -502,7 +509,9 @@ export const TokenMeteringPlugin = definePlugin(
         };
         // Optional reporting needs a classified LLM attempt. Missing body views
         // cannot turn an ordinary API into a zero-token LLM request.
-        this.deliver(finalizeAttempt(taskInput), !attempt.llm);
+        const result = finalizeAttempt(taskInput);
+        this.deliver(result, !attempt.llm);
+        settlement.onMeteringResult?.(result);
       }
     }
 
