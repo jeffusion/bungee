@@ -69,16 +69,14 @@ export async function workingSnapshot(root: string): Promise<{ paths: string[]; 
   }
   return { paths, source, tree: hash.digest('hex') };
 }
-export async function createPlan(root: string, options: { base: string; committed?: boolean; full?: boolean; head?: string }): Promise<TestPlan> {
-  const head = options.head;
-  if (head !== undefined && (typeof head !== 'string' || !/^[a-f0-9]{40}$/.test(head))) throw new Error('Invalid source head SHA: expected 40 lowercase hexadecimal characters');
+export async function createPlan(root: string, options: { base: string; committed?: boolean; full?: boolean }): Promise<TestPlan> {
   const base = await commit(root, options.base), testCommit = await commit(root, 'HEAD');
   const before = await committedSnapshot(root, base);
   const after = options.committed ? await committedSnapshot(root, testCommit) : await workingSnapshot(root);
   const changed = diffPaths(await git(root, ['diff', '--name-status', '-z', '--find-renames', base, ...(options.committed ? [testCommit] : []), '--']));
   if (!options.committed) changed.push(...entries(await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])));
   const tree = 'tree' in after && typeof after.tree === 'string' ? after.tree : (await git(root, ['rev-parse', `${testCommit}^{tree}`])).toString().trim();
-  return selectTests({ paths: after.paths, changed, relations: buildRelations(before.source, after.source), base, testCommit, tree, head, full: options.full });
+  return selectTests({ paths: after.paths, changed, relations: buildRelations(before.source, after.source), base, testCommit, tree, full: options.full });
 }
 export function testCommand(plan: TestPlan, phase: Phase): string[] {
   return [process.execPath, 'test', '--isolate', ...plan.files[phase].map(file => `./${file}`)];
@@ -99,29 +97,35 @@ async function runPhase(root: string, plan: TestPlan, phase: Phase, record?: str
   catch (error) { status = 1; throw error; }
   finally {
     let executed: string[] = [];
+    let verificationError: unknown;
     if (timings && plan.files[phase].length) {
       try {
         const measured = JSON.parse(await readFile(timings, 'utf8'));
         if (measured.version !== 1 || !measured.files) throw new Error('Invalid native test timings');
         executed = Object.keys(measured.files).map(file => file.replace(/^\.\//, '')).sort();
+        if (!status && JSON.stringify(executed) !== JSON.stringify([...plan.files[phase]].sort())) {
+          throw new Error(`Incomplete or unexpected ${phase} file execution`);
+        }
         try {
           process.stderr.write(`${phase}: ${formatTimingSummary(evaluateTestTimings(measured))}\n`);
         } catch (error) {
           console.warn(`Could not summarize ${phase} test timings: ${String(error)}`);
         }
-      } catch (error) { if (!status) throw error; }
+      } catch (error) {
+        if (!status) { status = 1; verificationError = error; }
+      }
     }
     if (record) await writeFile(resolve(root, record), JSON.stringify({ phase, files: plan.files[phase], executed, commit: plan.testCommit, tree: plan.tree,
       elapsed: Math.round(performance.now() - started), status }, null, 2) + '\n');
+    if (verificationError) throw verificationError;
   }
   return status;
 }
-const help = `Usage: bun scripts/checks/select-tests.ts --base REF [--committed] [--full] [--head SHA] [--output FILE] [--run]
+const help = `Usage: bun scripts/checks/select-tests.ts --base REF [--committed] [--full] [--output FILE] [--run]
        bun scripts/checks/select-tests.ts --plan FILE --phase unit|integration [--record FILE]
 
 Default output is JSON only. Local plans include staged, unstaged and unignored untracked files.
 --committed compares base to the actual clean checkout commit.
---head records a full 40-character lowercase source SHA; it need not exist in the checkout.
 --run builds once, then runs selected unit/integration files in order.
 --plan consumes an existing plan without selection or build, and checks its commit/tree identity.
 Records list the explicit candidate files passed to Bun.
@@ -130,7 +134,7 @@ Output and record files must be outside the repository to preserve the planned w
 export async function main(argv = process.argv.slice(2), cwd = process.cwd()): Promise<number> {
   const options: Record<string, string | boolean> = {};
   const flags = new Set(['committed','full','run','help']);
-  const values = new Set(['base','head','output','plan','phase','record']);
+  const values = new Set(['base','output','plan','phase','record']);
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i]!.replace(/^--/, '');
     if (!argv[i]!.startsWith('--') || options[name] !== undefined || (!flags.has(name) && !values.has(name))) throw new Error(`Unknown or duplicate option: ${argv[i]}`);
@@ -144,7 +148,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()): P
     await requireOutside(physicalRoot, resolve(root, String(options[name])));
   }
   if (options.plan) {
-    if (['base','head','committed','full','run','output'].some(key => options[key])) throw new Error('--plan cannot be combined with selection options');
+    if (['base','committed','full','run','output'].some(key => options[key])) throw new Error('--plan cannot be combined with selection options');
     const phase = options.phase as Phase;
     if (!phases.includes(phase)) throw new Error('--plan requires --phase unit|integration');
     const snapshot = await workingSnapshot(root);
@@ -160,7 +164,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()): P
   }
   if (!options.base) throw new Error('--base is required');
   if (options.phase || options.record) throw new Error('--phase and --record require --plan');
-  const plan = await createPlan(root, { base: String(options.base), committed: Boolean(options.committed), full: Boolean(options.full), head: options.head as string | undefined });
+  const plan = await createPlan(root, { base: String(options.base), committed: Boolean(options.committed), full: Boolean(options.full) });
   const json = JSON.stringify(plan, null, 2) + '\n';
   if (options.output) await writeFile(resolve(root, String(options.output)), json);
   process.stdout.write(json);

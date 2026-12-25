@@ -1,149 +1,116 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch: {}
 
 concurrency:
   group: release-main
   cancel-in-progress: false
 
 permissions:
-  actions: read
   contents: read
-  pull-requests: read
 
 jobs:
-  verify-pr:
-    runs-on: ubuntu-latest
-    outputs:
-      full: ${{ steps.scope.outputs.full }}
-      number: ${{ steps.verified-pr.outputs.number }}
-      head: ${{ steps.verified-pr.outputs.head }}
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Require main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Verify release commit and establish main branch
-        env:
-          RELEASE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          git checkout -B main "$RELEASE_SHA"
-
-      # Verify PR checks before using the dedicated App for version metadata.
-      - name: Verify merged PR and successful CI
-        id: verified-pr
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const repo = context.repo;
-            const associated = await github.paginate(
-              github.rest.repos.listPullRequestsAssociatedWithCommit,
-              { ...repo, commit_sha: context.sha, per_page: 100 }
-            );
-            const candidate = associated.find(pr =>
-              pr.merged_at && pr.base.ref === 'main' &&
-              pr.base.repo.full_name === process.env.GITHUB_REPOSITORY &&
-              pr.merge_commit_sha === context.sha
-            );
-            if (!candidate) {
-              throw new Error('Release commit must be the final commit of a merged main PR');
-            }
-            const { data: pr } = await github.rest.pulls.get({
-              ...repo, pull_number: candidate.number
-            });
-            const { data } = await github.rest.actions.listWorkflowRuns({
-              ...repo, workflow_id: 'ci.yml', event: 'pull_request',
-              head_sha: pr.head.sha, per_page: 100
-            });
-            const run = data.workflow_runs.sort((a, b) => b.id - a.id)[0];
-            if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
-              throw new Error(`PR #${pr.number} must have a successful latest CI run`);
-            }
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              ...repo, run_id: run.id, filter: 'all', per_page: 100
-            });
-            jobs.sort((a, b) => b.id - a.id);
-            // Windows 测试及发布校验暂停；仅检查 Linux/macOS。
-            for (const os of [
-              'ubuntu-latest',
-              'macos-latest',
-              // 'windows-latest',
-            ]) {
-              const job = jobs.find(job => job.name === `test (${os})`);
-              if (!job || job.conclusion !== 'success') {
-                throw new Error(`PR #${pr.number} is missing a successful test (${os})`);
-              }
-            }
-            core.setOutput('run-id', String(run.id));
-            core.setOutput('run-attempt', String(run.run_attempt));
-            core.setOutput('number', String(pr.number));
-            core.setOutput('head', pr.head.sha);
-            core.info(`Verified PR #${pr.number}, CI run ${run.id}`);
-
-      - name: Download tested PR contents
-        uses: actions/download-artifact@v4
-        with:
-          name: tested-pr
-          path: ${{ runner.temp }}/ci-provenance
-          run-id: ${{ steps.verified-pr.outputs.run-id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Bun for provenance validation
-        uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.2'
+      - run: bun install --frozen-lockfile
+      - name: Check architecture and test hygiene
+        if: matrix.os == 'ubuntu-latest'
+        run: bun run check:architecture
+      - name: Build full test plan
+        run: bun scripts/checks/select-tests.ts --base "$GITHUB_SHA" --committed --full --output "$RUNNER_TEMP/plan.json"
+      - name: Build platform artifacts once
+        run: time bun run build
+      - name: Complete fast regression
+        run: bun scripts/checks/select-tests.ts --plan "$RUNNER_TEMP/plan.json" --phase unit --record "$RUNNER_TEMP/unit.json"
+      - name: Complete integration regression
+        run: bun scripts/checks/select-tests.ts --plan "$RUNNER_TEMP/plan.json" --phase integration --record "$RUNNER_TEMP/integration.json"
 
-      - name: Confirm release tree and determine full validation requirement
-        id: scope
-        env:
-          PR_NUMBER: ${{ steps.verified-pr.outputs.number }}
-          PR_HEAD_SHA: ${{ steps.verified-pr.outputs.head }}
-          CI_RUN_ID: ${{ steps.verified-pr.outputs.run-id }}
-          CI_RUN_ATTEMPT: ${{ steps.verified-pr.outputs.run-attempt }}
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build production Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: bungee:ci-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify production container runtime layout
         run: |
-          bun -e 'import {releaseNeedsFull} from "./scripts/checks/test-proof.ts";
-          const proof=await Bun.file(`${process.env.RUNNER_TEMP}/ci-provenance/pr.json`).json();
-          const tree=(await new Response(Bun.spawn(["git","rev-parse","HEAD^{tree}"],{stdout:"pipe"}).stdout).text()).trim();
-          const full=releaseNeedsFull(proof,{tree,head:process.env.PR_HEAD_SHA,pr:Number(process.env.PR_NUMBER),runId:process.env.CI_RUN_ID,runAttempt:Number(process.env.CI_RUN_ATTEMPT)});
-          const {appendFileSync}=await import("node:fs");
-          appendFileSync(process.env.GITHUB_OUTPUT,`full=${full}\n`);'
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh bungee:ci-check -ec '
+            test "$(id -u)" -eq 1000
+            test "$(id -g)" -eq 1000
+            test ! -e /usr/app/node_modules
+            test ! -e /usr/local/bin/bun
+            test -x /sbin/tini
+            version="$(cat /usr/app/runtime/version.txt)"
+            printf "%s\n" "$version" | grep -Eq "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+            case "$(uname -m)" in
+              x86_64)
+                test -e /lib/ld-musl-x86_64.so.1
+                binary_name=bungee-linux-musl ;;
+              aarch64|arm64)
+                test -e /lib/ld-musl-aarch64.so.1
+                binary_name=bungee-linux-arm64-musl ;;
+              *) echo "unsupported container architecture: $(uname -m)" >&2; exit 1 ;;
+            esac
+            test -x "/usr/app/runtime/bin/$version/$binary_name"
+            test -d "/usr/app/runtime/bin/$version/plugins"
+            test -z "$(find "/usr/app/runtime/bin/$version/plugins" -name "*.js.map" -print -quit)"
+            test "$(./docker-entrypoint.sh --version)" = "$version"
+            BUNGEE_PLUGIN_SECRETS_KEY="$(head -c 32 /dev/urandom | base64)" \
+              ./docker-entrypoint.sh --initialize-config /tmp/ci-bungee.db
+            test -s /tmp/ci-bungee.db
+          '
 
-  full-tests:
-    needs: verify-pr
-    if: needs.verify-pr.outputs.full == 'true'
-    uses: ./.github/workflows/ci.yml
-    with:
-      full: true
-      ref: ${{ github.sha }}
-      base: ${{ github.sha }}
-      head: ${{ needs.verify-pr.outputs.head }}
-      pr: ${{ fromJSON(needs.verify-pr.outputs.number) }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+      - name: Verify recovery after SIGKILL during publication
+        run: bun --no-env-file tests/manual/docker-interrupted-publication.ts --image bungee:ci-check
 
   release:
-    needs: [verify-pr, full-tests]
-    if: >-
-      always() && needs.verify-pr.result == 'success' &&
-      ((needs.verify-pr.outputs.full == 'true' && needs.full-tests.result == 'success') ||
-       (needs.verify-pr.outputs.full == 'false' && needs.full-tests.result == 'skipped'))
-    runs-on: ubuntu-latest
+    needs: [verify, docker]
+    if: needs.verify.result == 'success' && needs.docker.result == 'success'
+    runs-on: ubuntu-24.04
     environment: release
     outputs:
       published: ${{ steps.release-state.outputs.published }}
       version: ${{ steps.release-state.outputs.version }}
       release-sha: ${{ steps.release-state.outputs.release-sha }}
     permissions:
-      actions: read
       contents: write
       pull-requests: read
       id-token: write
     steps:
+      - name: Require main branch
+        run: test "$GITHUB_REF" = refs/heads/main
       - name: Checkout verified release commit
         uses: actions/checkout@v4
         with:
@@ -292,8 +259,6 @@ jobs:
 
   publish-docker:
     needs: release
-    # Upstream full-tests may legitimately be skipped; use always() so GitHub Actions
-    # does not propagate a transitive skip to downstream publish jobs.
     if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.published == 'true'
     runs-on: ubuntu-24.04
     environment: release
@@ -337,8 +302,6 @@ jobs:
 
   publish-binaries:
     needs: release
-    # Upstream full-tests may legitimately be skipped; use always() so GitHub Actions
-    # does not propagate a transitive skip to downstream publish jobs.
     if: always() && !cancelled() && needs.release.result == 'success' && needs.release.outputs.published == 'true'
     runs-on: ubuntu-24.04
     environment: release

@@ -3,7 +3,6 @@ import { cp, mkdtemp, mkdir, rename, rm, writeFile, readFile, symlink } from 'no
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createPlan, git, main, testCommand, workingSnapshot } from '../../../checks/select-tests';
-import { platforms, verifyRecords, type PhaseRecord } from '../../../checks/test-proof';
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -33,60 +32,27 @@ async function repo(): Promise<{ root: string; base: string }> {
   return { root, base: templateBase };
 }
 describe('Git test planning and execution contract', () => {
-  test('full CLI planning uses the checkout even when its source commit is absent', async () => {
-    const {root,base}=await repo(), source='f'.repeat(40);
-    await expect(git(root,['cat-file','-e',`${source}^{commit}`])).rejects.toThrow();
-    const dir=await mkdtemp(join(tmpdir(),'bungee-source-plan-')); roots.push(dir);
-    const output=join(dir,'plan.json');
-    const child=Bun.spawn([process.execPath,join(import.meta.dir,'../../../checks/select-tests.ts'),'--base',base,'--committed','--head',source,'--full','--output',output],{cwd:root,stdout:'pipe',stderr:'pipe'});
-    const [status,stdout,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
-    expect({status,stderr}).toEqual({status:0,stderr:''});
-    const value=JSON.parse(stdout);
-    expect(JSON.parse(await readFile(output,'utf8'))).toEqual(value);
-    expect(value).toMatchObject({base,testCommit:base,head:source,mode:'full',build:true,reasons:['explicit-full']});
-    expect(value.tree).toBe((await git(root,['rev-parse','HEAD^{tree}'])).toString().trim());
-    for (const phase of ['unit','integration']) expect(value.files[phase]).toHaveLength(7);
-    const alternate=await createPlan(root,{base,committed:true,full:true,head:'e'.repeat(40)});
-    expect(alternate).toEqual({...value,head:'e'.repeat(40)});
-    await expect(git(root,['cat-file','-e',`${source}^{commit}`])).rejects.toThrow();
-  });
-  test('invalid source metadata is rejected before planning', async () => {
-    const {root,base}=await repo();
-    for (const head of ['', 'main']) {
-      await expect(main(['--base', base, '--committed', '--head', head], root))
-        .rejects.toThrow(head ? 'Invalid source head SHA' : 'Missing value: --head');
-    }
-    for (const head of ['', null, 123, base.slice(0,7), 'A'.repeat(40), 'g'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(64)]) {
-      await expect(createPlan(root,{base,head:head as string})).rejects.toThrow('Invalid source head SHA');
-    }
-    expect((await createPlan(root,{base,committed:true})).head).toBeUndefined();
-  });
-  test.each(['pull_request','release'])('%s workflow scripts preserve source and execution identities', async event => {
-    const {root,base}=await repo(), source='f'.repeat(40);
-    await put(root,'plugins/a/server/old name.ts','export const value=2;');
-    const checkout=await save(root,'tested checkout');
-    await expect(git(root,['cat-file','-e',`${source}^{commit}`])).rejects.toThrow();
-    const dir=await mkdtemp(join(tmpdir(),'bungee-workflow-plan-')); roots.push(dir);
-    await symlink(join(import.meta.dir,'../../..'),join(root,'scripts'),'dir');
-    const workflow=Bun.YAML.parse(await readFile(new URL('../../../../.github/workflows/ci.yml',import.meta.url),'utf8')) as any;
-    const selection=workflow.jobs.plan.steps.find((step:any)=>step.id==='plan');
-    const full=event==='release', runId=full?'456':'123', runAttempt=full?'2':'1';
-    async function step(script:string,extra:Record<string,string>): Promise<void> {
-      const child=Bun.spawn(['bash','-c',script],{cwd:root,env:{...process.env,RUNNER_TEMP:dir,GITHUB_OUTPUT:join(dir,'outputs'),GITHUB_RUN_ID:runId,GITHUB_RUN_ATTEMPT:runAttempt,...extra},stdout:'pipe',stderr:'pipe'});
+  test.each([['plugins/a/server/old name.ts', false], ['Dockerfile', true]] as const)(
+    'PR planning wires Docker and selected test outputs for %s', async (changed, docker) => {
+      const {root,base}=await repo();
+      await put(root,changed,'updated');
+      const checkout=await save(root,'tested checkout');
+      const dir=await mkdtemp(join(tmpdir(),'bungee-workflow-plan-')); roots.push(dir);
+      await symlink(join(import.meta.dir,'../../..'),join(root,'scripts'),'dir');
+      const workflow=Bun.YAML.parse(await readFile(new URL('../../../../.github/workflows/ci.yml',import.meta.url),'utf8')) as any;
+      const selection=workflow.jobs.test.steps.find((step:any)=>step.id==='plan');
+      expect(selection.env.BASE).toBe('${{ github.event.pull_request.base.sha }}');
+      const output=join(dir,'outputs');
+      const child=Bun.spawn(['bash','-c',selection.run],{cwd:root,env:{...process.env,BASE:base,RUNNER_TEMP:dir,GITHUB_OUTPUT:output},stdout:'pipe',stderr:'pipe'});
       const [status,,stderr]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
       expect({status,stderr}).toEqual({status:0,stderr:''});
-    }
-    await step(selection.run,{BASE:full?checkout:base,PR_HEAD_SHA:source,FULL:String(full)});
-    const value=JSON.parse(await readFile(join(dir,'plan.json'),'utf8'));
-    expect(value).toMatchObject({base:full?checkout:base,testCommit:checkout,head:source,mode:full?'full':'affected'});
-    await mkdir(join(dir,'plan')); await rename(join(dir,'plan.json'),join(dir,'plan','plan.json'));
-    await mkdir(join(dir,'platform'));
-    for (const platform of platforms) await writeFile(join(dir,'platform',`${platform}.json`),JSON.stringify({platform,commit:checkout,tree:value.tree,scope:value.mode,success:true}));
-    const generation=workflow.jobs.proof.steps.find((step:any)=>step.name==='Record strict PR validation provenance');
-    await step(generation.run,{PR_NUMBER:'91',PR_HEAD_SHA:'e'.repeat(40)});
-    const proof=JSON.parse(await readFile(join(dir,'pr.json'),'utf8'));
-    expect(proof).toMatchObject({head:source,testCommit:checkout,tree:value.tree,pr:91,runId,runAttempt:Number(runAttempt),scope:value.mode});
-  });
+      const value=JSON.parse(await readFile(join(dir,'plan.json'),'utf8'));
+      expect(value).toMatchObject({base,testCommit:checkout,docker,mode:docker?'full':'affected'});
+      expect(value.tree).toBe((await git(root,['rev-parse','HEAD^{tree}'])).toString().trim());
+      expect((await readFile(output,'utf8')).trim().split('\n')).toEqual([
+        `mode=${value.mode}`, 'unit=7', `integration=${docker ? 7 : 4}`, `docker=${docker}`,
+      ]);
+    });
   test('local union contains staged, unstaged, untracked, cumulative commits and ignores ignored inputs', async () => {
     const {root,base}=await repo(); await put(root,'packages/cli/src/index.ts'); await save(root,'cli change');
     await put(root,'plugins/b/server/index.ts','export const value=2;'); await git(root,['add','plugins/b/server/index.ts']);
@@ -143,7 +109,7 @@ describe('Git test planning and execution contract', () => {
   });
   test('committed plan consumes actual HEAD and rejects subsequent dirty changes', async () => {
     const {root,base}=await repo(); await put(root,'docs/guide.md','# guide'); const head=await save(root,'docs');
-    const value=await createPlan(root,{base,committed:true,head:base}); expect(value.testCommit).toBe(head); expect(value.head).toBe(base); expect(value.mode).toBe('none');
+    const value=await createPlan(root,{base,committed:true}); expect(value.testCommit).toBe(head); expect(value.mode).toBe('none');
     const file=join(tmpdir(),`bungee-committed-plan-${crypto.randomUUID()}.json`); roots.push(file); await writeFile(file,JSON.stringify(value));
     expect(await main(['--plan',file,'--phase','unit'],root)).toBe(0);
     await put(root,'plugins/a/server/new.ts'); await expect(main(['--plan',file,'--phase','unit'],root)).rejects.toThrow('committed tree has changed');
@@ -192,13 +158,12 @@ describe('Git test planning and execution contract', () => {
     const value=await createPlan(root,{base,full:true});
     const dir=await mkdtemp(join(tmpdir(),'bungee-native-records-')); roots.push(dir);
     const planFile=join(dir,'plan.json'); await writeFile(planFile,JSON.stringify(value));
-    const records: PhaseRecord[]=[];
     for (const phase of ['unit', 'integration'] as const) {
       const record=join(dir,`${phase}.json`);
       expect(await main(['--plan',planFile,'--phase',phase,'--record',record],root)).toBe(0);
-      records.push(JSON.parse(await readFile(record,'utf8')));
+      expect(JSON.parse(await readFile(record,'utf8'))).toMatchObject({
+        phase, files: value.files[phase], executed: value.files[phase], commit: value.testCommit, tree: value.tree, status: 0,
+      });
     }
-    expect(verifyRecords(value,records,'ubuntu-latest').success).toBe(true);
-    for (const record of records) expect(record.executed).toEqual(value.files[record.phase]);
   });
 });
