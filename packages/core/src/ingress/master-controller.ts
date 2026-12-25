@@ -1,3 +1,4 @@
+import { verifyObservation, type ObservationProof, type ObservationScope } from '../data-admission/rpc';
 import type { CandidateDataAdmission, DataAdmissionPublication } from '../data-admission/host';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -375,6 +376,12 @@ export class MasterIngressController implements WorkerAdmissionController {
 
   trustedActiveAdmission(): AdmissionSet | null {
     return this.trustedStatus?.registry.active ?? null;
+  }
+
+  verifyObservation(scope: ObservationScope, proof: ObservationProof): boolean {
+    // A replacement master can attach to an ingress it did not spawn.
+    const identity = this.authenticatedIngressIdentity;
+    return identity !== null && verifyObservation(this.credential(identity).process_key, scope, proof);
   }
 
   trustedActiveAdmissionIfFresh(): AdmissionSet | null {

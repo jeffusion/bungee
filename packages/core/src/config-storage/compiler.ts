@@ -4,6 +4,7 @@ import { validateGatewayTargets } from './gateway-target-validation';
 import type {
   LogicalConfiguration, ServiceReference, PluginBinding, ConfigurationRoute, ConfigurationService, EndpointProviderRef, ConfigurationUpstream, RedactionCatalog,
 } from '@jeffusion/bungee-types';
+import { validateExpressionSyntax } from './expression-syntax';
 import {
   validateRouteDomain, validateServiceDomain, validateUpstreamDomain,
 } from './domain-validation';
@@ -204,7 +205,7 @@ function parseUpstreams(
   });
   return upstreams.sort((left, right) => left.position - right.position);
 }
-const REFERENCE_FIELDS = new Set(['id', 'position', 'service_id', 'weight', 'priority', 'is_disabled']);
+const REFERENCE_FIELDS = new Set(['id', 'position', 'service_id', 'weight', 'priority', 'is_disabled', 'condition']);
 
 function parseReferences(value: unknown, path: string, context: ValidationContext,
   positions?: readonly number[], present = false): ServiceReference[] {
@@ -223,11 +224,14 @@ function parseReferences(value: unknown, path: string, context: ValidationContex
     for (const key of ['weight', 'priority']) if (typeof object[key] === 'number' && object[key] <= 0) {
       context.add('invalid_positive_number', `${itemPath}.${key}`, 'Expected a positive number');
     }
+    validateExpressionSyntax(object.condition, `${itemPath}.condition`, context);
+    const condition = typeof object.condition === 'string' && object.condition.length > 0 ? object.condition : undefined;
     return [{ id: context.id(object, `${itemPath}.id`),
       position: context.position(object, normalized[index]!, `${itemPath}.position`),
       service_id: serviceId, weight: numberDefault(object, 'weight', 100, itemPath, context),
       priority: numberDefault(object, 'priority', 1, itemPath, context),
-      is_disabled: booleanDefault(object, 'is_disabled', false, itemPath, context) }];
+      is_disabled: booleanDefault(object, 'is_disabled', false, itemPath, context),
+      ...(condition !== undefined ? { condition } : {}) }];
   }).sort((left, right) => left.position - right.position);
 }
 

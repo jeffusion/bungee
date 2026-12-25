@@ -437,6 +437,10 @@ describe('data-plane final regressions', () => {
       const { getScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
       const previous = getScopedPluginRegistry();
       setScopedPluginRegistry({
+        collectRoutingConditionBodyDemand: () => 'none',
+        evaluateRouteConditions: () => ({ allowed: true }),
+        evaluateRoutingCondition: () => false,
+        shouldIncludeRoutingCandidate: () => true,
         dispatchRequest: async () => undefined,
         runWithRequestLeases: (_: unknown, run: () => unknown) => run(),
         getPrecompiledHooks: () => ({

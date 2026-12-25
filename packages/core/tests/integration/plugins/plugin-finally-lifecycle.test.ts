@@ -78,6 +78,10 @@ function installPrecompiledHooks(precompiledHooks: PrecompiledHooks): void {
   };
 
   setScopedPluginRegistry({
+    collectRoutingConditionBodyDemand: () => 'none',
+    evaluateRouteConditions: () => ({ allowed: true }),
+    evaluateRoutingCondition: () => false,
+    shouldIncludeRoutingCandidate: () => true,
     runWithRequestLeases<T>(_leases: ReadonlyMap<string, () => void>, run: () => T): T { return run(); },
     async dispatchRequest() { return undefined; },
     getPrecompiledHooks: () => phaseAwareHooks,

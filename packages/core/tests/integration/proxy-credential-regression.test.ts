@@ -492,6 +492,10 @@ describe('proxy credential regressions', () => {
     const hooks = createGatewayHooks();
     registerRequestLogs(hooks);
     setScopedPluginRegistry({
+      collectRoutingConditionBodyDemand: () => 'none',
+      evaluateRouteConditions: () => ({ allowed: true }),
+      evaluateRoutingCondition: () => false,
+      shouldIncludeRoutingCandidate: () => true,
       getGatewayHooks: () => hooks,
       runWithRequestLeases<T>(_leases: ReadonlyMap<string, () => void>, run: () => T): T { return run(); },
       async dispatchRequest() { return undefined; },

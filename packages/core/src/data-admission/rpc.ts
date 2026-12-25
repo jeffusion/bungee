@@ -1,3 +1,4 @@
+import { canonicalJson } from '../config-storage/content-hash';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRateLimitCredential, deriveRateLimitDomainKey, signRateLimitDebitRequest, verifyRateLimitDebitRequest,
   type RateLimitWorkerIdentity, type RateLimitIngressIdentity } from '../rate-limit';
@@ -21,8 +22,21 @@ function exact(value: Record<string, unknown>, keys: string[]): void {
 }
 export function parseAdmissionTarget(value: unknown): AdmissionTarget {
   const target = object(value);
-  exact(target, ['requestId','attemptId','principal','routeId','serviceId','upstreamId','url','model','now',...(Object.hasOwn(target,'entryRouteId') ? ['entryRouteId'] : [])]);
+  exact(target, [
+    'requestId','attemptId','principal','routeId','serviceId','upstreamId','url','model','now',
+    ...(Object.hasOwn(target,'entryRouteId') ? ['entryRouteId'] : []),
+    ...(Object.hasOwn(target,'serviceIds') ? ['serviceIds'] : []),
+    ...(Object.hasOwn(target,'clientModel') ? ['clientModel'] : []),
+  ]);
   if (Object.hasOwn(target,'entryRouteId') && (typeof target.entryRouteId !== 'string' || !target.entryRouteId || target.entryRouteId.length > 256)) throw new Error('invalid RPC entry route');
+  if (Object.hasOwn(target,'serviceIds')) {
+    if (!Array.isArray(target.serviceIds) || target.serviceIds.length > 64 || target.serviceIds.some(id => typeof id !== 'string' || !id || id.length > 256)) {
+      throw new Error('invalid RPC serviceIds');
+    }
+  }
+  if (Object.hasOwn(target,'clientModel') && target.clientModel !== null && (typeof target.clientModel !== 'string' || target.clientModel.length > 512)) {
+    throw new Error('invalid RPC clientModel');
+  }
   for (const name of ['requestId','attemptId','routeId','upstreamId','url']) if (typeof target[name] !== 'string' || !(target[name] as string).length || (target[name] as string).length > (name === 'url' ? 65536 : 256)) throw new Error('invalid RPC target');
   if (!Number.isSafeInteger(target.now) || (target.serviceId !== null && typeof target.serviceId !== 'string') || (target.model !== null && typeof target.model !== 'string')) throw new Error('invalid RPC target');
   const principal = object(target.principal);
@@ -42,7 +56,7 @@ async function read(request: Request): Promise<unknown> {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally { clearTimeout(timer); reader.releaseLock(); }
 }
-export interface WorkerStateRpcCall { readonly plugin: string; readonly method: string; readonly payload: unknown; readonly target: AdmissionTarget }
+export interface WorkerStateRpcCall { readonly plugin: string; readonly method: string; readonly payload: unknown; readonly target: AdmissionTarget; readonly proof?: ObservationProof }
 export function createSignedWorkerRpcServer(options: {
   transportSecret: string;
   identity: RateLimitIngressIdentity;
@@ -84,12 +98,52 @@ export function createSignedWorkerRpcServer(options: {
     }
   };
 }
-export function createDataAdmissionRpcServer(options: { host: DataAdmissionHost; transportSecret: string; identity: RateLimitIngressIdentity; authorizeWorker(worker: RateLimitWorkerIdentity): string }) {
+export interface ObservationProof {
+  readonly connectionId: string;
+  readonly expires: number;
+  readonly signature: string;
+}
+
+export interface ObservationScope {
+  worker: RateLimitWorkerIdentity;
+  target: AdmissionTarget;
+  plugin: string;
+  snapshot: unknown;
+}
+
+// Only ingress and its controller hold this process key. Workers relay the proof unchanged.
+function observationMac(key: Readonly<Uint8Array>, scope: ObservationScope, connectionId: string, expires: number) {
+  return createHmac('sha256', key).update('bungee-observed-attempt/v1\0')
+    .update(canonicalJson([connectionId, expires, scope.worker, scope.target, scope.plugin, scope.snapshot])).digest();
+}
+
+export function verifyObservation(key: Readonly<Uint8Array>, scope: ObservationScope, proof: ObservationProof): boolean {
+  return typeof proof?.connectionId === 'string' && Number.isSafeInteger(proof.expires) && proof.expires >= Date.now()
+    && typeof proof.signature === 'string' && /^[0-9a-f]{64}$/.test(proof.signature)
+    && timingSafeEqual(Buffer.from(proof.signature, 'hex'), observationMac(key, scope, proof.connectionId, proof.expires));
+}
+
+export function createDataAdmissionRpcServer(options: { observationKey?: Readonly<Uint8Array>; host: DataAdmissionHost; transportSecret: string; identity: RateLimitIngressIdentity; authorizeWorker(worker: RateLimitWorkerIdentity): string }) {
   return createSignedWorkerRpcServer({...options, handle(operation,payload,worker) {
     if (operation === 'release') { const input=object(payload); exact(input,['requestId']); if(typeof input.requestId!=='string') throw new Error('invalid release'); options.host.release(input.requestId,worker); return null; }
     if (operation === 'admit' || operation === 'authorize') { const input=object(payload); exact(input,['target','version']);
       if (!Number.isSafeInteger(input.version)) throw new Error('invalid admission version');
       return operation === 'authorize' ? options.host.authorize(parseAdmissionTarget(input.target),worker,input.version as number) : options.host.admit(parseAdmissionTarget(input.target),worker,false,input.version as number); }
+    if (operation === 'observed-attempt') {
+      const input = object(payload);
+      exact(input, ['connectionId', 'target']);
+      if (typeof input.connectionId !== 'string' || !input.connectionId || input.connectionId.length > 256) throw new Error('invalid connection ID');
+      const connectionId = input.connectionId;
+      const target = parseAdmissionTarget(input.target);
+      const grant = options.host.beforeAttempt(target, worker, connectionId);
+      const key = options.observationKey;
+      if (!key) throw new DataAdmissionError(503, 'observation_key_unavailable');
+      const expires = Date.now() + 15000;
+      const proofs = Object.fromEntries(Object.entries(grant.snapshots).filter(([, snapshot]) => snapshot !== null)
+        .map(([plugin, snapshot]) => [plugin, { connectionId, expires, signature: observationMac(key,
+          { worker, target: { ...target, principal: grant.principal }, plugin, snapshot }, connectionId, expires).toString('hex') }]));
+      return { ...grant, proofs };
+    }
     const target = parseAdmissionTarget(payload);
     if (operation === 'inspect') return options.host.inspect(target,worker);
     if (operation === 'preview') return options.host.admit(target,worker,true);
@@ -141,4 +195,4 @@ export function createSignedWorkerRpcClient(options: {
     } finally { emitRequestLogAdmissionTrace(trace, 'rpc-end'); }
   };
 }
-export type DataAdmissionRpc = (operation: 'inspect'|'authorize'|'preview'|'admit'|'attempt'|'release',payload: AdmissionTarget|{requestId:string}|{target:AdmissionTarget;version:number},signal?:AbortSignal)=>Promise<AdmissionGrant|unknown>;
+export type DataAdmissionRpc = (operation: 'inspect'|'authorize'|'preview'|'admit'|'attempt'|'observed-attempt'|'release',payload: AdmissionTarget|{connectionId:string;target:AdmissionTarget}|{requestId:string}|{target:AdmissionTarget;version:number},signal?:AbortSignal)=>Promise<AdmissionGrant|unknown>;

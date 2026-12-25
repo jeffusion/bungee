@@ -4,70 +4,75 @@
  */
 
 import type { RuntimeCandidate } from '../types';
+import { isServiceReference } from '../types';
 import type { ExpressionContext } from '../../expression-engine';
 import { processDynamicValue } from '../../expression-engine';
 import { logger } from '../../logger';
 import { urlForLog } from '../../logger/log-url';
 
+export type CandidateConditionContextFactory = (candidate: RuntimeCandidate) => ExpressionContext;
+export type CandidatePluginFilter = (candidate: RuntimeCandidate) => boolean;
+
+function candidateLabel(candidate: RuntimeCandidate): string {
+  return isServiceReference(candidate) ? `service:${candidate.service_id}` : urlForLog(candidate.target);
+}
+
 /**
- * Filters upstreams based on their condition expressions
+ * Filters candidates (endpoints and service references) based on condition expressions
+ * and optional plugin-provided routing filters.
  *
  * Rules:
- * - Upstreams without a condition are always included
- * - Upstreams with a condition are included only if the expression evaluates to truthy
- * - If condition evaluation fails, the upstream is excluded and a warning is logged
- *
- * @param upstreams - The upstreams to filter
- * @param context - The expression context containing request data
- * @returns Filtered array of upstreams that match their conditions
- *
- * @example
- * ```typescript
- * const upstreams = [
- *   { target: 'http://openai', condition: "{{ body.model === 'gpt-4' }}" },
- *   { target: 'http://anthropic', condition: "{{ body.model === 'claude-3' }}" },
- *   { target: 'http://fallback' } // no condition, always matches
- * ];
- * const context = { body: { model: 'gpt-4' }, ... };
- * const filtered = filterByCondition(upstreams, context);
- * // Returns: [{ target: 'http://openai', ... }, { target: 'http://fallback', ... }]
- * ```
+ * - Candidates without a condition pass the expression check
+ * - Candidates with a condition are included only if the expression evaluates to truthy
+ * - If condition evaluation or plugin filtering fails, the candidate is excluded (fail-closed)
  */
 export function filterByCondition<T extends RuntimeCandidate>(
   upstreams: T[],
-  context: ExpressionContext
+  contextOrFactory: ExpressionContext | CandidateConditionContextFactory,
+  pluginFilter?: CandidatePluginFilter,
 ): T[] {
-  return upstreams.filter((upstream) => {
-    // No condition means always match
-    if (!upstream.condition) {
-      return true;
-    }
+  return upstreams.filter((candidate) => {
+    if (candidate.condition) {
+      try {
+        const context = typeof contextOrFactory === 'function' ? contextOrFactory(candidate) : contextOrFactory;
+        const result = processDynamicValue(candidate.condition, context);
+        const matches = Boolean(result);
 
-    try {
-      // Use processDynamicValue to evaluate the {{ }} wrapped expression
-      const result = processDynamicValue(upstream.condition, context);
-
-      // Convert result to boolean
-      const matches = Boolean(result);
-
-      if (!matches) {
-        logger.debug({
-          target: urlForLog(upstream.target),
-          condition: upstream.condition,
-          result
-        }, 'Upstream condition did not match');
+        if (!matches) {
+          logger.debug({
+            target: candidateLabel(candidate),
+            condition: candidate.condition,
+            result
+          }, 'Upstream condition did not match');
+          return false;
+        }
+      } catch (error) {
+        logger.warn({
+          target: candidateLabel(candidate),
+          condition: candidate.condition,
+          error: (error as Error).message
+        }, 'Upstream condition evaluation failed, excluding upstream');
+        return false;
       }
-
-      return matches;
-    } catch (error) {
-      // On evaluation error, exclude the upstream and log warning
-      logger.warn({
-        target: urlForLog(upstream.target),
-        condition: upstream.condition,
-        error: (error as Error).message
-      }, 'Upstream condition evaluation failed, excluding upstream');
-
-      return false;
     }
+
+    if (pluginFilter) {
+      try {
+        if (!pluginFilter(candidate)) {
+          logger.debug({
+            target: candidateLabel(candidate),
+          }, 'Plugin routing condition excluded candidate');
+          return false;
+        }
+      } catch (error) {
+        logger.warn({
+          target: candidateLabel(candidate),
+          error: (error as Error).message
+        }, 'Plugin routing condition failed, excluding candidate');
+        return false;
+      }
+    }
+
+    return true;
   });
 }

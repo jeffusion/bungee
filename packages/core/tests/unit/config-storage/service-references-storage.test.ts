@@ -76,4 +76,27 @@ describe('service references compiler', () => {
       expect(result.ok).toBe(false);if(!result.ok)expect(result.errors.some(error=>error.message==='Internal dispatch cycle')).toBe(true);
     }
   });
+
+  test('validates and preserves ServiceReference.condition including pluginCondition()', () => {
+    const valid = parseNormalizeCompile({
+      services: [{ id: id(1), name: 'target', endpoints: [{ id: id(2), target: 'https://example.test' }] }],
+      routes: [{
+        id: id(3), path: '/api',
+        service_references: [{ ...ref(4, 1), condition: "{{ pluginCondition('token-budget', 'free-pool') }}" }],
+      }],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.routes[0]!.service_references![0]!.condition).toBe("{{ pluginCondition('token-budget', 'free-pool') }}");
+    }
+
+    const invalid = parseNormalizeCompile({
+      services: [{ id: id(1), name: 'target', endpoints: [{ id: id(2), target: 'https://example.test' }] }],
+      routes: [{
+        id: id(3), path: '/api',
+        service_references: [{ ...ref(4, 1), condition: '{{ process.exit(1) }}' }],
+      }],
+    });
+    expect(invalid.ok).toBe(false);
+  });
 });

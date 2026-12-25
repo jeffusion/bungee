@@ -180,6 +180,7 @@ export interface ServiceReference {
   weight: number;
   priority: number;
   is_disabled: boolean;
+  condition?: string;
 }
 
 export type ServiceSelectionFailoverConfig = Pick<FailoverConfig, 'enabled' | 'retry_on' | 'retry_on_response'>;

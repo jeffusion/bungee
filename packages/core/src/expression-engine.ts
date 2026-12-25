@@ -21,6 +21,7 @@ export interface ExpressionContext {
     phase: string;
     chunkIndex: number;
   };
+  pluginCondition?: (pluginName: string, conditionKey: string) => boolean;
 }
 
 // 检查是否在测试环境
@@ -151,6 +152,10 @@ class SafeEvaluator {
         method: this.context.method,
         env: this.context.env,
         stream: this.context.stream,
+        pluginCondition: (pluginName: string, conditionKey: string) => {
+          if (typeof pluginName !== 'string' || typeof conditionKey !== 'string') return false;
+          return Boolean(this.context.pluginCondition?.(pluginName, conditionKey));
+        },
         ...this.functions,
       };
 

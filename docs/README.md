@@ -45,7 +45,7 @@ These plugins ship with Bungee. Availability in the installed catalog is not the
 | AI and upstreams | [`chatgpt-oauth`](../plugins/chatgpt-oauth/README.md) | Supply ChatGPT and Codex OAuth managed upstream accounts, separate from management sign-in. |
 | Metering and budgets | [`token-metering`](../plugins/token-metering/manifest.json) | Provide shared Token metering to downstream plugins. |
 | Metering and budgets | [`token-stats`](../plugins/token-stats/README.md) | Aggregate Token usage and estimate costs from catalog pricing. |
-| Metering and budgets | [`token-budget`](../plugins/token-budget/INTEGRATION.md) | Enforce per-Key Token or cost budgets on protected routes. |
+| Metering and budgets | [`token-budget`](../plugins/token-budget/INTEGRATION.md) | Define Token or USD budgets and apply them through routing conditions or plugin bindings. |
 | Metering and budgets | [`llm-tps`](../plugins/llm-tps/README.md) | Measure streamed LLM generation speed globally. |
 | Access and privacy | [`user-auth`](../plugins/user-auth/README.md) | Authenticate management users independently of data-plane Keys. |
 | Access and privacy | [`key-access`](../plugins/key-access/manifest.json) | Manage API Keys, permissions, and route protection. |

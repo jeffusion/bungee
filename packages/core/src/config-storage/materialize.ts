@@ -132,8 +132,18 @@ export function replaceActiveMaterialization(db: Database, aggregate: Configurat
 }
 
 function writeReferences(db: Database, references: readonly ServiceReference[], ownerKind: 'service' | 'route', ownerId: string): void {
-  for (const ref of references) db.run(`INSERT INTO service_references
-    (id,owner_kind,owner_service_id,route_id,position,service_id,weight,priority,is_disabled) VALUES(?,?,?,?,?,?,?,?,?)`,
-    [ref.id, ownerKind, ownerKind === 'service' ? ownerId : null, ownerKind === 'route' ? ownerId : null,
-      ref.position, ref.service_id, ref.weight, ref.priority, ref.is_disabled ? 1 : 0]);
+  const hasCondition = db.query<{ readonly name: string }, []>('PRAGMA table_info(service_references)').all().some(({ name }) => name === 'condition');
+  for (const ref of references) {
+    if (hasCondition) {
+      db.run(`INSERT INTO service_references
+        (id,owner_kind,owner_service_id,route_id,position,service_id,weight,priority,is_disabled,condition) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        [ref.id, ownerKind, ownerKind === 'service' ? ownerId : null, ownerKind === 'route' ? ownerId : null,
+          ref.position, ref.service_id, ref.weight, ref.priority, ref.is_disabled ? 1 : 0, ref.condition ?? null]);
+    } else {
+      db.run(`INSERT INTO service_references
+        (id,owner_kind,owner_service_id,route_id,position,service_id,weight,priority,is_disabled) VALUES(?,?,?,?,?,?,?,?,?)`,
+        [ref.id, ownerKind, ownerKind === 'service' ? ownerId : null, ownerKind === 'route' ? ownerId : null,
+          ref.position, ref.service_id, ref.weight, ref.priority, ref.is_disabled ? 1 : 0]);
+    }
+  }
 }

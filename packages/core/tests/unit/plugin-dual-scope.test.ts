@@ -128,3 +128,46 @@ test.each(['route','upstream'] as const)('legacy %s hot reload validates explici
   expect(events).toEqual([]);
   expect(registry.getPluginRuntimeStateSnapshot('adapter').servingScopes).toEqual([]);
 });
+
+test('scoped conditions delegate to one provider and demand only their bound keys', async () => {
+  const registry = new ScopedPluginRegistry(); registries.push(registry);
+  const provider = { name: 'conditions', version: '1.0.0', runtimeScope: 'global-and-scoped' as const, capabilities: ['routingConditions', 'hooks'] };
+  const graph = new PluginDependencyGraph([provider]);
+  const calls: string[] = [];
+  registry.ensurePluginClassLoaded = async () => ({
+    name: provider.name, version: provider.version,
+    async createHandler(config, ctx) {
+      return {
+        pluginName: provider.name, config, bodyRequirements: () => ({ request: 'none' }), register() {},
+        getBoundConditionKeys: () => config.keys ?? [],
+        ...(ctx.scope?.type === 'global' ? {
+          evaluateConditionOutcome({ key }) {
+            return key === 'global' ? { allowed: false, status: 503, error: 'state_unavailable' }
+              : key === 'blocked' ? { allowed: false, status: 429, error: 'limit_reached' } : { allowed: true };
+          },
+          conditionBodyDemand({ boundKeys, conditions }) {
+            calls.push(...boundKeys ?? [], ...conditions.filter((value): value is string => value !== undefined));
+            return 'json-read';
+          },
+        } : {}),
+      };
+    },
+  });
+  const bind = (...keys: string[]) => ({ name: provider.name, options: { keys } });
+  const base = { routeId: 'r', serviceIds: [], principal: { domain: 'anonymous', keyId: '', credentialVersion: 0 },
+    headers: {}, body: undefined, url: { pathname: '/', search: '', host: 'example.test', protocol: 'https:' }, method: 'POST', now: 0 };
+  const route = { ...base, candidateKind: 'route' as const, candidateId: 'r' };
+  await registry.initializeFromConfig({ plugins: [bind('global')], routes: [{ path: '/r', plugins: [bind('blocked')],
+    endpoints: [{ id: 'e', target: 'http://test', plugins: [bind('blocked', 'model')] }],
+    service_references: [{ id: 'ref', service_id: 's', weight: 100, priority: 1, is_disabled: false, position: 0 }],
+  }], services: [{ id: 's', name: 's', plugins: [bind('blocked', 'service-model')], endpoints: [{ target: 'http://test' }] }] }, graph);
+  expect(registry.evaluateRouteConditions('/r', route)).toEqual({ allowed: false, status: 503, error: 'state_unavailable' });
+  expect(registry.evaluateRouteConditions('/r', route, false)).toEqual({ allowed: false, status: 429, error: 'limit_reached' });
+  expect(registry.evaluateRouteConditions('/other', route, false)).toEqual({ allowed: true });
+  expect(registry.shouldIncludeRoutingCandidate('/r', { ...base, candidateKind: 'service', candidateId: 's' })).toBe(false);
+  expect(registry.shouldIncludeRoutingCandidate('/r', { ...base, candidateKind: 'endpoint', candidateId: 'e' })).toBe(false);
+  expect(registry.shouldIncludeRoutingCandidate('/r', { ...base, candidateKind: 'endpoint', candidateId: 'unbound' })).toBe(true);
+  expect(registry.evaluateRoutingCondition(provider.name, { ...route, key: 'blocked' })).toBe(false);
+  expect(registry.collectRoutingConditionBodyDemand('/r', { ...base, candidateServiceIds: ['s'], candidateEndpointIds: ['e'], conditions: ['expression'] })).toBe('json-read');
+  expect(calls).toEqual(['global', 'blocked', 'service-model', 'model', 'expression']);
+});

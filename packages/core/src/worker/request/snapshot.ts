@@ -2,7 +2,7 @@ import { createBodySource } from '../../gateway/body-factory';
 import type { BodyViewIdentity } from '../../gateway/body-contracts';
 import type { RequestSnapshot } from '../types';
 import { parseBodyParserLimit } from '../../config-storage/global-scalars';
-import { BodyProcessingError } from './body-source';
+import { BodyProcessingError, isJsonMediaType } from './body-source';
 export class RequestBodyTooLargeError extends BodyProcessingError {
   constructor(readonly maxBytes: number, readonly receivedBytes: number) { super(413, 'request_body_too_large'); }
 }
@@ -16,6 +16,12 @@ export async function createRequestSnapshot(req: Request, bodyParserLimit?: stri
   return { method: req.method, url: req.url, headers, body: undefined,
     content_type: headers['content-type'] ?? '', is_json_body: false,
     bodySource: createBodySource(body, maxBytes, headers['content-encoding'], signal, identity ?? {requestId:'',attemptId:'',direction:'request',stage:'original-request',version:0,contentType:headers['content-type'] ?? '',contentEncoding:headers['content-encoding'] ?? ''}) };
+}
+export async function hasJsonBody(snapshot: RequestSnapshot): Promise<boolean> {
+  if (snapshot.is_json_body) return true;
+  const source = snapshot.bodySource;
+  return !!source && source.mode !== 'empty' && isJsonMediaType(snapshot.content_type)
+    && (await source.decoded('optional-json')).byteLength > 0;
 }
 export async function readSnapshotJson(snapshot: RequestSnapshot, reason: string, emptyObject = false): Promise<any> {
   snapshot.body = await snapshot.bodySource!.json(reason, emptyObject); snapshot.is_json_body = true; return snapshot.body;

@@ -68,18 +68,24 @@ function readSettings(db: Database): JsonObject {
 
 export function readRawActiveAggregate(db: Database): unknown {
   const references = new Map<string, JsonObject[]>();
-  for (const row of sqliteAll<{id:string;owner_kind:string;owner_service_id:string|null;route_id:string|null;position:number;service_id:string;weight:number;priority:number;is_disabled:number}, []>(db,
-    'SELECT id,owner_kind,owner_service_id,route_id,position,service_id,weight,priority,is_disabled FROM service_references ORDER BY owner_kind,position')) {
+  const hasReferenceCondition = sqliteAll<{ readonly name: string }, []>(db, 'PRAGMA table_info(service_references)')
+    .some(({ name }) => name === 'condition');
+  for (const row of sqliteAll<{id:string;owner_kind:string;owner_service_id:string|null;route_id:string|null;position:number;service_id:string;weight:number;priority:number;is_disabled:number;condition:string|null}, []>(db,
+    `SELECT id,owner_kind,owner_service_id,route_id,position,service_id,weight,priority,is_disabled${hasReferenceCondition ? ',condition' : ',NULL AS condition'} FROM service_references ORDER BY owner_kind,position`)) {
     const ownerKind = requireOneOf(row.owner_kind, ['service', 'route'], 'service_references.owner_kind');
     const ownerId = ownerKind === 'service' ? row.owner_service_id : row.route_id;
     if (ownerId === null || (ownerKind === 'service' ? row.route_id !== null : row.owner_service_id !== null)) {
       throw new ConfigRepositoryError('schema_corrupt', 'service reference owner is invalid');
     }
+    if (row.condition !== null && typeof row.condition !== 'string') {
+      throw new ConfigRepositoryError('schema_corrupt', 'service_references.condition must be a string');
+    }
     const key = `${ownerKind}:${requireUuid(ownerId, 'service_references.owner_id')}`;
     const values = references.get(key) ?? [];
     values.push({id:requireUuid(row.id, 'service_references.id'),position:requireSafeInteger(row.position, 'service_references.position'),
       service_id:requireUuid(row.service_id, 'service_references.service_id'),weight:requirePositiveFinite(row.weight, 'service_references.weight'),
-      priority:requirePositiveFinite(row.priority, 'service_references.priority'),is_disabled:requireBooleanInteger(row.is_disabled, 'service_references.is_disabled')});
+      priority:requirePositiveFinite(row.priority, 'service_references.priority'),is_disabled:requireBooleanInteger(row.is_disabled, 'service_references.is_disabled'),
+      ...(row.condition === null ? {} : { condition: row.condition })});
     references.set(key,values);
   }
   const takeReferences = (key: string): JsonObject => {

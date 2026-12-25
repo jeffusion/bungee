@@ -34,7 +34,12 @@ function fixtures(responseJson = false, observers: Array<{name:string;scope?:str
   const owners=observers.map(({name,scope,callback})=>{const isolated=createPluginHooks();isolated.onAttemptObservation.tapPromise(name,callback);
     return {pluginName:name,scopeKey:scope??'route:/gateway-test',hooks:isolated.onAttemptObservation,observe:{request:true,response:true,sse:true}};});
   const inbound={async onResponse(res:Response,ctx:any){return hooks.onResponse.promise(res,ctx);},async onRawResponse(result:any,ctx:any){return hooks.onRawResponse.promise(result,ctx);},async onError(){},async onStreamChunk(chunk:unknown){return [chunk];},async onFlushStream(chunks:unknown[]){return chunks;}};
-  setScopedPluginRegistry({getGatewayHooks(){return providers;},getPrecompiledHooks(){return {routePhase:phase,upstreamPhase:{...phase,handlers:[]},servicePhase:null,globalPrecompiled:null,routePrecompiled:phase,inbound};},
+  setScopedPluginRegistry({
+    collectRoutingConditionBodyDemand: () => 'none',
+    evaluateRouteConditions: () => ({ allowed: true }),
+    evaluateRoutingCondition: () => false,
+    shouldIncludeRoutingCandidate: () => true,
+    getGatewayHooks(){return providers;},getPrecompiledHooks(){return {routePhase:phase,upstreamPhase:{...phase,handlers:[]},servicePhase:null,globalPrecompiled:null,routePrecompiled:phase,inbound};},
     runWithRequestLeases(_leases:unknown,run:()=>unknown){return run();},
     async dispatchRequest(){return undefined;},
     getGlobalAdmissionHandlers(){return [];},getAttemptObservationOwners(){return owners;}} as any);

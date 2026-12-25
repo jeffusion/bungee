@@ -10,7 +10,7 @@ import {expect, test} from 'bun:test';
 import {createHash, randomUUID} from 'node:crypto';
 import type { AdmissionPluginPublication } from '../../src/data-admission/host';
 const { DataAdmissionHost } = await import('../../src/data-admission/host');
-const { createDataAdmissionRpcServer, createSignedWorkerRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
+const { verifyObservation, createDataAdmissionRpcServer, createSignedWorkerRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
 const { WorkerRequestAdmission, setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
 const { generateWorkerTransportSecret, restoreWorkerTransportRequest, getTrustedDataIdentity } = await import('../../src/config-worker/private-transport');
 const { privateRequestHeaders } = await import('../../src/public-listener/headers');
@@ -44,7 +44,7 @@ test('default public and invalid Bearer are anonymous; protection is explicit pe
   expect(h.admit({...target(), serviceId: null}, worker).principal).toEqual(principal);
 });
 test('public requests carrying valid Keys never consume rate or token budget', async () => {
-  const h = host(); await h.publish({version: 1, plugins: [accessPlugin(), {name: 'key-rate-limit', entry: 'rate', catalogHash, policy: {byKey: {key: {rps: 1, burst: 1}}}}, {name: 'token-budget', entry: 'budget', catalogHash, policy: {byKey: {key: {policy: {mode: 'cumulative', limit: 1}, cumulative: 1}}}}]});
+  const h = host(); await h.publish({version: 1, plugins: [accessPlugin(), {name: 'key-rate-limit', entry: 'rate', catalogHash, policy: {byKey: {key: {rps: 1, burst: 1}}}}, {name: 'token-budget', entry: 'budget', catalogHash, policy: {version: 1, rules: [{id: 'k-limit', name: 'K', enabled: true, match: {}, subject: {scope: 'per_key'}, unit: 'tokens', mode: 'cumulative', limit: 1}], buckets: [{ruleId: 'k-limit', bucketKey: 'key', cumulative: 1, monthly: {}, daily: {}, weekly: {}, hasUnknownTokens: false, hasUnknownMoney: false, cumulativeNanoUsd: 0, monthlyNanoUsd: {}, dailyNanoUsd: {}, weeklyNanoUsd: {}}]}}]});
   for (let i = 0; i < 3; i++) {
     const grant = h.admit({...target(), routeId: 'public'}, worker);
     expect(grant.principal).toEqual(ANONYMOUS_PRINCIPAL); expect(grant.snapshots['key-rate-limit']).toBeNull(); expect(grant.snapshots['token-budget']).toBeNull();
@@ -106,13 +106,27 @@ test('worker prepare uses effective anonymous identity and publication changes c
   const h = new DataAdmissionHost({authorizeWorker: () => 'active', catalogHash: () => catalogHash, loadPlugin: async () => ({createIngress: () => ({ bodyRequirements() { return Object.freeze({ request: 'none' }); },plan(_t, _p, state) {plans++; return {state: Number(state ?? 0)+1, snapshot: true};}})})});
   const plugins = [{name: 'test', entry: 'test', catalogHash, policy: null}]; await h.publish({version: 1, plugins});
   const secret = generateWorkerTransportSecret(), identity = {role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID()};
-  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: createDataAdmissionRpcServer({host: h, transportSecret: secret, identity, authorizeWorker: () => 'active'})});
+  const observationKey = crypto.getRandomValues(new Uint8Array(32));
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: createDataAdmissionRpcServer({host: h, observationKey, transportSecret: secret, identity, authorizeWorker: () => 'active'})});
   try {
     const rpc = createSignedWorkerRpcClient({transportSecret: secret, worker, expectedServer: identity, url: `http://127.0.0.1:${server.port}${DATA_ADMISSION_RPC_PATH}`});
     setWorkerAdmissionSession({admission: rpc}); const t = target();
     const admission = new WorkerRequestAdmission([{pluginName: 'test', async prepareAdmissionAttempt({target}) {expect(target.principal).toEqual(ANONYMOUS_PRINCIPAL); prepared++; if (prepared === 1) await h.publish({version: 2, plugins}); return {async cancel() {cancelled++;}};}}], t, async () => {throw new Error('unused budget RPC');});
     await admission.prepare({...t, body: {}}, new AbortController().signal);
     expect(prepared).toBe(2); expect(cancelled).toBe(1); expect(plans).toBe(3);
+    const response = {...t, requestId: randomUUID(), attemptId: randomUUID()};
+    const observed = await rpc('observed-attempt', {connectionId: t.requestId, target: response}) as {
+      proofs: {test: import('../../src/data-admission/rpc').ObservationProof}
+    };
+    const scope = {worker, target: {...response, principal: ANONYMOUS_PRINCIPAL}, plugin: 'test', snapshot: true};
+    const proof = observed.proofs.test;
+    expect(verifyObservation(observationKey, scope, proof)).toBe(true);
+    expect(verifyObservation(observationKey, {...scope, worker: {...worker, worker_slot: 1}}, proof)).toBe(false);
+    expect(verifyObservation(observationKey, {...scope, target: response}, proof)).toBe(false);
+    expect(verifyObservation(observationKey, {...scope, snapshot: false}, proof)).toBe(false);
+    expect(verifyObservation(observationKey, {...scope, plugin: 'other'}, proof)).toBe(false);
+    expect(verifyObservation(observationKey, scope, {...proof, connectionId: randomUUID()})).toBe(false);
+    expect(verifyObservation(observationKey, scope, {...proof, expires: 0})).toBe(false);
     h.freeze(); expect(() => h.admit(target(), worker)).toThrow('admission_state_unavailable'); expect(h.beforeAttempt(t, worker).version).toBe(2);
   } finally {setWorkerAdmissionSession(null); await server.stop(true);}
 });
@@ -268,6 +282,12 @@ test('worker-set changes gate new requests and existing grants retain retired pl
   await h.publish({version: 2, admissionSequence: 2, plugins: []}); expect(() => h.admit(target(), worker)).toThrow('admission_worker_set_changed'); sequence = 2; currentWorker = replacement;
   expect(h.admit(target(), replacement).snapshots).toEqual({}); expect(h.beforeAttempt(t, worker).snapshots.generic).toEqual({upstream: 'up'});
   expect(() => h.beforeAttempt({...t, upstreamId: 'elsewhere'}, worker)).toThrow('old_scope');
+  const observed = {...t, requestId: randomUUID(), attemptId: randomUUID()};
+  expect(h.beforeAttempt(observed, worker, t.requestId).requestId).toBe(observed.requestId);
+  expect(() => h.beforeAttempt(observed, replacement, t.requestId)).toThrow('admission_identity_mismatch');
+  expect(() => h.beforeAttempt(observed, worker)).toThrow('admission_grant_missing');
+  h.release(t.requestId, worker);
+  expect(() => h.beforeAttempt(observed, worker, t.requestId)).toThrow('admission_grant_missing');
 });
 
 test('separately bundled access plugin preserves 401 denial across artifact boundaries', async () => {
@@ -286,6 +306,36 @@ test('separately bundled access plugin preserves 401 denial across artifact boun
 });
 
 afterDataPlaneTests(() => dataPlaneRuntime.close());
+
+test('anonymous durable admission uses sentinel scope freeze and beforeAttempt updates attempt snapshot', async () => {
+  const h = new DataAdmissionHost({
+    authorizeWorker: () => 'active',
+    catalogHash: () => catalogHash,
+    loadPlugin: async () => ({
+      createIngress: () => ({
+        bodyRequirements: () => ({ request: 'none' as const }),
+        plan: t => ({ snapshot: { upstreamId: t.upstreamId } }),
+        beforeAttempt: t => ({ snapshot: { upstreamId: t.upstreamId, failover: true } }),
+      }),
+    }),
+  });
+  await h.publish({ version: 1, plugins: [{ name: 'budget', entry: 'budget', catalogHash, policy: { rules: [] } }] });
+  const t = { ...target(), principal: ANONYMOUS_PRINCIPAL, upstreamId: 'ep-1' };
+  const grant = h.admit(t, worker);
+  expect(grant.snapshots.budget).toEqual({ upstreamId: 'ep-1' });
+  const failoverGrant = h.beforeAttempt({ ...t, attemptId: randomUUID(), upstreamId: 'ep-2' }, worker);
+  expect(failoverGrant.snapshots.budget).toEqual({ upstreamId: 'ep-2', failover: true });
+  // Original grant remains immutable for concurrent/previous attempts
+  expect(grant.snapshots.budget).toEqual({ upstreamId: 'ep-1' });
+  h.freezePluginKey('budget', '__anonymous__');
+  expect(() => h.admit({ ...t, requestId: randomUUID() }, worker)).toThrow('plugin_state_unavailable');
+  await h.publish({
+    version: 2,
+    plugins: [{ name: 'budget', entry: 'budget', catalogHash, policy: { rules: [] } }],
+    unblock: [{ plugin: 'budget', keyId: '__anonymous__' }],
+  });
+  expect(h.admit({ ...t, requestId: randomUUID() }, worker).snapshots.budget).toEqual({ upstreamId: 'ep-1' });
+});
 
 test('signed access-only authorization enforces actual key scopes without planning or debiting and pins publication',async()=>{
   let plans=0;

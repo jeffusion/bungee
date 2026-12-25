@@ -61,6 +61,7 @@ export type CredentialRequestPolicy = Readonly<{
 }>;
 
 export type PluginContributions = Readonly<{
+  conditionCatalog?: string;
   resourceExtensions?: readonly Readonly<{ resource: 'api-key'; component: string; path: '/keys/:keyId' }>[];
   nativeWidgets?: readonly Readonly<{
     id: string;

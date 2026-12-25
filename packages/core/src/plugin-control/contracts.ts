@@ -102,6 +102,12 @@ export interface ControlHostContext {
   readonly resolveRpcCallee?: (callee: unknown) => unknown;
   readonly runAdmissionOperation?: (method: string, payload: unknown, callee: unknown, task: (target: import('../plugin-extensions').AdmissionTarget) => unknown | Promise<unknown>) => Promise<unknown>;
   readonly validateRouteReferences?: (routeIds: readonly string[]) => boolean | Promise<boolean>;
+  readonly validateRoutingReferences?: (refs: {
+    readonly routeIds?: readonly string[];
+    readonly serviceIds?: readonly string[];
+    readonly endpointIds?: readonly string[];
+    readonly keyIds?: readonly string[];
+  }) => boolean | Promise<boolean>;
   readonly readResourceExtensions?: (keyId: string) => Promise<unknown>;
   readonly validateKeyPolicyReferences?: (keyId: string, policy: unknown) => boolean | Promise<boolean>;
   readonly publishPolicy?: (policy: PluginPolicyPublication) => Promise<void>;
@@ -143,6 +149,8 @@ export interface PluginControl {
   readonly rpc: readonly ControlRpcDeclaration[];
   readonly management?: ManagementProvider;
   readonly policy?: () => PluginPolicyPublication;
+  /** Set false only when ingress decisions are independent of settlement and cancellation. */
+  readonly settlementAffectsPolicy?: boolean;
   start(): void | Promise<void>;
   dispose(): void | Promise<void>;
 }

@@ -39,9 +39,11 @@ export interface AdmissionTarget {
   readonly principal: DataPrincipal;
   readonly routeId: string;
   readonly serviceId: string | null;
+  readonly serviceIds?: readonly string[];
   readonly upstreamId: string;
   readonly url: string;
   readonly model: string | null;
+  readonly clientModel?: string | null;
   readonly now: number;
 }
 export interface AdmissionDenial {
@@ -58,7 +60,7 @@ export interface AdmissionPlan {
 }
 export interface IngressPlugin {
   /** Effective policy demand; no policy means no content decoding. */
-  bodyRequirements(target: AdmissionTarget, policy: DurableJson): { readonly request: 'none' | 'json-read' };
+  bodyRequirements(target: AdmissionTarget, policy: DurableJson): { readonly request: 'none' | 'json-read' | 'json-if-present' };
   /** Optional per-principal state. Policies are frozen; plans receive only this key's clones.
    * Expiry must mean absence is behaviorally equivalent to retaining the state. */
   keyedState?: {
@@ -73,7 +75,7 @@ export interface IngressPlugin {
   /** Pure access decision before preparation/cache reuse; never plans or debits state. */
   authorize?(target: AdmissionTarget, policy: DurableJson): AdmissionDenial | null;
   plan(target: AdmissionTarget, policy: DurableJson, state: DurableJson, policyActivatedAt?: number): AdmissionPlan;
-  beforeAttempt?(target: AdmissionTarget, snapshot: DurableJson): AdmissionDenial | null;
+  beforeAttempt?(target: AdmissionTarget, snapshot: DurableJson, policy?: DurableJson): AdmissionDenial | { readonly denial?: AdmissionDenial; readonly snapshot?: DurableJson } | null;
 }
 export interface IngressPluginModule { createIngress(): IngressPlugin }
 export interface PluginStateRpcContext {

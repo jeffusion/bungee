@@ -1,6 +1,8 @@
 import type { AdmissionTarget, AdmissionDenial } from '../plugin-extensions';
 import type { DurableJson } from '../plugin-durable-state';
 import type { AttemptObservationEvent, AttemptObservationOutcome } from '../hooks/plugin-hooks';
+import type { TokenMeteringResult } from '../plugin-services';
+import type { ObservationProof } from './rpc';
 import type { AdmissionGrant } from './host';
 import { DataAdmissionError } from './host';
 export interface PreparedAdmissionAttempt {
@@ -13,7 +15,7 @@ export interface WorkerAdmissionPlugin {
   readonly pluginName: string;
   resolveAdmissionModel?(input: {url: string;body: unknown}): string | null;
   prepareAdmissionAttempt?(input: {
-    target: AdmissionTarget; snapshot: DurableJson; body: unknown;
+    target: AdmissionTarget; snapshot: DurableJson; body: unknown; observedMetering?: TokenMeteringResult;
     callBudget(method: string, payload: unknown): Promise<unknown>;
   }): Promise<PreparedAdmissionAttempt>;
 }
@@ -46,41 +48,60 @@ export async function canStartRequestLogOperation(onRejected?: (reason: RequestL
 export class WorkerRequestAdmission {
   private grant: AdmissionGrant | null = null;
   private admittedBody: unknown;
-  constructor(private readonly plugins: readonly WorkerAdmissionPlugin[], private readonly targetBase: Omit<AdmissionTarget,'attemptId'|'upstreamId'|'url'|'model'|'now'>, private readonly invokeBudget: (plugin: string, method: string, payload: unknown, target: AdmissionTarget) => Promise<unknown>) {}
-  /** Access and transport capability checks without planning, admission or budget reservation. */
-  async inspect(input: {attemptId:string;upstreamId:string;url:string;model:string|null;body:unknown;transport?:'websocket';serviceId?:string|null},signal:AbortSignal):Promise<void> {
+  constructor(private readonly plugins: readonly WorkerAdmissionPlugin[], private readonly targetBase: Omit<AdmissionTarget,'attemptId'|'upstreamId'|'url'|'model'|'now'>, private readonly invokeBudget: (plugin: string, method: string, payload: unknown, target: AdmissionTarget, proof?: ObservationProof) => Promise<unknown>) {}
+  /** Access checks without planning, admission or budget reservation. */
+  async inspect(input: {attemptId:string;upstreamId:string;url:string;model:string|null;clientModel?:string|null;body:unknown;transport?:'websocket';serviceId?:string|null;serviceIds?:readonly string[]},signal:AbortSignal):Promise<void> {
     if (!session) throw new DataAdmissionError(503,'admission_unavailable');
     signal.throwIfAborted();
     let model=input.model;
-    for(const plugin of this.plugins) if(plugin.resolveAdmissionModel) model=plugin.resolveAdmissionModel(input);
+    for(const plugin of this.plugins) if(plugin.resolveAdmissionModel) {
+      const resolved = plugin.resolveAdmissionModel(input);
+      if (resolved !== null) model = resolved;
+    }
     const {body:_body,transport,...target}=input;
     const authorizationTarget={...this.targetBase,...target,model,now:Date.now()};
-    const result=await session.admission('inspect',authorizationTarget,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'}>};
+    const result=await session.admission('inspect',authorizationTarget,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>};
     if(!result || !Number.isSafeInteger(result.policyVersion) || !result.requirements)throw new DataAdmissionError(503,'admission_inspect_failed');
-    if(transport==='websocket' && Object.values(result.requirements).some(value=>value.request==='json-read'))throw new DataAdmissionError(422,'websocket_budget_unsupported');
+    if (transport === 'websocket' && input.body === undefined && Object.values(result.requirements).some(value => value.request === 'json-read')) {
+      throw new DataAdmissionError(422, 'websocket_body_rules_unsupported');
+    }
     const authorized=await session.admission('authorize',{target:authorizationTarget,version:result.policyVersion},signal) as {policyVersion:number};
     if(authorized?.policyVersion!==result.policyVersion)throw new DataAdmissionError(503,'admission_authorize_failed');
     signal.throwIfAborted();
   }
-  async prepare(input: { attemptId: string; upstreamId: string; url: string; model: string | null; body: unknown; transport?: 'websocket'; serviceId?:string|null },signal: AbortSignal, loadBody?: () => Promise<unknown>): Promise<PreparedAdmissionAttempt[]> {
+  async prepare(input: { attemptId: string; upstreamId: string; url: string; model: string | null; clientModel?: string | null; body: unknown; transport?: 'websocket'; serviceId?:string|null; serviceIds?:readonly string[]; observedMetering?: TokenMeteringResult },signal: AbortSignal, loadBody?: (optional: boolean) => Promise<unknown>): Promise<PreparedAdmissionAttempt[]> {
     if (!session) throw new DataAdmissionError(503,'admission_unavailable');
-    const {body: _body,transport,...targetInput}=input;
+    const {body: _body,transport,observedMetering,...targetInput}=input;
+    if (observedMetering && !this.grant) throw new DataAdmissionError(503, 'admission_grant_missing');
+    const targetBase = observedMetering ? { ...this.targetBase, requestId: observedMetering.requestId } : this.targetBase;
     let body = input.body === undefined && this.grant ? this.admittedBody : input.body;
     for(let revisionAttempt=0;revisionAttempt<3;revisionAttempt++) {
-      let target = Object.freeze({...this.targetBase,...targetInput,now:Date.now()});
+      let target = Object.freeze({...targetBase,...targetInput,now:Date.now()});
       // Retry/drain attempts remain bound to the original grant's policy and
       // identity. Only a new request inspects the current publication.
       const inspected = this.grant ? {policyVersion:this.grant.version, requirements:{}}
-        : await session.admission('inspect',target,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'}>};
+        : await session.admission('inspect',target,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>};
       if (!inspected || !Number.isSafeInteger(inspected.policyVersion) || !inspected.requirements) throw new DataAdmissionError(503,'admission_inspect_failed');
-      const needsBody = Object.values(inspected.requirements).some(requirement=>requirement.request === 'json-read');
-      if (needsBody && transport === 'websocket') throw new DataAdmissionError(422,'websocket_budget_unsupported');
-      if (needsBody && body === undefined) {
-        if (!loadBody) throw new DataAdmissionError(503,'admission_body_unavailable'); body = await loadBody();
+      const requirements = Object.values(inspected.requirements);
+      const needsRequiredBody = requirements.some(requirement => requirement.request === 'json-read');
+      if (body === undefined && (needsRequiredBody || requirements.some(requirement => requirement.request === 'json-if-present'))) {
+        if (loadBody) body = await loadBody(!needsRequiredBody);
+        else if (needsRequiredBody) {
+          if (transport === 'websocket') throw new DataAdmissionError(422, 'websocket_body_rules_unsupported');
+          throw new DataAdmissionError(503, 'admission_body_unavailable');
+        }
       }
-      for (const plugin of this.plugins) if (plugin.resolveAdmissionModel) targetInput.model = plugin.resolveAdmissionModel({...input,body});
-      target = Object.freeze({...this.targetBase,...targetInput,now:Date.now()});
-      const snapshot=(this.grant ? await session.admission('attempt',target,signal) : await session.admission('preview',target,signal)) as AdmissionGrant;
+      for (const plugin of this.plugins) if (plugin.resolveAdmissionModel && !observedMetering) {
+        const resolved = plugin.resolveAdmissionModel({...input,body});
+        if (resolved !== null) targetInput.model = resolved;
+      }
+      target = Object.freeze({...targetBase,...targetInput,now:Date.now()});
+      const snapshot = (observedMetering
+        ? await session.admission('observed-attempt', { connectionId: this.targetBase.requestId, target }, signal)
+        : await session.admission(this.grant ? 'attempt' : 'preview', target, signal)) as AdmissionGrant & { proofs?: Record<string, ObservationProof> };
+      if (observedMetering && (snapshot?.requestId !== target.requestId || snapshot.version !== this.grant?.version)) {
+        throw new DataAdmissionError(503, 'admission_observation_failed');
+      }
       if (!this.grant && snapshot.version !== inspected.policyVersion) continue;
       const prepared: PreparedAdmissionAttempt[]=[];
       try {
@@ -88,8 +109,9 @@ export class WorkerRequestAdmission {
         for(const plugin of this.plugins) {
           if(!plugin.prepareAdmissionAttempt || !(plugin.pluginName in snapshot.snapshots)) continue;
           const result=await plugin.prepareAdmissionAttempt({target: effectiveTarget,snapshot:snapshot.snapshots[plugin.pluginName]!,body,
+            ...(observedMetering && { observedMetering }),
             callBudget: (method,payload) => {
-              return this.invokeBudget(plugin.pluginName, method, payload, effectiveTarget);
+              return this.invokeBudget(plugin.pluginName, method, payload, effectiveTarget, observedMetering ? snapshot.proofs?.[plugin.pluginName] : undefined);
             }});
           prepared.push(result);
           if(result.denial) throw new DataAdmissionError(result.denial.status,result.denial.error,result.denial.retryAfter);

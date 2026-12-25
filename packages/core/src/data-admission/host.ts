@@ -263,13 +263,13 @@ export class DataAdmissionHost {
     return ANONYMOUS_PRINCIPAL;
   }
   /** Policy inspection performs identity/protection checks without planning or debiting. */
-  inspect(target: AdmissionTarget, worker: RateLimitWorkerIdentity): {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'}>} {
+  inspect(target: AdmissionTarget, worker: RateLimitWorkerIdentity): {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>} {
     const principal = this.resolveTargetIdentity(target,worker);
-    const requirements: Record<string,{request:'none'|'json-read'}> = {};
+    const requirements: Record<string,{request:'none'|'json-read'|'json-if-present'}> = {};
     for (const runtime of this.plugins) {
       if (typeof runtime.plugin.bodyRequirements !== 'function') throw new DataAdmissionError(503,'admission_body_requirements_missing');
       const demand = runtime.plugin.bodyRequirements({...target,principal,now:this.now()},structuredClone(runtime.publication.policy));
-      if (!demand || !['none','json-read'].includes(demand.request)) throw new DataAdmissionError(503,'admission_body_requirements_invalid');
+      if (!demand || !['none','json-read','json-if-present'].includes(demand.request)) throw new DataAdmissionError(503,'admission_body_requirements_invalid');
       requirements[runtime.publication.name] = demand;
     }
     return {policyVersion:this.version,requirements};
@@ -340,11 +340,11 @@ export class DataAdmissionHost {
     const staged: { runtime: PluginRuntime; state: DurableJson | undefined; snapshot: DurableJson; expires?: number }[] = [];
     for (const runtime of this.plugins) {
       const adapter = runtime.plugin.keyedState;
-      const key = nowTarget.principal.keyId;
+      const key = nowTarget.principal.domain === 'anonymous' ? '__anonymous__' : nowTarget.principal.keyId;
       const plan = runtime.plugin.plan(adapter ? {...nowTarget, now: this.now()} : nowTarget,
-        structuredClone(adapter ? adapter.policyForKey(runtime.publication.policy, key) : runtime.publication.policy),
-        structuredClone(runtime.keyed ? runtime.keyed.get(key) : runtime.state), runtime.activatedAt);
-      if (this.blockedScopes.has(JSON.stringify([runtime.publication.name, nowTarget.principal.keyId])) && plan.snapshot != null) {
+        structuredClone(adapter ? adapter.policyForKey(runtime.publication.policy, nowTarget.principal.keyId) : runtime.publication.policy),
+        structuredClone(runtime.keyed ? runtime.keyed.get(nowTarget.principal.keyId) : runtime.state), runtime.activatedAt);
+      if (this.blockedScopes.has(JSON.stringify([runtime.publication.name, key])) && plan.snapshot != null) {
         throw new DataAdmissionError(503, 'plugin_state_unavailable');
       }
       if (plan.denial) deny(plan.denial);
@@ -395,13 +395,27 @@ export class DataAdmissionHost {
     this.grants.set(target.requestId, { entryRouteId:target.entryRouteId, routeId: target.routeId, sourcePrincipal: structuredClone(target.principal), worker: workerKey(worker), grant, plugins: this.plugins.map(runtime => ({publication: runtime.publication, plugin: runtime.plugin, state: null})), expires: null });
     return grant;
   }
-  beforeAttempt(target: AdmissionTarget, worker: RateLimitWorkerIdentity): AdmissionGrant {
-    const stored = this.grants.get(target.requestId);
-    if (!stored) throw new DataAdmissionError(403, 'admission_grant_missing');
+  beforeAttempt(target: AdmissionTarget, worker: RateLimitWorkerIdentity, connectionId?: string): AdmissionGrant {
+    const stored = this.grants.get(connectionId ?? target.requestId);
+    if (!stored || (connectionId !== undefined && stored.expires !== null)) throw new DataAdmissionError(403, 'admission_grant_missing');
     this.assertGrant(stored, target, worker);
+    let updatedSnapshots: Record<string, DurableJson> | undefined;
     for (const runtime of stored.plugins) {
-      const denial = runtime.plugin.beforeAttempt?.({...target, principal: stored.grant.principal}, structuredClone(stored.grant.snapshots[runtime.publication.name] ?? null));
-      if (denial) deny(denial);
+      const activeRuntime = this.plugins.find(candidate => candidate.publication.name === runtime.publication.name);
+      const policy = activeRuntime ? structuredClone(activeRuntime.publication.policy) : structuredClone(runtime.publication.policy);
+      const currentSnapshot = structuredClone(stored.grant.snapshots[runtime.publication.name] ?? null);
+      const result = runtime.plugin.beforeAttempt?.({...target, principal: stored.grant.principal}, currentSnapshot, policy);
+      if (!result) continue;
+      if ('status' in result && 'error' in result) deny(result);
+      const outcome = result as { readonly denial?: AdmissionDenial; readonly snapshot?: DurableJson };
+      if (outcome.denial) deny(outcome.denial);
+      if (Object.hasOwn(outcome, 'snapshot')) {
+        updatedSnapshots ??= { ...stored.grant.snapshots };
+        updatedSnapshots[runtime.publication.name] = structuredClone(outcome.snapshot ?? null);
+      }
+    }
+    if (updatedSnapshots || connectionId !== undefined) {
+      return Object.freeze({ ...stored.grant, requestId: target.requestId, snapshots: Object.freeze(updatedSnapshots ?? stored.grant.snapshots) });
     }
     return stored.grant;
   }

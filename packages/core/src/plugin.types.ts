@@ -221,6 +221,7 @@ export interface PluginManifest {
       methodCapabilities?: Record<string,string>;
     }>;
     resourceExtensions?: Array<{resource:'api-key';component:string;path:'/keys/:keyId'}>;
+    conditionCatalog?: string;
     endpointProviders?: Array<{
       id: string;
       label: string;
@@ -1016,12 +1017,43 @@ export interface SSEEnvelope {
   /** Original complete event; remove after modifying data or metadata. */
   raw?: string;
 }
+export interface PluginConditionInput {
+  readonly key: string;
+  readonly routeId: string;
+  readonly entryRouteId?: string;
+  readonly serviceIds: readonly string[];
+  readonly candidateKind: 'route' | 'endpoint' | 'service';
+  readonly candidateId: string;
+  readonly principal: import('./plugin-extensions').DataPrincipal;
+  readonly headers: Record<string, string>;
+  readonly body: unknown;
+  readonly url: { pathname: string; search: string; host: string; protocol: string };
+  readonly method: string;
+  readonly now: number;
+}
+export type PluginCandidateFilterInput = Omit<PluginConditionInput, 'key'>;
+export type PluginConditionOutcome =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly status?: 429 | 503; readonly error?: string };
+export interface PluginConditionDemandInput {
+  readonly routeId: string;
+  readonly entryRouteId?: string;
+  readonly serviceIds: readonly string[];
+  readonly principal: import('./plugin-extensions').DataPrincipal;
+  readonly conditions: readonly (string | undefined)[];
+  readonly boundKeys?: readonly string[];
+}
 export interface Plugin {
   /** Dispatch adapters may consume wire markers such as Chat Completions' [DONE]. */
   readonly handlesNonJsonSSE?: true;
   bodyRequirements(context: PluginBodyRequirementContext): PluginBodyRequirements;
   resolveAdmissionModel?: import('./data-admission/worker').WorkerAdmissionPlugin['resolveAdmissionModel'];
   prepareAdmissionAttempt?: import('./data-admission/worker').WorkerAdmissionPlugin['prepareAdmissionAttempt'];
+  evaluateCondition?(input: PluginConditionInput): boolean;
+  evaluateConditionOutcome?(input: PluginConditionInput): PluginConditionOutcome;
+  getBoundConditionKeys?(): readonly string[];
+  shouldIncludeCandidate?(input: PluginCandidateFilterInput): boolean;
+  conditionBodyDemand?(input: PluginConditionDemandInput): 'none' | 'json-read';
   /**
    * 插件初始化
    * 在 register 之前调用，用于初始化配置和资源

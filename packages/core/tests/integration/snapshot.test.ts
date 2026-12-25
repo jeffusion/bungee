@@ -3,7 +3,7 @@ import { requestLogWriter } from '../helpers/request-log';
 import { createDataPlaneRuntime } from '../helpers/data-plane-runtime';
 const dataPlaneRuntime = await createDataPlaneRuntime();
 import { describe, test, expect } from 'bun:test';
-const { createRequestSnapshot, readSnapshotJson, RequestBodyTooLargeError } = await import('../../src/worker/request/snapshot');
+const { createRequestSnapshot, hasJsonBody, readSnapshotJson, RequestBodyTooLargeError } = await import('../../src/worker/request/snapshot');
 const { createPluginHooks } = await import('../../src/hooks');
 const { getScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
 const { createRuntimeStateStore } = await import('../../src/worker/state/runtime-state');
@@ -28,6 +28,19 @@ describe('Request Snapshot', () => {
       expect(reads).toBe(0);
       expect(await new Response(snapshot.bodySource!.take()).text()).toBe('{invalid');
       expect(reads).toBe(1);
+    } finally { snapshot.bodySource!.dispose(); }
+  });
+
+  test('可选 JSON 不把零字节流改写为空对象', async () => {
+    const snapshot = await createRequestSnapshot(new Request('https://example.com/api', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+      body: new ReadableStream({ start(controller) { controller.close(); } }),
+    }));
+    try {
+      expect(await hasJsonBody(snapshot)).toBe(false);
+      expect(snapshot.is_json_body).toBe(false);
+      expect(snapshot.body).toBeUndefined();
+      expect(await new Response(snapshot.bodySource!.take()).text()).toBe('');
     } finally { snapshot.bodySource!.dispose(); }
   });
 
@@ -77,7 +90,12 @@ describe('Request Snapshot', () => {
     const phase = { handlers: [handler], hooks, hasInterceptCallbacks: false, hasResponseCallbacks: false, hasRawResponseCallbacks: false, hasStreamCallbacks: false, metadata: { createdAt: 0, pluginCount: 1, pluginNames: ['mutate-attempt'], scope: 'upstream' } };
     const empty = { ...phase, handlers: [], hooks: createPluginHooks(), metadata: { ...phase.metadata, pluginCount: 0, pluginNames: [] } };
     const inbound = { async onResponse(res: Response) { return res; }, async onRawResponse(result: any) { return result; }, async onStreamChunk(chunk: any) { return [chunk]; }, async onFlushStream(chunks: any[]) { return chunks; }, async onError() {} };
-    setScopedPluginRegistry({ runWithRequestLeases<T>(_leases: ReadonlyMap<string, () => void>, run: () => T): T { return run(); }, async dispatchRequest() { return undefined; }, getPrecompiledHooks() { return { routePhase: empty, upstreamPhase: phase, servicePhase: null, globalPrecompiled: null, routePrecompiled: empty, inbound }; }, getGlobalAdmissionHandlers() { return []; }, getAttemptObservationOwners() { return []; } } as any);
+    setScopedPluginRegistry({
+      collectRoutingConditionBodyDemand: () => 'none',
+      evaluateRouteConditions: () => ({ allowed: true }),
+      evaluateRoutingCondition: () => false,
+      shouldIncludeRoutingCandidate: () => true,
+      runWithRequestLeases<T>(_leases: ReadonlyMap<string, () => void>, run: () => T): T { return run(); }, async dispatchRequest() { return undefined; }, getPrecompiledHooks() { return { routePhase: empty, upstreamPhase: phase, servicePhase: null, globalPrecompiled: null, routePrecompiled: empty, inbound }; }, getGlobalAdmissionHandlers() { return []; }, getAttemptObservationOwners() { return []; } } as any);
     const config = { services: [{ id:'snapshot-isolation', name: 'snapshot-isolation', failover: { enabled: true, retry_on: [503] }, endpoints: [{ id: 'a', target: 'http://snapshot-a.test', priority: 1 }, { id: 'b', target: 'http://snapshot-b.test', priority: 2 }] }], routes: [{ path: '/snapshot-isolation', service_references:[{id:'ref-'+('snapshot-isolation'),service_id:'snapshot-isolation',position:0,weight:100,priority:1,is_disabled:false}] }] };
     runtimeState.initialize(config);
     global.fetch = (async (_input: any, init: RequestInit) => { sentBodies.push(JSON.parse(init.body as string)); return new Response('ok', { status: sentBodies.length === 1 ? 503 : 200 }); }) as any;

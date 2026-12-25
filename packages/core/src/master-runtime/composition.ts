@@ -1089,12 +1089,17 @@ export async function startMasterComposition(
         const host = metadata.host as any;
         const callerPlugin = metadata.caller.subject.split('@', 1)[0];
         if (metadata.target.provider !== callerPlugin) throw new Error('business_caller_mismatch');
-        if (host?.kind === 'admission' && callerPlugin === 'token-budget') {
-          if (metadata.caller.scope !== 'global' || metadata.target.service !== 'token-budget.admission.v1') throw new Error('admission_caller_invalid');
+        if (host?.kind === 'admission') {
+          const record = (catalog.records?.() ?? []).find(item => item.name === callerPlugin);
+          const declaresIngress = Boolean(record?.ingressPath);
+          const declaresRpcService = record?.manifest.services?.provides?.some(
+            service => service.process === 'control' && service.kind === 'rpc' && service.id === metadata.target.service,
+          ) ?? false;
+          if (metadata.caller.scope !== 'global' || !declaresIngress || !declaresRpcService) throw new Error('admission_caller_invalid');
           const target = parseAdmissionTarget(host.target);
           const identity = {role: 'worker' as const, process_instance_id: worker.worker_instance_id, boot_nonce: worker.boot_nonce, master_generation: worker.master_generation, worker_slot: worker.worker_slot};
           if (!['active', 'retired'].includes(authorizeStateWorker(identity))) throw new Error('worker_not_admitted');
-          return Object.freeze({kind: 'admission', target, worker: identity});
+          return Object.freeze({kind: 'admission', target, worker: identity, proof: host.proof});
         }
         if (host?.kind === 'bound') {
           if (!resources.pluginControlBridge || !Number.isSafeInteger(host.revision) || typeof host.endpointId !== 'string' || typeof host.attemptId !== 'string') throw new Error('bound_identity_invalid');
@@ -1179,16 +1184,33 @@ export async function startMasterComposition(
       runAdmissionOperation: (name, method, payload, callee, task) => {
         const frame = callee as any;
         if (frame?.kind !== 'admission' || !frame.worker || !frame.target) return Promise.reject(new Error('admission_frame_required'));
-        return executeStateOperation({plugin: name, method, payload, target: frame.target}, frame.worker, task);
+        return executeStateOperation({plugin: name, method, payload, target: frame.target, proof: frame.proof}, frame.worker, task);
       },
       publishPolicy: async (name) => {
-        if (['prepare', 'settle', 'cancel'].includes(stateCall.getStore() ?? '') || prospectiveOnly(name)) return;
+        if (['prepare', 'settle', 'cancel', 'observe'].includes(stateCall.getStore() ?? '') || prospectiveOnly(name)) return;
         if (!controlState.isReady) await refreshRouteProtections();
         else if (!await publishPolicy()) throw new Error('policy_publication_pending');
       },
       validateRouteReferences: (_name, routeIds) => {
         const routes = resources.repository!.getSnapshot().aggregate.logical_configuration.routes;
         return routeIds.every(id => routes.some(route => route.id === id));
+      },
+      validateRoutingReferences: async (_name, refs) => {
+        const logical = resources.repository!.getSnapshot().aggregate.logical_configuration;
+        if (refs.routeIds && !refs.routeIds.every(id => logical.routes.some(route => route.id === id))) return false;
+        if (refs.serviceIds && !refs.serviceIds.every(id => logical.services.some(service => service.id === id))) return false;
+        if (refs.endpointIds) {
+          const allEndpointIds = new Set<string>([
+            ...logical.routes.flatMap(route => (route.endpoints ?? []).map(endpoint => endpoint.id)),
+            ...logical.services.flatMap(service => service.endpoints.map(endpoint => endpoint.id)),
+          ]);
+          if (!refs.endpointIds.every(id => allEndpointIds.has(id))) return false;
+        }
+        if (refs.keyIds && refs.keyIds.length > 0) {
+          const keys = await readKeyCollection() as {id:string;revokedAt:number|null}[];
+          if (!refs.keyIds.every(id => keys.some(key => key.id === id && key.revokedAt === null))) return false;
+        }
+        return true;
       },
       validateKeyPolicyReferences: async (_name, keyId, policy) => {
         const keys = await readKeyCollection() as {id:string;revokedAt:number|null}[];
@@ -1428,6 +1450,13 @@ export async function startMasterComposition(
         const workerId = JSON.stringify(worker), principal = JSON.stringify(call.target.principal);
         const handle = resources.pluginControl!.get(call.plugin);
         if (!handle || !handle.durableState || handle.status !== 'ready' || handle.lifetime.signal.aborted) throw new Error('plugin_state_unavailable');
+        if (call.method === 'observe') {
+          // A signed terminal observation cannot open a request lease or authorize another attempt.
+          const scope = { worker, target: call.target, plugin: call.plugin, snapshot: (call.payload as {snapshot: unknown}).snapshot };
+          if (!call.proof || handle.control.settlementAffectsPolicy !== false
+            || !resources.ingressController?.verifyObservation(scope, call.proof)) throw new Error('invalid_observation_proof');
+          return stateCall.run(call.method, () => task(call.target));
+        }
         const lease = stateLeases.get(id);
         const requestLeaseId = 'request:'+createHash('sha256').update(JSON.stringify([call.plugin,call.target.requestId])).digest('hex');
         const requestLease = (await requestLeaseState?.get(requestLeaseId))?.value as StateLease | null | undefined;
@@ -1438,11 +1467,14 @@ export async function startMasterComposition(
         if (lease && (lease.worker !== workerId || lease.principal !== principal)) throw new Error('state_lease_mismatch');
         const activeWorker = active?.workers.some(value => value.master_generation === worker.master_generation && value.worker_instance_id === worker.process_instance_id && value.boot_nonce === worker.boot_nonce && value.worker_slot === worker.worker_slot);
         if (!lease && !requestLease && (!activeWorker || !enabled || !['prepare','status'].includes(call.method))) throw new Error('state_lease_required');
+        const scopeKey = call.target.principal.domain === 'anonymous' ? '__anonymous__' : call.target.principal.keyId;
         if (call.method === 'prepare') {
           if (!requestLease) {
-            let verified = false;
-            for (const activation of serving?.aggregate.plugin_activations ?? []) {
-              if (await resources.pluginControl!.verifyDataPrincipal(activation.plugin_name,call.target.principal)) { verified = true; break; }
+            let verified = call.target.principal.domain === 'anonymous' && allowsDurableAnonymous(call.target);
+            if (!verified && call.target.principal.domain !== 'anonymous') {
+              for (const activation of serving?.aggregate.plugin_activations ?? []) {
+                if (await resources.pluginControl!.verifyDataPrincipal(activation.plugin_name,call.target.principal)) { verified = true; break; }
+              }
             }
             if (!verified) throw new Error('invalid_state_principal');
           }
@@ -1450,17 +1482,19 @@ export async function startMasterComposition(
           if (!lease) await saveStateLease(id,{worker:workerId,principal,plugin:call.plugin});
           if (!requestLease) await requestLeaseState?.transact([{key:requestLeaseId,expectedVersion:0,value:{worker:workerId,principal,plugin:call.plugin}}]);
         }
-        if (call.method === 'settle') await resources.ingressController!.freezePluginKey(call.plugin,call.target.principal.keyId);
+        const publishesPolicy = handle.control.settlementAffectsPolicy !== false;
+        if (publishesPolicy && call.method === 'settle') await resources.ingressController!.freezePluginKey(call.plugin,scopeKey);
         const result = await stateCall.run(call.method, () => task(call.target));
         if (call.method === 'settle' || call.method === 'cancel') {
-          if (!await publishDataStateNow([{plugin:call.plugin,keyId:call.target.principal.keyId}])) throw new Error('state_publication_pending');
+          if (publishesPolicy && !await publishDataStateNow([{plugin:call.plugin,keyId:scopeKey}])) throw new Error('state_publication_pending');
           await saveStateLease(id,null);
           scheduleControlReconciliation();
         }
         return result;
         };
         if (call.method !== 'settle' && call.method !== 'cancel') return execute();
-        const scope = JSON.stringify([call.plugin,call.target.principal.keyId]);
+        const scopeKey = call.target.principal.domain === 'anonymous' ? '__anonymous__' : call.target.principal.keyId;
+        const scope = JSON.stringify([call.plugin,scopeKey]);
         const settlementTask = (scopeSettlements.get(scope) ?? Promise.resolve()).catch(()=>undefined)
           .then(() => enqueueDataPublication(execute));
         scopeSettlements.set(scope,settlementTask);

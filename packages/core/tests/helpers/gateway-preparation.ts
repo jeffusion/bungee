@@ -34,7 +34,7 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
     host.release(payload.requestId,worker);return null;
   }if(operation==='inspect'){
     if(payload.routeId===options.deniedRoute)throw new DataAdmissionError(403,'scope_denied');
-    return {policyVersion:1,requirements:options.wsBudget?{fixture:{request:'json-read'}}:{}};
+    return {policyVersion:1,requirements:options.wsBudget?{fixture:{request:'json-if-present'}}:{}};
   }if(operation==='authorize')return {policyVersion:1};return {version:1,principal,snapshots:{fixture:{}}};}});
   const annotationHooks=createPluginHooks();
   annotationHooks.onBeforeRequest.tap('fixture.annotations',context=>{options.onAnnotations?.(context);return context;});
@@ -42,7 +42,10 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
   const phase=(phaseHooks:ReturnType<typeof createPluginHooks>)=>({handlers:[],hooks:phaseHooks,hasStreamCallbacks:false,hasResponseCallbacks:false,hasRawResponseCallbacks:false,hasInterceptCallbacks:false,metadata:{createdAt:0,pluginCount:0,pluginNames:[],scope:'fixture'}});
   const annotationPhases={routePhase:phase(annotationHooks),servicePhase:null,upstreamPhase:phase(emptyHooks),globalPrecompiled:null,routePrecompiled:null,
     inbound:{onResponse:async(response:Response)=>response,onStreamChunk:async(chunk:any)=>[chunk],onFlushStream:async(chunks:any[])=>chunks,onError:async()=>{}}};
-  const registry:any={getGatewayHooks:()=>hooks,getRoutePrecompiledHooks:()=>({hooks:{onDispatchRequest:{hasCallbacks:()=>true}}}),
+  const registry:any={
+    collectRoutingConditionBodyDemand: () => 'none', evaluateRouteConditions: () => ({ allowed: true }),
+    evaluateRoutingCondition: () => false, shouldIncludeRoutingCandidate: () => true,
+    getGatewayHooks:()=>hooks,getRoutePrecompiledHooks:()=>({hooks:{onDispatchRequest:{hasCallbacks:()=>true}}}),
     getDeclaredDispatchTargets:()=>[{type:'route',id:'final'},{type:'route',id:'aux'}],getRoutePluginOwners:()=>[],getPrecompiledHooks:()=>options.onAnnotations?annotationPhases:null,
     getGlobalAdmissionHandlers:()=>[{pluginName:'fixture',resolveAdmissionModel:({body}:any)=>body?.model??null,prepareAdmissionAttempt:async({target}:any)=>{
       budgets.push({requestId:target.requestId,attemptId:target.attemptId});return {onResult:async(result:any)=>{settlements.push({...result,requestId:target.requestId});}};

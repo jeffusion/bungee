@@ -12,7 +12,7 @@ const CALLABLE_ROOTS = new Set([
   'parseJWT', 'jsonParse', 'jsonStringify', 'encrypt', 'first', 'last', 'length',
   'keys', 'values', 'trim', 'toLowerCase', 'toUpperCase', 'split', 'replace',
   'isString', 'isNumber', 'isObject', 'isArray', 'deepClean', 'parseInt', 'parseFloat',
-  'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'Date',
+  'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'Date', 'pluginCondition',
 ]);
 const OBJECT_ROOTS = new Set(['Math', 'Date', 'JSON']);
 const ALLOWED_IDENTIFIERS = new Set([...DATA_ROOTS, ...CALLABLE_ROOTS, ...OBJECT_ROOTS]);

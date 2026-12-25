@@ -239,8 +239,16 @@ export function createConfigWorkerLifecycle(
         shutdownSignal.throwIfAborted();
         const requestLogging = loggingEnabled ? resources.requestLogging : undefined;
         const fetchHandler: WebSocketFetch = async (request, nativeServer) => {
+          const isUpgrade = isWebSocketUpgradeRequest(request);
+          const closeUnconsumedEarlyResponse = (source: Request, response: Response): Response => {
+            const method = source.method.toUpperCase();
+            if (isUpgrade || method === 'GET' || method === 'HEAD' || source.body === null) return response;
+            const headers = new Headers(response.headers);
+            headers.set('connection', 'close');
+            return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+          };
           const restored = restoreWorkerTransportRequest(request, transportSecret);
-          if (!restored.ok) return new Response(null, { status: restored.status });
+          if (!restored.ok) return closeUnconsumedEarlyResponse(request, new Response(null, { status: restored.status }));
           const servingTarget = getTrustedServingTarget(restored.request);
           if (servingTarget === null
             || servingTarget.master_generation !== command.master_generation
@@ -249,16 +257,15 @@ export function createConfigWorkerLifecycle(
             || servingTarget.worker_slot !== command.worker_slot
             || (expectedIngressBootNonce !== undefined
               && servingTarget.ingress_boot_nonce !== expectedIngressBootNonce)) {
-            return new Response(null, { status: 403 });
+            return closeUnconsumedEarlyResponse(request, new Response(null, { status: 403 }));
           }
           // Process identity matched; the version itself is resolved by the slot registry.
-          const isUpgrade = isWebSocketUpgradeRequest(request);
           const lease = versionSlots.acquire(servingTarget, isUpgrade ? 'websocket' : 'request');
           if (lease === null) {
             // This process does not serve that version: refuse, never fall back.
-            return request.method.toUpperCase() === 'HEAD'
+            return closeUnconsumedEarlyResponse(request, request.method.toUpperCase() === 'HEAD'
               ? new Response(null, { status: 503 })
-              : Response.json({ error: 'serving_target_unavailable' }, { status: 503 });
+              : Response.json({ error: 'serving_target_unavailable' }, { status: 503 }));
           }
           if (isUpgrade) {
             if (!nativeServer) {

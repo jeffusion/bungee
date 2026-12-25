@@ -125,6 +125,19 @@ export function parsePluginManifestText(content: string, source = 'manifest.json
   if (hasRequestLogging && (runtimeScope !== 'global' || !parsedCapabilities.includes('hooks'))) {
     throw new PluginManifestCatalogError('runtimeScope', 'requestLogging requires a global worker hook');
   }
+  const hasRoutingConditions = parsedCapabilities.includes('routingConditions');
+  if (hasRoutingConditions && ((runtimeScope !== 'global' && runtimeScope !== 'global-and-scoped') || !parsedCapabilities.includes('hooks'))) {
+    throw new PluginManifestCatalogError('capabilities', 'routingConditions requires a global worker hook');
+  }
+  if (contributes?.conditionCatalog !== undefined) {
+    if (!hasRoutingConditions || !parsedCapabilities.includes('api') || !control) {
+      throw new PluginManifestCatalogError('contributes.conditionCatalog', 'requires routingConditions, api, and control entry');
+    }
+    const handler = contributes.api?.find(entry => entry.handler === contributes.conditionCatalog);
+    if (!handler || !handler.methods.includes('GET')) {
+      throw new PluginManifestCatalogError('contributes.conditionCatalog', 'must reference a GET control API handler');
+    }
+  }
   if ((management || (ingress && !hasRequestLogging)) && !control) throw new PluginManifestCatalogError('control','extensions require control entry');
   const hasControlPlane = parsedCapabilities.includes('controlPlane');
   if (hasControlPlane !== (control !== undefined)) {
