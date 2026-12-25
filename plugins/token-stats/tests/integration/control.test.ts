@@ -126,8 +126,11 @@ describe('token-stats control artifact', () => {
       { path: '/stats', methods: ['GET'], handler: 'getStats', execution: 'control', capability: 'logs.read' },
       { path: '/pricing', methods: ['GET'], handler: 'getPricing', execution: 'control', capability: 'config.read' },
       { path: '/pricing/models', methods: ['GET'], handler: 'getPricingModels', execution: 'control', capability: 'config.read' },
+      { path: '/pricing/providers', methods: ['GET'], handler: 'getPricingProviders', execution: 'control', capability: 'config.read' },
+      { path: '/pricing/providers', methods: ['PUT'], handler: 'configurePricingProviders', execution: 'control', capability: 'config.write' },
       { path: '/pricing/mappings', methods: ['GET'], handler: 'getPricingMappings', execution: 'control', capability: 'config.read' },
       { path: '/pricing/mappings', methods: ['PUT'], handler: 'configurePricingMappings', execution: 'control', capability: 'config.write' },
+      { path: '/providers', methods: ['GET'], handler: 'getStatsProviders', execution: 'control', capability: 'logs.read' },
       { path: '/models', methods: ['GET'], handler: 'getClientModels', execution: 'control', capability: 'logs.read' },
     ]);
     const record = await finalizePluginManifestRecord(base);
@@ -166,7 +169,7 @@ describe('token-stats control artifact', () => {
       const metering = createObservationAdapter({ withDatabase: operation => operation(db) });
       const storage = Object.assign(new SQLitePluginStorage(db, 'token-stats'), { metering });
       await new TokenStatsRepository(storage).configureMappings([
-        { source: 'alias', provider: 'openai', model: 'gpt-4o-mini' },
+        { source: 'alias', kind: 'catalog', provider: 'openai', model: 'gpt-4o-mini' },
       ]);
       const view = new CatalogView();
       const updatePrice = (input: number) => {
@@ -564,7 +567,7 @@ describe('token-stats control artifact', () => {
   test('range and groupBy reject unknown values without defaulting', async () => {
     const storage = createStorage();
     const control = createControl(host(storage));
-    for (const query of ['range=90d', 'groupBy=unknown', 'groupBy=all', 'groupBy=route', 'groupBy=provider', 'range=', 'groupBy=', 'timeZone=', 'timeZone=invalid', 'timeZone=UTC&timeZone=UTC', 'range=1d&range=7d']) {
+    for (const query of ['range=90d', 'groupBy=unknown', 'groupBy=all', 'groupBy=route', 'range=', 'groupBy=', 'timeZone=', 'timeZone=invalid', 'timeZone=UTC&timeZone=UTC', 'range=1d&range=7d']) {
       const response = await invoke(control, new Request(`http://localhost/stats?${query}`), host(storage));
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: 'invalid_input' });
@@ -677,5 +680,29 @@ describe('token-stats control artifact', () => {
     const inactiveHost = createControl(host(storage, hostController.signal));
     const refused = await inactiveHost.api[0]!.invoke({ ...host(storage, hostController.signal), request: new Request('http://localhost/stats'), requestSignal: new AbortController().signal });
     expect(refused.status).toBe(409);
+  });
+
+  test('invalid persisted pricing rules and providers report invalid_persisted_value while storage failures stay internal_error', async () => {
+    const storage = createStorage();
+    await storage.set('pricing:rules:v1', [{ source: 'gpt-6.3-astra', pricingProvider: 'pftn', kind: 'custom', input: 1, output: 2, cacheRead: null, cacheWrite: null }]);
+    await storage.set('pricing:providers:v1', [{ id: 'INVALID ID', name: 'Bad', match: { hosts: ['example.com'] } }]);
+    const control = createControl(host(storage));
+    const invokeHandler = (name: string, url: string) => control.api.find(api => api.handler === name)!.invoke({
+      ...host(storage), request: new Request(url), requestSignal: new AbortController().signal,
+    });
+    try {
+      const badMappings = await invokeHandler('getPricingMappings', 'http://localhost/pricing/mappings');
+      expect(badMappings.status).toBe(500);
+      expect(await badMappings.json()).toEqual({ error: 'invalid_persisted_value' });
+
+      const badProviders = await invokeHandler('getPricingProviders', 'http://localhost/pricing/providers');
+      expect(badProviders.status).toBe(500);
+      expect(await badProviders.json()).toEqual({ error: 'invalid_persisted_value' });
+
+      storage.readStrict = async () => { throw new Error('injected storage failure'); };
+      const storageFailure = await invokeHandler('getPricingMappings', 'http://localhost/pricing/mappings');
+      expect(storageFailure.status).toBe(500);
+      expect(await storageFailure.json()).toEqual({ error: 'internal_error' });
+    } finally { control.dispose(); }
   });
 });

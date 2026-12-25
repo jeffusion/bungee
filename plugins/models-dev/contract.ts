@@ -123,7 +123,7 @@ export interface ModelsDevProviderMatch {
 export interface ModelsDevCatalogService {
   status(): ModelsDevCatalogStatus;
   providers(): readonly ModelsDevProviderSummary[];
-  modelOptions(input?: { readonly provider?: string; readonly search?: string; readonly page?: number; readonly pageSize?: number }): ModelsDevModelPage;
+  modelOptions(input?: { readonly provider?: string; readonly search?: string; readonly page?: number; readonly pageSize?: number; readonly pricedOnly?: boolean }): ModelsDevModelPage;
   /**
    * Resolve exactly one catalog entry for a client model name.
    *

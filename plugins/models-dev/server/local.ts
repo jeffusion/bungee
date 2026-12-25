@@ -66,7 +66,7 @@ export class CatalogView implements ModelsDevCatalogService {
 
   providers(): readonly ModelsDevProviderSummary[] { return providerSummaries(this.#index); }
 
-  modelOptions(input?: { provider?: string; search?: string; page?: number; pageSize?: number }): ModelsDevModelPage {
+  modelOptions(input?: { provider?: string; search?: string; page?: number; pageSize?: number; pricedOnly?: boolean }): ModelsDevModelPage {
     return modelOptions(this.#index, input);
   }
 

@@ -299,6 +299,34 @@ describe('models-dev authoritative snapshot', () => {
       expect(page.models.find(model => model.model === 'gpt-4o')).toMatchObject({ contextWindow: 128000 });
       expect(page.models.find(model => model.model === 'unlistedContext')).toBeDefined();
       expect(page.models.find(model => model.model === 'unlistedContext')?.contextWindow).toBeUndefined();
+      for (const pricedOnly of ['true', '1']) {
+        const filteredRequest = new Request(`http://localhost/catalog/models?provider=openai&pricedOnly=${pricedOnly}`);
+        const filteredResponse = await control.api.find(route => route.path === '/catalog/models')!.invoke({
+          ...host, request: filteredRequest, requestSignal: filteredRequest.signal,
+        });
+        expect(filteredResponse.status).toBe(200);
+        const filtered = await filteredResponse.json() as { models: { model: string }[] };
+        expect(filtered.models.map(model => model.model)).toContain('gpt-4o');
+        expect(filtered.models.map(model => model.model)).not.toContain('unlistedContext');
+      }
+      for (const pricedOnly of ['false', '0']) {
+        const unfilteredRequest = new Request(`http://localhost/catalog/models?provider=openai&pricedOnly=${pricedOnly}`);
+        const unfilteredResponse = await control.api.find(route => route.path === '/catalog/models')!.invoke({
+          ...host, request: unfilteredRequest, requestSignal: unfilteredRequest.signal,
+        });
+        expect(unfilteredResponse.status).toBe(200);
+        const unfiltered = await unfilteredResponse.json() as { models: { model: string }[] };
+        expect(unfiltered.models.map(model => model.model)).toContain('gpt-4o');
+        expect(unfiltered.models.map(model => model.model)).toContain('unlistedContext');
+      }
+      for (const query of ['?pricedOnly=yes', '?pricedOnly=true&pricedOnly=false']) {
+        const invalidRequest = new Request(`http://localhost/catalog/models${query}`);
+        const invalidResponse = await control.api.find(route => route.path === '/catalog/models')!.invoke({
+          ...host, request: invalidRequest, requestSignal: invalidRequest.signal,
+        });
+        expect(invalidResponse.status).toBe(400);
+        expect(await invalidResponse.json()).toEqual({ error: 'invalid_query' });
+      }
       expect(fetchCount).toBe(0);
     } finally { await worker.onDestroy!(); await control.dispose!(); }
     expect(subscriberStopped).toBe(true); expect(timerStopped).toBe(true);

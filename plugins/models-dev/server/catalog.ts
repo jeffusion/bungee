@@ -381,7 +381,7 @@ export function providerSummaries(index: CatalogIndex | null): readonly ModelsDe
   })));
 }
 
-export function modelOptions(index: CatalogIndex | null, input: { provider?: string; search?: string; page?: number; pageSize?: number } = {}): ModelsDevModelPage {
+export function modelOptions(index: CatalogIndex | null, input: { provider?: string; search?: string; page?: number; pageSize?: number; pricedOnly?: boolean } = {}): ModelsDevModelPage {
   const pageSize = Math.min(Math.max(1, Math.trunc(input.pageSize ?? 50)), MAX_MODEL_OPTION_PAGE_SIZE);
   const requestedPage = Math.max(1, Math.trunc(input.page ?? 1));
   if (index === null) return Object.freeze({ models: Object.freeze([]), total: 0, page: 1, pageSize });
@@ -389,11 +389,11 @@ export function modelOptions(index: CatalogIndex | null, input: { provider?: str
   const search = input.search;
   const needle = typeof search === 'string' && search.length > 0 ? search.toLocaleLowerCase() : null;
   const providers = providerFilter === undefined ? index.providers : index.providers.filter(provider => provider.id === providerFilter);
-  const matchesSearch = (provider: CatalogProvider, model: CatalogModel): boolean => needle === null
-    || `${model.id}\n${model.name}\n${provider.id}\n${provider.name}`.toLocaleLowerCase().includes(needle);
+  const matchesSearch = (provider: CatalogProvider, model: CatalogModel): boolean => (!input.pricedOnly || model.price !== null)
+    && (needle === null || `${model.id}\n${model.name}\n${provider.id}\n${provider.name}`.toLocaleLowerCase().includes(needle));
   let total = 0;
   for (const provider of providers) {
-    if (needle === null) total += provider.models.size;
+    if (needle === null && !input.pricedOnly) total += provider.models.size;
     else for (const model of provider.models.values()) if (matchesSearch(provider, model)) total++;
     if (total > MAX_RESOLVE_CANDIDATES) throw new Error('models-dev model option scan exceeded the budget');
   }
@@ -402,7 +402,7 @@ export function modelOptions(index: CatalogIndex | null, input: { provider?: str
   let skip = (page - 1) * pageSize;
   const models: ModelsDevModelOption[] = [];
   for (const provider of providers) {
-    if (needle === null && skip >= provider.models.size) { skip -= provider.models.size; continue; }
+    if (needle === null && !input.pricedOnly && skip >= provider.models.size) { skip -= provider.models.size; continue; }
     for (const model of provider.models.values()) {
       if (!matchesSearch(provider, model)) continue;
       if (skip > 0) { skip--; continue; }

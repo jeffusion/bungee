@@ -12,9 +12,20 @@ import type { ModelsDevCatalogService, ModelsDevModelMatch } from '../../models-
 const TOKEN_ACCOUNTING_AUTHORITIES = ['official', 'local', 'heuristic', 'partial', 'none'] as const satisfies readonly CanonicalTokenAccountingEventV2['inputAuthority'][];
 import { SQLiteTokenStatsMetering } from './storage';
 import { TOKEN_STATS_RANGES, TOKEN_STATS_RETENTION_MS } from '@jeffusion/bungee-core/plugin';
-import { PRICE_MODEL_MAPPINGS_KEY, readPriceModelMappings, type PriceModelMapping } from './model-mappings';
+import {
+  PRICE_MODEL_MAPPINGS_KEY,
+  PRICING_PROVIDERS_KEY,
+  parsePriceModelMappings,
+  parsePricingProviders,
+  customMappingToMatch,
+  priceMappingKey,
+  parseStoredPricingProvider,
+  toCatalogPricingProviderId,
+  type PriceModelMapping,
+  type PricingProvider,
+} from './model-mappings';
 
-export type GroupByDimension = 'model' | 'time';
+export type GroupByDimension = 'model' | 'provider' | 'key' | 'time' | 'provider-time' | 'key-time';
 type TokenAccountingAuthority = typeof TOKEN_ACCOUNTING_AUTHORITIES[number];
 export type CanonicalEvent = CanonicalTokenAccountingEventV2;
 
@@ -25,6 +36,7 @@ export interface AuthorityBreakdownDto {
 
 export interface GroupedAggregateDto {
   dimension: string;
+  pricingProvider?: string | null;
   bucketStartMs?: number;
   inputTokens: number;
   outputTokens: number;
@@ -222,7 +234,7 @@ export function attemptRowFromEvent(
 }
 
 export class TokenStatsRepository {
-  private readonly metering: TokenStatsMeteringStorage & Partial<Pick<SQLiteTokenStatsMetering, 'queryPricingModels'>>;
+  private readonly metering: TokenStatsMeteringStorage & Partial<Pick<SQLiteTokenStatsMetering, 'queryPricingModels' | 'listPricingProviders'>>;
 
   constructor(private readonly storage: PluginStorage) {
     if (!storage.metering && !storage.observation) throw new TokenStatsRepositoryError('token-stats metering storage is required');
@@ -241,27 +253,40 @@ export class TokenStatsRepository {
     return true;
   }
 
-  async query(range: string, groupBy: GroupByDimension, asOfMs = Date.now(), timeZone?: string, keyId?: string, catalog?: ModelsDevCatalogService): Promise<AggregateDto> {
+  async query(range: string, groupBy: GroupByDimension, asOfMs = Date.now(), timeZone?: string, keyId?: string, catalog?: ModelsDevCatalogService, pricingProvider?: string): Promise<AggregateDto> {
     if (!(TOKEN_STATS_RANGES as readonly string[]).includes(range)) throw new TokenStatsRepositoryError('invalid token-stats range');
-    if (groupBy !== 'model' && groupBy !== 'time') {
+    if (groupBy !== 'model' && groupBy !== 'provider' && groupBy !== 'time' && groupBy !== 'provider-time' && groupBy !== 'key' && groupBy !== 'key-time') {
       throw new TokenStatsRepositoryError('invalid token-stats groupBy');
     }
     if (!Number.isSafeInteger(asOfMs) || asOfMs < 0) throw new TokenStatsRepositoryError('invalid token-stats asOfMs');
-    const window = { asOfMs, range: range as TokenStatsRange, groupBy, timeZone, keyId };
+    const window = { asOfMs, range: range as TokenStatsRange, groupBy, timeZone, keyId, pricingProvider };
     let input: Parameters<SQLiteTokenStatsMetering['queryWindowSnapshot']>[0] = window;
-    if (catalog && this.metering.queryPricingModels) {
+    if (this.metering.queryPricingModels) {
       const mappings = await this.mappings().catch(() => undefined);
-      if (mappings) {
-        const { models, throughRow } = await this.metering.queryPricingModels(window);
-        const bySource = new Map(mappings.map(mapping => [mapping.source, mapping]));
-        const prices: Array<[string, ModelsDevModelMatch]> = [];
-        for (const model of models) {
-          const mapped = bySource.get(model);
-          // Stored wire protocol is not a pricing provider. Only resolve explicit mappings or exact catalog matches.
-          const price = catalog.resolveModel(mapped ? { model: mapped.model, pricingProvider: mapped.provider } : { model });
-          if (price !== null) prices.push([model, price]);
+      if (mappings && (catalog || mappings.some(mapping => mapping.kind === 'custom'))) {
+        const pricingModels = await this.metering.queryPricingModels(window);
+        const entries = 'entries' in pricingModels && Array.isArray(pricingModels.entries)
+          ? pricingModels.entries
+          : pricingModels.models.map(model => ({ model, pricingProvider: null }));
+        const byKey = new Map(mappings.map(mapping => [priceMappingKey(mapping), mapping]));
+        const prices: Array<[string, string | null, ModelsDevModelMatch]> = [];
+        for (const entry of entries) {
+          const parsedProvider = parseStoredPricingProvider(entry.pricingProvider);
+          const lookup = (pricingProvider?: string) => byKey.get(priceMappingKey({ pricingProvider, source: entry.model }));
+          const scoped = parsedProvider.kind === 'unassigned' ? undefined : lookup(parsedProvider.stored);
+          let mapped = scoped ?? (parsedProvider.kind === 'custom' ? undefined : lookup());
+          let price: ModelsDevModelMatch | null = null;
+          if (!mapped && parsedProvider.kind !== 'custom' && catalog) {
+            price = catalog.resolveModel(parsedProvider.kind === 'catalog'
+              ? { model: entry.model, pricingProvider: parsedProvider.id, mode: 'estimate' }
+              : { model: entry.model, mode: 'estimate' });
+            if (price && parsedProvider.kind === 'unassigned') mapped = lookup(toCatalogPricingProviderId(price.provider));
+          }
+          if (mapped?.kind === 'custom') price = customMappingToMatch(mapped);
+          else if (mapped?.kind === 'catalog') price = catalog?.resolveModel({ model: mapped.model, pricingProvider: mapped.provider }) ?? null;
+          if (price !== null) prices.push([entry.model, entry.pricingProvider, price]);
         }
-        input = { ...window, pricing: { throughRow, prices } };
+        input = { ...window, pricing: { throughRow: pricingModels.throughRow, prices } };
       }
     }
     const snapshot = await this.metering.queryWindowSnapshot(input);
@@ -279,12 +304,19 @@ export class TokenStatsRepository {
       ...(snapshot.bucketEndMs === undefined ? {} : { bucketEndMs: snapshot.bucketEndMs }),
       data: snapshot.data.map((row) => ({
         dimension: row.dimension,
+        ...(row.pricingProvider === undefined ? {} : { pricingProvider: row.pricingProvider }),
         ...(row.bucketStartMs === undefined ? {} : { bucketStartMs: row.bucketStartMs }),
         ...metricsToDto(row.metrics),
       })).sort(groupBy === 'model'
         ? (a, b) => b.inputTokens + b.outputTokens - a.inputTokens - a.outputTokens
-          || b.upstreamAttempts - a.upstreamAttempts || a.dimension.localeCompare(b.dimension)
-        : (a, b) => a.bucketStartMs! - b.bucketStartMs! || a.dimension.localeCompare(b.dimension)),
+          || b.upstreamAttempts - a.upstreamAttempts
+          || a.dimension.localeCompare(b.dimension)
+          || (a.pricingProvider ?? '').localeCompare(b.pricingProvider ?? '')
+        : groupBy === 'provider' || groupBy === 'key'
+          ? (a, b) => b.inputTokens + b.outputTokens - a.inputTokens - a.outputTokens
+            || b.upstreamAttempts - a.upstreamAttempts
+            || a.dimension.localeCompare(b.dimension)
+          : (a, b) => a.bucketStartMs! - b.bucketStartMs! || a.dimension.localeCompare(b.dimension)),
     };
   }
 
@@ -306,9 +338,34 @@ export class TokenStatsRepository {
     throw new TokenStatsRepositoryError('token-stats client models capability is required');
   }
 
-  /** Price aliases are token-stats business state, read/written through this repository. */
+  async listPricingProviders(): Promise<{ providers: string[]; hasUnassigned: boolean }> {
+    if (this.metering.listPricingProviders) return this.metering.listPricingProviders();
+    throw new TokenStatsRepositoryError('token-stats pricing providers capability is required');
+  }
+
+  /** Price aliases and custom providers are token-stats business state, read/written through this repository. */
+  async providers(): Promise<PricingProvider[]> {
+    if (!this.storage.readStrict) throw new Error('token-stats strict storage capability is required');
+    const result = await this.storage.readStrict(PRICING_PROVIDERS_KEY);
+    try {
+      return parsePricingProviders(result.found ? result.value : []);
+    } catch {
+      throw new TokenStatsRepositoryError('invalid persisted pricing providers');
+    }
+  }
+
+  async configureProviders(providers: PricingProvider[]): Promise<void> {
+    await this.storage.set(PRICING_PROVIDERS_KEY, providers);
+  }
+
   async mappings(): Promise<PriceModelMapping[]> {
-    return readPriceModelMappings(this.storage);
+    if (!this.storage.readStrict) throw new Error('token-stats strict storage capability is required');
+    const result = await this.storage.readStrict(PRICE_MODEL_MAPPINGS_KEY);
+    try {
+      return parsePriceModelMappings(result.found ? result.value : []);
+    } catch {
+      throw new TokenStatsRepositoryError('invalid persisted pricing rules');
+    }
   }
 
   async configureMappings(mappings: PriceModelMapping[]): Promise<void> {

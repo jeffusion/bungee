@@ -647,7 +647,7 @@ export type TokenStatsMetricName =
 
 export type TokenStatsMetrics = Partial<Record<TokenStatsMetricName, number>>;
 
-export type TokenStatsGroupBy = 'model' | 'time';
+export type TokenStatsGroupBy = 'model' | 'provider' | 'key' | 'time' | 'provider-time' | 'key-time';
 export type TokenStatsRange = '1h' | '12h' | '24h' | '1d' | '7d' | '30d' | 'day' | 'week' | 'month';
 
 export type TokenStatsValueSource = 'usage' | 'estimated' | 'partial' | 'unknown';
@@ -661,6 +661,7 @@ export interface TokenStatsAttempt {
   readonly route_id: string;
   readonly upstream_id: string;
   readonly provider: string;
+  readonly pricing_provider?: string | null;
   readonly outcome: string;
   readonly model: string;
   readonly input_tokens: number | null;
@@ -679,6 +680,7 @@ export type TokenStatsSnapshotMetrics = Record<TokenStatsMetricName, number> & {
 
 export interface TokenStatsMeteringStorage {
   listClientModels?(input: {page?:number;pageSize?:number;keyword?:string}): Promise<{models:string[];total:number;page:number;pageSize:number}>;
+  listPricingProviders?(): Promise<{ providers: string[]; hasUnassigned: boolean }>;
   recordAttempt(row: TokenStatsAttempt): Promise<void>;
   queryWindowSnapshot(input: {
     asOfMs: number;
@@ -686,9 +688,10 @@ export interface TokenStatsMeteringStorage {
     groupBy: TokenStatsGroupBy;
     timeZone?: string;
     keyId?: string;
+    pricingProvider?: string;
   }): Promise<{
     all: TokenStatsSnapshotMetrics;
-    data: Array<{ dimension: string; bucketStartMs?: number; metrics: TokenStatsSnapshotMetrics }>;
+    data: Array<{ dimension: string; pricingProvider?: string | null; bucketStartMs?: number; metrics: TokenStatsSnapshotMetrics }>;
     bucketMs?: number;
     bucketStarts?: number[];
     /** Exclusive end of the last displayed bucket; calendar axes include future periods. */

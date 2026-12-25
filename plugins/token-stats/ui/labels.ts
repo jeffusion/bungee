@@ -74,6 +74,7 @@ export function usagePresentation(row: UsageSnapshot): {
 
 export type ModelUsageRow = UsageSnapshot & {
   readonly dimension: string;
+  readonly pricingProvider?: string | null;
   readonly bucketStartMs?: number;
   readonly estimatedCostUsd?: number | null;
 };
@@ -122,7 +123,50 @@ export function rankedModels(rows: readonly ModelUsageRow[]): RankedModel[] {
 }
 
 /** Only counted tokens make a bar; empty buckets have no visible segments. */
-export function buildTimeSeries(rows: readonly ModelUsageRow[], range: TokenStatsRange, bucketMs: number, nowMs: number, bucketStarts?: readonly number[]): TimeSeries {
+export type TimeSeriesMetric = 'tokens' | 'cost';
+
+export function niceAxisMax(rawMax: number, metric: TimeSeriesMetric): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 0;
+  if (metric === 'cost' && rawMax < 1) {
+    const magnitude = 10 ** Math.floor(Math.log10(rawMax));
+    const scaled = rawMax / magnitude;
+    const step = [2, 4, 6, 8, 10].find(value => value >= scaled) ?? 10;
+    return Number((step * magnitude).toPrecision(10));
+  }
+  const units = [1, 1e3, 1e6, 1e9, 1e12];
+  const unit = units.find(value => rawMax / value < 1000) ?? 1e12;
+  const scaled = rawMax / unit;
+  const steps = [2, 4, 6, 8, 10, 12, 16, 20, 30, 40, 50, 60, 80, 100, 120, 160, 200, 300, 400, 500, 600, 800, 1000];
+  const step = steps.find(value => value >= scaled) ?? Math.ceil(scaled / 2) * 2;
+  return step * unit;
+}
+
+export function formatAxisTick(value: number, metric: TimeSeriesMetric, compact: (value: unknown) => string): string {
+  if (value <= 0) return metric === 'cost' ? '$0' : '0';
+  if (metric === 'tokens') return compact(value);
+  if (value >= 1000) return `$${compact(value)}`;
+  return `$${Number.isInteger(value) ? value : Number(value.toPrecision(6))}`;
+}
+
+export function formatBucketRange(startMs: number, endMs?: number, locale?: string, timeZone?: string): string {
+  const zone = timeZone ? { timeZone } : {};
+  const ymd = new Intl.DateTimeFormat(locale, { ...zone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const md = new Intl.DateTimeFormat(locale, { ...zone, month: '2-digit', day: '2-digit' });
+  const clock = new Intl.DateTimeFormat(locale, { ...zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const offset = new Intl.DateTimeFormat(locale, { ...zone, timeZoneName: 'shortOffset' });
+  const startDate = ymd.format(startMs), startClock = clock.format(startMs), startMd = md.format(startMs), startOffset = offset.formatToParts(startMs).find(part => part.type === 'timeZoneName')?.value;
+  const suffix = startOffset ? ` (${startOffset})` : '';
+  if (endMs === undefined) return `${startMd} ${startClock}${suffix}`;
+  const endDate = ymd.format(endMs), endClock = clock.format(endMs), endOffset = offset.formatToParts(endMs).find(part => part.type === 'timeZoneName')?.value;
+  if (startClock === '00:00' && endClock === '00:00' && endMs - startMs >= 23 * 3600_000 && endMs - startMs <= 25 * 3600_000) return `${startDate}${suffix}`;
+  if (startDate === endDate && startOffset === endOffset) return `${startMd} ${startClock}–${endClock}${suffix}`;
+  if (startDate === endDate) return `${startMd} ${startClock} (${startOffset})–${endClock} (${endOffset})`;
+  if (startOffset === endOffset) return `${startMd} ${startClock} – ${md.format(endMs)} ${endClock}${suffix}`;
+  return `${startMd} ${startClock} (${startOffset}) – ${md.format(endMs)} ${endClock} (${endOffset})`;
+}
+
+
+export function buildTimeSeries(rows: readonly ModelUsageRow[], range: TokenStatsRange, bucketMs: number, nowMs: number, bucketStarts?: readonly number[], metric: TimeSeriesMetric = 'tokens', hiddenIds?: ReadonlySet<string>): TimeSeries {
   if (!Number.isSafeInteger(bucketMs) || bucketMs <= 0) return { buckets: [], models: [], maxTokens: 0 };
   const starts = bucketStarts ? [...bucketStarts] : [];
   if (!bucketStarts && range in RANGE_MS) {
@@ -136,8 +180,8 @@ export function buildTimeSeries(rows: readonly ModelUsageRow[], range: TokenStat
   const totals = new Map<string, number>();
   for (const row of rows) {
     const start = row.bucketStartMs;
-    const tokens = modelTokenTotal(row);
-    if (start === undefined || !Number.isSafeInteger(start) || start < first || start > last || tokens === undefined || tokens <= 0) continue;
+    const tokens = metric === 'cost' ? row.estimatedCostUsd : modelTokenTotal(row);
+    if (start === undefined || !Number.isSafeInteger(start) || start < first || start > last || tokens == null || !Number.isFinite(tokens) || tokens < 0 || (metric === 'tokens' && tokens === 0)) continue;
     const bucket = byBucket.get(start) ?? new Map<string, number>();
     bucket.set(row.dimension, (bucket.get(row.dimension) ?? 0) + tokens);
     byBucket.set(start, bucket);
@@ -150,9 +194,9 @@ export function buildTimeSeries(rows: readonly ModelUsageRow[], range: TokenStat
   const buckets: TimeBucket[] = [];
   for (const startMs of starts) {
     const amounts = byBucket.get(startMs) ?? new Map<string, number>();
-    const details = [...amounts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    const details = [...amounts].filter(([id]) => !hiddenIds?.has(id) && (!hiddenIds?.has(OTHER_MODEL) || leading.includes(id) || id === 'unknown')).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([id, tokens]) => ({ id, tokens }));
-    const parts = models.map(id => ({ id, tokens: id === OTHER_MODEL
+    const parts = models.filter(id => !hiddenIds?.has(id)).map(id => ({ id, tokens: id === OTHER_MODEL
       ? [...amounts].reduce((sum, [model, value]) => sum + (leading.includes(model) || model === 'unknown' ? 0 : value), 0)
       : amounts.get(id) ?? 0 })).filter(part => part.tokens > 0);
     buckets.push({ startMs, parts, details, total: parts.reduce((sum, part) => sum + part.tokens, 0) });

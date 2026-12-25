@@ -7,7 +7,7 @@ import type {
   PluginControl,
   TokenStatsAttempt,
 } from '@jeffusion/bungee-core/plugin';
-import { MODELS_DEV_CATALOG_CONTRACT_VERSION, MODELS_DEV_CATALOG_SERVICE_ID, MODELS_DEV_SOURCE_URL, type ModelsDevCatalogService } from '../../models-dev/contract';
+import { MODELS_DEV_CATALOG_CONTRACT_VERSION, MODELS_DEV_CATALOG_SERVICE_ID, MODELS_DEV_SOURCE_URL, type ModelsDevCatalogService, type ModelsDevModelMatch } from '../../models-dev/contract';
 import {
   MAX_CLIENT_MODEL_PAGE,
   MAX_CLIENT_MODEL_PAGE_SIZE,
@@ -19,11 +19,26 @@ import {
 } from './repository';
 import { TOKEN_STATS_RANGES, logger } from '@jeffusion/bungee-core/plugin';
 import { SQLiteTokenStatsMetering } from './storage';
-import { parsePriceModelMappings, isUnchangedPriceModelMapping, type PriceModelOption } from './model-mappings';
+import {
+  CATALOG_PRICING_PROVIDER_PREFIX,
+  CUSTOM_PRICING_PROVIDER_PREFIX,
+  customMappingToMatch,
+  parsePriceModelMappings,
+  parsePricingProviders,
+  isUnchangedPriceModelMapping,
+  parseStoredPricingProvider,
+  toCustomPricingProviderId,
+  toCatalogPricingProviderId,
+  type PriceModelOption,
+  type PriceModelMapping,
+  type PriceModelMappingView,
+  type PriceRates,
+  type PricingProvider,
+} from './model-mappings';
 
 const MAX_RESPONSE_BYTES = 256 * 1024;
 const MAX_PAGE_STATS_RESPONSE_BYTES = 4 * 1024 * 1024;
-const VALID_GROUP_BY = ['model', 'time'] as const;
+const VALID_GROUP_BY = ['model', 'provider', 'key', 'time', 'provider-time', 'key-time'] as const;
 
 type ControlErrorCode =
   | 'disposed'
@@ -111,16 +126,25 @@ function abortable<T>(promise: Promise<T>, requestSignal: AbortSignal, hostSigna
   });
 }
 
-function parseModelQuery(request: Request): { provider?: string; search?: string; page?: number; pageSize?: number } | null {
+function parseModelQuery(request: Request, allowPricedOnly = false): { provider?: string; search?: string; page?: number; pageSize?: number; pricedOnly?: boolean } | null {
   const params = new URL(request.url).searchParams;
-  for (const key of ['provider', 'search', 'page', 'pageSize']) if (params.getAll(key).length > 1) return null;
-  const provider = params.get('provider') ?? undefined;
+  for (const key of ['provider', 'search', 'page', 'pageSize', ...(allowPricedOnly ? ['pricedOnly'] : [])]) if (params.getAll(key).length > 1) return null;
+  const provider = params.get('provider') || undefined;
   const search = params.get('search') ?? undefined;
   const page = params.get('page') === null ? 1 : Number(params.get('page'));
   const pageSize = params.get('pageSize') === null ? 50 : Number(params.get('pageSize'));
-  if (!Number.isSafeInteger(page) || page < 1
+  const rawPricedOnly = allowPricedOnly ? params.get('pricedOnly') : null;
+  const pricedOnly = rawPricedOnly === null ? undefined : rawPricedOnly === 'true' || rawPricedOnly === '1' ? true
+    : rawPricedOnly === 'false' || rawPricedOnly === '0' ? false : 'invalid';
+  if (pricedOnly === 'invalid' || (!allowPricedOnly && params.has('pricedOnly')) || !Number.isSafeInteger(page) || page < 1
     || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > MAX_CLIENT_MODEL_PAGE_SIZE) return null;
-  return { ...(provider === undefined ? {} : { provider }), ...(search === undefined ? {} : { search }), page, pageSize };
+  return { ...(provider === undefined ? {} : { provider }), ...(search === undefined ? {} : { search }), page, pageSize,
+    ...(typeof pricedOnly === 'boolean' ? { pricedOnly } : {}) };
+}
+
+function toPriceRates(match: ModelsDevModelMatch | null): PriceRates | null {
+  return match === null ? null : { input: match.input, output: match.output, cacheRead: match.cacheRead, cacheWrite: match.cacheWrite,
+    tiered: match.tiered, contextTiers: match.contextTiers ?? [] };
 }
 
 class TokenStatsControl implements PluginControl {
@@ -153,6 +177,18 @@ class TokenStatsControl implements PluginControl {
     } catch { throw new ControlError('catalog_unavailable'); }
   }
 
+  private tryCatalogService(): ModelsDevCatalogService | null {
+    try { return this.catalogService(); } catch { return null; }
+  }
+
+  private resolveMappingViews(mappings: readonly PriceModelMapping[], catalog: ModelsDevCatalogService | null): PriceModelMappingView[] {
+    return mappings.map(mapping => {
+      const resolved: PriceRates | null = mapping.kind === 'custom' ? toPriceRates(customMappingToMatch(mapping))
+        : toPriceRates(catalog?.resolveModel({ model: mapping.model, pricingProvider: mapping.provider }) ?? null);
+      return { ...mapping, resolved } as PriceModelMappingView;
+    });
+  }
+
   private buildApi(): readonly ControlApiDeclaration[] {
     const invoke = (handler: (context: ControlApiHandlerContext) => Promise<Response> | Response) =>
       async (context: ControlApiHandlerContext): Promise<Response> => {
@@ -179,11 +215,14 @@ class TokenStatsControl implements PluginControl {
         const rawGroupBy = url.searchParams.get('groupBy');
         const timeZone = url.searchParams.get('timeZone') ?? undefined;
         const keyId = url.searchParams.get('keyId') ?? undefined;
+        const pricingProvider = url.searchParams.get('pricingProvider') ?? undefined;
         if (url.searchParams.getAll('range').length > 1
           || url.searchParams.getAll('groupBy').length > 1
           || url.searchParams.getAll('timeZone').length > 1
           || url.searchParams.getAll('keyId').length > 1
+          || url.searchParams.getAll('pricingProvider').length > 1
           || (keyId !== undefined && (!keyId || keyId.length > 128))
+          || (pricingProvider !== undefined && (!pricingProvider || pricingProvider.length > 160))
           || (rawRange !== null && !(TOKEN_STATS_RANGES as readonly string[]).includes(rawRange))
           || (rawGroupBy !== null && !(VALID_GROUP_BY as readonly string[]).includes(rawGroupBy))) {
           throw new ControlError('invalid_input');
@@ -199,7 +238,7 @@ class TokenStatsControl implements PluginControl {
         let catalog: ModelsDevCatalogService | undefined;
         try { catalog = this.catalogService(); } catch { /* Stored costs remain available without the optional catalog. */ }
         const payload = await abortable(
-          this.repository.query(range, groupBy, Date.now(), timeZone, keyId, catalog),
+          this.repository.query(range, groupBy, Date.now(), timeZone, keyId, catalog, pricingProvider),
           context.requestSignal,
           context.signal,
         );
@@ -216,36 +255,102 @@ class TokenStatsControl implements PluginControl {
     }, {
       path: '/pricing/models', methods: ['GET'], handler: 'getPricingModels',
       invoke: invoke(async (context) => {
-        const query = parseModelQuery(context.request);
+        const query = parseModelQuery(context.request, true);
         if (query === null) return jsonResponse({ error: 'invalid_input' }, 400);
-        const result = this.catalogService().modelOptions(query);
+        const service = this.catalogService();
+        const result = service.modelOptions(query);
         const models: PriceModelOption[] = result.models.map(model => ({
           provider: model.provider, providerName: model.providerName, model: model.model, name: model.name,
+          price: toPriceRates(service.resolveModel({ model: model.model, pricingProvider: model.provider })),
         }));
         return jsonResponse({ models, total: result.total, page: result.page, pageSize: result.pageSize }, 200, MAX_PAGE_STATS_RESPONSE_BYTES);
       }),
     }, {
+      path: '/pricing/providers', methods: ['GET'], handler: 'getPricingProviders',
+      invoke: invoke(async () => jsonResponse({ providers: await this.repository.providers() })),
+    }, {
+      path: '/pricing/providers', methods: ['PUT'], handler: 'configurePricingProviders',
+      invoke: invoke(async (context) => {
+        let providers: PricingProvider[];
+        try { providers = parsePricingProviders(await readSettings(context.request, MAX_RESPONSE_BYTES)); }
+        catch { throw new ControlError('invalid_input'); }
+        const validIds = new Set(providers.map(provider => toCustomPricingProviderId(provider.id)));
+        const existingMappings = await this.repository.mappings();
+        const filteredMappings = existingMappings.filter(mapping =>
+          !mapping.pricingProvider?.startsWith(CUSTOM_PRICING_PROVIDER_PREFIX) || validIds.has(mapping.pricingProvider));
+        this.assertAlive(context.requestSignal);
+        await this.repository.configureProviders(providers);
+        if (filteredMappings.length !== existingMappings.length) {
+          await this.repository.configureMappings(filteredMappings);
+        }
+        return jsonResponse({ providers, mappings: this.resolveMappingViews(filteredMappings, this.tryCatalogService()) });
+      }),
+    }, {
       path: '/pricing/mappings', methods: ['GET'], handler: 'getPricingMappings',
-      invoke: invoke(async () => jsonResponse({ mappings: await this.repository.mappings() })),
+      invoke: invoke(async () => jsonResponse({ mappings: this.resolveMappingViews(await this.repository.mappings(), this.tryCatalogService()) })),
     }, {
       path: '/pricing/mappings', methods: ['PUT'], handler: 'configurePricingMappings',
       invoke: invoke(async (context) => {
         let mappings;
         try { mappings = parsePriceModelMappings(await readSettings(context.request, MAX_RESPONSE_BYTES)); }
         catch { throw new ControlError('invalid_input'); }
-        const service = this.catalogService();
-        const existing = await this.repository.mappings();
-        if (mappings.some(mapping => service.resolveModel({ model: mapping.model, pricingProvider: mapping.provider }) === null
-          && !isUnchangedPriceModelMapping(mapping, existing))) throw new ControlError('invalid_input');
+        const [existing, providers] = await Promise.all([this.repository.mappings(), this.repository.providers()]);
+        const providerIds = new Set(providers.map(provider => toCustomPricingProviderId(provider.id)));
+        if (mappings.some(mapping => mapping.pricingProvider?.startsWith(CUSTOM_PRICING_PROVIDER_PREFIX) && !providerIds.has(mapping.pricingProvider))) {
+          throw new ControlError('invalid_input');
+        }
+        const changed = mappings.filter(mapping => !isUnchangedPriceModelMapping(mapping, existing));
+        const catalogTargets = changed.filter(mapping => mapping.kind === 'catalog');
+        const catalogScopes = changed.filter(mapping => mapping.pricingProvider?.startsWith(CATALOG_PRICING_PROVIDER_PREFIX));
+        const service = catalogTargets.length || catalogScopes.length ? this.catalogService() : this.tryCatalogService();
+        if (catalogScopes.length) {
+          const catalogIds = new Set(service?.providers().map(item => toCatalogPricingProviderId(item.provider)));
+          if (catalogScopes.some(mapping => !catalogIds.has(mapping.pricingProvider!))) throw new ControlError('invalid_input');
+        }
+        if (catalogTargets.some(mapping => service?.resolveModel({ model: mapping.model, pricingProvider: mapping.provider }) == null)) {
+          throw new ControlError('invalid_input');
+        }
         this.assertAlive(context.requestSignal);
         await this.repository.configureMappings(mappings);
-        return jsonResponse({ mappings });
+        return jsonResponse({ mappings: this.resolveMappingViews(mappings, service) });
+      }),
+    }, {
+      path: '/providers', methods: ['GET'], handler: 'getStatsProviders',
+      invoke: invoke(async (context) => {
+        const [configured, observed] = await Promise.all([
+          this.repository.providers().catch(() => [] as PricingProvider[]),
+          this.repository.listPricingProviders().catch(error => {
+            if (error instanceof TokenStatsRepositoryError) throw new ControlError('storage_unavailable');
+            throw error;
+          }),
+        ]);
+        const catalog = this.tryCatalogService();
+        const catalogNames = new Map((catalog?.providers() ?? []).map(item => [item.provider, item.name]));
+        const items = new Map<string, { id: string; kind: 'custom' | 'catalog'; name: string; missing?: boolean }>();
+        for (const provider of configured) {
+          const id = toCustomPricingProviderId(provider.id);
+          items.set(id, { id, kind: 'custom', name: provider.name });
+        }
+        for (const stored of observed.providers) {
+          if (items.has(stored)) continue;
+          const parsed = parseStoredPricingProvider(stored);
+          if (parsed.kind === 'custom') {
+            items.set(stored, { id: stored, kind: 'custom', name: parsed.id, missing: true });
+          } else if (parsed.kind === 'catalog') {
+            const name = catalogNames.get(parsed.id) ?? parsed.id;
+            items.set(toCatalogPricingProviderId(parsed.id), { id: stored, kind: 'catalog', name });
+          }
+        }
+        const providers = [...items.values()].sort((a, b) =>
+          a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'custom' ? -1 : 1);
+        this.assertAlive(context.requestSignal);
+        return jsonResponse({ providers, hasUnassigned: observed.hasUnassigned });
       }),
     }, {
       // Deliverable: real client/attempt model names for the free-input picker.
       path: '/models', methods: ['GET'], handler: 'getClientModels',
       invoke: invoke(async (context) => {
-        const query = parseModelQuery(context.request);
+        const query = parseModelQuery(context.request, false);
         if (query === null) return jsonResponse({ error: 'invalid_input' }, 400);
         let page;
         try {
@@ -304,6 +409,7 @@ export function createObservationAdapter(observation: import('@jeffusion/bungee-
     },
     queryWindowSnapshot: leaf.queryWindowSnapshot.bind(leaf),
     queryPricingModels: leaf.queryPricingModels.bind(leaf),
+    listPricingProviders: leaf.listPricingProviders.bind(leaf),
     listClientModels: leaf.listClientModels.bind(leaf),
   });
 }

@@ -34,6 +34,10 @@
   function setHeaderActions(actions: Snippet | undefined) {
     headerActions = actions;
   }
+  let headerMeta = $state<{ title?: string; description?: string }>();
+  function setHeaderMeta(meta: typeof headerMeta) {
+    headerMeta = meta;
+  }
   let loadGeneration = 0;
 
   // The unsaved-changes guard keeps this page mounted while another target is being
@@ -121,7 +125,7 @@
       <div class="flex-1 min-w-0">
         <div class="flex items-center gap-3 flex-wrap">
           <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em] truncate">
-            {getPluginText(plugin.metadata?.name, plugin.name, $_) || plugin.name}
+            {(NativeSettingsComponent && headerMeta?.title) || getPluginText(plugin.metadata?.name, plugin.name, $_) || plugin.name}
           </h1>
           <span class="font-mono text-label uppercase tracking-command text-zinc-500">
             {plugin.version && plugin.version !== 'unknown' ? `v${plugin.version}` : $_('plugins.unversioned')}
@@ -133,7 +137,7 @@
           {/if}
         </div>
         <p class="text-sm text-zinc-400 mt-1 truncate">
-          {getPluginText(plugin.metadata?.description, plugin.name, $_) || $_('plugins.noDescription')}
+          {(NativeSettingsComponent && headerMeta?.description) || getPluginText(plugin.metadata?.description, plugin.name, $_) || $_('plugins.noDescription')}
         </p>
       </div>
       {#if NativeSettingsComponent && headerActions}
@@ -144,7 +148,7 @@
     <!-- Content panel -->
     {#if NativeSettingsComponent}
       {#key activePluginKey}
-        <NativeSettingsComponent pluginName={activePluginName} apiBase={activePluginApiBase} {setHeaderActions} />
+        <NativeSettingsComponent pluginName={activePluginName} apiBase={activePluginApiBase} {setHeaderActions} {setHeaderMeta} />
       {/key}
     {:else}
       <PanelCard

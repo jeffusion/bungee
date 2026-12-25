@@ -3,6 +3,7 @@ import type { PluginStorage, PluginObservationStorage, TokenStatsAttempt, TokenS
   TokenStatsMetricName, TokenStatsSnapshotMetrics, TokenStatsValueSource, TokenStatsRange } from '@jeffusion/bungee-core/plugin';
 import { TOKEN_STATS_RETENTION_MS, TOKEN_STATS_RANGES, tokenStatsWindow } from '@jeffusion/bungee-core/plugin';
 import type { ModelsDevModelMatch } from '../../models-dev/contract';
+import { UNASSIGNED_PRICING_PROVIDER } from './model-mappings';
 import { costNanoUsdOf, costOf } from './pricing';
 
 /** Explicit assembly for legacy fixtures and embedders; the host never checks a business name. */
@@ -28,11 +29,13 @@ const EMPTY_METRICS: Record<TokenStatsMetricName, number> = Object.fromEntries(
 type WindowQuery = Parameters<TokenStatsMeteringStorage['queryWindowSnapshot']>[0];
 type QueryPricing = {
   throughRow: number;
-  prices: readonly (readonly [string, ModelsDevModelMatch])[];
+  prices: readonly (readonly [string, string | null, ModelsDevModelMatch])[];
 };
-type UnpricedUsage = Pick<TokenStatsAttempt, 'model' | 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens'> & {
+type UnpricedUsage = Pick<TokenStatsAttempt, 'model' | 'key_id' | 'pricing_provider' | 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens'> & {
   bucketStartMs: number | null;
 };
+const UNATTRIBUTED_KEY_ID = '__unattributed__';
+
 const PRICEABLE_USAGE = `cost_usd IS NULL AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND model <> 'unknown'`;
 
 export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
@@ -62,12 +65,12 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
           if (deadlineAt !== undefined) requireWriteBudget();
           db.query(`
             INSERT OR IGNORE INTO token_stats_attempts (
-              attempt_id, request_id, finished_at_ms, route_id, upstream_id, provider, outcome, model, key_id,
+              attempt_id, request_id, finished_at_ms, route_id, upstream_id, provider, pricing_provider, outcome, model, key_id,
               input_tokens, output_tokens, input_source, output_source,
               cache_read_tokens, cache_write_tokens, cost_usd, observation_incomplete
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            row.attempt_id, row.request_id, row.finished_at_ms, row.route_id, row.upstream_id, row.provider,
+            row.attempt_id, row.request_id, row.finished_at_ms, row.route_id, row.upstream_id, row.provider, row.pricing_provider ?? null,
             row.outcome, row.model, row.key_id ?? null, row.input_tokens, row.output_tokens, row.input_source, row.output_source,
             row.cache_read_tokens, row.cache_write_tokens, row.cost_usd, row.observation_incomplete ? 1 : 0,
           );
@@ -96,7 +99,7 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
     }
   }
 
-  async queryPricingModels(input: WindowQuery): Promise<{ models: string[]; throughRow: number }> {
+  async queryPricingModels(input: WindowQuery): Promise<{ models: string[]; entries: Array<{ model: string; pricingProvider: string | null }>; throughRow: number }> {
     const window = queryBounds(input);
     return this.observation.withDatabase((db) => db.transaction(() => {
       // Do not include newly inserted rows between the model lookup and the priced query.
@@ -104,17 +107,35 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
         'SELECT COALESCE(MAX(rowid), 0) AS throughRow FROM token_stats_attempts',
       ).get()!;
       const { index, where, params } = attemptWindow({ ...window, throughRow });
-      const rows = db.query<{ model: string }, (number | string)[]>(`
-        SELECT DISTINCT model FROM token_stats_attempts INDEXED BY ${index}
+      const rows = db.query<{ model: string; pricing_provider: string | null }, (number | string)[]>(`
+        SELECT DISTINCT model, pricing_provider FROM token_stats_attempts INDEXED BY ${index}
         WHERE ${where} AND ${PRICEABLE_USAGE}
       `).all(...params);
-      return { models: rows.map(row => row.model), throughRow };
+      const entries = rows.map(row => ({ model: row.model, pricingProvider: row.pricing_provider ?? null }));
+      const models = [...new Set(entries.map(entry => entry.model))];
+      return { models, entries, throughRow };
     }).deferred());
+  }
+
+  async listPricingProviders(): Promise<{ providers: string[]; hasUnassigned: boolean }> {
+    const since = Date.now() - TOKEN_STATS_RETENTION_MS;
+    return this.observation.withDatabase((db) => {
+      const rows = db.query<{ pricing_provider: string | null }, [number]>(
+        'SELECT DISTINCT pricing_provider FROM token_stats_attempts WHERE finished_at_ms >= ? ORDER BY pricing_provider ASC',
+      ).all(since);
+      let hasUnassigned = false;
+      const providers: string[] = [];
+      for (const row of rows) {
+        if (row.pricing_provider === null) hasUnassigned = true;
+        else providers.push(row.pricing_provider);
+      }
+      return { providers, hasUnassigned };
+    });
   }
 
   async queryWindowSnapshot(input: WindowQuery & { pricing?: QueryPricing }): Promise<{
     all: TokenStatsSnapshotMetrics;
-    data: Array<{ dimension: string; bucketStartMs?: number; metrics: TokenStatsSnapshotMetrics }>;
+    data: Array<{ dimension: string; pricingProvider?: string | null; bucketStartMs?: number; metrics: TokenStatsSnapshotMetrics }>;
     bucketMs?: number;
     bucketStarts?: number[];
     bucketEndMs?: number;
@@ -122,30 +143,54 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
   }> {
     const window = queryBounds(input);
     const { bucketMs, bucketStarts, bucketEndMs } = window;
+    const providerTime = input.groupBy === 'provider-time';
+    const keyTime = input.groupBy === 'key-time';
     const pricing = input.pricing;
     const { sql, params, missingSql } = buildTokenStatsWindowSnapshotQuery({ ...window, throughRow: pricing?.throughRow });
     return this.observation.withDatabase((db) => {
       const read = () => {
         const rows = db.query<Record<string, number | string | null>, (number | string)[]>(sql).all(...params);
         if (!pricing?.prices.length) return rows;
-        const prices = new Map(pricing.prices);
+        const priceKey = (provider: string | null | undefined, model: string) => JSON.stringify([provider ?? null, model]);
+        const prices = new Map<string, ModelsDevModelMatch>();
+        const modelSet = new Set<string>();
+        for (const [model, provider, match] of pricing.prices) {
+          prices.set(priceKey(provider, model), match);
+          modelSet.add(model);
+        }
         const missing = db.query<UnpricedUsage, (number | string)[]>(missingSql)
-          .iterate(...params, JSON.stringify([...prices.keys()]));
+          .iterate(...params, JSON.stringify([...modelSet]));
         const byGroup = new Map<string, number>();
         let total: number | undefined;
         for (const row of missing) {
-          const nano = costNanoUsdOf(costOf(prices.get(row.model)!, {
+          const match = prices.get(priceKey(row.pricing_provider, row.model));
+          if (!match) continue;
+          const nano = costNanoUsdOf(costOf(match, {
             inputTokens: row.input_tokens ?? undefined, outputTokens: row.output_tokens ?? undefined,
             cacheReadTokens: row.cache_read_tokens ?? undefined, cacheWriteTokens: row.cache_write_tokens ?? undefined,
           }));
           if (nano === null) continue;
           const cost = nano / 1e9;
           total = (total ?? 0) + cost;
-          const key = JSON.stringify([row.model, row.bucketStartMs]);
-          byGroup.set(key, (byGroup.get(key) ?? 0) + cost);
+          const groupKey = input.groupBy === 'provider'
+            ? JSON.stringify([row.pricing_provider ?? UNASSIGNED_PRICING_PROVIDER, null])
+            : input.groupBy === 'key'
+              ? JSON.stringify([row.key_id ?? UNATTRIBUTED_KEY_ID, null])
+            : input.groupBy === 'model'
+              ? JSON.stringify([row.model, row.pricing_provider ?? null, null])
+              : JSON.stringify([providerTime ? row.pricing_provider ?? UNASSIGNED_PRICING_PROVIDER : keyTime ? row.key_id ?? UNATTRIBUTED_KEY_ID : row.model, null, row.bucketStartMs]);
+          byGroup.set(groupKey, (byGroup.get(groupKey) ?? 0) + cost);
         }
         for (const row of rows) {
-          const extra = row.kind === 'all' ? total : byGroup.get(JSON.stringify([row.dimension, row.bucketStartMs]));
+          const groupKey = row.kind === 'all' ? null
+            : input.groupBy === 'provider'
+              ? JSON.stringify([row.dimension, null])
+              : input.groupBy === 'key'
+                ? JSON.stringify([row.dimension, null])
+              : input.groupBy === 'model'
+                ? JSON.stringify([row.dimension, row.pricingProvider ?? null, null])
+                : JSON.stringify([row.dimension, null, row.bucketStartMs]);
+          const extra = row.kind === 'all' ? total : byGroup.get(groupKey!);
           if (extra !== undefined) row.estimatedCostUsd = Number(row.estimatedCostUsd ?? 0) + extra;
         }
         return rows;
@@ -170,7 +215,8 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
         all: metrics(allRow),
         data: dataRows.map((row) => ({
           dimension: String(row.dimension),
-          ...(input.groupBy === 'time' ? { bucketStartMs: Number(row.bucketStartMs) } : {}),
+          ...((input.groupBy === 'time' || providerTime || keyTime) ? { bucketStartMs: Number(row.bucketStartMs) } : {}),
+          ...(input.groupBy === 'model' || input.groupBy === 'provider' || input.groupBy === 'provider-time' ? { pricingProvider: row.pricingProvider === null || row.pricingProvider === undefined ? null : String(row.pricingProvider) } : {}),
           metrics: metrics(row),
         })),
         ...(bucketMs === undefined ? {} : { bucketMs }),
@@ -200,28 +246,43 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
 function queryBounds(input: WindowQuery) {
   validateTokenStatsTimestamp(input.asOfMs, 'asOfMs');
   if (!(TOKEN_STATS_RANGES as readonly string[]).includes(input.range)) throw new Error('invalid token-stats range');
-  if (!['model', 'time'].includes(input.groupBy)) throw new Error('invalid token-stats groupBy');
+  if (!['model', 'provider', 'key', 'time', 'provider-time', 'key-time'].includes(input.groupBy)) throw new Error('invalid token-stats groupBy');
   const window = tokenStatsWindow(input.range, input.asOfMs, input.timeZone);
+  const timeGrouped = input.groupBy === 'time' || input.groupBy === 'provider-time' || input.groupBy === 'key-time';
   return {
     ...window,
     startMs: Math.max(window.startMs, Date.now() - TOKEN_STATS_RETENTION_MS),
     groupBy: input.groupBy,
-    bucketMs: input.groupBy === 'time' ? window.bucketMs : undefined,
-    bucketStarts: input.groupBy === 'time' ? window.bucketStarts : undefined,
-    bucketEndMs: input.groupBy === 'time' ? window.bucketEndMs : undefined,
+    bucketMs: timeGrouped ? window.bucketMs : undefined,
+    bucketStarts: timeGrouped ? window.bucketStarts : undefined,
+    bucketEndMs: timeGrouped ? window.bucketEndMs : undefined,
     keyId: input.keyId,
+    pricingProvider: input.pricingProvider,
   };
 }
 
-function attemptWindow(input: { startMs: number; endMs: number; keyId?: string; throughRow?: number }) {
-  const { startMs, endMs, keyId, throughRow } = input;
+function attemptWindow(input: { startMs: number; endMs: number; keyId?: string; pricingProvider?: string; throughRow?: number }) {
+  const { startMs, endMs, keyId, pricingProvider, throughRow } = input;
   if (keyId !== undefined && (typeof keyId !== 'string' || !keyId || keyId.length > 128)) throw new Error('invalid token-stats keyId');
+  if (pricingProvider !== undefined && (typeof pricingProvider !== 'string' || !pricingProvider || pricingProvider.length > 160)) {
+    throw new Error('invalid token-stats pricingProvider');
+  }
   if (throughRow !== undefined && (!Number.isSafeInteger(throughRow) || throughRow < 0)) throw new Error('invalid token-stats row boundary');
   const keyFilter = keyId === undefined ? '' : keyId === '__unattributed__' ? ' AND key_id IS NULL' : ' AND key_id = ?';
+  const providerFilter = pricingProvider === undefined ? '' : pricingProvider === UNASSIGNED_PRICING_PROVIDER ? ' AND pricing_provider IS NULL' : ' AND pricing_provider = ?';
+  const index = keyId !== undefined ? 'idx_token_stats_attempts_key_finished'
+    : pricingProvider !== undefined ? 'idx_token_stats_attempts_provider_finished'
+    : 'idx_token_stats_attempts_finished';
   return {
-    index: keyId === undefined ? 'idx_token_stats_attempts_finished' : 'idx_token_stats_attempts_key_finished',
-    where: `finished_at_ms >= ? AND finished_at_ms < ?${keyFilter}${throughRow === undefined ? '' : ' AND rowid <= ?'}`,
-    params: [startMs, endMs, ...(keyId !== undefined && keyId !== '__unattributed__' ? [keyId] : []), ...(throughRow === undefined ? [] : [throughRow])],
+    index,
+    where: `finished_at_ms >= ? AND finished_at_ms < ?${keyFilter}${providerFilter}${throughRow === undefined ? '' : ' AND rowid <= ?'}`,
+    params: [
+      startMs,
+      endMs,
+      ...(keyId !== undefined && keyId !== '__unattributed__' ? [keyId] : []),
+      ...(pricingProvider !== undefined && pricingProvider !== UNASSIGNED_PRICING_PROVIDER ? [pricingProvider] : []),
+      ...(throughRow === undefined ? [] : [throughRow]),
+    ],
   };
 }
 
@@ -232,6 +293,7 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
   bucketMs?: number;
   bucketStarts?: readonly number[];
   keyId?: string;
+  pricingProvider?: string;
   throughRow?: number;
 }): { sql: string; missingSql: string; params: (number | string)[] } {
   const metrics = (alias: string) => `
@@ -254,7 +316,9 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
     SUM(${alias}.output_source = 'usage') AS outputAuthorityOfficial,
     0 AS outputAuthorityLocal, SUM(${alias}.output_source = 'estimated') AS outputAuthorityHeuristic,
     SUM(${alias}.output_source = 'partial') AS outputAuthorityPartial, SUM(${alias}.output_source = 'unknown') AS outputAuthorityNone`;
-  if (input.groupBy === 'time' && (!Number.isSafeInteger(input.bucketMs) || input.bucketMs! <= 0)) {
+  const window = tokenStatsWindow(input.range, input.asOfMs, input.timeZone);
+  const timeGrouped = input.groupBy === 'time' || input.groupBy === 'provider-time' || input.groupBy === 'key-time';
+  if (timeGrouped && (!Number.isSafeInteger(input.bucketMs) || input.bucketMs! <= 0)) {
     throw new Error('invalid token-stats bucketMs');
   }
   if (input.bucketStarts && (!input.bucketStarts.length || input.bucketStarts.length > 31
@@ -264,27 +328,44 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
   const { index, where, params } = attemptWindow(input);
   const origin = input.bucketStarts?.[0] ?? 0;
   const uniform = !input.bucketStarts || input.bucketStarts.every((start, i) => start === origin + i * input.bucketMs!);
-  const bucketStart = input.groupBy !== 'time' ? 'NULL' : uniform
+  const bucketStart = !timeGrouped ? 'NULL' : uniform
     ? `CAST((attempt.finished_at_ms - ${origin}) / ${input.bucketMs} AS INTEGER) * ${input.bucketMs} + ${origin}`
     : `CASE ${[...input.bucketStarts!].reverse().map(start => `WHEN attempt.finished_at_ms >= ${start} THEN ${start}`).join(' ')} END`;
-  const groupColumns = input.groupBy === 'time' ? `attempt.model, bucketStartMs` : 'attempt.model';
-  const grouped = `
+  const providerTime = input.groupBy === 'provider-time';
+  const keyTime = input.groupBy === 'key-time';
+  const providerDimension = `COALESCE(attempt.pricing_provider, '${UNASSIGNED_PRICING_PROVIDER}')`;
+  const grouped = input.groupBy === 'provider'
+    ? `
     UNION ALL
-    SELECT 'data' AS kind, attempt.model AS dimension, ${bucketStart} AS bucketStartMs, ${metrics('attempt')}, 0 AS present
-    FROM window_rows AS attempt GROUP BY ${groupColumns}`;
+    SELECT 'data' AS kind, ${providerDimension} AS dimension, attempt.pricing_provider AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY attempt.pricing_provider`
+    : input.groupBy === 'key'
+      ? `
+    UNION ALL
+    SELECT 'data' AS kind, COALESCE(attempt.key_id, '${UNATTRIBUTED_KEY_ID}') AS dimension, NULL AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY attempt.key_id`
+    : input.groupBy === 'model'
+      ? `
+    UNION ALL
+    SELECT 'data' AS kind, attempt.model AS dimension, attempt.pricing_provider AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY attempt.model, attempt.pricing_provider`
+      : `
+    UNION ALL
+    SELECT 'data' AS kind, ${providerTime ? providerDimension : keyTime ? `COALESCE(attempt.key_id, '${UNATTRIBUTED_KEY_ID}')` : 'attempt.model'} AS dimension, ${providerTime ? 'attempt.pricing_provider' : 'NULL'} AS pricingProvider, ${bucketStart} AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY ${providerTime ? 'attempt.pricing_provider' : keyTime ? 'attempt.key_id' : 'attempt.model'}, bucketStartMs`;
   return {
     sql: `
       WITH window_rows AS MATERIALIZED (
         SELECT * FROM token_stats_attempts INDEXED BY ${index}
         WHERE ${where}
       )
-      SELECT 'all' AS kind, 'all' AS dimension, NULL AS bucketStartMs, ${metrics('attempt')}, (COUNT(*) > 0) AS present
+      SELECT 'all' AS kind, 'all' AS dimension, NULL AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, (COUNT(*) > 0) AS present
       FROM window_rows AS attempt
       ${grouped}
-      ORDER BY kind, bucketStartMs, dimension
+      ORDER BY kind, bucketStartMs, dimension, pricingProvider
     `,
     missingSql: `
-      SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, ${bucketStart} AS bucketStartMs
+      SELECT model, key_id, pricing_provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, ${bucketStart} AS bucketStartMs
       FROM token_stats_attempts AS attempt INDEXED BY ${index}
       WHERE ${where} AND ${PRICEABLE_USAGE} AND model IN (SELECT value FROM json_each(?))
     `,
@@ -298,6 +379,9 @@ function validateTokenStatsAttempt(row: TokenStatsAttempt): void {
     if (typeof row[key] !== 'string' || row[key].length === 0) throw new Error(`invalid token-stats ${key}`);
   }
   if (row.key_id != null && (typeof row.key_id !== 'string' || !row.key_id || row.key_id.length > 128)) throw new Error('invalid token-stats key_id');
+  if (row.pricing_provider != null && (typeof row.pricing_provider !== 'string' || !row.pricing_provider || row.pricing_provider.length > 160)) {
+    throw new Error('invalid token-stats pricing_provider');
+  }
   validateTokenStatsTimestamp(row.finished_at_ms, 'finished_at_ms');
   for (const [key, value] of [
     ['input_tokens', row.input_tokens], ['output_tokens', row.output_tokens],

@@ -4,17 +4,26 @@
   import * as Tooltip from '$components/ui/tooltip';
   import { BarChart, _, barSeriesColor, formatCompactNumber, type ChartData, type ChartOptions } from '@bungee/plugin-sdk';
   import type { Chart, Plugin, TooltipModel } from 'chart.js';
-  import { buildTimeSeries, formatTokenCount, OTHER_MODEL, timeAxisLabels, type TimeBucket, type TokenStatsRange } from './labels';
+  import { buildTimeSeries, formatTokenCount, formatEstimatedUsd, niceAxisMax, formatAxisTick, formatBucketRange, type TimeSeriesMetric, OTHER_MODEL, timeAxisLabels, type TimeBucket, type TokenStatsRange } from './labels';
   import type { StatsResponse } from './stats-resource';
-  let { stats, range, refreshedAt, pluginName = 'token-stats', presentation = 'dashboard' }:
-    { stats: StatsResponse; range: TokenStatsRange; refreshedAt: number; pluginName?: string; presentation?: 'dashboard' | 'page' } = $props();
+  let { stats, range, refreshedAt, pluginName = 'token-stats', presentation = 'dashboard', metric = 'tokens', labelOf }:
+    { stats: StatsResponse; range: TokenStatsRange; refreshedAt: number; pluginName?: string; presentation?: 'dashboard' | 'page'; metric?: TimeSeriesMetric; labelOf?: (id: string) => string } = $props();
   const pageChart = $derived(presentation === 'page');
   const t = (key: string) => $isLoading ? '' : getPluginText(key, pluginName, (id, options) => $_(id, options));
-  const display = formatCompactNumber;
-  const fullCount = (value: unknown) => formatTokenCount(value, $locale ?? undefined);
+  const display = (value: number) => metric === 'cost' ? formatEstimatedUsd(value) : formatCompactNumber(value);
+  const fullCount = (value: number) => metric === 'cost' ? formatEstimatedUsd(value) : formatTokenCount(value, $locale ?? undefined);
+  let hidden = $state(new Set<string>());
+  $effect(() => { metric; stats.groupBy; hidden = new Set(); closeBucket(); });
+  function toggleSeries(id: string) {
+    const next = new Set(hidden);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    hidden = next;
+  }
   let chart = $state.raw<Chart<'bar'> | null>(null);
   let bucketTriggers: HTMLDivElement | undefined = $state();
-  const trend = $derived(buildTimeSeries(stats.data, range, stats.bucketMs ?? 0, stats.asOfMs ?? refreshedAt, stats.bucketStarts));
+  const trend = $derived(buildTimeSeries(stats.data, range, stats.bucketMs ?? 0, stats.asOfMs ?? refreshedAt, stats.bucketStarts, metric, hidden));
+  const axisMax = $derived(pageChart ? niceAxisMax(trend.maxTokens, metric) : trend.maxTokens);
+  const chartMax = $derived(axisMax > 0 ? axisMax : (metric === 'cost' ? 0.000001 : 1));
   const dayBuckets = $derived(['7d', '30d', 'week', 'month'].includes(range));
   const tickStarts = $derived(trend.buckets.length ? [
     trend.buckets[0].startMs, trend.buckets[Math.floor(trend.buckets.length / 2)].startMs,
@@ -40,12 +49,10 @@
     modelColors.get(id) ?? modelColors.get(OTHER_MODEL) ?? OTHER_COLOR;
   const data: ChartData<'bar'> = $derived({
     labels: trend.buckets.map(bucket => bucket.startMs),
-    datasets: trend.models.map(id => ({
+    datasets: trend.models.filter(id => !hidden.has(id)).map(id => ({
       label: modelLabel(id),
       data: trend.buckets.map(bucket => bucket.parts.find(part => part.id === id)?.tokens ?? 0),
-      ...(id === OTHER_MODEL ? { backgroundColor: OTHER_COLOR }
-        : id === 'unknown' ? { backgroundColor: UNKNOWN_COLOR }
-        : {}),
+      backgroundColor: seriesColor(id),
       borderWidth: 0, borderRadius: 0, inflateAmount: 0,
     })),
   });
@@ -54,7 +61,7 @@
     layout: { padding: 0 },
     scales: {
       x: { stacked: true, display: false, offset: true },
-      y: { stacked: true, display: false, min: 0, max: Math.max(1, trend.maxTokens) },
+      y: { stacked: true, display: false, min: 0, max: chartMax },
     },
     plugins: { legend: { display: false }, tooltip: { enabled: false, external: renderTooltip } },
   });
@@ -83,24 +90,27 @@
   const selectedBucket = $derived(trend.buckets.find(bucket => bucket.startMs === selectedBucketStart));
   $effect(() => { if (selectedBucket) tooltipBucket = selectedBucket; });
   function modelLabel(id: string): string {
-    return id === OTHER_MODEL ? t('ui.otherModels') : id === 'unknown' ? t('ui.unknownModel') : id;
+    return id === OTHER_MODEL ? t('ui.otherModels') : id === 'unknown' ? t('ui.unknownModel') : labelOf?.(id) ?? id;
   }
-  function timeLabel(startMs: number, full = false): string {
-    return new Intl.DateTimeFormat($locale ?? undefined, {
-      ...(full ? { month: '2-digit' as const, day: '2-digit' as const, timeZoneName: 'shortOffset' as const } : {}),
-      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-    }).format(startMs);
+  const unit = $derived(metric === 'cost' ? 'USD' : 'Token');
+  const emptyBucketLabel = $derived(t(metric === 'cost' ? 'page.chart.noCost' : 'ui.noCountedTokens'));
+  function bucketStatus(startMs: number) {
+    if (!pageChart || stats.asOfMs == null) return '';
+    const index = stats.bucketStarts?.indexOf(startMs) ?? -1;
+    const end = index >= 0 ? stats.bucketStarts?.[index + 1] ?? stats.bucketEndMs : undefined;
+    return startMs > stats.asOfMs ? t('page.chart.future')
+      : (end ?? startMs + (stats.bucketMs ?? 0)) > stats.asOfMs ? t('page.chart.current') : '';
   }
   function bucketDescription(bucket: TimeBucket): string {
     return `${bucketLabel(bucket.startMs)} · ${bucket.details.length
-      ? `${fullCount(bucket.total)} Token · ${bucket.details.map(part => `${modelLabel(part.id)} ${fullCount(part.tokens)}`).join(' · ')}`
-      : t('ui.noCountedTokens')}`;
+      ? `${fullCount(bucket.total)} ${unit} · ${bucket.details.map(part => `${modelLabel(part.id)} ${fullCount(part.tokens)}`).join(' · ')}`
+      : emptyBucketLabel}${bucketStatus(bucket.startMs) ? ` · ${bucketStatus(bucket.startMs)}` : ''}`;
   }
   function bucketLabel(startMs: number): string {
-    if (!stats.bucketStarts) return timeLabel(startMs, true);
+    if (!stats.bucketStarts) return formatBucketRange(startMs, undefined, $locale ?? undefined);
     const index = stats.bucketStarts.indexOf(startMs);
     const endMs = stats.bucketStarts[index + 1] ?? stats.bucketEndMs ?? stats.asOfMs ?? refreshedAt;
-    return `${timeLabel(startMs, true)} – ${timeLabel(endMs, true)}`;
+    return formatBucketRange(startMs, endMs, $locale ?? undefined);
   }
 
   function cancelClose() {
@@ -130,8 +140,16 @@
     cancelClose();
     tooltipMode = mode;
     const index = trend.buckets.findIndex(bucket => bucket.startMs === startMs);
-    if (!chart?.tooltip || index < 0) return;
-    // Use Chart.js's programmatic API for hover, keyboard and touch alike, including empty buckets.
+    if (index < 0) return;
+    const anchor = bucketTriggers?.children[index];
+    if (!(anchor instanceof HTMLElement)) return;
+    if (pageChart) {
+      tooltipAnchor = anchor;
+      selectedBucketStart = startMs;
+      tooltipBucket = trend.buckets[index];
+      return;
+    }
+    if (!chart?.tooltip) return;
     const position = chart.getDatasetMeta(0).data[index]?.getCenterPoint() ?? { x: 0, y: 0 };
     chart.tooltip.setActiveElements(chart.data.datasets.map((_, datasetIndex) => ({ datasetIndex, index })), position);
   }
@@ -150,9 +168,28 @@
 </script>
 
 <div class="relative flex min-h-0 min-w-0 h-full flex-col overflow-hidden" data-testid="token-stats-time-chart" data-bucket-ms={stats.bucketMs} data-presentation={presentation}>
-  <div class="min-h-0 min-w-0 flex-1 flex flex-col {pageChart ? 'overflow-hidden' : ''}" bind:clientWidth={plotWidth} data-testid="token-stats-chart-viewport">
+  <div class="min-h-0 min-w-0 flex-1 flex flex-col {pageChart ? 'overflow-hidden' : ''}" data-testid="token-stats-chart-viewport">
     <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div class="relative min-h-0 flex-1 border-b border-carbon-500">
+      <div class="flex min-h-0 flex-1">
+      {#if pageChart}
+        <div class="pointer-events-none flex w-16 shrink-0 flex-col justify-between pr-2 text-right font-mono text-2xs text-zinc-400" aria-hidden="true" data-testid="token-stats-page-y-axis">
+          {#if trend.maxTokens > 0}
+            {#each [1, 0.5, 0] as fraction}
+              {@const amount = axisMax * fraction}
+              <span>{formatAxisTick(amount, metric, formatCompactNumber)}</span>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+      <div class="relative min-h-0 min-w-0 flex-1 border-b border-carbon-500" bind:clientWidth={plotWidth}>
+        {#if pageChart && trend.maxTokens > 0}
+          <div class="pointer-events-none absolute inset-0 border-t border-carbon-600/60" aria-hidden="true">
+            <div class="absolute inset-x-0 top-1/2 border-t border-carbon-600/60"></div>
+          </div>
+        {/if}
+        {#if pageChart && metric === 'cost' && !trend.models.length}
+          <div class="pointer-events-none absolute inset-0 grid place-items-center text-xs text-zinc-400" data-testid="token-stats-chart-no-cost">{emptyBucketLabel}</div>
+        {/if}
         <div class="pointer-events-none absolute inset-y-0 z-10 {pageChart ? 'inset-x-0' : '-left-[6px] -right-[6px]'}">
           <BarChart {data} {options} plugins={chartPlugins} bind:chart aria-hidden="true" />
         </div>
@@ -161,6 +198,7 @@
           {#each trend.buckets as bucket, index (bucket.startMs)}
             <button type="button" aria-pressed={selectedBucketStart === bucket.startMs}
               aria-label={bucketDescription(bucket)} aria-describedby={selectedBucketStart === bucket.startMs ? tooltipId : undefined} data-token-stats-bucket-trigger
+              class:bucket-current={pageChart && !!bucketStatus(bucket.startMs)}
               class="flex min-w-0 flex-1 self-stretch flex-col justify-end transition-colors hover:bg-carbon-700/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-nexus-500 {selectedBucketStart === bucket.startMs ? 'bg-carbon-700/40' : ''}"
               onpointerenter={(event) => {
                 if (event.pointerType !== 'touch') showBucket(bucket.startMs, 'hover');
@@ -193,8 +231,9 @@
           {/each}
         </div>
       </div>
+      </div>
       {#if pageChart}
-        <div class="mt-2 grid shrink-0 font-mono text-xs leading-tight text-zinc-400" style:grid-template-columns={`repeat(${trend.buckets.length}, minmax(0, 1fr))`} aria-hidden="true" data-testid="token-stats-page-axis">
+        <div class="ml-16 mt-2 grid shrink-0 font-mono text-xs leading-tight text-zinc-400" style:grid-template-columns={`repeat(${trend.buckets.length}, minmax(0, 1fr))`} aria-hidden="true" data-testid="token-stats-page-axis">
           {#each trend.buckets as bucket, index (bucket.startMs)}
             <span class="w-max whitespace-nowrap {trend.buckets.length > 1 && index === 0 ? 'justify-self-start' : trend.buckets.length > 1 && index === trend.buckets.length - 1 ? 'justify-self-end' : 'justify-self-center'}">{showTick(index) ? pageTickLabels[index] : ''}</span>
           {/each}
@@ -213,9 +252,9 @@
     class="w-72 font-mono text-label"
     data-testid="token-stats-bucket-detail">
     {#if tooltipBucket}
-      <div class="border-b border-carbon-600 pb-2 text-zinc-400">{bucketLabel(tooltipBucket.startMs)}</div>
+      <div class="flex min-w-0 items-center justify-between gap-2 border-b border-carbon-600 pb-2 text-zinc-400"><span class="min-w-0 truncate">{bucketLabel(tooltipBucket.startMs)}</span>{#if bucketStatus(tooltipBucket.startMs)}<span class="shrink-0 text-2xs text-amber-300">{bucketStatus(tooltipBucket.startMs)}</span>{/if}</div>
       <div class="mt-2 flex items-baseline justify-between gap-3">
-        <span>Token</span><strong class="font-display text-sm text-zinc-50" title={fullCount(tooltipBucket.total)} aria-label={fullCount(tooltipBucket.total)}>{display(tooltipBucket.total)}</strong>
+        <span>{unit}</span><strong class="font-display text-sm text-zinc-50" title={fullCount(tooltipBucket.total)} aria-label={fullCount(tooltipBucket.total)}>{metric === 'cost' && !tooltipBucket.details.length ? '—' : display(tooltipBucket.total)}</strong>
       </div>
       <div class="mt-2 space-y-1.5">
         {#each tooltipBucket.details as part (part.id)}
@@ -227,17 +266,31 @@
             <strong class="shrink-0 font-normal text-zinc-50" title={fullCount(part.tokens)} aria-label={fullCount(part.tokens)}>{display(part.tokens)}</strong>
           </div>
         {:else}
-          <span class="text-zinc-400">{t('ui.noCountedTokens')}</span>
+          <span class="text-zinc-400">{emptyBucketLabel}</span>
         {/each}
       </div>
     {/if}
   </Tooltip.SharedContent>
   <div class="mt-2 flex shrink-0 flex-wrap gap-x-3 gap-y-1 font-mono {pageChart ? 'text-xs' : 'text-2xs'} text-zinc-300" data-testid="token-stats-chart-legend">
     {#each trend.models as id (id)}
+      {#if pageChart}
+        <button type="button" aria-pressed={!hidden.has(id)} onclick={() => toggleSeries(id)}
+          class="inline-flex min-w-0 items-center gap-1 rounded-sm px-1 py-1 focus-visible:outline focus-visible:outline-nexus-500"
+          class:series-hidden={hidden.has(id)} title={modelLabel(id)}>
+          <span class="h-2 w-2 shrink-0" style:background={seriesColor(id)} aria-hidden="true"></span>
+          <span class="min-w-0 break-all">{modelLabel(id)}</span>
+        </button>
+      {:else}
       <span class="inline-flex min-w-0 items-center gap-1" title={modelLabel(id)}>
         <span class="h-2 w-2 shrink-0" style:background={seriesColor(id)} aria-hidden="true"></span>
         <span class={pageChart ? 'min-w-0 break-all' : 'max-w-28 truncate'}>{modelLabel(id)}</span>
       </span>
+      {/if}
     {/each}
   </div>
 </div>
+
+<style>
+  .series-hidden { opacity: 0.55; text-decoration: line-through; }
+  .bucket-current { background-color: rgb(113 113 122 / 0.14); }
+</style>
