@@ -1,4 +1,5 @@
 import { AGY_MODEL_PREFIX, agyBindingId } from '../server/config';
+import { isAgyModelIconId } from '../server/icons';
 
 export const AGY_TARGET_PROTOCOLS = {
   chat_completions: 'Chat Completions',
@@ -14,6 +15,7 @@ export type AgyDestination = {
   label?: string;
   model: string;
   provider?: string;
+  icon?: string;
   contextWindow?: number;
   orchestratorPlanner?: boolean;
   orchestratorExecutor?: boolean;
@@ -166,6 +168,10 @@ export function changeCatalogModel(rows: readonly AgyBindingRow[], rowId: number
   });
 }
 
+export function changeRowIcon(rows: readonly AgyBindingRow[], rowId: number, icon: string | undefined) {
+  return updateRow(rows, rowId, row => ({ ...row, destination: { ...row.destination, icon: icon?.trim() || undefined } }));
+}
+
 export function changeManualModel(rows: readonly AgyBindingRow[], rowId: number, model: string) {
   return updateRow(rows, rowId, row => ({
     ...row, alias: automaticAlias(rows, row, model), manualDraft: { ...row.manualDraft, model },
@@ -228,19 +234,19 @@ export function patchRowDestination(rows: readonly AgyBindingRow[], rowId: numbe
 
 export function serializeBindings(rows: readonly AgyBindingRow[]): AgyModelBinding[] {
   return rows.map(row => {
-    const { label, provider, model, target, contextWindow, orchestratorPlanner, orchestratorExecutor } = row.destination;
+    const { label, provider, model, target, contextWindow, orchestratorPlanner, orchestratorExecutor, icon } = row.destination;
     const displayName = label?.trim() || row.catalogName;
     const providerId = row.manual ? undefined : provider?.trim();
     return {
       ...bindingIdentity(row), model: model.trim(), target: { ...target, id: target.id.trim() }, contextWindow,
       ...(displayName ? { label: displayName } : {}), ...(providerId ? { provider: providerId } : {}),
-      ...(orchestratorPlanner ? { orchestratorPlanner } : {}), ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
+      ...(icon ? { icon } : {}), ...(orchestratorPlanner ? { orchestratorPlanner } : {}), ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
     };
   });
 }
 
-export type AgyFieldName = 'source' | 'alias' | 'provider' | 'model' | 'contextWindow' | 'target' | 'protocol' | 'label';
-export type AgyFieldErrorKey = 'sourceRequired' | 'sourcePrefixInvalid' | 'aliasInvalid' | 'providerRequired' | 'modelRequired'
+export type AgyFieldName = 'source' | 'alias' | 'provider' | 'model' | 'contextWindow' | 'target' | 'protocol' | 'label' | 'icon';
+export type AgyFieldErrorKey = 'sourceRequired' | 'sourcePrefixInvalid' | 'aliasInvalid' | 'providerRequired' | 'modelRequired' | 'iconInvalid'
   | 'contextInvalid' | 'targetOnlyRequired' | 'invalidTarget' | 'protocolRequired' | 'labelInvalid' | 'clientIdConflict';
 type FieldErrors = Partial<Record<AgyFieldName, AgyFieldErrorKey>>;
 export type AgyBindingsValidation = {
@@ -274,6 +280,7 @@ export function validateBindings(rows: readonly AgyBindingRow[], { targets, targ
     }
     if (!target.protocol || !Object.hasOwn(AGY_TARGET_PROTOCOLS, target.protocol)) errors.protocol = 'protocolRequired';
     if ((label?.trim().length ?? 0) > AGY_MODEL_NAME_LIMIT) errors.label = 'labelInvalid';
+    if (row.destination.icon !== undefined && !isAgyModelIconId(row.destination.icon)) errors.icon = 'iconInvalid';
     const clientId = bindingClientId(row);
     if (clientId && !errors.source && !errors.alias) {
       const group = identities.get(clientId);
@@ -289,7 +296,7 @@ export function validateBindings(rows: readonly AgyBindingRow[], { targets, targ
   let firstError: AgyBindingsValidation['firstError'] = null;
   for (const [rowIndex, row] of rows.entries()) {
     const errors = byRowId[row.id];
-    if (errors.alias || errors.label || (contextInAdvanced(row) && errors.contextWindow)) advancedErrorRowIds.add(row.id);
+    if (errors.alias || errors.label || errors.icon || (contextInAdvanced(row) && errors.contextWindow)) advancedErrorRowIds.add(row.id);
     const first = Object.entries(errors)[0];
     if (!firstError && first) firstError = { rowIndex, rowId: row.id, field: first[0] as AgyFieldName, key: first[1] };
   }

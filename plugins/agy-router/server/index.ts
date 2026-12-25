@@ -3,6 +3,7 @@ import { DataAdmissionError, definePlugin, type DispatchRequestPreparationInput,
 import { ADAPTER_PLUGIN, CONVERSION_SERVICE_ID, CONVERSION_VERSION, type ConversionService, type EffectiveCapabilities } from '../../llm-protocol-adapter/contract';
 import manifest from '../manifest.json';
 import { AGY_MODEL_PREFIX, AGY_THINKING_LEVELS, agyBindingId, isAgyEffort, type AgyEffort } from './config';
+import { isAgyModelIconId, resolveAgyModelIconDetails, type AgyModelIconId } from './icons';
 import { prepareExternalRequest, type AgyTargetProtocol } from './protocol';
 
 const CATALOG = '/v1internal:fetchAvailableModels';
@@ -20,6 +21,7 @@ const ROUTING_FLAGS = new Set([
 interface Binding {
   source?: string;
   provider?: string;
+  icon?: AgyModelIconId;
   effortGroup: string;
   label: string;
   model: string;
@@ -45,6 +47,7 @@ function readBindings(value: unknown): Map<string, Binding> {
     const binding = object(item);
     const target = object(binding?.target);
     if (!binding || !target || !name(binding.model) ||
+        (binding.icon !== undefined && !isAgyModelIconId(binding.icon)) ||
         (binding.label !== undefined && !name(binding.label)) || (binding.provider !== undefined && !name(binding.provider)) ||
         (binding.orchestratorPlanner !== undefined && typeof binding.orchestratorPlanner !== 'boolean') ||
         (binding.orchestratorExecutor !== undefined && typeof binding.orchestratorExecutor !== 'boolean') ||
@@ -66,7 +69,7 @@ function readBindings(value: unknown): Map<string, Binding> {
     const effortGroup = replacement
       ? AGY_MODEL_PREFIX + '-replace-' + createHash('sha256').update(id).digest('hex').slice(0, 24)
       : id;
-    models.set(id, { source: replacement ? identity : undefined, provider: binding.provider, effortGroup,
+    models.set(id, { source: replacement ? identity : undefined, provider: binding.provider, icon: binding.icon, effortGroup,
       label: binding.label ?? identity, model: binding.model,
       orchestratorPlanner: binding.orchestratorPlanner, orchestratorExecutor: binding.orchestratorExecutor,
       contextWindow: binding.contextWindow, target: { id: target.id, type: target.type, protocol: target.protocol } });
@@ -145,7 +148,7 @@ function mergeModels(value: unknown, bindings: ReadonlyMap<string, Binding>, con
     const maxOutputTokens = profile?.outputLimit == null ? binding.contextWindow
       : Math.min(profile.outputLimit, profile.contextWindow ?? binding.contextWindow, binding.contextWindow);
     const description = {
-      displayName: binding.label, supportsImages: false, supportsThinking: false,
+      displayName: binding.label, iconDetails: resolveAgyModelIconDetails(binding), supportsImages: false, supportsThinking: false,
       maxTokens: binding.contextWindow, maxOutputTokens,
       quotaInfo: { remainingFraction: 1 },
     };

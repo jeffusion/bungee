@@ -16,9 +16,10 @@
   import PriceModelPicker from '@plugins/token-stats/ui/PriceModelPicker.svelte';
   import type { ModelsDevCatalogStatus, ModelsDevModelOption, ModelsDevModelPage, ModelsDevProviderSummary } from '@plugins/models-dev/contract';
   import { AGY_MODEL_PREFIX } from '../server/config';
+  import { AGY_MODEL_ICONS, AGY_MODEL_ICON_LIST, DEFAULT_AGY_MODEL_ICON, inferAgyModelIcon, resolveAgyModelIcon } from '../server/icons';
   import {
     AGY_MODEL_NAME_LIMIT as maxName, AGY_TARGET_PROTOCOLS, buildBindingPreview, changeCatalogModel,
-    changeCatalogProvider, changeManualModel, changeRowAlias, changeRowContextWindow, changeRowLabel,
+    changeCatalogProvider, changeManualModel, changeRowAlias, changeRowContextWindow, changeRowLabel, changeRowIcon,
     changeRowMode, changeRowSource, contextInAdvanced, createEmptyRow, createRowsFromBindings, hydrateCatalogRow,
     patchRowDestination, serializeBindings, toggleRowManual, validateBindings,
     type AgyBindingMode, type AgyBindingRow, type AgyFieldName, type AgyGatewayTarget, type AgyModelBinding, type AgyTargetProtocol,
@@ -34,7 +35,7 @@
 
   const componentId = $props.id();
   const protocolOptions = Object.entries(AGY_TARGET_PROTOCOLS).map(([value, label]) => ({ value, label }));
-  const t = (key: string) => $isLoading ? '' : getPluginText(`editor.${key}`, 'agy-router', $_);
+  const t = (key: string, values?: Record<string, string | number>) => $isLoading ? '' : getPluginText(`editor.${key}`, 'agy-router', (id, options) => $_(id, { ...options, values }));
   const modeOptions = $derived([{ value: 'add', label: t('addModel') }, { value: 'replace', label: t('replaceModel') }]);
   const sourceOptions = $derived([{ value: 'catalog', label: t('sourceCatalog') }, { value: 'manual', label: t('sourceManual') }]);
   let nextRowId = 0;
@@ -258,9 +259,12 @@
         {@const preview = buildBindingPreview(row, selectableTargets, { route: t('route'), service: t('service'),
           unavailable: targetsLoading ? ($isLoading ? '' : $_('common.loading')) : t(targetsError ? 'targetsError' : 'targetUnavailable') })}
         {@const modeTag = t(row.mode === 'add' ? 'modeAddTag' : 'modeReplaceTag')}
-        {@const advancedError = validation.advancedErrorRowIds.has(row.id) && !!(visibleError(row, 'alias') || visibleError(row, 'label') || (advancedContext && visibleError(row, 'contextWindow')))}
+        {@const advancedError = validation.advancedErrorRowIds.has(row.id) && !!(visibleError(row, 'alias') || visibleError(row, 'label') || visibleError(row, 'icon') || (advancedContext && visibleError(row, 'contextWindow')))}
         {@const expanded = advancedOpen[row.id] || advancedError}
-        {@const customized = (row.mode === 'add' && row.aliasCustomized) || row.labelCustomized || (advancedContext && row.contextCustomized)}
+        {@const customized = (row.mode === 'add' && row.aliasCustomized) || row.labelCustomized || Boolean(binding.icon) || (advancedContext && row.contextCustomized)}
+        {@const inferredIconId = inferAgyModelIcon({ provider: binding.provider, model: binding.model })}
+        {@const effectiveIcon = AGY_MODEL_ICONS[resolveAgyModelIcon(binding)]}
+        {@const iconOptions = [{ value: '', label: inferredIconId ? t('iconAutoMatched', { name: AGY_MODEL_ICONS[inferredIconId].label }) : t('iconAutoDefault', { name: AGY_MODEL_ICONS[DEFAULT_AGY_MODEL_ICON].label }) }, ...AGY_MODEL_ICON_LIST.map(item => ({ value: item.id, label: item.label }))]}
         {@const isExpanded = expandedRowId === row.id}
         {@const rowError = (Object.keys(validation.byRowId[row.id] ?? {}) as AgyFieldName[])
           .map(field => visibleError(row, field)).find(Boolean)}
@@ -272,6 +276,7 @@
               onclick={() => toggleRow(row.id)} class="min-w-0 basis-full text-left cursor-pointer focus-visible:outline focus-visible:outline-nexus-500 sm:flex-1 sm:basis-0">
               <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                 <span class="shrink-0 border border-carbon-500 bg-carbon-950 px-1.5 py-0.5 font-mono text-label text-zinc-300">{modeTag}</span>
+                <img src={effectiveIcon.iconDetails.darkUri} alt="" class="h-4 w-4 shrink-0" />
                 <span class="min-w-0 max-w-full truncate font-mono text-sm font-medium text-zinc-100" title={clientId}>{clientId}</span>
                 {#if displayName && displayName !== clientId}
                   <span class="min-w-0 max-w-full truncate text-sm text-zinc-400" title={displayName}>· {displayName}</span>
@@ -441,6 +446,17 @@
                     {#if expanded}
                       {@const labelError = visibleError(row, 'label')}
                       <div class="mt-2 grid gap-3 {row.mode === 'add' || advancedContext ? 'sm:grid-cols-2' : ''}">
+                        <div class="min-w-0 space-y-1.5">
+                          <Label class="block" for={`${id}-icon`}>{t('icon')}</Label>
+                          <div class="flex min-w-0 items-center gap-2">
+                            <span class="inline-flex h-control-md w-control-md shrink-0 items-center justify-center border border-carbon-500 bg-carbon-900" aria-hidden="true"><img src={effectiveIcon.iconDetails.darkUri} alt="" class="h-4 w-4" /></span>
+                            <BSelect id={`${id}-icon`} searchable searchLabels={{ empty: t('noOptions') }} ariaLabel={t('icon')} value={binding.icon ?? ''} options={iconOptions}
+                              status={visibleError(row, 'icon') ? 'error' : undefined}
+                              onchange={icon => publish(changeRowIcon(rows, row.id, String(icon) || undefined), row.id, 'icon')} />
+                          </div>
+                          <p id={`${id}-icon-hint`} class="text-sm text-zinc-400">{t('iconHint')}</p>
+                          {@render fieldError('icon')}
+                        </div>
                         {#if row.mode === 'add'}
                           {@const error = visibleError(row, 'alias')}
                           <div class="min-w-0 space-y-1.5">

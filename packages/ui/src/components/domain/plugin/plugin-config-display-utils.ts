@@ -70,6 +70,7 @@ export interface ConfigDisplayRow {
   secondary?: string;
   detail?: string;
   badges?: string[];
+  iconUri?: string;
 }
 
 export interface StructuredDisplayResult {
@@ -93,7 +94,7 @@ function buildDisplayRows(value: unknown, limit: number, map: (item: unknown, in
 }
 
 export function buildAgyModelDisplayRows(value: unknown, {
-  resolveClientId, displayTarget, protocolLabel, modeLabel, roleLabels, invalidLabel, limit = DEFAULT_CONFIG_PREVIEW_LIMIT,
+  resolveClientId, displayTarget, protocolLabel, modeLabel, roleLabels, invalidLabel, resolveIconUri, limit = DEFAULT_CONFIG_PREVIEW_LIMIT,
 }: {
   resolveClientId: (binding: { alias?: string; source?: string }) => string;
   displayTarget: (target: DisplayTarget) => string;
@@ -101,6 +102,7 @@ export function buildAgyModelDisplayRows(value: unknown, {
   modeLabel: (mode: 'add' | 'replace') => string;
   roleLabels: { planner: string; executor: string };
   invalidLabel: string;
+  resolveIconUri?: (binding: { icon?: string; provider?: string; model: string }) => string;
   limit?: number;
 }): StructuredDisplayResult | null {
   return buildDisplayRows(value, limit, binding => {
@@ -119,6 +121,7 @@ export function buildAgyModelDisplayRows(value: unknown, {
       primary,
       secondary: secondary && secondary !== primary ? secondary : undefined,
       detail: detail.filter(Boolean).join(' · '),
+      ...(resolveIconUri ? { iconUri: resolveIconUri({ icon: typeof binding.icon === 'string' ? binding.icon : undefined, provider: typeof binding.provider === 'string' ? binding.provider : undefined, model: binding.model }) } : {}),
       badges: [
         ...(binding.orchestratorPlanner === true ? [roleLabels.planner] : []),
         ...(binding.orchestratorExecutor === true ? [roleLabels.executor] : []),

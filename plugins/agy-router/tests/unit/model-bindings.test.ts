@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildBindingPreview, changeCatalogModel, changeCatalogProvider, changeManualModel, changeRowAlias, changeRowContextWindow,
-  changeRowMode, createEmptyRow, createRowsFromBindings, deriveAlias, hydrateCatalogRow, serializeBindings, toggleRowManual,
+  changeRowIcon, changeRowMode, createEmptyRow, createRowsFromBindings, deriveAlias, hydrateCatalogRow, serializeBindings, toggleRowManual,
   validateBindings, type AgyModelBinding,
 } from '../../ui/model-bindings';
 
@@ -76,6 +76,18 @@ describe('AGY model binding drafts', () => {
     expect(validateBindings(rows, { ...context, excludeRouteId: 'entry' }).firstError)
       .toMatchObject({ field: 'target', key: 'invalidTarget' });
     expect(validateBindings(rowsFrom(catalogModel), { ...validationContext, excludeRouteId: 'service-id' }).firstError).toBeNull();
+  });
+
+  test('supports explicit icons and validates invalid icon values', () => {
+    let rows = rowsFrom(catalogModel);
+    rows = changeRowIcon(rows, 0, 'openai');
+    expect(serializeBindings(rows)[0].icon).toBe('openai');
+    rows = changeRowIcon(rows, 0, undefined);
+    expect(serializeBindings(rows)[0].icon).toBeUndefined();
+    rows = changeRowIcon(rows, 0, 'invalid');
+    const result = validateBindings(rows, validationContext);
+    expect(result.byRowId[0].icon).toBe('iconInvalid');
+    expect(result.advancedErrorRowIds.has(0)).toBe(true);
   });
 
   test('reports field errors and every duplicated identity without exposing an unavailable target ID', () => {
