@@ -1,26 +1,58 @@
 <!--
   MetricBar — Compact horizontal allocation bar with leading label and
-  trailing value. Used for things like load, utilisation, capacity.
-  Colour automatically shifts (emerald → amber → red) when the value
-  crosses warn/danger thresholds; pass an explicit `tone` to override.
+  trailing value. Used for load, utilisation, capacity and segmented breakdowns.
+  Colour automatically shifts (ok → warn → danger) when the value crosses
+  warn/danger thresholds; pass an explicit `tone` to override.
 -->
 <script lang="ts">
   type Tone = 'ok' | 'warn' | 'danger' | 'accent' | 'neutral';
-  let { label = 'LOAD', value = 0, max = 100, valueLabel = '', valueTitle = '', tone = 'auto', warnAt = 70,
-    dangerAt = 90, headless = false, class: extraClass = '', segments = [] }:
-    { label?: string; value?: number; max?: number; valueLabel?: string; valueTitle?: string; tone?: 'auto' | Tone;
-      warnAt?: number; dangerAt?: number; headless?: boolean; class?: string;
-      segments?: { value: number; tone: Tone; label: string }[] } = $props();
+  type Segment = {
+    value: number;
+    tone: Tone;
+    label: string;
+    valueLabel?: string;
+  };
+
+  let {
+    label = 'LOAD',
+    value = 0,
+    max = 100,
+    valueLabel = '',
+    valueTitle = '',
+    tone = 'auto',
+    warnAt = 70,
+    dangerAt = 90,
+    headless = false,
+    size = 'sm',
+    class: extraClass = '',
+    segments = [],
+  }: {
+    label?: string;
+    value?: number;
+    max?: number;
+    valueLabel?: string;
+    valueTitle?: string;
+    tone?: 'auto' | Tone;
+    warnAt?: number;
+    dangerAt?: number;
+    headless?: boolean;
+    size?: 'sm' | 'md';
+    class?: string;
+    segments?: Segment[];
+  } = $props();
+
   const percent = $derived(max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0);
   const text = $derived(valueLabel || `${percent.toFixed(0)}%`);
-  const resolvedTone = $derived(tone !== 'auto' ? tone : percent >= dangerAt ? 'danger' : percent >= warnAt ? 'warn' : 'ok');
-  const portions = $derived.by(() => {
-    let used = 0;
-    return segments.map(segment => {
-      const width = max > 0 ? Math.max(0, Math.min(100 - used, segment.value / max * 100)) : 0;
-      const portion = { ...segment, left: used, width }; used += width; return portion;
-    });
-  });
+  const resolvedTone = $derived(
+    tone !== 'auto' ? tone : percent >= dangerAt ? 'danger' : percent >= warnAt ? 'warn' : 'ok',
+  );
+  const activeSegments = $derived(
+    segments.filter(segment => Number.isFinite(segment.value) && segment.value > 0),
+  );
+  const segmentTotal = $derived(activeSegments.reduce((sum, segment) => sum + segment.value, 0));
+  const segmentFillPercent = $derived(
+    max > 0 ? Math.max(0, Math.min(100, (segmentTotal / max) * 100)) : 0,
+  );
 
   const fillCls = {
     ok: 'metric-bar-fill-ok',
@@ -41,17 +73,36 @@
 
 <div class="metric-bar {extraClass}">
   {#if !headless}
-  <div class="metric-bar-head">
-    <span class="metric-bar-label" title={label}>{label}</span>
-    <span class="metric-bar-value {textCls[resolvedTone]}" title={valueTitle || undefined}>{text}</span>
-  </div>
+    <div class="metric-bar-head">
+      <span class="metric-bar-label" title={label}>{label}</span>
+      <span class="metric-bar-value {textCls[resolvedTone]}" title={valueTitle || undefined}>{text}</span>
+    </div>
   {/if}
-  <div class="metric-bar-track" role="meter" aria-label={label} aria-valuemin="0" aria-valuemax={max} aria-valuenow={Math.max(0, Math.min(max, value))} aria-valuetext={text}>
-    {#if portions.length}
-      {#each portions as segment}
-        <div class="metric-bar-fill {fillCls[segment.tone]}" style:left="{segment.left}%" style:width="{segment.width}%" title="{segment.label}: {segment.value}"></div>
-      {/each}
-    {:else}<div class="metric-bar-fill {fillCls[resolvedTone]}" style:width="{percent}%"></div>{/if}
+  <div
+    class="metric-bar-track"
+    class:metric-bar-track-md={size === 'md'}
+    role="meter"
+    aria-label={label}
+    aria-valuemin="0"
+    aria-valuemax={max}
+    aria-valuenow={Math.max(0, Math.min(max, value))}
+    aria-valuetext={text}
+  >
+    {#if segments.length}
+      {#if activeSegments.length && segmentFillPercent > 0}
+        <div class="metric-bar-segments" style:width="{segmentFillPercent}%">
+          {#each activeSegments as segment}
+            <div
+              class="metric-bar-segment {fillCls[segment.tone]}"
+              style:flex="{segment.value} 1 0%"
+              title="{segment.label}: {segment.valueLabel ?? segment.value}"
+            ></div>
+          {/each}
+        </div>
+      {/if}
+    {:else if percent > 0}
+      <div class="metric-bar-fill {fillCls[resolvedTone]}" style:width="{percent}%"></div>
+    {/if}
   </div>
 </div>
 
@@ -76,7 +127,10 @@
     letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--nx-text-dim);
-    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .metric-bar-value {
@@ -91,21 +145,44 @@
 
   .metric-bar-track {
     position: relative;
-    height: 8px;
+    height: 10px;
     overflow: hidden;
     border: 1px solid var(--nx-edge-strong);
-    background:
-      var(--nx-bg),
-      repeating-linear-gradient(135deg, rgb(55 61 74 / 0.15) 0 6px, transparent 6px 12px);
+    background-color: var(--nx-bg);
+    background-image: repeating-linear-gradient(
+      -45deg,
+      rgb(55 61 74 / 0.22) 0 5px,
+      transparent 5px 10px
+    );
   }
 
-  .metric-bar-fill {
+  .metric-bar-track-md {
+    height: 12px;
+  }
+
+  .metric-bar-fill,
+  .metric-bar-segments {
     position: absolute;
     inset-block: 0;
     left: 0;
-    width: 0;
-    min-width: 0;
-    background-size: 12px 12px, 100% 100%;
+    min-width: 2px;
+    max-width: 100%;
+    transition: width 150ms ease-out;
+  }
+
+  .metric-bar-segments {
+    display: flex;
+    overflow: hidden;
+  }
+
+  .metric-bar-segment {
+    height: 100%;
+    min-width: 2px;
+    box-sizing: border-box;
+  }
+
+  .metric-bar-segment + .metric-bar-segment {
+    border-left: 1px solid var(--nx-bg);
   }
 
   .metric-bar-fill-ok {
@@ -114,13 +191,13 @@
 
   .metric-bar-fill-warn {
     background-image:
-      repeating-linear-gradient(45deg, rgb(0 0 0 / 0.1) 0 4px, transparent 4px 8px),
+      repeating-linear-gradient(-45deg, rgb(0 0 0 / 0.14) 0 4px, transparent 4px 8px),
       linear-gradient(90deg, var(--nx-warn), var(--nx-warn));
   }
 
   .metric-bar-fill-danger {
     background-image:
-      repeating-linear-gradient(45deg, rgb(0 0 0 / 0.12) 0 4px, transparent 4px 8px),
+      repeating-linear-gradient(-45deg, rgb(0 0 0 / 0.16) 0 4px, transparent 4px 8px),
       linear-gradient(90deg, var(--nx-danger), var(--nx-danger));
   }
 
@@ -130,5 +207,12 @@
 
   .metric-bar-fill-neutral {
     background: var(--nx-text-mute);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .metric-bar-fill,
+    .metric-bar-segments {
+      transition: none;
+    }
   }
 </style>

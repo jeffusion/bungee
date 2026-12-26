@@ -212,7 +212,7 @@ top-of-file comment. Read the source — it's the spec.
 | `StatusDot`      | Tiny luminous indicator (ok/warn/danger/idle/accent)      | Anywhere status needs a glance                      |
 | `StatusBadge`    | Outlined pill (active/standby/online/fault/muted/info)    | Top-right of panel headers, list rows, KPI footers  |
 | `SectionDivider` | Two thin rules + `// LABEL` between them                  | Logical region break inside a long page             |
-| `MetricBar`      | Horizontal progress bar with label + value + auto-tone    | Load / utilisation / capacity rows                  |
+| `MetricBar`      | Horizontal progress bar with recessed diagonal track, auto-tone &amp; segmented mode | Load / utilisation / capacity / breakdown rows      |
 | `SegmentedControl` | Radio group with a recessed carbon track, 2px inset, neutral raised keycaps and a 4px orange indicator; optional `count` and `leading` snippet (replaces the indicator) | `md` (default) for toolbars and ranges; `sm` for dense forms and sidebar filters |
 | `HudClock`       | Display-style clock for the top bar                       | Top bar only (don't duplicate elsewhere)            |
 | `SystemAlertBar` | Full-width attention strip with action                    | Bottom of a page; maintenance notices               |

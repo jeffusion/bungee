@@ -862,7 +862,7 @@ const bSelectOptions = [
           <MetricBar label="GPU Util" value={91} valueLabel="91%" tone="danger" />
           <MetricBar label="Network" value={64} valueLabel="64%" tone="accent" />
         </div>
-        <p class="mt-4 font-mono text-2xs uppercase tracking-command text-zinc-500">// flat normal tones · low-contrast hazard stripes only for warn/danger · auto-threshold available</p>
+        <p class="mt-4 font-mono text-2xs uppercase tracking-command text-zinc-500">// flat normal tones · low-contrast hazard stripes only for warn/danger · recessed diagonal track · auto-threshold available</p>
       </PanelCard>
 
       <!-- Loading Indicators -->
