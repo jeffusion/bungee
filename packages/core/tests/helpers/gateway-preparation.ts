@@ -34,7 +34,7 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
     host.release(payload.requestId,worker);return null;
   }if(operation==='inspect'){
     if(payload.routeId===options.deniedRoute)throw new DataAdmissionError(403,'scope_denied');
-    return {policyVersion:1,requirements:options.wsBudget?{fixture:{request:'json-if-present'}}:{}};
+    return {policyVersion:1,principal,stripCarriers:[],requirements:options.wsBudget?{fixture:{request:'json-if-present'}}:{}};
   }if(operation==='authorize')return {policyVersion:1};return {version:1,principal,snapshots:{fixture:{}}};}});
   const annotationHooks=createPluginHooks();
   annotationHooks.onBeforeRequest.tap('fixture.annotations',context=>{options.onAnnotations?.(context);return context;});
@@ -56,7 +56,7 @@ export function gatewayPreparationFixture(options:{prepare:(input:DispatchReques
   const secret=generateWorkerTransportSecret();
   const request=(signal?:AbortSignal)=>{
     const source=new Request('http://client/entry/responses',{method:'POST',headers:{'content-type':'application/json',...(options.credential?{authorization:options.credential}:{})},body:JSON.stringify({model:'main-model',input:'hello'}),signal});
-    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:randomUUID(),principal}),body:source.body,signal});
+    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:randomUUID(),...(options.admissionHost?.authenticate(source) ?? {principal})}),body:source.body,signal});
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');return restored.request;
   };
   return {calls,operations,budgets,settlements,runtimeState,get prepares(){return prepares;},get dispatches(){return dispatches;},

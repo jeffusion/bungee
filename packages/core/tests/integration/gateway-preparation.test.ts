@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {afterAll,expect,test} from 'bun:test';
 import { requestLogWriter } from '../helpers/request-log';
 import {createDataPlaneRuntime} from '../helpers/data-plane-runtime';
@@ -78,15 +79,18 @@ test('reuse follows authorization and actual credential identity, and skips mode
   }});
   try{const response=await env.send();await response.text();expect(response.status).toBe(200);expect(reuseCount).toBe(1);expect(env.calls).toHaveLength(1);expect(env.budgets).toHaveLength(1);const settlement=env.settlements.find(value=>value.sent);if(!settlement)throw Error('missing sent settlement');expect(env.budgets[0].requestId).toBe(settlement.requestId);}finally{await env.close();}
 });
+const {DataAdmissionHost}=await import('../../src/data-admission/host');
 test('client account metadata cannot establish a credential scope; null scope is explicit to the reuse consumer',async()=>{
   const headers=new Headers({authorization:'Bearer credential','account-id':'untrusted'});
   const first=auxiliaryCredentialIdentity(headers,'m','up');headers.set('account-id','other');expect(auxiliaryCredentialIdentity(headers,'m','up')).toEqual(first);
   expect(auxiliaryCredentialIdentity(new Headers({'account-id':'attacker'}),'m','up').scope).toBeNull();
-  let reuse=0;const env=gatewayPreparationFixture({prepare:async input=>{
+  const host=new DataAdmissionHost({authorizeWorker:()=> 'active',catalogHash:()=> 'test-catalog'});
+  await host.publish({version:1,plugins:[]});
+  let reuse=0;const env=gatewayPreparationFixture({admissionHost:host,prepare:async input=>{
     const result=await input.executeAuxiliary({...auxiliary,reuse:async identity=>{reuse++;expect(identity.scope).toBeNull();return undefined;}});
     expect(result.kind).toBe('response');if(result.kind==='response'){await result.bodyHandle.json();await result.completion;result.dispose();}return {};
   }});
-  try{await (await env.send()).text();expect(reuse).toBe(1);expect(env.calls).toHaveLength(2);}finally{await env.close();}
+  try{await (await env.send()).text();expect(reuse).toBe(1);expect(env.calls).toHaveLength(2);}finally{await env.close();host.dispose();}
 });
 test('internal auxiliary recursion is rejected without executing any provider',async()=>{
   const env=gatewayPreparationFixture({prepare:async()=>({})});
@@ -237,10 +241,11 @@ test.each([undefined,'websocket'] as const)('only the client entry writes logs w
   }finally{await env.close();}
 });
 
-const {DataAdmissionHost}=await import('../../src/data-admission/host');
 const {createIngress:accessIngress}=await import('../../../../plugins/key-access/server/policy');
 const accessCatalogHash='a'.repeat(64);
-const accessPolicy=(routes:string[],models:string[]|null)=>({protectedRouteIds:['entry','final','aux'],byKey:{key:{routes,models}},credentials:[{id:'key',domain:'data',name:'fixture',prefix:'fixture',digest:'a'.repeat(64),createdAt:1,expiresAt:null,revokedAt:null,credentialVersion:1}]});
+const accessKey=`bng_data_${'P'.repeat(43)}`;
+const accessCredential=`Bearer ${accessKey}`;
+const accessPolicy=(routes:string[],models:string[]|null)=>({protectedRouteIds:['entry','final','aux'],byKey:{key:{routes,models}},credentials:[{id:'key',domain:'data',name:'fixture',prefix:'fixture',digest:createHash('sha256').update(accessKey).digest('hex'),createdAt:1,expiresAt:null,revokedAt:null,credentialVersion:1}]});
 async function actualAccessHost(routes:string[],models:string[]|null){
   const host=new DataAdmissionHost({authorizeWorker:()=> 'active',catalogHash:()=>accessCatalogHash,loadPlugin:async()=>({createIngress:accessIngress})});
   await host.publish({version:1,plugins:[{name:'key-access',entry:'access',catalogHash:accessCatalogHash,policy:accessPolicy(routes,models) as any}],routeRequirements:[{plugin:'key-access',routeIds:['entry','final','aux']}]});
@@ -252,7 +257,7 @@ for(const [name,routes,models,dispatchModel] of [
   ['mapped final model',['entry','final','aux'],['main-model','relay-model'],'mapped-model'],
 ] as const)test(`real host access policy denies ${name} before preparation or any model call`,async()=>{
   const host=await actualAccessHost([...routes],models?[...models]:null);
-  const env=gatewayPreparationFixture({admissionHost:host,dispatchModel,prepare:async input=>{await input.executeAuxiliary(auxiliary);return {};}});
+  const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,dispatchModel,prepare:async input=>{await input.executeAuxiliary(auxiliary);return {};}});
   try{const response=await env.send();expect(response.status).toBe(403);await response.text();expect(env.prepares).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);
     expect(env.operations.some(row=>row.operation==='authorize')).toBe(true);
     expect(env.operations.some(row=>['preview','admit'].includes(row.operation))).toBe(false);
@@ -263,7 +268,7 @@ for(const [name,routes,models] of [
   ['actual relay model',['entry','final','aux'],['main-model']],
 ] as const)test(`real host denies ${name} before reuse callback and all wire calls`,async()=>{
   const host=await actualAccessHost([...routes],models?[...models]:null);let reused=0;
-  const env=gatewayPreparationFixture({admissionHost:host,credential:'Bearer fixture',prepare:async input=>{
+  const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,prepare:async input=>{
     await input.executeAuxiliary({...auxiliary,reuse:async()=>{reused++;return 'cached';}});return {};
   }});
   try{const response=await env.send();expect(response.status).toBe(403);await response.text();expect(env.prepares).toBe(1);expect(reused).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);
@@ -271,7 +276,7 @@ for(const [name,routes,models] of [
 });
 test('reuse rechecks real access policy after credential selection and cannot use a revoked cached target',async()=>{
   const host=await actualAccessHost(['entry','final','aux'],null);let reused=0,auxiliaryInspections=0;
-  const env=gatewayPreparationFixture({admissionHost:host,credential:'Bearer fixture',onInspection:async target=>{
+  const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,onInspection:async target=>{
     if(target.routeId==='aux' && ++auxiliaryInspections===2)await host.publish({version:2,plugins:[{name:'key-access',entry:'access',catalogHash:accessCatalogHash,policy:accessPolicy(['entry','final'],null) as any}],routeRequirements:[{plugin:'key-access',routeIds:['entry','final','aux']}]});
   },prepare:async input=>{
     await input.executeAuxiliary({...auxiliary,reuse:async()=>{reused++;return 'cached';}});return {};

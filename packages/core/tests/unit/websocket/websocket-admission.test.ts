@@ -86,7 +86,7 @@ test('inspection propagates access denial without planning or granting',async()=
 test('access-only inspection authorizes the resolved model at the inspected version without budget or grant',async()=>{
   const calls:{operation:string;payload:any}[]=[];
   setWorkerAdmissionSession({admission:async(operation,payload)=>{
-    calls.push({operation,payload});return operation==='inspect'?{policyVersion:7,requirements:{}}:{policyVersion:7};
+    calls.push({operation,payload});return operation==='inspect'?{policyVersion:7,principal:base.principal,stripCarriers:[],requirements:{}}:{policyVersion:7};
   }});
   const admission=new WorkerRequestAdmission([{pluginName:'model',resolveAdmissionModel:()=> 'mapped-model',prepareAdmissionAttempt:async()=>{throw Error('budget must not run');}}],base,async()=>{throw Error('budget RPC must not run');});
   await admission.inspect({...input,model:'client-model'},new AbortController().signal);

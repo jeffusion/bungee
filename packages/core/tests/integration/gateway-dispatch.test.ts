@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import { createRuntimeStateStore } from '../../src/worker/state/runtime-state';
 const runtimeState = createRuntimeStateStore();
 import { afterAll as afterDataPlaneTests } from 'bun:test';
@@ -62,11 +63,15 @@ test('dispatch annotations cross route, service and replacement upstream context
 });
 test('key admission checks and pins both protected route scopes without a second plan',()=>{
   const ingress=createIngress();const principal={domain:'data',keyId:'k',credentialVersion:1};
-  const publication:any={protectedRouteIds:['entry','target'],byKey:{k:{routes:['entry'],models:null}},credentials:[{...principal,id:'k',digest:'0'.repeat(64),expiresAt:null,revokedAt:null}]};
+  const credential=`bng_data_${'D'.repeat(43)}`;
+  const request=new Request('http://up/responses',{headers:{authorization:`Bearer ${credential}`}});
+  const publication:any={protectedRouteIds:['entry','target'],byKey:{k:{routes:['entry'],models:null}},credentials:[{...principal,id:'k',digest:createHash('sha256').update(credential).digest('hex'),expiresAt:null,revokedAt:null}]};
   const target:any={requestId:'r',attemptId:'a',entryRouteId:'entry',routeId:'target',serviceId:null,upstreamId:'u',url:'http://up/responses',model:'m',now:1,principal};
   expect(ingress.plan(target,publication,null).denial?.status).toBe(403);
   publication.byKey.k.routes.push('target');const plan=ingress.plan(target,publication,null);expect(plan.denial).toBeUndefined();expect(ingress.beforeAttempt!({...target,entryRouteId:'other'},plan.snapshot!)).toMatchObject({status:403});
-  publication.protectedRouteIds=['entry'];expect(ingress.resolveIdentity!(target,publication)).toEqual(principal);
+  publication.protectedRouteIds=['entry'];
+  const authentication=ingress.authenticate!(request,publication,1);
+  expect(ingress.resolveIdentity!({...target,...authentication},publication)).toEqual(principal);
   expect(()=>ingress.resolveIdentity!({...target,principal:ANONYMOUS_PRINCIPAL},publication)).toThrow('unauthorized');
 });
 

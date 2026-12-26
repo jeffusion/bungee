@@ -35,7 +35,7 @@ async function setup(endpoints:any[], bindModels=true, logging?:RequestLoggerDep
   }};
   const transportSecret=authenticated || logging ? generateWorkerTransportSecret() : undefined;
   if(logging && !authenticated)setWorkerAdmissionSession({async admission(operation){
-    if(operation==='inspect')return {policyVersion:1,requirements:{}};
+    if(operation==='inspect')return {policyVersion:1,principal:ANONYMOUS_PRINCIPAL,stripCarriers:[],requirements:{}};
     if(operation==='authorize')return {policyVersion:1};
     if(operation==='preview' || operation==='admit')return {version:1,principal:ANONYMOUS_PRINCIPAL,snapshots:{}};
     if(operation==='release')return null;
@@ -104,7 +104,7 @@ test('hosted WS log observation deadline loses only its generation while the nex
   let checks=0;
   setWorkerAdmissionSession({
     async admission(operation){
-      if(operation==='inspect')return {policyVersion:1,requirements:{}};
+      if(operation==='inspect')return {policyVersion:1,principal:ANONYMOUS_PRINCIPAL,stripCarriers:[],requirements:{}};
       if(operation==='authorize')return {policyVersion:1};
       if(operation==='preview' || operation==='admit')return {version:1,principal:ANONYMOUS_PRINCIPAL,snapshots:{}};
       if(operation==='release')return null;
@@ -530,7 +530,7 @@ test('authenticated WS resolves opaque cross-model history only through an opted
   const diagnostics=spyOn(console,'error').mockImplementation(()=>{});
   const principal={domain:'data',keyId:'fixture',credentialVersion:1};
   setWorkerAdmissionSession({async admission(operation,payload){
-    if(operation==='inspect')return {policyVersion:1,requirements:{}};
+    if(operation==='inspect')return {policyVersion:1,principal,stripCarriers:[],requirements:{}};
     if(operation==='authorize')return {policyVersion:1};
     if(operation==='preview' || operation==='admit')return {version:1,principal,snapshots:{}};
     if(operation==='release')return null;
@@ -976,7 +976,7 @@ for (const mode of ['native-reference', 'full-input'] as const) test(`upstream l
       expect((await env.terminal()).at(-1)).toMatchObject({type: 'response.completed', response});
       expect(env.bridge.stats.connections).toBe(2);
       setWorkerAdmissionSession({async admission(operation) {
-        if (operation === 'inspect') return {policyVersion: 1, requirements: {}};
+        if (operation === 'inspect') return {policyVersion: 1, principal: ANONYMOUS_PRINCIPAL, stripCarriers: [], requirements: {}};
         if (operation === 'authorize') return {policyVersion: 1};
         if (operation === 'release') return null;
         if (operation === 'admit') { entered = true; await gate.promise; }

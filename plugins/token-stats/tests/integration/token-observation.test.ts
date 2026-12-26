@@ -8,6 +8,7 @@ type StatsTestStorage = ReturnType<typeof withTokenStatsMetering<InstanceType<ty
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +23,10 @@ const { handleRequest } = await import('../../../../packages/core/src/worker/req
 import TokenStatsPlugin from '../../server/index';
 const { createControl } = await import('../../server/control');
 const { TokenStatsRepository } = await import('../../server/repository');
-import { startAnonymousAdmission } from '../../../../packages/core/tests/helpers/anonymous-admission';
+import { DataAdmissionHost } from '../../../../packages/core/src/data-admission/host';
+import { createDataAdmissionRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH } from '../../../../packages/core/src/data-admission/rpc';
+import { setWorkerAdmissionSession } from '../../../../packages/core/src/data-admission/worker';
+import { createIngress as accessIngress } from '../../../key-access/server/policy';
 import { TEST_WORKER_TRANSPORT_SECRET } from '../../../../packages/core/tests/fixtures/config-worker-private-transport';
 const { restoreWorkerTransportRequest, signDataIdentity, INTERNAL_DATA_IDENTITY_HEADER, INTERNAL_DATA_IDENTITY_MAC_HEADER, INTERNAL_TRANSPORT_TOKEN_HEADER, INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER } = await import('../../../../packages/core/src/config-worker/private-transport');
 import { STATEFUL_INTEGRATION_TEST_TIMEOUT_MS } from '../../../../packages/core/tests/helpers/test-budgets';
@@ -198,17 +202,28 @@ describe('Token Stats SQLite metering integration', () => {
     await waitForRequestEnd(fixture.observations,1);
     expect(fixture.db.query('SELECT key_id FROM token_stats_attempts').all()).toEqual([{key_id:null}]);
     expect(fixture.observations.every(event => event.keyId === null)).toBe(true);
-    const stopAdmission = await startAnonymousAdmission();
+    const key = `bng_data_${'S'.repeat(43)}`;
+    const catalogHash = 'test-catalog';
+    const host = new DataAdmissionHost({authorizeWorker:()=> 'active',catalogHash:()=>catalogHash,loadPlugin:async()=>({createIngress:accessIngress})});
+    await host.publish({version:1,plugins:[{name:'key-access',entry:'access',catalogHash,policy:{
+      protectedRouteIds:['token-stats-route'],byKey:{},credentials:[{id:'trusted-key',domain:'data',
+        digest:createHash('sha256').update(key).digest('hex'),credentialVersion:1,expiresAt:null,revokedAt:null}],
+    }}]});
+    const worker={role:'worker' as const,master_generation:crypto.randomUUID(),process_instance_id:crypto.randomUUID(),boot_nonce:crypto.randomUUID(),worker_slot:0};
+    const ingress={role:'ingress' as const,process_instance_id:crypto.randomUUID(),boot_nonce:crypto.randomUUID()};
+    const rpc=Bun.serve({hostname:'127.0.0.1',port:0,fetch:createDataAdmissionRpcServer({host,transportSecret:TEST_WORKER_TRANSPORT_SECRET,identity:ingress,authorizeWorker:()=> 'active'})});
+    setWorkerAdmissionSession({admission:createSignedWorkerRpcClient({transportSecret:TEST_WORKER_TRANSPORT_SECRET,worker,expectedServer:ingress,url:`http://127.0.0.1:${rpc.port}${DATA_ADMISSION_RPC_PATH}`})});
     try {
       for (const keyId of ['trusted-key',null]) {
-        const identity = JSON.stringify({requestId:crypto.randomUUID(),principal:keyId
-          ? {domain:'data',keyId,credentialVersion:1} : {domain:'anonymous',keyId:'',credentialVersion:0}});
+        if (!keyId) await host.publish({version:2,plugins:[]});
         const originalUrl = 'http://localhost/token-stats';
+        const headers = keyId ? {authorization:`Bearer ${key}`} : {};
+        const identity = JSON.stringify({requestId:crypto.randomUUID(),...host.authenticate(new Request(originalUrl,{headers}))});
         const restored = restoreWorkerTransportRequest(new Request('http://worker.local/token-stats', {method:'POST',headers:{
           'content-type':'application/json',[INTERNAL_TRANSPORT_TOKEN_HEADER]:TEST_WORKER_TRANSPORT_SECRET,
           [INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER]:originalUrl,[INTERNAL_DATA_IDENTITY_HEADER]:identity,
           [INTERNAL_DATA_IDENTITY_MAC_HEADER]:signDataIdentity(identity,'POST',originalUrl,TEST_WORKER_TRANSPORT_SECRET),
-          'x-api-key-id':'spoofed',
+          ...headers,'x-api-key-id':'spoofed',
         },body:JSON.stringify({model:'gpt-4o-mini',input:'hello'})}),TEST_WORKER_TRANSPORT_SECRET);
         expect(restored.ok).toBe(true); if (!restored.ok) throw Error('restore failed');
         const offset = fixture.observations.length;
@@ -222,7 +237,7 @@ describe('Token Stats SQLite metering integration', () => {
         .toEqual([{key_id:null,count:2},{key_id:'trusted-key',count:1}]);
       const filtered = await new TokenStatsRepository(fixture.storage).query('1h','model',Date.now()+1,undefined,'trusted-key');
       expect(filtered.upstreamAttempts).toBe(1); expect(filtered.totalInputTokens).toBe(7);
-    } finally { await stopAdmission(); }
+    } finally { setWorkerAdmissionSession(null); await rpc.stop(true); host.dispose(); }
   });
 
   test('counts official SSE usage for an explicitly declared upstream protocol', async () => {

@@ -86,12 +86,16 @@ describe('request credential boundary', () => {
       authorization: 'TEST_SECRET',
       cookie: 'session=TEST_SECRET',
       'x-api-key': 'client-secret',
+      'x-goog-api-key': 'client-secret',
+      'x-custom-auth': 'client-secret',
       'x-request-id': 'safe',
     });
-    stripCredentialHeaders(headers, policy);
+    stripCredentialHeaders(headers, policy, ['X-Custom-Auth']);
     expect(headers.get('authorization')).toBeNull();
     expect(headers.get('cookie')).toBeNull();
     expect(headers.get('x-api-key')).toBeNull();
+    expect(headers.get('x-goog-api-key')).toBeNull();
+    expect(headers.get('x-custom-auth')).toBeNull();
     expect(headers.get('x-request-id')).toBe('safe');
     expect(() => assertCredentialTarget(
       new URL('https://api.example.test/v1/other'),
