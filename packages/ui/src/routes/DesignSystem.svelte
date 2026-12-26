@@ -1,5 +1,6 @@
 <script lang="ts">
   // Industrial Design System Showcase — references all reusable components.
+  import Inbox from 'lucide-svelte/icons/inbox';
   import IndustrialDialogExample from '$components/industrial/IndustrialDialogExample.svelte';
   import BCarouselExample from '$components/industrial/BCarouselExample.svelte';
   import BSelectSearchExample from '$components/industrial/BSelectSearchExample.svelte';
@@ -22,6 +23,7 @@ import {
 	BRadioGroup,
 	BSwitch,
 	BSelect,
+	BEmptyState,
 } from '$components/industrial';
 	import * as Button from '$components/ui/button';
 	import * as Input from '$components/ui/input';
@@ -789,6 +791,15 @@ const bSelectOptions = [
 
     <PanelCard title="IndustrialDialog" tag="SEMANTIC · MODAL">
       <IndustrialDialogExample />
+    </PanelCard>
+
+    <PanelCard title="BEmptyState" tag="EMPTY / ACTIONS">
+      {#snippet emptyIcon()}<Inbox class="h-5 w-5" />{/snippet}
+      {#snippet emptyActions()}<Button.Root variant="default" size="sm">Primary action</Button.Root><Button.Root variant="secondary" size="sm">Secondary</Button.Root>{/snippet}
+      <div class="space-y-3">
+        <BEmptyState title="No records yet" description="Create a record to see it appear here." icon={emptyIcon} actions={emptyActions} />
+        <BEmptyState size="sm" title="Nothing queued" description="The queue is currently empty." />
+      </div>
     </PanelCard>
 
     <PanelCard title="IndustrialToggle" tag="ON / OFF">
