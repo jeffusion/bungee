@@ -480,3 +480,321 @@ test('signed access-only authorization enforces actual key scopes without planni
     expect(plans).toBe(0);
   }finally{await server.stop(true);h.dispose();}
 });
+
+test('protected route rate_limit key_expression evaluates unstripped credentials for HTTP, dispatch, and WS while stripping upstream', async () => {
+  const { setWorkerRateLimitClient } = await import('../../src/config-worker/rate-limit-provider');
+  const { runGatewayWebSocket } = await import('../../src/gateway/runtime');
+  const { resolveEffectiveRoute } = await import('../../src/gateway/routing-plugin');
+  const { createWebSocketBridge, isWebSocketUpgradeRequest } = await import('../../src/websocket');
+  const secret = generateWorkerTransportSecret();
+  const identity = { role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID() };
+  const h = host();
+  const googleHeader = 'x-goog-api-key';
+  const authPub: AccessPublication = {
+    ...access(),
+    protectedRouteIds: ['route', 'target', 'ws-auth', 'ws-google'],
+    byKey: { key: { routes: ['route', 'target', 'ws-auth', 'ws-google'], models: null } },
+    routeAuth: {
+      route: { extractors: [{ kind: 'header', name: 'authorization', format: 'scheme', scheme: 'Bearer' }], stripMatched: true },
+      target: { extractors: [raw(googleHeader)], stripMatched: true },
+      'ws-auth': { extractors: [{ kind: 'header', name: 'authorization', format: 'scheme', scheme: 'Bearer' }], stripMatched: true },
+      'ws-google': { extractors: [raw(googleHeader)], stripMatched: true },
+    },
+  };
+  await h.publish({
+    version: 1,
+    plugins: [accessPlugin(authPub)],
+    routeRequirements: [{ plugin: 'key-access', routeIds: ['route', 'target', 'ws-auth', 'ws-google'] }],
+  });
+
+  const debits: Array<{ routeId: string; key: string; keyExpression: string }> = [];
+  const counts = new Map<string, number>();
+  setWorkerRateLimitClient({
+    async debit(input) {
+      const keyValue = input.key.value;
+      debits.push({ routeId: input.routeId, key: keyValue, keyExpression: input.keyExpression });
+      const bucket = `${input.routeId}\0${keyValue}`;
+      const next = (counts.get(bucket) ?? 0) + 1;
+      counts.set(bucket, next);
+      return next <= input.burst
+        ? { allowed: true, reason: 'consumed', retry_after_ms: 0 }
+        : { allowed: false, reason: 'rate_limited', retry_after_ms: 1_000 };
+    },
+  });
+
+  const upstreamHttpHeaders: Array<{ auth: string | null; google: string | null }> = [];
+  const upstreamWsHeaders: Array<{ path: string; auth: string | null; google: string | null }> = [];
+  const upstream = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request, server) {
+      if (isWebSocketUpgradeRequest(request)) {
+        upstreamWsHeaders.push({
+          path: new URL(request.url).pathname,
+          auth: request.headers.get('authorization'),
+          google: request.headers.get(googleHeader),
+        });
+        if (server.upgrade(request)) return;
+        return new Response('upgrade failed', { status: 400 });
+      }
+      upstreamHttpHeaders.push({
+        auth: request.headers.get('authorization'),
+        google: request.headers.get(googleHeader),
+      });
+      return Response.json({ ok: true });
+    },
+    websocket: { message() {} },
+  });
+  const rpcServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: createDataAdmissionRpcServer({ host: h, transportSecret: secret, identity, authorizeWorker: () => 'active' }),
+  });
+  const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../../plugins', import.meta.url)));
+  await registry.initializeFromConfig({
+    plugins: [{ name: 'key-access', path: fileURLToPath(new URL('../../../../plugins/key-access/server/index.ts', import.meta.url)) }],
+  });
+  setScopedPluginRegistry(registry);
+
+  const dispatchSeenHeaders: Array<Record<string, string>> = [];
+  let dispatchOverrideHeader: string | undefined;
+  registry.getGatewayHooks().onGatewayDispatch.tapPromise({ name: 'fixture.rate-limit-dispatch', stage: -50 }, async input => {
+    if (input.entry.id !== 'entry-dispatch') return undefined;
+    dispatchSeenHeaders.push({ ...input.context.headers });
+    const targetRoute = input.config.routes.find(item => item.id === 'target')!;
+    if (dispatchOverrideHeader !== undefined) input.context.headers[googleHeader] = dispatchOverrideHeader;
+    return {
+      route: targetRoute,
+      effective: resolveEffectiveRoute(input.config, targetRoute),
+      context: input.context,
+      entryRouteId: input.entry.id,
+      target: { type: 'route', id: 'target' },
+      pluginName: 'fixture',
+    };
+  });
+
+  const config = {
+    services: [{ id: 'service', name: 'shared', endpoints: [{ id: 'up', target: `http://127.0.0.1:${upstream.port}` }] }],
+    routes: [
+      {
+        id: 'route',
+        path: '/route',
+        service_references: [{ id: 'ref-route', service_id: 'service', position: 0, weight: 100, priority: 1, is_disabled: false }],
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: '{{ headers.authorization }}' },
+      },
+      {
+        id: 'target',
+        path: '/target',
+        service_references: [{ id: 'ref-target', service_id: 'service', position: 0, weight: 100, priority: 1, is_disabled: false }],
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: "{{ headers['x-goog-api-key'] }}" },
+      },
+      {
+        id: 'entry-dispatch',
+        path: '/entry-dispatch',
+        service_references: [{ id: 'ref-entry', service_id: 'service', position: 0, weight: 100, priority: 1, is_disabled: false }],
+      },
+      {
+        id: 'ws-auth',
+        path: '/ws-auth',
+        websocket: { enabled: true },
+        path_rewrite: { '^/ws-auth': '/rewritten' },
+        service_references: [{ id: 'ref-ws-auth', service_id: 'service', position: 0, weight: 100, priority: 1, is_disabled: false }],
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: '{{ headers.authorization + ":" + url.pathname }}' },
+      },
+      {
+        id: 'ws-google',
+        path: '/ws-google',
+        websocket: { enabled: true },
+        service_references: [{ id: 'ref-ws-google', service_id: 'service', position: 0, weight: 100, priority: 1, is_disabled: false }],
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: "{{ headers['x-goog-api-key'] }}" },
+      },
+    ],
+  } as AppConfig;
+
+  const bridge = createWebSocketBridge({ closeTimeoutMs: 200 });
+  const wsCompletions = new Set<Promise<void>>();
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    websocket: bridge.websocket,
+    async fetch(request, srv) {
+      const restored = restoreWorkerTransportRequest(request, secret);
+      if (!restored.ok) return new Response(null, { status: restored.status });
+      if (isWebSocketUpgradeRequest(request)) {
+        const result = await runGatewayWebSocket({
+          request: restored.request,
+          nativeRequest: request,
+          server: srv,
+          config,
+          bridge,
+          servingRevision: 1,
+          retain(promise) { wsCompletions.add(promise); void promise.finally(() => wsCompletions.delete(promise)); },
+        });
+        return result.response;
+      }
+      return handleRequest(restored.request, config, { servingRevision: 1 });
+    },
+  });
+
+  const forward = createPublicRequestForwarder({
+    admission: localAdmissionSelector(() => servingWorker(0, server.port!)),
+    transportSecret: secret,
+    authenticate: h.authenticate.bind(h),
+  });
+  setWorkerAdmissionSession({
+    admission: createSignedWorkerRpcClient({
+      transportSecret: secret,
+      worker,
+      expectedServer: identity,
+      url: `http://127.0.0.1:${rpcServer.port}${DATA_ADMISSION_RPC_PATH}`,
+    }),
+  });
+
+  const openWs = (path: string, headers: Record<string, string>) => new Promise<{ status: number; socket?: WebSocket }>((resolve) => {
+    const req = new Request(`http://public${path}`, { headers });
+    const authResult = h.authenticate(req);
+    const wireHeaders = privateRequestHeaders(req, secret, '127.0.0.1', {
+      requestId: randomUUID(),
+      principal: authResult.principal,
+      ...(authResult.authentication ? { authentication: authResult.authentication } : {}),
+    });
+    const initHeaders: Record<string, string> = {};
+    wireHeaders.forEach((value, key) => { initHeaders[key] = value; });
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}${path}`, { headers: initHeaders } as any);
+    ws.onopen = () => resolve({ status: 101, socket: ws });
+    ws.onerror = async () => {
+      // Probe rejected upgrade status directly with the same signed private headers.
+      resolve({ status: -1 });
+    };
+  });
+
+  const probeWsHandshakeStatus = async (path: string, headers: Record<string, string>): Promise<number> => {
+    const http = await import('node:http');
+    const req = new Request(`http://public${path}`, {
+      headers: {
+        upgrade: 'websocket',
+        connection: 'Upgrade',
+        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'sec-websocket-version': '13',
+        ...headers,
+      },
+    });
+    const authResult = h.authenticate(req);
+    const wireHeaders = privateRequestHeaders(req, secret, '127.0.0.1', {
+      requestId: randomUUID(),
+      principal: authResult.principal,
+      ...(authResult.authentication ? { authentication: authResult.authentication } : {}),
+    });
+    const rawHeaders: Record<string, string> = {};
+    wireHeaders.forEach((value, key) => { rawHeaders[key] = value; });
+    rawHeaders.upgrade = 'websocket';
+    rawHeaders.connection = 'Upgrade';
+    rawHeaders['sec-websocket-key'] = 'dGhlIHNhbXBsZSBub25jZQ==';
+    rawHeaders['sec-websocket-version'] = '13';
+    return new Promise<number>((resolve, reject) => {
+      const clientReq = http.request({
+        host: '127.0.0.1',
+        port: server.port,
+        path,
+        method: 'GET',
+        headers: rawHeaders,
+      }, res => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode ?? 0));
+      });
+      clientReq.on('upgrade', (_res, socket) => { socket.destroy(); resolve(101); });
+      clientReq.on('error', reject);
+      clientReq.end();
+    });
+  };
+
+  try {
+    // 1. Direct protected HTTP route with {{ headers.authorization }}
+    const r1 = await forward(carrierRequest({ authorization: `Bearer ${token}` }, '', 'route'));
+    expect(r1.status).toBe(200);
+    await r1.text();
+    const r2 = await forward(carrierRequest({ authorization: `Bearer ${token}` }, '', 'route'));
+    expect(r2.status).toBe(429);
+    await r2.text();
+    expect(upstreamHttpHeaders).toEqual([{ auth: null, google: null }]);
+
+    // 2. Direct protected HTTP route with custom {{ headers['x-goog-api-key'] }}
+    const g1 = await forward(carrierRequest({ [googleHeader]: token }, '', 'target'));
+    expect(g1.status).toBe(200);
+    await g1.text();
+    const g2 = await forward(carrierRequest({ [googleHeader]: token }, '', 'target'));
+    expect(g2.status).toBe(429);
+    await g2.text();
+    expect(upstreamHttpHeaders).toHaveLength(2);
+    expect(upstreamHttpHeaders[1]).toEqual({ auth: null, google: null });
+
+    // 3. Dispatched HTTP route (public entry -> protected target with custom header) restores stripped header for target rate limit
+    counts.clear();
+    const d1 = await forward(carrierRequest({ [googleHeader]: token }, '', 'entry-dispatch'));
+    expect(d1.status).toBe(200);
+    await d1.text();
+    const d2 = await forward(carrierRequest({ [googleHeader]: token }, '', 'entry-dispatch'));
+    expect(d2.status).toBe(429);
+    await d2.text();
+    expect(upstreamHttpHeaders).toHaveLength(3);
+    expect(upstreamHttpHeaders[2]).toEqual({ auth: null, google: null });
+
+    // 4. Protected entry dispatching to target where dispatch hook writes a new value for the stripped header:
+    //    rate limit must NOT overwrite the dispatch hook's header.
+    counts.clear();
+    const entryProtectedPub: AccessPublication = {
+      ...authPub,
+      protectedRouteIds: [...authPub.protectedRouteIds, 'entry-dispatch'],
+      byKey: { key: { routes: ['route', 'target', 'ws-auth', 'ws-google', 'entry-dispatch'], models: null } },
+      routeAuth: {
+        ...authPub.routeAuth,
+        'entry-dispatch': { extractors: [raw(googleHeader)], stripMatched: true },
+      },
+    };
+    await h.publish({
+      version: 2,
+      plugins: [accessPlugin(entryProtectedPub)],
+      routeRequirements: [{ plugin: 'key-access', routeIds: ['route', 'target', 'ws-auth', 'ws-google', 'entry-dispatch'] }],
+    });
+    dispatchSeenHeaders.length = 0;
+    dispatchOverrideHeader = 'dispatch-rewritten-key';
+    const d3 = await forward(carrierRequest({ [googleHeader]: token }, '', 'entry-dispatch'));
+    expect(d3.status).toBe(200);
+    await d3.text();
+    expect(dispatchSeenHeaders[0]?.[googleHeader]).toBeUndefined();
+    expect(debits.at(-1)).toMatchObject({ routeId: 'target', key: 'dispatch-rewritten-key' });
+    dispatchOverrideHeader = undefined;
+
+    // 5. Protected WS handshake with {{ headers.authorization + ":" + url.pathname }} (preserving path_rewrite) and {{ headers['x-goog-api-key'] }}
+    const ws1 = await openWs('/ws-auth/chat', { authorization: `Bearer ${token}` });
+    expect(ws1.status).toBe(101);
+    ws1.socket?.close();
+    expect(await probeWsHandshakeStatus('/ws-auth/chat', { authorization: `Bearer ${token}` })).toBe(429);
+    expect(debits.filter(entry => entry.routeId === 'ws-auth')).toEqual([
+      { routeId: 'ws-auth', key: `Bearer ${token}:/rewritten/chat`, keyExpression: '{{ headers.authorization + ":" + url.pathname }}' },
+      { routeId: 'ws-auth', key: `Bearer ${token}:/rewritten/chat`, keyExpression: '{{ headers.authorization + ":" + url.pathname }}' },
+    ]);
+    expect(upstreamWsHeaders[0]).toEqual({ path: '/rewritten/chat', auth: null, google: null });
+
+    const ws2 = await openWs('/ws-google/chat', { [googleHeader]: token });
+    expect(ws2.status).toBe(101);
+    ws2.socket?.close();
+    expect(await probeWsHandshakeStatus('/ws-google/chat', { [googleHeader]: token })).toBe(429);
+    expect(upstreamWsHeaders[1]).toEqual({ path: '/ws-google/chat', auth: null, google: null });
+    expect(debits.filter(entry => entry.routeId === 'ws-google')).toEqual([
+      { routeId: 'ws-google', key: token, keyExpression: "{{ headers['x-goog-api-key'] }}" },
+      { routeId: 'ws-google', key: token, keyExpression: "{{ headers['x-goog-api-key'] }}" },
+    ]);
+  } finally {
+    setWorkerRateLimitClient(null);
+    setWorkerAdmissionSession(null);
+    await bridge.stop();
+    await Promise.allSettled([...wsCompletions]);
+    await server.stop(true);
+    await rpcServer.stop(true);
+    await upstream.stop(true);
+    setScopedPluginRegistry(null);
+    await registry.destroy();
+    h.dispose();
+  }
+});

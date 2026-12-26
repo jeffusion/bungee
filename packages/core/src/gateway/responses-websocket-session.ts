@@ -279,6 +279,7 @@ export class ResponsesWebSocketSession {
       if(!Array.isArray(logicalInput))throw new DataAdmissionError(422,'codex_router_invalid_history');
       let completeHistory=true;
       let crossModelHistory: DispatchRequestPreparationInput['crossModelHistory'];
+      let webSocketHistoryLookup: 'connection' | 'shared' | undefined;
       const identity=getTrustedDataIdentity(this.input.request);
       let nativeReference:object|undefined;
       if(body.previous_response_id){
@@ -293,23 +294,23 @@ export class ResponsesWebSocketSession {
           if(nativeReference) {
             completeHistory=false;
           }else if(previous){
-            const identity=getTrustedDataIdentity(this.input.request);
-            if(!identity || identity.principal.domain==='anonymous') {
+            if(!identity) {
               try {
                 console.error(JSON.stringify({
                   event: 'codex_router_history_rejected', code: 'codex_router_unrestorable_history_start_new_conversation',
                   ...(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) ? {requestId} : {}),
-                  branch: 'ws_connection_history', reason: !identity ? 'identity_missing' : 'identity_anonymous',
+                  branch: 'ws_connection_history', reason: 'identity_missing',
                 }));
               } catch { /* Diagnostics must not change admission. */ }
               throw new DataAdmissionError(422,'codex_router_unrestorable_history_start_new_conversation');
             }
+            webSocketHistoryLookup='connection';
             if(previous.model!==body.model)crossModelHistory={responseId:body.previous_response_id,items:previous.items};
             // Retain the reference for provider/endpoint verification or an opted-in Chat conversion.
             completeHistory=false;
           }else {
-            const identity=getTrustedDataIdentity(this.input.request);
-            if(!identity || identity.principal.domain==='anonymous')throw new DataAdmissionError(422,'codex_router_history_missing_start_new_conversation');
+            if(!identity)throw new DataAdmissionError(422,'codex_router_history_missing_start_new_conversation');
+            webSocketHistoryLookup='shared';
             // A bound model resolves the reference through the shared history RPC.
             completeHistory=false;
           }
@@ -338,7 +339,7 @@ export class ResponsesWebSocketSession {
         sourceModel:body.model,previousId:body.previous_response_id,reference:nativeReference,inboundHeaders:new Headers(headers)};
       stage = 'gateway_request';
       gatewayRequested = true;
-      response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,
+      response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,webSocketHistoryLookup,
         nativeResponses:nativeTurn,onNativeExecutionMetadata:receiveMetadata,
         onBeforeDispatch: () => {
           this.native?.pollUpstreamClose();

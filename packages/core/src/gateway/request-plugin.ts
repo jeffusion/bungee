@@ -66,8 +66,8 @@ import { createRequestLog, selectRequestLogApplicationFactory, hasRequestLogColl
 import { parseBodyParserLimit } from '../config-storage/global-scalars';
 import { buildAttemptEdges, normalizeTopologyClientId, trackActiveEdges, type AttemptEdgeRef } from './topology-edges';
 
-function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch' | 'cross_model_preparation' | 'required_upstream',
-  reason: 'session_context_invalid' | 'dispatch_target_missing' | 'dispatch_protocol_mismatch' | 'dispatch_preparation_missing' | 'history_reference_mismatch' | 'canonical_input_missing' | 'history_reference_retained' | 'upstream_mismatch'): void {
+function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch' | 'cross_model_preparation' | 'required_upstream' | 'ws_connection_history',
+  reason: 'session_context_invalid' | 'dispatch_target_missing' | 'dispatch_protocol_mismatch' | 'dispatch_preparation_missing' | 'history_reference_mismatch' | 'canonical_input_missing' | 'history_reference_retained' | 'upstream_mismatch' | 'identity_anonymous'): void {
   try {
     console.error(JSON.stringify({
       event: 'codex_router_history_rejected', code: 'codex_router_unrestorable_history_start_new_conversation',
@@ -99,6 +99,8 @@ export interface HandleRequestRuntimeContext {
   onBeforeDispatch?: () => void;
   onNativeLateControl?: (event: Record<string, unknown>) => void;
   crossModelHistory?: import('./contracts').DispatchRequestPreparationInput['crossModelHistory'];
+  /** Host-only WebSocket previous_response_id lookup deferred until target route admission resolves identity. */
+  webSocketHistoryLookup?: 'connection' | 'shared';
   skipEntryRate?: boolean;
   /** Host session receives the codec's logical history without re-reading the request body. */
   onCanonicalInput?: (input: readonly unknown[]) => void;
@@ -1289,6 +1291,9 @@ async function executeHttpRequestInternal(
     const entryRoute = route;
     const entryId = entryRoute.id ?? entryRoute.path;
     const entryForwardHeaders = { ...requestSnapshot.headers };
+    // Captured before inbound credential stripping and scoped strictly to onGatewayAdmission.
+    const rateLimitEntryHeaders = { ...requestSnapshot.headers };
+    const rateLimitEntryUrl = new URL(url);
     const applyInbound = (inbound: Awaited<ReturnType<WorkerRequestAdmission['resolveInbound']>>, session: WorkerRequestAdmission,
       context?: HookMutableRequestContext) => {
       effectivePrincipal = inbound.principal;
@@ -1354,6 +1359,14 @@ async function executeHttpRequestInternal(
     }
     // Conversion cannot inherit the native socket's continuity or its capabilities.
     if (nativeResponses && !nativePath) await nativeResponses.connection.reset();
+    if (runtimeContext?.webSocketHistoryLookup && !nativeResponses?.reference
+      && (!effectivePrincipal || effectivePrincipal.domain === 'anonymous')) {
+      if (runtimeContext.webSocketHistoryLookup === 'connection') {
+        recordHistoryRejection(requestId, 'ws_connection_history', 'identity_anonymous');
+        throw new DataAdmissionError(422, 'codex_router_unrestorable_history_start_new_conversation');
+      }
+      throw new DataAdmissionError(422, 'codex_router_history_missing_start_new_conversation');
+    }
     const crossModelHistory = runtimeContext?.crossModelHistory;
     if (crossModelHistory && (runtimeContext?.transport !== 'websocket' || !runtimeContext.webSocketConnection ||
       !effectivePrincipal || effectivePrincipal.domain === 'anonymous' ||
@@ -1401,7 +1414,7 @@ async function executeHttpRequestInternal(
             // A finalized request no longer owns an auxiliary settlement slot:
             // registering one after finalization would settle into a closed owner.
             if(finalizationPromise)throw new DataAdmissionError(409,'request_already_finalized');
-            const result=await executeAuxiliaryRequest(req,config,dispatch.pluginName,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,parentRequestId:requestId},
+            const result=await executeAuxiliaryRequest(req,config,dispatch.pluginName,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,webSocketHistoryLookup:undefined,parentRequestId:requestId},
               input,processingSignal,requestRegistry?.getDeclaredDispatchTargets(entryRoute.path)??[],
               (input.signal ? runtimeContext?.trackAuxiliary : undefined) ?? (runtimeContext?.onBodySettled ? trackAuxiliaryOutcome : undefined));
             // An explicit signal transfers cancellation to an aggregate caller; its own
@@ -1481,12 +1494,43 @@ async function executeHttpRequestInternal(
       request: { headers: entryForwardHeaders, body: entryBody },
       url: { pathname: url.pathname, search: url.search, host: url.hostname, protocol: url.protocol },
     } : expressionContext;
+    const entryRateLimitContext: ExpressionContext = {
+      ...entryExpressionContext,
+      headers: rateLimitEntryHeaders,
+      request: { headers: rateLimitEntryHeaders, body: entryExpressionContext.body },
+      url: { pathname: rateLimitEntryUrl.pathname, search: rateLimitEntryUrl.search, host: rateLimitEntryUrl.hostname, protocol: rateLimitEntryUrl.protocol },
+    };
+    const buildTargetRateLimitContext = (): ExpressionContext => {
+      if (!dispatch.target || route.id === entryRoute.id) return entryRateLimitContext;
+      if (appliedStripCarriers.size === 0) return expressionContext;
+      const headers = { ...expressionHeaders };
+      const targetUrl = new URL(expressionUrl);
+      const presentHeaders = new Set(Object.keys(headers).map(name => name.toLowerCase()));
+      for (const carrier of appliedStripCarriers.values()) {
+        if (carrier.kind === 'header') {
+          const name = carrier.name.toLowerCase();
+          if (!presentHeaders.has(name) && Object.hasOwn(rateLimitEntryHeaders, name)) {
+            headers[name] = rateLimitEntryHeaders[name]!;
+          }
+        } else if (!targetUrl.searchParams.has(carrier.name)) {
+          for (const value of rateLimitEntryUrl.searchParams.getAll(carrier.name)) {
+            targetUrl.searchParams.append(carrier.name, value);
+          }
+        }
+      }
+      return {
+        ...expressionContext,
+        headers,
+        request: { headers, body: expressionContext.body },
+        url: { pathname: targetUrl.pathname, search: targetUrl.search, host: targetUrl.hostname, protocol: targetUrl.protocol },
+      };
+    };
     if (dispatch.target && entryRoute.id !== route.id && !runtimeContext?.skipEntryRate) {
-      const entryAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route:entryRoute,trustedPeer:getTrustedWorkerPeer(req),context:entryExpressionContext,servingRevision:runtimeContext?.servingRevision,signal:processingSignal}), 'onGatewayAdmission');
+      const entryAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route:entryRoute,trustedPeer:getTrustedWorkerPeer(req),context:entryRateLimitContext,servingRevision:runtimeContext?.servingRevision,signal:processingSignal}), 'onGatewayAdmission');
       if (!entryAdmission.allowed) throw new DataAdmissionError(entryAdmission.retryAfterMs === undefined ? 503 : 429,'entry_route_rate_limited');
     }
     const rateLimit = runtimeContext?.skipEntryRate && route.id === entryRoute.id ? {allowed:true as const} : requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({
-      route,trustedPeer:getTrustedWorkerPeer(req),context:route.id === entryRoute.id ? entryExpressionContext : expressionContext,
+      route,trustedPeer:getTrustedWorkerPeer(req),context:route.id === entryRoute.id ? entryRateLimitContext : buildTargetRateLimitContext(),
       servingRevision:runtimeContext?.servingRevision,signal:req.signal,
     }), 'onGatewayAdmission');
     if (!rateLimit.allowed) {
