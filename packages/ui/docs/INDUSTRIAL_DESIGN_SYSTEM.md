@@ -219,6 +219,7 @@ top-of-file comment. Read the source — it's the spec.
 | `IconButton`     | Square hardware-key button for icon-only actions          | Toolbars; header controls                           |
 | `IndustrialToggle` | Hard-edged switch with explicit OFF/ON text | Settings that need a visible state label inside the track (see §4.6) |
 | `LoadingIndicator` | Loading status with a size-scaled motif | Inline, button, panel, or page loading states |
+| `BEmptyState` | Domain-agnostic empty content with an optional icon and actions | Empty lists and panels; use a dashed recessed slot and concise next step |
 | `BSegmentedControl` | Bindable single selection using `SegmentedControl` | Toolbars, range pickers, and compact filters |
 | `BDropdownAction` | Shared trigger and dropdown action menu | Compact menus for row or toolbar actions |
 | `BCheckbox` | Labeled checkbox with optional description and indeterminate state | Independent options or partial selection |
@@ -227,6 +228,20 @@ top-of-file comment. Read the source — it's the spec.
 | `BCarouselList` | Measured rows grouped into horizontal carousel pages | Dashboard overview and quota lists that must fit a fixed card height |
 | `BCarousel` | Content-first rotation with subtle indicators and contextual navigation | Notices, feature tours, or grouped summaries inside a PanelCard |
 | `BSelect` searchable single mode | Field-integrated local filtering or remote incremental loading | Model catalogs, recorded client models and editable aliases |
+
+**BEmptyState contract:** use for a genuinely empty collection or panel,
+not for loading or error states. `title` is required; `description` is optional
+and explains why the area is empty or what to do next. The `md` size is the
+standard panel treatment; use `size="sm"` for a compact slot. `framed` defaults
+to `true`, which renders a recessed carbon surface with a dashed border. Set
+it to `false` when an existing frame already defines the content boundary.
+
+`icon` is an optional decorative snippet placed inside a hard-edged square;
+never put essential information or controls in this slot. `actions` is an
+optional snippet for a clear, contextual next step. Use one prominent action
+and at most one secondary alternative; omit actions when none are relevant.
+The caller supplies labels and behavior. `class` adds wrapper utilities, and
+`dataTestId` sets the wrapper's `data-testid`.
 
 **Searchable BSelect contract:** use `searchable` for local single-select
 filtering or `remoteSearch` for server-backed results. `creatable` shares the
