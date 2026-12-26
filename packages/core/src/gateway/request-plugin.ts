@@ -77,6 +77,12 @@ function recordHistoryRejection(requestId: string, branch: 'cross_model_dispatch
   } catch { /* Diagnostics must not change admission. */ }
 }
 
+export interface InboundRateLimitSnapshot {
+  readonly headers: Readonly<Record<string, string>>;
+  readonly url: string;
+  readonly strippedCarriers: readonly CredentialCarrier[];
+}
+
 export interface HandleRequestRuntimeContext {
   runtimeState?: RuntimeStateStore;
   accessId?: string;
@@ -101,6 +107,8 @@ export interface HandleRequestRuntimeContext {
   crossModelHistory?: import('./contracts').DispatchRequestPreparationInput['crossModelHistory'];
   /** Host-only WebSocket previous_response_id lookup deferred until target route admission resolves identity. */
   webSocketHistoryLookup?: 'connection' | 'shared';
+  /** Host-only pre-strip inbound snapshot for hosted WebSocket target rate-limit evaluation; never forwarded. */
+  inboundRateLimit?: InboundRateLimitSnapshot;
   skipEntryRate?: boolean;
   /** Host session receives the codec's logical history without re-reading the request body. */
   onCanonicalInput?: (input: readonly unknown[]) => void;
@@ -1292,8 +1300,17 @@ async function executeHttpRequestInternal(
     const entryId = entryRoute.id ?? entryRoute.path;
     const entryForwardHeaders = { ...requestSnapshot.headers };
     // Captured before inbound credential stripping and scoped strictly to onGatewayAdmission.
-    const rateLimitEntryHeaders = { ...requestSnapshot.headers };
-    const rateLimitEntryUrl = new URL(url);
+    const rateLimitEntryHeaders: Record<string, string> = {};
+    if (runtimeContext?.inboundRateLimit) {
+      for (const [name, value] of Object.entries(runtimeContext.inboundRateLimit.headers)) {
+        rateLimitEntryHeaders[name.toLowerCase()] = value;
+      }
+    } else {
+      Object.assign(rateLimitEntryHeaders, requestSnapshot.headers);
+    }
+    const rateLimitEntryUrl = runtimeContext?.inboundRateLimit
+      ? new URL(runtimeContext.inboundRateLimit.url)
+      : new URL(url);
     const applyInbound = (inbound: Awaited<ReturnType<WorkerRequestAdmission['resolveInbound']>>, session: WorkerRequestAdmission,
       context?: HookMutableRequestContext) => {
       effectivePrincipal = inbound.principal;
@@ -1414,7 +1431,7 @@ async function executeHttpRequestInternal(
             // A finalized request no longer owns an auxiliary settlement slot:
             // registering one after finalization would settle into a closed owner.
             if(finalizationPromise)throw new DataAdmissionError(409,'request_already_finalized');
-            const result=await executeAuxiliaryRequest(req,config,dispatch.pluginName,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,webSocketHistoryLookup:undefined,parentRequestId:requestId},
+            const result=await executeAuxiliaryRequest(req,config,dispatch.pluginName,{...runtimeContext,onBodySettled:undefined,trackAuxiliary:undefined,crossModelHistory:undefined,webSocketHistoryLookup:undefined,inboundRateLimit:undefined,parentRequestId:requestId},
               input,processingSignal,requestRegistry?.getDeclaredDispatchTargets(entryRoute.path)??[],
               (input.signal ? runtimeContext?.trackAuxiliary : undefined) ?? (runtimeContext?.onBodySettled ? trackAuxiliaryOutcome : undefined));
             // An explicit signal transfers cancellation to an aggregate caller; its own
@@ -1502,11 +1519,16 @@ async function executeHttpRequestInternal(
     };
     const buildTargetRateLimitContext = (): ExpressionContext => {
       if (!dispatch.target || route.id === entryRoute.id) return entryRateLimitContext;
-      if (appliedStripCarriers.size === 0) return expressionContext;
+      const rateLimitStrippedCarriers = new Map<string, CredentialCarrier>(appliedStripCarriers);
+      for (const carrier of runtimeContext?.inboundRateLimit?.strippedCarriers ?? []) {
+        const key = credentialCarrierKey(carrier);
+        if (!rateLimitStrippedCarriers.has(key)) rateLimitStrippedCarriers.set(key, carrier);
+      }
+      if (rateLimitStrippedCarriers.size === 0) return expressionContext;
       const headers = { ...expressionHeaders };
       const targetUrl = new URL(expressionUrl);
       const presentHeaders = new Set(Object.keys(headers).map(name => name.toLowerCase()));
-      for (const carrier of appliedStripCarriers.values()) {
+      for (const carrier of rateLimitStrippedCarriers.values()) {
         if (carrier.kind === 'header') {
           const name = carrier.name.toLowerCase();
           if (!presentHeaders.has(name) && Object.hasOwn(rateLimitEntryHeaders, name)) {

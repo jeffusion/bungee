@@ -1548,3 +1548,249 @@ test('public WS entry dispatching to protected target supports reconnect continu
     admissionHost.dispose();
   }
 });
+
+test('protected hosted Responses WS entry dispatching to rate-limited target evaluates stripped credentials without leaking them upstream', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { DataAdmissionHost } = await import('../../src/data-admission/host');
+  const { createDataAdmissionRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH } = await import('../../src/data-admission/rpc');
+  const { setWorkerRateLimitClient } = await import('../../src/config-worker/rate-limit-provider');
+  const { privateRequestHeaders } = await import('../../src/public-listener/headers');
+  const { createIngress: accessIngress } = await import('../../../../plugins/key-access/server/policy');
+
+  const validKey = `bng_data_${'T'.repeat(43)}`;
+  const googleHeader = 'x-goog-api-key';
+  const catalogHash = 'c'.repeat(64);
+  const workerIdentity = {
+    role: 'worker' as const,
+    master_generation: randomUUID(),
+    process_instance_id: randomUUID(),
+    boot_nonce: randomUUID(),
+    worker_slot: 0,
+  };
+  const ingressIdentity = { role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID() };
+  const transportSecret = generateWorkerTransportSecret();
+
+  const admissionHost = new DataAdmissionHost({
+    authorizeWorker: () => 'active',
+    catalogHash: () => catalogHash,
+    loadPlugin: async () => ({ createIngress: accessIngress }),
+  });
+  await admissionHost.publish({
+    version: 1,
+    plugins: [{
+      name: 'key-access',
+      entry: 'access',
+      catalogHash,
+      policy: {
+        protectedRouteIds: ['entry-auth', 'entry-google', 'target-google'],
+        byKey: {
+          allowed: { routes: ['entry-auth', 'entry-google', 'target-google'], models: null },
+        },
+        routeAuth: {
+          'entry-auth': { extractors: [{ kind: 'header', name: 'authorization', format: 'scheme', scheme: 'Bearer' }], stripMatched: true },
+          'entry-google': { extractors: [{ kind: 'header', name: googleHeader, format: 'raw' }], stripMatched: true },
+          'target-google': { extractors: [{ kind: 'header', name: googleHeader, format: 'raw' }], stripMatched: true },
+        },
+        credentials: [
+          { id: 'allowed', domain: 'data', name: 'allowed', prefix: 'bng_data_T', digest: createHash('sha256').update(validKey).digest('hex'), createdAt: 1, expiresAt: null, revokedAt: null, credentialVersion: 1 },
+        ],
+      } as any,
+    }],
+    routeRequirements: [{ plugin: 'key-access', routeIds: ['entry-auth', 'entry-google', 'target-google'] }],
+  });
+
+  const debits: Array<{ routeId: string; key: string; keyExpression: string }> = [];
+  const counts = new Map<string, number>();
+  setWorkerRateLimitClient({
+    async debit(input) {
+      const keyValue = input.key.value;
+      debits.push({ routeId: input.routeId, key: keyValue, keyExpression: input.keyExpression });
+      const bucket = `${input.routeId}\0${keyValue}`;
+      const next = (counts.get(bucket) ?? 0) + 1;
+      counts.set(bucket, next);
+      return next <= input.burst
+        ? { allowed: true, reason: 'consumed', retry_after_ms: 0 }
+        : { allowed: false, reason: 'rate_limited', retry_after_ms: 1_000 };
+    },
+  });
+
+  const upstreamCalls: Array<{ path: string; auth: string | null; google: string | null }> = [];
+  const upstream = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      await request.json();
+      upstreamCalls.push({
+        path: new URL(request.url).pathname,
+        auth: request.headers.get('authorization'),
+        google: request.headers.get(googleHeader),
+      });
+      return sse(chat('rate-limited-ok'));
+    },
+  });
+  const rpcServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: createDataAdmissionRpcServer({
+      host: admissionHost,
+      transportSecret,
+      identity: ingressIdentity,
+      authorizeWorker: () => 'active',
+    }),
+  });
+
+  const config: any = {
+    routes: [
+      {
+        id: 'entry-auth',
+        path: '/codex-auth',
+        websocket: { enabled: true },
+        path_rewrite: { '^/codex-auth': '' },
+        plugins: [{
+          name: 'codex-router',
+          path,
+          options: {
+            models: [
+              { source: 'm-auth', provider: 'p', model: 'm-auth', target: { type: 'route', id: 'target-auth', protocol: 'chat_completions' } },
+            ],
+          },
+        }],
+        endpoints: [{ id: 'entry-auth-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+      {
+        id: 'target-auth',
+        path: '/target-auth',
+        path_rewrite: { '^/target-auth': '' },
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: '{{ headers.authorization }}' },
+        endpoints: [{ id: 'target-auth-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+      {
+        id: 'entry-google',
+        path: '/codex-google',
+        websocket: { enabled: true },
+        path_rewrite: { '^/codex-google': '' },
+        plugins: [{
+          name: 'codex-router',
+          path,
+          options: {
+            models: [
+              { source: 'm-google', provider: 'p', model: 'm-google', target: { type: 'route', id: 'target-google', protocol: 'chat_completions' } },
+            ],
+          },
+        }],
+        endpoints: [{ id: 'entry-google-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+      {
+        id: 'target-google',
+        path: '/target-google',
+        path_rewrite: { '^/target-google': '' },
+        rate_limit: { enabled: true, requests_per_second: 1, burst: 1, key_expression: "{{ headers['x-goog-api-key'] }}" },
+        endpoints: [{ id: 'target-google-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+    ],
+  };
+
+  const registry = new ScopedPluginRegistry(import.meta.dir);
+  expect((await registry.initializeFromConfig(config)).failed).toBe(0);
+  setScopedPluginRegistry(registry);
+  setWorkerAdmissionSession({
+    admission: createSignedWorkerRpcClient({
+      transportSecret,
+      worker: workerIdentity,
+      expectedServer: ingressIdentity,
+      url: `http://127.0.0.1:${rpcServer.port}${DATA_ADMISSION_RPC_PATH}`,
+    }),
+  });
+
+  const bridge = createWebSocketBridge({ closeTimeoutMs: 200 });
+  const completions = new Set<Promise<void>>();
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    websocket: bridge.websocket,
+    async fetch(nativeRequest, srv) {
+      const restored = restoreWorkerTransportRequest(nativeRequest, transportSecret);
+      if (!restored.ok) return new Response(null, { status: restored.status });
+      const result = await runGatewayWebSocket({
+        request: restored.request,
+        nativeRequest,
+        server: srv,
+        config,
+        bridge,
+        servingRevision: 1,
+        retain(promise) { completions.add(promise); void promise.finally(() => completions.delete(promise)); },
+      });
+      return result.response;
+    },
+  });
+
+  const connect = async (routePath: string, headers: Record<string, string>) => {
+    const publicReq = new Request(`http://public${routePath}/responses`, { headers });
+    const authResult = admissionHost.authenticate(publicReq);
+    const wireHeaders = privateRequestHeaders(publicReq, transportSecret, '127.0.0.1', {
+      requestId: randomUUID(),
+      principal: authResult.principal,
+      ...(authResult.authentication ? { authentication: authResult.authentication } : {}),
+    });
+    const initHeaders: Record<string, string> = {};
+    wireHeaders.forEach((value, key) => { initHeaders[key] = value; });
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}${routePath}/responses`, { headers: initHeaders } as any);
+    const events: any[] = [];
+    ws.onmessage = event => events.push(JSON.parse(String(event.data)));
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error('WS connect failed'));
+    });
+    return {
+      async send(payload: Record<string, unknown>) {
+        const start = events.length;
+        ws.send(JSON.stringify(payload));
+        await waitUntil(() => events.slice(start).some(e => ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(e.type)));
+        return events.slice(start).at(-1);
+      },
+      async close() {
+        ws.close();
+        await waitUntil(() => ws.readyState === WebSocket.CLOSED);
+      },
+    };
+  };
+
+  try {
+    // 1. Protected entry stripping Authorization -> target rate_limit evaluates {{ headers.authorization }}
+    const authConn = await connect('/codex-auth', { authorization: `Bearer ${validKey}` });
+    const authFirst = await authConn.send({ type: 'response.create', model: 'm-auth', input: 'first' });
+    expect(authFirst.type).toBe('response.completed');
+    const authSecond = await authConn.send({ type: 'response.create', model: 'm-auth', input: 'second' });
+    expect(authSecond).toMatchObject({ type: 'error', status: 429 });
+    await authConn.close();
+    expect(upstreamCalls).toEqual([{ path: '/v1/chat/completions', auth: null, google: null }]);
+    expect(debits.filter(entry => entry.routeId === 'target-auth')).toEqual([
+      { routeId: 'target-auth', key: `Bearer ${validKey}`, keyExpression: '{{ headers.authorization }}' },
+      { routeId: 'target-auth', key: `Bearer ${validKey}`, keyExpression: '{{ headers.authorization }}' },
+    ]);
+
+    // 2. Protected entry stripping custom header x-goog-api-key -> target rate_limit evaluates {{ headers['x-goog-api-key'] }}
+    const googleConn = await connect('/codex-google', { [googleHeader]: validKey });
+    const googleFirst = await googleConn.send({ type: 'response.create', model: 'm-google', input: 'first' });
+    expect(googleFirst.type).toBe('response.completed');
+    const googleSecond = await googleConn.send({ type: 'response.create', model: 'm-google', input: 'second' });
+    expect(googleSecond).toMatchObject({ type: 'error', status: 429 });
+    await googleConn.close();
+    expect(upstreamCalls).toHaveLength(2);
+    expect(upstreamCalls[1]).toEqual({ path: '/v1/chat/completions', auth: null, google: null });
+    expect(debits.filter(entry => entry.routeId === 'target-google')).toEqual([
+      { routeId: 'target-google', key: validKey, keyExpression: "{{ headers['x-goog-api-key'] }}" },
+      { routeId: 'target-google', key: validKey, keyExpression: "{{ headers['x-goog-api-key'] }}" },
+    ]);
+  } finally {
+    setWorkerRateLimitClient(null);
+    await waitUntil(() => bridge.stats.connections === 0 && completions.size === 0).catch(() => undefined);
+    await bridge.stop();
+    server.stop(true);
+    rpcServer.stop(true);
+    upstream.stop(true);
+    setWorkerAdmissionSession(null);
+    await registry.destroy();
+    admissionHost.dispose();
+  }
+});
