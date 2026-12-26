@@ -1,6 +1,7 @@
+import { credentialCarrierKey, parseCredentialCarrier } from './authentication';
 import { KeyedAdmissionState } from './keyed-state';
 import { canonicalJsonEquals } from '../config-storage/content-hash';
-import { ANONYMOUS_PRINCIPAL, type DataPrincipal, type AdmissionRequirement, type AdmissionTarget, type IngressPlugin, type AdmissionDenial } from '../plugin-extensions';
+import { ANONYMOUS_PRINCIPAL, type DataPrincipal, type DataAuthenticationResult, type CredentialCarrier, type AdmissionRequirement, type AdmissionTarget, type IngressPlugin, type AdmissionDenial } from '../plugin-extensions';
 import type { DurableJson } from '../plugin-durable-state';
 import type { RateLimitWorkerIdentity } from '../rate-limit';
 import { DataAdmissionError, normalizeAdmissionError } from './errors';
@@ -253,26 +254,34 @@ export class DataAdmissionHost {
   }
   private now(): number { return (this.options.clock ?? Date.now)(); }
   status(): { version: number; blocked: boolean } { return { version: this.version, blocked: this.blocked }; }
-  authenticate(request: Request): DataPrincipal {
+  authenticate(request: Request): DataAuthenticationResult {
     for (const runtime of this.plugins) {
       try {
         const principal = runtime.plugin.authenticate?.(request, structuredClone(runtime.publication.policy), this.now());
         if (principal) return Object.freeze({...principal});
       } catch { /* Protected-route admission independently fails closed. */ }
     }
-    return ANONYMOUS_PRINCIPAL;
+    return { principal: ANONYMOUS_PRINCIPAL };
   }
   /** Policy inspection performs identity/protection checks without planning or debiting. */
-  inspect(target: AdmissionTarget, worker: RateLimitWorkerIdentity): {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>} {
+  inspect(target: AdmissionTarget, worker: RateLimitWorkerIdentity): {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>; principal: DataPrincipal; stripCarriers: readonly CredentialCarrier[]} {
     const principal = this.resolveTargetIdentity(target,worker);
     const requirements: Record<string,{request:'none'|'json-read'|'json-if-present'}> = {};
+    const stripCarriers = new Map<string, CredentialCarrier>();
+    const context = {...target, principal, now:this.now()};
     for (const runtime of this.plugins) {
       if (typeof runtime.plugin.bodyRequirements !== 'function') throw new DataAdmissionError(503,'admission_body_requirements_missing');
-      const demand = runtime.plugin.bodyRequirements({...target,principal,now:this.now()},structuredClone(runtime.publication.policy));
+      const demand = runtime.plugin.bodyRequirements(context,structuredClone(runtime.publication.policy));
       if (!demand || !['none','json-read','json-if-present'].includes(demand.request)) throw new DataAdmissionError(503,'admission_body_requirements_invalid');
       requirements[runtime.publication.name] = demand;
+      try {
+        for (const value of runtime.plugin.resolveStripCarriers?.(context, structuredClone(runtime.publication.policy)) ?? []) {
+          const carrier = parseCredentialCarrier(value);
+          stripCarriers.set(credentialCarrierKey(carrier), carrier);
+        }
+      } catch (error) { throw normalizeAdmissionError(error) ?? new DataAdmissionError(503, 'credential_projection_unavailable'); }
     }
-    return {policyVersion:this.version,requirements};
+    return {policyVersion:this.version,requirements,principal,stripCarriers:[...stripCarriers.values()]};
   }
   /** Access-only stage: no plan, preview ticket, state write or model reservation. */
   authorize(target: AdmissionTarget, worker: RateLimitWorkerIdentity, expectedVersion: number): {policyVersion:number} {
@@ -331,6 +340,7 @@ export class DataAdmissionHost {
       || ticket.worker !== workerKey(worker) || ticket.target.attemptId !== target.attemptId
       || ticket.target.url !== target.url || ticket.target.model !== target.model || ticket.target.routeId !== target.routeId || ticket.target.entryRouteId !== target.entryRouteId
       || JSON.stringify(ticket.target.principal) !== JSON.stringify(principal)
+      || JSON.stringify(ticket.target.authentication) !== JSON.stringify(target.authentication)
       || ticket.target.serviceId !== target.serviceId || ticket.target.upstreamId !== target.upstreamId)) {
       throw new DataAdmissionError(409, 'admission_preview_changed');
     }

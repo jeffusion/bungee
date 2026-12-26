@@ -1,4 +1,5 @@
 import { canonicalJson } from '../config-storage/content-hash';
+import { parseAuthenticationEvidence, parseDataPrincipal } from './authentication';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createRateLimitCredential, deriveRateLimitDomainKey, signRateLimitDebitRequest, verifyRateLimitDebitRequest,
   type RateLimitWorkerIdentity, type RateLimitIngressIdentity } from '../rate-limit';
@@ -23,6 +24,7 @@ function exact(value: Record<string, unknown>, keys: string[]): void {
 export function parseAdmissionTarget(value: unknown): AdmissionTarget {
   const target = object(value);
   exact(target, [
+    ...(Object.hasOwn(target,'authentication') ? ['authentication'] : []),
     'requestId','attemptId','principal','routeId','serviceId','upstreamId','url','model','now',
     ...(Object.hasOwn(target,'entryRouteId') ? ['entryRouteId'] : []),
     ...(Object.hasOwn(target,'serviceIds') ? ['serviceIds'] : []),
@@ -39,10 +41,8 @@ export function parseAdmissionTarget(value: unknown): AdmissionTarget {
   }
   for (const name of ['requestId','attemptId','routeId','upstreamId','url']) if (typeof target[name] !== 'string' || !(target[name] as string).length || (target[name] as string).length > (name === 'url' ? 65536 : 256)) throw new Error('invalid RPC target');
   if (!Number.isSafeInteger(target.now) || (target.serviceId !== null && typeof target.serviceId !== 'string') || (target.model !== null && typeof target.model !== 'string')) throw new Error('invalid RPC target');
-  const principal = object(target.principal);
-  exact(principal,['domain','keyId','credentialVersion']);
-  if (typeof principal.domain !== 'string' || !principal.domain || principal.domain.length > 128 || typeof principal.keyId !== 'string' || principal.keyId.length > 128 || !Number.isSafeInteger(principal.credentialVersion) || (principal.domain === 'anonymous' ? principal.keyId !== '' || principal.credentialVersion !== 0 : !principal.keyId || (principal.credentialVersion as number) < 1)) throw new Error('invalid RPC principal');
-  return target as unknown as AdmissionTarget;
+  return { ...target, principal: parseDataPrincipal(target.principal),
+    ...(Object.hasOwn(target, 'authentication') && { authentication: parseAuthenticationEvidence(target.authentication) }) } as unknown as AdmissionTarget;
 }
 async function read(request: Request): Promise<unknown> {
   if (request.method !== 'POST' || request.headers.get('content-type') !== 'application/json') throw new Error('invalid RPC request');

@@ -1,5 +1,7 @@
+import { redactHeaderRecord } from '../logger/sensitive-headers';
 import { messageForLog, urlForLog } from '../logger/log-url';
 import {auxiliaryCredentialIdentity} from './auxiliary-request';
+import type {DataPrincipal} from '../plugin-extensions';
 import { createBodySource } from './body-factory';
 import { readControlledBody } from './controlled-views';
 import { ResponseViews } from './response-views';
@@ -89,7 +91,9 @@ export interface ProxyAttemptOptions {
   readonly attemptId: string;
   readonly requestDeadlineMonotonicMs?: number;
   readonly trackBackgroundSettlement?: (work: Promise<unknown>) => void;
-  readonly beforeReuse?:(identity:import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
+  readonly beforeReuse?:(resolveIdentity:(authorizedPrincipal?:DataPrincipal)=>import('./contracts').GatewayAuxiliaryIdentity,target:{url:string;model:string|null;body:unknown})=>Promise<boolean>;
+  readonly inboundCredentialHeaderNames?: readonly string[];
+  readonly inboundCredentialSecrets?: readonly string[];
   readonly beforeSend?: (target: { url: string; model: string | null; body: unknown }) => Promise<void>;
   readonly onBeforeDispatch?: () => void;
   readonly onRequestDispatch?: () => void;
@@ -193,15 +197,7 @@ function headersToRecord(headers: Headers): Record<string, string> {
 }
 
 function headersForLog(headers: Headers, credentialHeaderNames: readonly string[] = []): Record<string, string> {
-  const result: Record<string, string> = {};
-  const sensitive = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key', 'x-goog-api-key',
-    ...credentialHeaderNames.map(name => name.toLowerCase())]);
-  headers.forEach((value, key) => {
-    result[key] = sensitive.has(key.toLowerCase())
-      ? '[REDACTED]'
-      : value;
-  });
-  return result;
+  return redactHeaderRecord(headersToRecord(headers), credentialHeaderNames);
 }
 
 function outboundDiagnosticValues(headers: Headers, url: URL): string[] {
@@ -532,6 +528,8 @@ export async function executeForward(
   let credentialLeaseVersion: number | undefined;
   let rejectAccess: ((signal: AbortSignal) => Promise<void>) | undefined;
   const credentialSecrets: string[] = [];
+  const inboundCredentialSecrets = attemptOptions?.inboundCredentialSecrets ?? [];
+  const diagnosticCredentialSecrets = () => [...inboundCredentialSecrets, ...credentialSecrets];
   const responseBodyOwners: Array<{dispose():void}> = [];
 
   // Log snapshot usage for debugging
@@ -702,7 +700,7 @@ export async function executeForward(
   // A managed lease is the only authority for upstream credentials. Strip
   // inbound credential-looking headers before any upstream hook can observe
   // or preserve them; the lease is injected only after all mutable hooks.
-  if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy);
+  if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy, attemptOptions?.inboundCredentialHeaderNames);
 
   if(!requestOverride)requireGatewayResult(await gatewayHooks().onGatewayHeaderRules.promise(hookHeaders,finalRequestRules.headers,finalContext), 'onGatewayHeaderRules');
   // 5.3. Apply query parameter modification rules
@@ -724,7 +722,7 @@ export async function executeForward(
   // 6.1. Record request headers before plugin transformation
   // Note: Headers and body will be recorded again after plugin transformation
   if (reqLogger) {
-    reqLogger.setRequestHeaders(headersForLog(hookHeaders));
+    reqLogger.setRequestHeaders(headersForLog(hookHeaders, attemptOptions?.inboundCredentialHeaderNames));
   }
 
   // ===== 6. Plugin onBeforeRequest (upstream phase) =====
@@ -767,7 +765,7 @@ export async function executeForward(
     for (const [key, value] of Object.entries(result.headers)) {
       hookHeaders.set(key, value);
     }
-    if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy);
+    if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy, attemptOptions?.inboundCredentialHeaderNames);
     stripHopHeaders(hookHeaders);
     finalBody = result.body;
     attemptContext.url = targetUrlForRequest;
@@ -783,7 +781,7 @@ export async function executeForward(
   }
 
 
-  reqLogger?.setRequestHeaders(headersForLog(hookHeaders));
+  reqLogger?.setRequestHeaders(headersForLog(hookHeaders, attemptOptions?.inboundCredentialHeaderNames));
 
   // ===== 7. Plugin onInterceptRequest (upstream phase, may short-circuit or failover) =====
   if (!requestOverride && upstreamPhase && upstreamPhase.hasInterceptCallbacks) {
@@ -846,11 +844,11 @@ export async function executeForward(
   }
 
   // Hooks receive mutable URL objects; fetch and credential checks use this private copy.
-  if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy);
+  if (managedCredential) stripCredentialHeaders(hookHeaders, managedCredential.policy, attemptOptions?.inboundCredentialHeaderNames);
   stripHopHeaders(hookHeaders);
   const finalTargetUrl = new URL(targetUrlForRequest.href);
-  // Admission does not rewrite Authorization. Forward it according to the
-  // configured header rules and hooks; managed upstreams use their own policy.
+  // Inbound credential stripping has already run; apply the managed upstream
+  // policy to the remaining outbound headers.
   const credentialExpectedPath = finalTargetUrl.pathname;
   let credentialRequest: ReturnType<typeof assertCredentialTarget> | undefined;
   if (managedCredential) {
@@ -1082,7 +1080,7 @@ export async function executeForward(
         if (waitsForStreamTeardown) attemptController.abort('attempt cleanup');
       } catch (error) {
         if (error instanceof AttemptCleanupError) throw error;
-        const cause = attemptOptions?.websocketBridge ? undefined : sanitizeError(error,credentialSecrets);
+        const cause = attemptOptions?.websocketBridge ? undefined : sanitizeError(error,diagnosticCredentialSecrets());
         logger.warn({requestId,...(cause && {error:messageForLog(cause.message)})},'Attempt resource cancellation failed');
         throw new AttemptCleanupError('upstream attempt cleanup failed', cause && {cause});
       } finally {
@@ -1201,8 +1199,8 @@ export async function executeForward(
       throwIfAttemptCannotDispatch();
       if(attemptOptions?.beforeReuse){
         const model=isObjectBody(finalBody)&&typeof finalBody.model==='string'?finalBody.model:'';
-        const identity=auxiliaryCredentialIdentity(fetchHeaders,model,upstream_id,managedCredential?credentialSecrets:undefined);
-        const reused=await attemptOptions.beforeReuse(identity,{url:finalTargetUrl.href,model,body:immutableSnapshot(finalBody)});
+        const resolveIdentity=(authorizedPrincipal?:DataPrincipal)=>auxiliaryCredentialIdentity(fetchHeaders,model,upstream_id,managedCredential ? credentialSecrets : undefined,authorizedPrincipal);
+        const reused=await attemptOptions.beforeReuse(resolveIdentity,{url:finalTargetUrl.href,model,body:immutableSnapshot(finalBody)});
         throwIfAttemptCannotDispatch();
         if(reused){
           await cleanup();completion.settle({status:'completed'});transportCompletion.settle({status:'completed'});
@@ -1234,7 +1232,7 @@ export async function executeForward(
         // A repair retry supplies a different body and skips request hooks.
         const evidence = requestOverride ? undefined : outboundRedactionEvidence(attemptContext);
         if (evidence) reqLogger.addStep('outbound_redaction', { ...evidence, revision: attemptOptions?.servingRevision });
-        reqLogger.setRequestHeaders(headersForLog(fetchHeaders, managedCredential?.policy.allowedHeaderNames));
+        reqLogger.setRequestHeaders(headersForLog(fetchHeaders, [...(managedCredential?.policy.allowedHeaderNames ?? []), ...(attemptOptions?.inboundCredentialHeaderNames ?? [])]));
         fetchOptions.body = reqLogger.observeBody(fetchOptions.body ?? null, 'request', fetchHeaders, config.logging?.body, attemptSignal,undefined,
           {bodyHandle:requestWrite ? undefined:requestSnapshot.bodySource?.handle(),identity:{requestId,attemptId:attemptOptions?.attemptId ?? requestId,direction:'request',stage:'outbound-request',version:requestWrite ? 1:0,contentType:fetchHeaders.get('content-type') ?? '',contentEncoding:fetchHeaders.get('content-encoding') ?? ''},maxBodyBytes:requestSnapshot.bodySource?.maxBytes});
       }
@@ -1364,7 +1362,7 @@ export async function executeForward(
       const networkError = error !== null && typeof error === 'object' ? error as NetworkError : undefined;
       const code = typeof networkError?.code === 'string' ? networkError.code : undefined;
       const errorMessage = typeof networkError?.message === 'string' ? networkError.message : '';
-      const rawMessage = sanitizeMessage(errorMessage, credentialSecrets);
+      const rawMessage = sanitizeMessage(errorMessage, diagnosticCredentialSecrets());
       const normalizedMessage = rawMessage.toLowerCase();
       let category: 'connection' | 'socket' | 'dns' | 'network' = 'network';
       let friendlyMessage = 'Upstream network error';
@@ -1503,7 +1501,7 @@ export async function executeForward(
           instrumentedRawResponse = observedResponse;
           upstreamResponse = observedResponse;
         } catch (error) {
-          logger.error({ error: messageForLog(sanitizeMessage(error, credentialSecrets)), request: requestLog,
+          logger.error({ error: messageForLog(sanitizeMessage(error, diagnosticCredentialSecrets())), request: requestLog,
             target: urlForLog(finalTargetUrl.href) }, 'Could not safely install attempt response observer');
           // Do not fabricate a response observation if metadata-preserving setup fails.
           throw error;
@@ -1520,7 +1518,7 @@ export async function executeForward(
         }
         if (abortSource === 'client_cancelled') throw new Error('Request cancelled');
         logger.warn(
-          { request: requestLog, error: messageForLog(sanitizeMessage(error, credentialSecrets)) },
+          { request: requestLog, error: messageForLog(sanitizeMessage(error, diagnosticCredentialSecrets())) },
           'Failed to reject managed upstream lease',
         );
         throw new ManagedUpstreamAccessError('managed upstream access is unavailable', { cause: error });
@@ -1561,7 +1559,7 @@ export async function executeForward(
       if (!attemptOptions?.nativeWebSocket) releaseProtocolFileLog = reqLogger?.deferFileLog();
       let diagnosticSecrets: string[] | undefined;
       const redactDiagnostic = (message: string) => {
-        diagnosticSecrets ??= [...credentialSecrets, ...outboundDiagnosticValues(fetchHeaders, finalTargetUrl)]
+        diagnosticSecrets ??= [...diagnosticCredentialSecrets(), ...outboundDiagnosticValues(fetchHeaders, finalTargetUrl)]
           .flatMap(value => [value, JSON.stringify(value).slice(1, -1), new URLSearchParams([['', value]]).toString().slice(1), encodeURIComponent(value)])
           .map(normalizePercentEscapes);
         const text = normalizePercentEscapes(message);
@@ -1876,7 +1874,7 @@ export async function executeForward(
       });
     }
     if(attemptOptions?.nativeWebSocket && upstreamResponse?.ok && error instanceof UpstreamResponseValidationError)error=new DataAdmissionError(502,'upstream_websocket_response_failed');
-    if (normalizeAdmissionError(error)) error = sanitizeError(error, credentialSecrets);
+    if (normalizeAdmissionError(error)) error = sanitizeError(error, diagnosticCredentialSecrets());
     const timeoutReason = abortSource === 'first_response_timeout' || abortSource === 'request_timeout'
       ? abortSource
       : null;
@@ -1884,7 +1882,7 @@ export async function executeForward(
     const clientCancelled = abortSource === 'client_cancelled';
     const safeError = deadlineError
       ?? (clientCancelled ? new Error('Request cancelled')
-        : error instanceof UpstreamResponseValidationError || error instanceof UpstreamNetworkError || error instanceof DataAdmissionError || error instanceof BodyProcessingError ? error : sanitizeError(error, credentialSecrets));
+        : error instanceof UpstreamResponseValidationError || error instanceof UpstreamNetworkError || error instanceof DataAdmissionError || error instanceof BodyProcessingError ? error : sanitizeError(error, diagnosticCredentialSecrets()));
     const completionFailure = deadlineError
       ? { status: 'failed' as const, code: timeoutReason! }
       : clientCancelled
@@ -1936,7 +1934,7 @@ export async function executeForward(
         );
       } catch (hookThrown) {
         if (!(hookThrown instanceof Error && hookThrown.message === 'plugin onError timed out')) {
-          hookError = sanitizeError(hookThrown, credentialSecrets);
+          hookError = sanitizeError(hookThrown, diagnosticCredentialSecrets());
         }
       }
       const errorEndedAt = requestLogNow();

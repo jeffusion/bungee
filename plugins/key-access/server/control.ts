@@ -2,10 +2,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { ControlHostContext, PluginControl } from '@jeffusion/bungee-core/plugin';
 import type { PluginDurableState, DurableJson } from '@jeffusion/bungee-core/plugin';
 import type { DataPrincipal } from '@jeffusion/bungee-core/plugin';
-import { validatePolicy, validatePublication, stringIds, validPrincipal, type AccessPublication, type AccessCredential } from './policy';
+import { validatePolicy, validatePublication, stringIds, validPrincipal, validateRouteAuthId, validateRouteAuthPolicy, DEFAULT_ROUTE_AUTH_POLICY, type AccessPublication, type AccessCredential } from './policy';
 
 type ReadState = Pick<PluginDurableState, 'get' | 'list'>;
-const empty = (): AccessPublication => ({byKey: {}, protectedRouteIds: [], credentials: []});
+const empty = (): AccessPublication => ({byKey: {}, protectedRouteIds: [], defaultAuth: DEFAULT_ROUTE_AUTH_POLICY, routeAuth: {}, credentials: []});
 async function current(state: ReadState): Promise<AccessPublication> {
   const value = (await state.get('policies'))?.value;
   return value === undefined ? empty() : structuredClone(validatePublication(value));
@@ -18,7 +18,7 @@ function routeKeyBindings(value: AccessPublication) {
   }).map(key => ({id: key.id, name: key.name}))]));
 }
 function routeAccess(value: AccessPublication) {
-  return {protectedRouteIds: value.protectedRouteIds, routeKeyBindings: routeKeyBindings(value),
+  return {protectedRouteIds: value.protectedRouteIds, defaultAuth: value.defaultAuth ?? DEFAULT_ROUTE_AUTH_POLICY, routeAuth: value.routeAuth ?? {}, routeKeyBindings: routeKeyBindings(value),
     unrestrictedKeyIds: value.credentials.filter(key => validatePolicy(value.byKey[key.id] ?? null)?.routes == null).map(key => key.id)};
 }
 function metadata(key: AccessCredential) { const {digest: _digest, ...value} = key; return value; }
@@ -140,6 +140,36 @@ export function createControl(host: ControlHostContext): PluginControl {
         if (!host.validateRouteReferences) return json({error: 'reference_validator_unavailable'}, 503);
         if (!await host.validateRouteReferences(protectedRouteIds)) return json({error: 'invalid_references'}, 422);
         const next = {...await current(state), protectedRouteIds};
+        return save(next, routeAccess(next));
+      });
+    }},
+    {path: '/auth-policy', methods: ['PUT'], handler: 'routeAuthPolicy', async invoke(ctx) {
+      return write(async () => {
+        let input: unknown;
+        try { input = await ctx.request.json(); } catch { return json({error:'invalid_auth_policy'},422); }
+        if (!input || typeof input !== 'object' || Array.isArray(input)) return json({error:'invalid_auth_policy'},422);
+        const edit = input as Record<string,unknown>;
+        const fields = Object.keys(edit).sort().join(',');
+        if (!(edit.scope === 'default' && fields === 'policy,scope')
+          && !(edit.scope === 'route' && fields === 'policy,routeId,scope' && validateRouteAuthId(edit.routeId))) {
+          return json({error:'invalid_auth_policy'},422);
+        }
+        const next = await current(state);
+        try {
+          if (edit.scope === 'default') next.defaultAuth = validateRouteAuthPolicy(edit.policy);
+          else {
+            const id = edit.routeId as string;
+            const overrides = new Map(Object.entries(next.routeAuth ?? {}));
+            if (edit.policy === null) overrides.delete(id);
+            else overrides.set(id, validateRouteAuthPolicy(edit.policy));
+            next.routeAuth = Object.fromEntries(overrides);
+          }
+          validatePublication(next);
+        } catch { return json({error:'invalid_auth_policy'},422); }
+        if (edit.scope === 'route' && edit.policy !== null) {
+          if (!host.validateRouteReferences) return json({error:'reference_validator_unavailable'},503);
+          if (!await host.validateRouteReferences([edit.routeId as string])) return json({error:'invalid_references'},422);
+        }
         return save(next, routeAccess(next));
       });
     }},

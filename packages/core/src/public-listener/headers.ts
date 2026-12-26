@@ -1,3 +1,5 @@
+import { ANONYMOUS_PRINCIPAL } from '../plugin-extensions';
+import { AUTHENTICATION_OVERFLOW, MAX_DATA_IDENTITY_HEADER_BYTES } from '../data-admission/authentication';
 import {
   INTERNAL_TRANSPORT_ORIGINAL_URL_HEADER,
   INTERNAL_TRANSPORT_TOKEN_HEADER,
@@ -60,7 +62,9 @@ export function privateRequestHeaders(
     headers.set(INTERNAL_TRUSTED_PEER_MAC_HEADER, signWorkerTransportPeer(trustedPeer, request.method, request.url, transportSecret));
   }
   if (identity) {
-    const wire = JSON.stringify(identity);
+    const encoded = JSON.stringify(identity).replace(/[^\x20-\x7e]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    const wire = Buffer.byteLength(encoded) <= MAX_DATA_IDENTITY_HEADER_BYTES ? encoded
+      : JSON.stringify({ ...identity, principal: ANONYMOUS_PRINCIPAL, authentication: AUTHENTICATION_OVERFLOW });
     headers.set(INTERNAL_DATA_IDENTITY_HEADER, wire);
     headers.set(INTERNAL_DATA_IDENTITY_MAC_HEADER, signDataIdentity(wire, request.method, request.url, transportSecret));
   }

@@ -1,4 +1,5 @@
-import type { DataPrincipal } from '../plugin-extensions';
+import { MAX_DATA_IDENTITY_HEADER_BYTES, parseAuthenticationEvidence, parseDataPrincipal } from '../data-admission/authentication';
+import type { DataPrincipal, DataAuthenticationEvidence } from '../plugin-extensions';
 import type { Sha256Digest } from '@jeffusion/bungee-types';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -23,6 +24,7 @@ export type WorkerTransportRestoreResult =
 const trustedPeers = new WeakMap<Request, string>();
 export interface TrustedDataIdentity {
   readonly principal: DataPrincipal;
+  readonly authentication?: DataAuthenticationEvidence;
   readonly requestId: string;
   requestLog?: { readonly ownerId: string; readonly observationOwnerId: string };
 }
@@ -31,10 +33,11 @@ export const INTERNAL_DATA_IDENTITY_HEADER = 'x-bungee-internal-data-identity';
 export const INTERNAL_DATA_IDENTITY_MAC_HEADER = 'x-bungee-internal-data-identity-mac';
 export function getTrustedDataIdentity(request: Request): TrustedDataIdentity | null { return dataIdentities.get(request) ?? null; }
 /** Core-only derivation: external headers cannot mint a logical generation identity. */
-export function deriveWorkerRequestIdentity(source: Request, derived: Request, requestId: string): void {
+export function deriveWorkerRequestIdentity(source: Request, derived: Request, requestId: string, principal?: DataPrincipal): void {
   const identity = dataIdentities.get(source);
-  if (identity) dataIdentities.set(derived, Object.freeze({principal:identity.principal,requestId,
-    ...(identity.requestLog ? {requestLog:identity.requestLog} : {})}));
+  if (identity) dataIdentities.set(derived, Object.freeze({principal:principal ?? identity.principal,requestId,
+    ...(identity.requestLog ? {requestLog:identity.requestLog} : {}),
+    ...(identity.authentication ? {authentication:identity.authentication} : {})}));
   const peer = trustedPeers.get(source);
   if (peer) trustedPeers.set(derived,peer);
   const servingTarget = servingTargets.get(source);
@@ -201,27 +204,22 @@ export function restoreWorkerTransportRequest(
   const identityWire = request.headers.get(INTERNAL_DATA_IDENTITY_HEADER);
   const identityMac = request.headers.get(INTERNAL_DATA_IDENTITY_MAC_HEADER);
   if (identityWire !== null || identityMac !== null) {
-    if (!identityWire || identityWire.length > 1024 || !identityMac) return { ok: false, status: 403 };
+    if (!identityWire || Buffer.byteLength(identityWire) > MAX_DATA_IDENTITY_HEADER_BYTES || !identityMac) return { ok: false, status: 403 };
     const expected = Buffer.from(signDataIdentity(identityWire, request.method, originalUrlValue!, transportSecret), 'hex');
     const provided = Buffer.from(identityMac, 'hex');
     if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) return { ok: false, status: 403 };
     try {
       const parsed = JSON.parse(identityWire);
-      const fields = Object.keys(parsed).sort().join();
+      const fields = Object.keys(parsed).filter(key => key !== 'authentication').sort().join();
       const log = parsed.requestLog;
       const owner = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
       if ((fields !== 'principal,requestId' && fields !== 'principal,requestId,requestLog')
         || (log !== undefined && (Object.keys(log).sort().join() !== 'observationOwnerId,ownerId'
           || typeof log.ownerId !== 'string' || !owner.test(log.ownerId)
           || typeof log.observationOwnerId !== 'string' || !owner.test(log.observationOwnerId)))
-        || !/^[0-9a-f-]{36}$/.test(parsed.requestId)
-        || Object.keys(parsed.principal).sort().join() !== 'credentialVersion,domain,keyId'
-        || typeof parsed.principal.domain !== 'string' || !parsed.principal.domain || parsed.principal.domain.length > 128
-        || typeof parsed.principal.keyId !== 'string' || parsed.principal.keyId.length > 128
-        || !Number.isSafeInteger(parsed.principal.credentialVersion)
-        || (parsed.principal.domain === 'anonymous' ? parsed.principal.keyId !== '' || parsed.principal.credentialVersion !== 0
-          : !parsed.principal.keyId || parsed.principal.credentialVersion < 1)) return { ok: false, status: 403 };
-      identity = Object.freeze({ requestId: parsed.requestId, principal: Object.freeze(parsed.principal),
+        || typeof parsed.requestId !== 'string' || !/^[0-9a-f-]{36}$/.test(parsed.requestId)) return { ok: false, status: 403 };
+      identity = Object.freeze({ requestId: parsed.requestId, principal: parseDataPrincipal(parsed.principal),
+        ...(Object.hasOwn(parsed, 'authentication') ? { authentication: parseAuthenticationEvidence(parsed.authentication) } : {}),
         ...(log === undefined ? {} : { requestLog: Object.freeze(log) }) });
     } catch { return { ok: false, status: 403 }; }
   }

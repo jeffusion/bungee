@@ -1,3 +1,4 @@
+import { authenticationHeaderNames, stripInboundCredentials } from '../data-admission/authentication';
 import { PhysicalRequestBudget, serviceById, serviceLayer, layerEndpoints, layerReferences } from '../worker/upstream/service-execution';
 import { resolveReachableEndpoints, resolveReachableServices } from '../utils/endpoint-resolver';
 import { createStatusCodeMatcher } from '../worker/utils/status-code-matcher';
@@ -9,7 +10,7 @@ import type { Plugin, PluginHooks } from '@jeffusion/bungee-core/plugin';
 import type { GatewayWebSocketInput, GatewayWebSocketResult, WebSocketHandshakeContext, WebSocketMessageView, WebSocketObservationEvent } from './websocket-contracts';
 import { gatewayHooks, requireGatewayResult } from './runtime';
 import { getScopedPluginRegistry } from '../scoped-plugin-registry';
-import { getTrustedDataIdentity, getTrustedWorkerPeer } from '../config-worker/private-transport';
+import { deriveWorkerRequestIdentity, getTrustedDataIdentity, getTrustedWorkerPeer } from '../config-worker/private-transport';
 import { canStartRequestLogOperation, hasWorkerAdmissionSession, type WorkerRequestAdmission } from '../data-admission/worker';
 import { DataAdmissionError, normalizeAdmissionError } from '../data-admission/errors';
 import { isUpstreamNetworkError, isUpstreamTimeoutError } from '../worker/request/proxy';
@@ -125,6 +126,23 @@ export class WebSocketGatewayPlugin implements Plugin {
       const effective = requireGatewayResult(decision.effective,'onGatewayRoute');
       const headers = new Headers(request.headers);
       const url = new URL(request.url);
+      const credentialHeaderNames = authenticationHeaderNames(identity?.authentication);
+      let effectivePrincipal = identity?.principal;
+      if (identity && hasWorkerAdmissionSession()) {
+        const handlers = registry?.getGlobalAdmissionHandlers() ?? [];
+        for (const handler of handlers) retain(handler.pluginName);
+        admission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({ handlers,
+          identity: { requestId: connectionId, principal: identity.principal, authentication: identity.authentication,
+            routeId: route.id ?? route.path, serviceId: null },
+          invoke: (plugin, method, payload, target, proof) => registry!.invokeAdmissionRpc(plugin, method, payload, target,
+            leases.get(`${plugin}\0global`)!, proof)}), 'onGatewayAdmissionSession');
+        const inbound = await admission.resolveInbound({ attemptId: connectionId, upstreamId: 'entry', url: url.origin + url.pathname, model: null }, signal);
+        effectivePrincipal = inbound.principal;
+        stripInboundCredentials(headers, url, inbound.stripCarriers);
+        admission.pinInbound(effectivePrincipal, inbound.stripCarriers);
+      }
+      // The Responses session receives the sanitized original path, not the upstream rewrite.
+      const sessionUrl = url.href;
       for (const [pattern,replacement] of Object.entries(route.path_rewrite ?? {})) {
         const expression = new RegExp(pattern);
         if (expression.test(url.pathname)) {url.pathname=url.pathname.replace(expression,replacement);break;}
@@ -193,21 +211,17 @@ export class WebSocketGatewayPlugin implements Plugin {
       const meteringProviders = new Set(handlers.filter(handler => handler.prepareAdmissionAttempt).flatMap(handler =>
         (declarations?.get(handler.pluginName)?.consumes ?? []).filter(service => service.process === 'worker'
           && service.id === TOKEN_METERING_SERVICE_ID && service.version === TOKEN_METERING_CONTRACT_VERSION).map(service => service.plugin)));
-      if (identity && hasWorkerAdmissionSession()) {
-        for (const handler of handlers) retain(handler.pluginName);
-        admission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({
-          handlers, identity: { requestId: connectionId, principal: identity.principal, routeId, serviceId: null },
-          invoke: (plugin, method, payload, target, proof) => registry!.invokeAdmissionRpc(plugin, method, payload, target, leases.get(`${plugin}\0global`)!, proof),
-        }), 'onGatewayAdmissionSession');
-      }
       if(sessionMode==='responses'){
         for(const owner of registry?.getRoutePluginOwners(route.path) ?? [])retain(owner.pluginName,owner.scopeKey);
-        if(admission){
-          const endpoint=resolveReachableEndpoints(effective,config.services)[0];
-          if(!endpoint)return reject(503,'upstream_unavailable');
+        if (admission) {
+          const endpoint = resolveReachableEndpoints(effective, config.services)[0];
+          if (!endpoint) return reject(503, 'upstream_unavailable');
           await admission.prepare({attemptId:connectionId,upstreamId:endpoint.id ?? '0',url:endpoint.target,model:null,body:undefined,transport:'websocket'},signal);
+          effectivePrincipal = admission.admittedPrincipal;
         }
-        const session = new ResponsesWebSocketSession({ ...input, logging }, gatewayHooks());
+        const sessionRequest = new Request(sessionUrl, { method: request.method, headers, signal: request.signal });
+        deriveWorkerRequestIdentity(request, sessionRequest, connectionId, effectivePrincipal);
+        const session = new ResponsesWebSocketSession({ ...input, request: sessionRequest, logging }, gatewayHooks());
         const response = await bridge.upgradeSession(nativeRequest, server, {
           signal,
           onMessage: (transport, message, messageSequence) => {
@@ -256,7 +270,7 @@ export class WebSocketGatewayPlugin implements Plugin {
           serviceIds:ids,
           candidateKind:isServiceReference(candidate)?'service' as const:'endpoint' as const,
           candidateId:isServiceReference(candidate)?candidate.service_id:candidate.upstream_id,
-          principal:identity?.principal ?? ANONYMOUS_PRINCIPAL,
+          principal:effectivePrincipal ?? ANONYMOUS_PRINCIPAL,
           headers:baseContext.headers,
           body:undefined,
           url:baseContext.url,
@@ -314,7 +328,7 @@ export class WebSocketGatewayPlugin implements Plugin {
               frame={phase,id:upstream.upstream_id,kind:'endpoint',release,closed:false};frames.push(frame);
               if(phase){const run=()=>phase.hooks.onWebSocketHandshake.promise(current);current=registry?await registry.runWithRequestLeases(leases,run):await run();}
               await admission?.prepare({attemptId:connectionId,upstreamId:upstream.upstream_id,url:current.url.href,model:null,body:undefined,transport:'websocket',serviceId:ids.at(-1) ?? null},signal);
-              const acquire=()=>websocketCredential(upstream,current.url,current.headers,servingRevision,connectionId,signal);
+              const acquire=()=>websocketCredential(upstream,current.url,current.headers,servingRevision,connectionId,signal,credentialHeaderNames);
               const outbound=registry?await registry.runWithRequestLeases(leases,acquire):await acquire();
               const target=new URL(current.url);
               if(!['http:','https:','ws:','wss:'].includes(target.protocol)||target.username||target.password||target.hash)throw new DataAdmissionError(422,'websocket_target_invalid');
@@ -346,7 +360,7 @@ export class WebSocketGatewayPlugin implements Plugin {
                   }).finally(() => { pendingMetering.delete(result.requestId); });
                   pendingMetering.set(result.requestId, task);
                 } : undefined;
-              const attemptObservers=new WebSocketObservers({connectionId,keyId:identity?.principal.domain==='data'?identity.principal.keyId:null,routeId:route.path,
+              const attemptObservers=new WebSocketObservers({connectionId,keyId:effectivePrincipal?.domain==='data'?effectivePrincipal.keyId:null,routeId:route.path,
                 upstreamId:upstream.upstream_id,upstreamUrl,servingRevision,serviceIds:Object.freeze([...ids])},
               owners.map(owner => onMeteringResult && meteringProviders.has(owner.pluginName)
                 && serviceHost?.hasLocalService(owner.pluginName, owner.scopeKey, TOKEN_METERING_SERVICE_ID, TOKEN_METERING_CONTRACT_VERSION)
@@ -422,7 +436,7 @@ export class WebSocketGatewayPlugin implements Plugin {
       const routeCondition = registry?.evaluateRouteConditions(route.path, {
         routeId: route.id ?? route.path, entryRouteId: route.id,
         serviceIds: [], candidateKind: 'route', candidateId: route.id ?? route.path,
-        principal: identity?.principal ?? ANONYMOUS_PRINCIPAL,
+        principal: effectivePrincipal ?? ANONYMOUS_PRINCIPAL,
         headers: routeContext.headers, body: undefined, url: routeContext.url, method: 'GET', now: Date.now(),
       });
       if (routeCondition?.allowed === false) {

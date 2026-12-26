@@ -1,3 +1,4 @@
+import { redactHeaderRecord } from './sensitive-headers';
 import fs from 'fs';
 import path from 'path';
 import { logger } from '../logger';
@@ -15,16 +16,6 @@ const DEFAULT_CONFIG: HeaderStorageConfig = {
   enabled: true,
   retentionDays: 1, // 1 天
 };
-
-const SENSITIVE_HEADERS = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'api-key',
-  'x-api-key',
-  'x-goog-api-key',
-]);
 
 /**
  * Header 存储管理器
@@ -60,11 +51,7 @@ export class HeaderStorageManager {
     }
 
     try {
-      const persistedHeaders = Object.fromEntries(
-        Object.entries(headers).map(([name, value]) => [
-          name, SENSITIVE_HEADERS.has(name.toLowerCase()) ? '[REDACTED]' : value,
-        ])
-      );
+      const persistedHeaders = redactHeaderRecord(headers);
       const headersStr = JSON.stringify(persistedHeaders, null, 2);
 
       // 生成 header ID

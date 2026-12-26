@@ -25,8 +25,9 @@ export async function forwardPublicWebSocket(request: Request, server: Bun.Serve
   };
   const invalid=validateWebSocketRequest(request);
   if (invalid) return reject(invalid, 'invalid_websocket_upgrade');
-  const principal=options.authenticate?.(request) ?? ANONYMOUS_PRINCIPAL;
-  const identity: TrustedDataIdentity = {requestId,principal};
+  const auth = options.authenticate?.(request);
+  const identity: TrustedDataIdentity = { requestId, principal: ANONYMOUS_PRINCIPAL,
+    ...(auth?.authentication && { authentication: auth.authentication }) };
   const lease=options.admission.acquire();
   try {
     if (!lease.worker) return reject(Response.json({error:'service_unavailable'},{status:503,headers:{'retry-after':'1'}}), 'service_unavailable');

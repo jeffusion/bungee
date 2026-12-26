@@ -3,6 +3,27 @@ import type { PluginDurableState, DurableJson } from './plugin-durable-state';
 /** Anonymous is an explicit, signed data identity; it carries no key authority. */
 export type DataPrincipal = { readonly domain: string; readonly keyId: string; readonly credentialVersion: number };
 export const ANONYMOUS_PRINCIPAL: DataPrincipal = Object.freeze({domain: 'anonymous', keyId: '', credentialVersion: 0});
+export interface CredentialCarrier { readonly kind: 'header' | 'query'; readonly name: string }
+export interface AuthenticatedCredentialMatch {
+  readonly principal: DataPrincipal;
+  readonly extractorId: string;
+  readonly carrier: CredentialCarrier;
+}
+export interface RejectedCredentialObservation {
+  readonly extractorId: string;
+  readonly carrier: CredentialCarrier;
+  readonly reason: 'invalid' | 'expired' | 'revoked' | 'ambiguous';
+}
+export interface DataAuthenticationEvidence {
+  readonly matches: readonly AuthenticatedCredentialMatch[];
+  readonly rejections?: readonly RejectedCredentialObservation[];
+  readonly overflow?: true;
+  readonly policyDigest?: string;
+}
+export interface DataAuthenticationResult {
+  readonly principal: DataPrincipal;
+  readonly authentication?: DataAuthenticationEvidence;
+}
 export interface AdmissionRequirement { readonly plugin: string; readonly routeIds: readonly string[] }
 /** Public contracts. Business rules belong to the implementing plugin. */
 export interface ManagementSubject {
@@ -37,6 +58,7 @@ export interface AdmissionTarget {
   readonly requestId: string;
   readonly attemptId: string;
   readonly principal: DataPrincipal;
+  readonly authentication?: DataAuthenticationEvidence;
   readonly routeId: string;
   readonly serviceId: string | null;
   readonly serviceIds?: readonly string[];
@@ -70,7 +92,8 @@ export interface IngressPlugin {
     reconcile(state: DurableJson, policy: DurableJson, now: number,
       transition?: { readonly previousActivation: number; readonly deferUntilActivation: boolean }): DurableJson;
   };
-  authenticate?(request: Request, policy: DurableJson, now: number): DataPrincipal | null;
+  authenticate?(request: Request, policy: DurableJson, now: number): DataAuthenticationResult | null;
+  resolveStripCarriers?(target: AdmissionTarget, policy: DurableJson): readonly CredentialCarrier[];
   resolveIdentity?(target: AdmissionTarget, policy: DurableJson): DataPrincipal;
   /** Pure access decision before preparation/cache reuse; never plans or debits state. */
   authorize?(target: AdmissionTarget, policy: DurableJson): AdmissionDenial | null;

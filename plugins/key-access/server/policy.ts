@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { ANONYMOUS_PRINCIPAL, type DataPrincipal, type AdmissionTarget, type AdmissionDenial, type IngressPlugin } from '@jeffusion/bungee-core/plugin';
+import { ANONYMOUS_PRINCIPAL, type DataPrincipal, type AdmissionTarget, type AdmissionDenial, type IngressPlugin, type DataAuthenticationEvidence, type DataAuthenticationResult, type CredentialCarrier } from '@jeffusion/bungee-core/plugin';
 import { DataAdmissionError } from '@jeffusion/bungee-core/plugin';
 
 export interface AccessPolicy { routes: string[] | null; models: string[] | null }
@@ -7,10 +7,92 @@ export interface AccessCredential {
   id: string; domain: 'data'; name: string; prefix: string; digest: string;
   createdAt: number; expiresAt: number | null; revokedAt: number | null; credentialVersion: number;
 }
+export type CredentialExtractor =
+  | { readonly kind: 'header'; readonly name: string; readonly format: 'raw' }
+  | { readonly kind: 'header'; readonly name: string; readonly format: 'scheme'; readonly scheme: string }
+  | { readonly kind: 'header'; readonly name: string; readonly format: 'prefix'; readonly prefix: string }
+  | { readonly kind: 'query'; readonly name: string };
+
+export interface RouteAuthPolicy {
+  readonly extractors: readonly CredentialExtractor[];
+  readonly stripMatched: boolean;
+}
+
+export const DEFAULT_ROUTE_AUTH_POLICY: RouteAuthPolicy = Object.freeze({
+  extractors: Object.freeze([{ kind: 'header', name: 'authorization', format: 'scheme', scheme: 'Bearer' } as const]),
+  stripMatched: true,
+});
+export const MAX_ROUTE_EXTRACTORS = 8;
+export const MAX_GLOBAL_UNIQUE_EXTRACTORS = 32;
+export const MAX_AUTH_MATCHES = 8;
+export const MAX_AUTH_REJECTIONS = 8;
+
+const FIELD_NAME = /^[a-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+const AUTH_SCHEME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,32}$/;
+const GATEWAY_KEY = /^bng_data_[A-Za-z0-9_-]{43}$/;
+const FORBIDDEN_HEADERS = new Set([
+  'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'cookie', 'set-cookie',
+  'content-length', 'content-type', 'accept-encoding', 'x-bungee-next-authorization',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+}
+function exactFields(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  return Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+}
+function invalidAuth(): never { throw new Error('invalid_auth_policy'); }
+export function extractorId(ext: CredentialExtractor): string {
+  if (ext.kind === 'query') return `q:${ext.name}`;
+  if (ext.format === 'raw') return `h:${ext.name}:raw`;
+  if (ext.format === 'scheme') return `h:${ext.name}:scheme:${ext.scheme.toLowerCase()}`;
+  return `h:${ext.name}:prefix:${ext.prefix}`;
+}
+export function validateExtractor(value: unknown): CredentialExtractor {
+  if (!isRecord(value) || typeof value.name !== 'string') return invalidAuth();
+  if (value.kind === 'query') {
+    if (!exactFields(value, ['kind', 'name']) || !value.name.length || value.name.length > 64
+      || /[\s\p{Cc}&=#?]/u.test(value.name)) return invalidAuth();
+    return {kind: 'query', name: value.name};
+  }
+  if (value.kind !== 'header' || !/^[\x21-\x7e]+$/.test(value.name)) return invalidAuth();
+  const name = value.name.toLowerCase();
+  if (!FIELD_NAME.test(name) || FORBIDDEN_HEADERS.has(name) || /^(x-bungee-internal-|x-forwarded-|sec-)/.test(name)) return invalidAuth();
+  const base = ['kind', 'name', 'format'];
+  if (value.format === 'raw' && exactFields(value, base)) return {kind: 'header', name, format: 'raw'};
+  if (value.format === 'scheme' && exactFields(value, [...base, 'scheme'])
+    && typeof value.scheme === 'string' && AUTH_SCHEME.test(value.scheme)) {
+    return {kind: 'header', name, format: 'scheme', scheme: value.scheme};
+  }
+  if (value.format === 'prefix' && exactFields(value, [...base, 'prefix']) && typeof value.prefix === 'string'
+    && value.prefix.length <= 32 && value.prefix.trim() && !/[\p{Cc},]/u.test(value.prefix)) {
+    return {kind: 'header', name, format: 'prefix', prefix: value.prefix};
+  }
+  return invalidAuth();
+}
+export function validateRouteAuthPolicy(value: unknown): RouteAuthPolicy {
+  if (!isRecord(value) || !exactFields(value, ['extractors', 'stripMatched']) || typeof value.stripMatched !== 'boolean'
+    || !Array.isArray(value.extractors) || value.extractors.length < 1 || value.extractors.length > MAX_ROUTE_EXTRACTORS) return invalidAuth();
+  const extractors = Array.from(value.extractors, validateExtractor);
+  if (new Set(extractors.map(extractorId)).size !== extractors.length) return invalidAuth();
+  return {extractors, stripMatched: value.stripMatched};
+}
+
 export interface AccessPublication {
   protectedRouteIds: string[];
+  defaultAuth?: RouteAuthPolicy;
+  routeAuth?: Record<string, RouteAuthPolicy>;
   byKey: Record<string, AccessPolicy | null>;
   credentials: AccessCredential[];
+}
+export function effectiveRouteAuth(value: AccessPublication, routeId: string): RouteAuthPolicy {
+  return value.routeAuth && Object.hasOwn(value.routeAuth, routeId) ? value.routeAuth[routeId]!
+    : value.defaultAuth ?? DEFAULT_ROUTE_AUTH_POLICY;
+}
+export function validateRouteAuthId(routeId: unknown): boolean {
+  return typeof routeId === 'string' && routeId.length > 0 && routeId.length <= 256 && !/[\s\p{Cc}]/u.test(routeId);
 }
 export function stringIds(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > 1000 || value.some(x => typeof x !== 'string' || !x.length || x.length > 256)
@@ -34,7 +116,18 @@ export function validatePublication(value: unknown): AccessPublication {
       || (key.expiresAt !== null && !Number.isSafeInteger(key.expiresAt))
       || (key.revokedAt !== null && !Number.isSafeInteger(key.revokedAt))) throw new Error('invalid_credentials');
   }
-  return {...p, protectedRouteIds};
+  const defaultAuth = Object.hasOwn(p, 'defaultAuth') ? validateRouteAuthPolicy(p.defaultAuth) : DEFAULT_ROUTE_AUTH_POLICY;
+  const routes = Object.hasOwn(p, 'routeAuth') ? p.routeAuth : {};
+  if (!isRecord(routes) || Object.keys(routes).length > 1000) return invalidAuth();
+  const unique = new Set(defaultAuth.extractors.map(extractorId));
+  const routeAuth = Object.fromEntries(Object.entries(routes).map(([id, policy]) => {
+    if (!validateRouteAuthId(id)) return invalidAuth();
+    const checked = validateRouteAuthPolicy(policy);
+    for (const extractor of checked.extractors) unique.add(extractorId(extractor));
+    if (unique.size > MAX_GLOBAL_UNIQUE_EXTRACTORS) return invalidAuth();
+    return [id, checked];
+  }));
+  return {...p, protectedRouteIds, defaultAuth, routeAuth};
 }
 export function validPrincipal(principal: DataPrincipal, value: AccessPublication, now: number): boolean {
   const key = value.credentials.find(key => key.id === principal.keyId);
@@ -59,6 +152,92 @@ function matchesModel(pattern: string, model: string): boolean {
 function protectedScopes(target: AdmissionTarget, publication: AccessPublication): string[] {
   return [...new Set([target.entryRouteId,target.routeId].filter((id): id is string => !!id && publication.protectedRouteIds.includes(id)))];
 }
+function activeExtractors(p: AccessPublication): Map<string, CredentialExtractor> {
+  const extractors = new Map<string, CredentialExtractor>();
+  for (const routeId of p.protectedRouteIds) for (const ext of effectiveRouteAuth(p, routeId).extractors) {
+    extractors.set(extractorId(ext), ext);
+  }
+  return extractors;
+}
+
+function extractorDigest(extractors: ReadonlyMap<string, CredentialExtractor>): string {
+  return createHash('sha256').update(JSON.stringify([...extractors.keys()].sort())).digest('hex');
+}
+
+function authenticate(request: Request, p: AccessPublication, now: number): DataAuthenticationResult {
+  const extractors = activeExtractors(p);
+  const matches: DataAuthenticationEvidence['matches'][number][] = [];
+  const rejections: NonNullable<DataAuthenticationEvidence['rejections']>[number][] = [];
+  const credentialCache = new Map<string, AccessCredential | undefined>();
+  const hopNames = new Set((request.headers.get('connection') ?? '').split(',').map(name => name.trim().toLowerCase()));
+  let query: URLSearchParams | undefined;
+  for (const [id, ext] of extractors) {
+    const carrier: CredentialCarrier = {kind: ext.kind, name: ext.name};
+    let token: string | undefined;
+    let ambiguous = false;
+    if (ext.kind === 'query') {
+      query ??= new URL(request.url).searchParams;
+      const values = query.getAll(ext.name);
+      ambiguous = values.length > 1;
+      token = values[0];
+    } else {
+      const value = request.headers.get(ext.name);
+      if (value === null) continue;
+      ambiguous = value.includes(',') || hopNames.has(ext.name);
+      if (ext.format === 'raw') token = value;
+      if (ext.format === 'prefix' && value.startsWith(ext.prefix)) token = value.slice(ext.prefix.length);
+      if (ext.format === 'scheme') {
+        const parts = /^([^ \t]+)[ \t]+([^ \t]+)$/.exec(value);
+        if (parts?.[1]?.toLowerCase() === ext.scheme.toLowerCase()) token = parts[2];
+      }
+    }
+    if (ambiguous) rejections.push({extractorId: id, carrier, reason: 'ambiguous'});
+    else if (token && GATEWAY_KEY.test(token)) {
+      if (!credentialCache.has(token)) {
+        const digest = createHash('sha256').update(token).digest();
+        credentialCache.set(token, p.credentials.find(key => timingSafeEqual(Buffer.from(key.digest, 'hex'), digest)));
+      }
+      const key = credentialCache.get(token);
+      if (!key) rejections.push({extractorId: id, carrier, reason: 'invalid'});
+      else if (key.revokedAt !== null) rejections.push({extractorId: id, carrier, reason: 'revoked'});
+      else if (key.expiresAt !== null && key.expiresAt <= now) rejections.push({extractorId: id, carrier, reason: 'expired'});
+      else matches.push({extractorId: id, carrier, principal: {domain: 'data', keyId: key.id, credentialVersion: key.credentialVersion}});
+    }
+    if (matches.length > MAX_AUTH_MATCHES || rejections.length > MAX_AUTH_REJECTIONS) {
+      return {principal: ANONYMOUS_PRINCIPAL, authentication: {matches: [], rejections: [], overflow: true}};
+    }
+  }
+  const first = matches[0]?.principal;
+  return {
+    principal: first && !rejections.length && matches.every(match => match.principal.keyId === first.keyId) ? first : ANONYMOUS_PRINCIPAL,
+    authentication: {matches, policyDigest: extractorDigest(extractors), ...(rejections.length ? {rejections} : {})},
+  };
+}
+
+function resolveCredential(target: AdmissionTarget, p: AccessPublication): {principal: DataPrincipal; stripCarriers: CredentialCarrier[]} {
+  const authRouteId = protectedScopes(target, p)[0];
+  if (!authRouteId) return {principal: ANONYMOUS_PRINCIPAL, stripCarriers: []};
+  const evidence = target.authentication;
+  const unauthorized = () => new DataAdmissionError(401, 'unauthorized');
+  if (!evidence || evidence.overflow) throw unauthorized();
+  if (evidence.policyDigest !== extractorDigest(activeExtractors(p))) throw new DataAdmissionError(409, 'admission_policy_changed');
+  const policy = effectiveRouteAuth(p, authRouteId);
+  const allowed = new Map(policy.extractors.map(ext => [extractorId(ext), ext]));
+  if (evidence.rejections?.some(item => allowed.has(item.extractorId))) throw unauthorized();
+  const matches = evidence.matches.filter(match => allowed.has(match.extractorId));
+  const principal = matches[0]?.principal;
+  if (!principal || !validPrincipal(principal, p, target.now)
+    || matches.some(match => match.principal.domain !== principal.domain || match.principal.keyId !== principal.keyId
+      || match.principal.credentialVersion !== principal.credentialVersion)) throw unauthorized();
+  const carriers = new Map<string, CredentialCarrier>();
+  for (const match of matches) {
+    const ext = allowed.get(match.extractorId)!;
+    if (match.carrier.kind !== ext.kind || match.carrier.name !== ext.name) throw unauthorized();
+    if (policy.stripMatched) carriers.set(`${ext.kind}\0${ext.name}`, {kind: ext.kind, name: ext.name});
+  }
+  return {principal, stripCarriers: [...carriers.values()]};
+}
+
 function check(target: AdmissionTarget, policy: AccessPolicy | null, scopes: string[] = [target.routeId]): AdmissionDenial | null {
   if (target.principal.domain === 'anonymous') return null;
   if (policy && ((policy.routes !== null && !scopes.every(id => policy.routes!.includes(id)))
@@ -83,22 +262,9 @@ export function createIngress(): IngressPlugin { return {
     const urlModel = /\/models\/([^/:]+):(?:streamGenerateContent|generateContent)$/.test(new URL(target.url).pathname);
     return { request: policy?.models !== null && policy?.models !== undefined && policy.models.length > 0 && !urlModel ? 'json-read' : 'none' };
   },
-  authenticate(request, value, now) {
-    const p = validatePublication(value);
-    const match = /^Bearer (bng_data_[A-Za-z0-9_-]{43})$/i.exec(request.headers.get('authorization') ?? '');
-    if (!match) return null;
-    const digest = createHash('sha256').update(match[1]!).digest('hex');
-    const key = p.credentials.find(key => timingSafeEqual(Buffer.from(key.digest, 'hex'), Buffer.from(digest, 'hex')));
-    if (!key) return null;
-    const principal = {domain: 'data', keyId: key.id, credentialVersion: key.credentialVersion};
-    return validPrincipal(principal, p, now) ? principal : null;
-  },
-  resolveIdentity(target, value) {
-    const p = validatePublication(value);
-    if (protectedScopes(target,p).length === 0) return ANONYMOUS_PRINCIPAL;
-    if (!validPrincipal(target.principal, p, target.now)) throw new DataAdmissionError(401, 'unauthorized');
-    return target.principal;
-  },
+  authenticate(request, value, now) { return authenticate(request, validatePublication(value), now); },
+  resolveIdentity(target, value) { return resolveCredential(target, validatePublication(value)).principal; },
+  resolveStripCarriers(target, value) { return resolveCredential(target, validatePublication(value)).stripCarriers; },
   plan(target, value) {
     try {
       const p = validatePublication(value);
