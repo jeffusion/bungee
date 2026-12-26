@@ -1,7 +1,9 @@
+import { redactDataKeys } from '../logger/sensitive-headers';
+
 const MAX_DEPTH = 5;
 const MAX_ERRORS = 8;
 const MAX_TEXT = 512;
-const SENSITIVE_KEYS = '(?:access_token|refresh_token|accessToken|refreshToken|id_token|idToken|authorization|api_key|apiKey|api-key|x-api-key|password|cookie|set-cookie|shutdown_secret|shutdownSecret|secret)';
+const SENSITIVE_KEYS = '(?:access_token|refresh_token|accessToken|refreshToken|id_token|idToken|authorization|proxy-authorization|api_key|apiKey|api-key|x-api-key|x-goog-api-key|password|cookie|set-cookie|shutdown_secret|shutdownSecret|secret)';
 const SENSITIVE_ASSIGNMENT = new RegExp(
   `((?<![A-Za-z0-9_-])(?:["']${SENSITIVE_KEYS}["']|${SENSITIVE_KEYS})\\s*[:=]\\s*)` +
   `("(?:\\\\.|[^"\\\\])*(?:"|$)|'(?:\\\\.|[^'\\\\])*(?:'|$)|[^\\s&,;}]+)`,
@@ -26,7 +28,7 @@ export type SafeErrorChain = {
 };
 
 function redact(value: string): string {
-  return value.slice(0, 16_384)
+  return redactDataKeys(value.slice(0, 16_384))
     .replace(/\b(Bearer|Basic)\s+[^\s"'&,;}]+/gi, '$1 [REDACTED]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)+|eyJ[A-Za-z0-9_-]{16,})/g, '[REDACTED]')
     .replace(SENSITIVE_ASSIGNMENT, (_match, prefix: string, rawValue: string) => {

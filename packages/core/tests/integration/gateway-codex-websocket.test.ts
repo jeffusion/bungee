@@ -1315,3 +1315,236 @@ test('response.interrupt cancels a hosted HTTP generation as the caller stopping
       executionCause:{kind:'cancelled',source:'caller',code:'response_interrupted'},
     });  }finally{await env.close();upstream.stop(true);}
 });
+
+test('public WS entry dispatching to protected target supports reconnect continuation while rejecting unauthorized and public-target anonymous lookups', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { DataAdmissionHost } = await import('../../src/data-admission/host');
+  const { createDataAdmissionRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH } = await import('../../src/data-admission/rpc');
+  const { privateRequestHeaders } = await import('../../src/public-listener/headers');
+  const { createIngress: accessIngress } = await import('../../../../plugins/key-access/server/policy');
+
+  const validKey = `bng_data_${'R'.repeat(43)}`;
+  const otherKey = `bng_data_${'S'.repeat(43)}`;
+  const catalogHash = 'b'.repeat(64);
+  const workerIdentity = {
+    role: 'worker' as const,
+    master_generation: randomUUID(),
+    process_instance_id: randomUUID(),
+    boot_nonce: randomUUID(),
+    worker_slot: 0,
+  };
+  const ingressIdentity = { role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID() };
+  const transportSecret = generateWorkerTransportSecret();
+
+  const admissionHost = new DataAdmissionHost({
+    authorizeWorker: () => 'active',
+    catalogHash: () => catalogHash,
+    loadPlugin: async () => ({ createIngress: accessIngress }),
+  });
+  await admissionHost.publish({
+    version: 1,
+    plugins: [{
+      name: 'key-access',
+      entry: 'access',
+      catalogHash,
+      policy: {
+        // Entry route 'entry' and target 'public-target' are public; only 'protected-target' is protected.
+        protectedRouteIds: ['protected-target'],
+        byKey: {
+          allowed: { routes: ['protected-target'], models: null },
+          denied: { routes: ['other-route'], models: null },
+        },
+        credentials: [
+          { id: 'allowed', domain: 'data', name: 'allowed', prefix: 'bng_data_R', digest: createHash('sha256').update(validKey).digest('hex'), createdAt: 1, expiresAt: null, revokedAt: null, credentialVersion: 1 },
+          { id: 'denied', domain: 'data', name: 'denied', prefix: 'bng_data_S', digest: createHash('sha256').update(otherKey).digest('hex'), createdAt: 1, expiresAt: null, revokedAt: null, credentialVersion: 1 },
+        ],
+      } as any,
+    }],
+    routeRequirements: [{ plugin: 'key-access', routeIds: ['protected-target'] }],
+  });
+
+  const upstreamCalls: Array<{ path: string; auth: string | null; body: any }> = [];
+  const upstream = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      const body = await request.json();
+      upstreamCalls.push({ path: new URL(request.url).pathname, auth: request.headers.get('authorization'), body });
+      return sse(chat(upstreamCalls.length === 1 ? 'first-turn-reply' : 'reconnected-reply'));
+    },
+  });
+  const rpcServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: createDataAdmissionRpcServer({
+      host: admissionHost,
+      transportSecret,
+      identity: ingressIdentity,
+      authorizeWorker: () => 'active',
+    }),
+  });
+
+  const config: any = {
+    routes: [
+      {
+        id: 'entry',
+        path: '/codex',
+        websocket: { enabled: true },
+        path_rewrite: { '^/codex': '' },
+        plugins: [{
+          name: 'codex-router',
+          path,
+          options: {
+            sharedHistory: true,
+            models: [
+              { source: 'm-protected', provider: 'p', model: 'm-protected', target: { type: 'route', id: 'protected-target', protocol: 'chat_completions' } },
+              { source: 'm-public', provider: 'p', model: 'm-public', target: { type: 'route', id: 'public-target', protocol: 'chat_completions' } },
+            ],
+          },
+        }],
+        endpoints: [{ id: 'entry-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+      {
+        id: 'protected-target',
+        path: '/protected-target',
+        path_rewrite: { '^/protected-target': '' },
+        endpoints: [{ id: 'prot-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+      {
+        id: 'public-target',
+        path: '/public-target',
+        path_rewrite: { '^/public-target': '' },
+        endpoints: [{ id: 'pub-ep', target: `http://127.0.0.1:${upstream.port}` }],
+      },
+    ],
+  };
+
+  const registry = new ScopedPluginRegistry(import.meta.dir);
+  expect((await registry.initializeFromConfig(config)).failed).toBe(0);
+  setScopedPluginRegistry(registry);
+  setWorkerAdmissionSession({
+    admission: createSignedWorkerRpcClient({
+      transportSecret,
+      worker: workerIdentity,
+      expectedServer: ingressIdentity,
+      url: `http://127.0.0.1:${rpcServer.port}${DATA_ADMISSION_RPC_PATH}`,
+    }),
+  });
+
+  const bridge = createWebSocketBridge({ closeTimeoutMs: 200 });
+  const completions = new Set<Promise<void>>();
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    websocket: bridge.websocket,
+    async fetch(nativeRequest, srv) {
+      const restored = restoreWorkerTransportRequest(nativeRequest, transportSecret);
+      if (!restored.ok) return new Response(null, { status: restored.status });
+      const result = await runGatewayWebSocket({
+        request: restored.request,
+        nativeRequest,
+        server: srv,
+        config,
+        bridge,
+        servingRevision: 1,
+        retain(promise) { completions.add(promise); void promise.finally(() => completions.delete(promise)); },
+      });
+      return result.response;
+    },
+  });
+
+  const connect = async (authorization?: string) => {
+    const publicReq = new Request('http://public/codex/responses', {
+      headers: authorization ? { authorization } : {},
+    });
+    const authResult = admissionHost.authenticate(publicReq);
+    const wireHeaders = privateRequestHeaders(publicReq, transportSecret, '127.0.0.1', {
+      requestId: randomUUID(),
+      principal: authResult.principal,
+      ...(authResult.authentication ? { authentication: authResult.authentication } : {}),
+    });
+    const initHeaders: Record<string, string> = {};
+    wireHeaders.forEach((value, key) => { initHeaders[key] = value; });
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/codex/responses`, { headers: initHeaders } as any);
+    const events: any[] = [];
+    ws.onmessage = event => events.push(JSON.parse(String(event.data)));
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error('WS connect failed'));
+    });
+    return {
+      ws,
+      events,
+      async send(payload: Record<string, unknown>) {
+        const start = events.length;
+        ws.send(JSON.stringify(payload));
+        await waitUntil(() => events.slice(start).some(e => ['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(e.type)));
+        return events.slice(start).at(-1);
+      },
+      async close() {
+        ws.close();
+        await waitUntil(() => ws.readyState === WebSocket.CLOSED);
+      },
+    };
+  };
+
+  try {
+    // 1. First connection: public entry -> protected target with valid key succeeds and stores shared history.
+    const firstConn = await connect(`Bearer ${validKey}`);
+    const turn1 = await firstConn.send({ type: 'response.create', model: 'm-protected', input: 'remember secret-topic' });
+    expect(turn1.type).toBe('response.completed');
+    const previousResponseId = turn1.response.id as string;
+    expect(previousResponseId).toBeTruthy();
+    expect(upstreamCalls).toHaveLength(1);
+    expect(upstreamCalls[0]!.auth).toBeNull();
+    await firstConn.close();
+    await waitUntil(() => bridge.stats.connections === 0 && completions.size === 0);
+
+    // 2. Reconnect on a brand-new WS connection with valid key -> previous_response_id restores history!
+    const secondConn = await connect(`Bearer ${validKey}`);
+    const turn2 = await secondConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'what did I say?' });
+    expect(turn2.type).toBe('response.completed');
+    expect(upstreamCalls).toHaveLength(2);
+    expect(upstreamCalls[1]!.auth).toBeNull();
+    expect(upstreamCalls[1]!.body.messages).toEqual([
+      { role: 'user', content: 'remember secret-topic' },
+      { role: 'assistant', content: [{ type: 'text', text: 'first-turn-reply' }] },
+      { role: 'user', content: 'what did I say?' },
+    ]);
+    await secondConn.close();
+
+    // 3. Reconnect with missing key or invalid key -> 401 unauthorized, upstream not called.
+    for (const authHeader of [undefined, 'Bearer bng_data_' + 'X'.repeat(43)]) {
+      const unauthConn = await connect(authHeader);
+      const denied = await unauthConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'denied' });
+      expect(denied).toMatchObject({ type: 'error', status: 401, error: { code: 'unauthorized' } });
+      await unauthConn.close();
+    }
+    expect(upstreamCalls).toHaveLength(2);
+
+    // 4. Reconnect with valid key lacking target route scope -> 403 scope_denied, upstream not called.
+    const forbiddenConn = await connect(`Bearer ${otherKey}`);
+    const forbidden = await forbiddenConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'forbidden' });
+    expect(forbidden).toMatchObject({ type: 'error', status: 403, error: { code: 'key-access.scope_denied' } });
+    await forbiddenConn.close();
+    expect(upstreamCalls).toHaveLength(2);
+
+    // 5. Public target rejects anonymous shared continuation with 422 (even if client carried a key for another route).
+    for (const authHeader of [undefined, `Bearer ${validKey}`]) {
+      const pubConn = await connect(authHeader);
+      const rejected = await pubConn.send({ type: 'response.create', model: 'm-public', previous_response_id: previousResponseId, input: 'public-continue' });
+      expect(rejected).toMatchObject({ type: 'error', status: 422, error: { code: 'codex_router_history_missing_start_new_conversation' } });
+      await pubConn.close();
+    }
+    expect(upstreamCalls).toHaveLength(2);
+  } finally {
+    await waitUntil(() => bridge.stats.connections === 0 && completions.size === 0).catch(() => undefined);
+    await bridge.stop();
+    server.stop(true);
+    rpcServer.stop(true);
+    upstream.stop(true);
+    setWorkerAdmissionSession(null);
+    await registry.destroy();
+    admissionHost.dispose();
+  }
+});

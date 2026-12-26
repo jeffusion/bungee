@@ -126,6 +126,9 @@ export class WebSocketGatewayPlugin implements Plugin {
       const effective = requireGatewayResult(decision.effective,'onGatewayRoute');
       const headers = new Headers(request.headers);
       const url = new URL(request.url);
+      // Captured before inbound credential stripping and scoped strictly to onGatewayAdmission.
+      const rateLimitHeaders = headerRecord(headers);
+      const rateLimitUrl = new URL(url);
       const credentialHeaderNames = authenticationHeaderNames(identity?.authentication);
       let effectivePrincipal = identity?.principal;
       if (identity && hasWorkerAdmissionSession()) {
@@ -147,8 +150,8 @@ export class WebSocketGatewayPlugin implements Plugin {
         const expression = new RegExp(pattern);
         if (expression.test(url.pathname)) {url.pathname=url.pathname.replace(expression,replacement);break;}
       }
-      const expressionContext = (): ExpressionContext => ({headers:headerRecord(headers),body:undefined,request:{headers:headerRecord(headers)},
-        url:{pathname:url.pathname,search:url.search,host:url.host,protocol:url.protocol},method:'GET',env:process.env as Record<string,string>});
+      const rateLimitContext = (): ExpressionContext => ({headers:rateLimitHeaders,body:undefined,request:{headers:rateLimitHeaders},
+        url:{pathname:url.pathname,search:rateLimitUrl.search,host:rateLimitUrl.host,protocol:rateLimitUrl.protocol},method:'GET',env:process.env as Record<string,string>});
       const reachableServices = resolveReachableServices(effective, config.services);
       const wsConditions = [
         ...resolveReachableEndpoints(effective,config.services).map(e=>e.condition),
@@ -156,7 +159,7 @@ export class WebSocketGatewayPlugin implements Plugin {
         ...reachableServices.flatMap(service => (service.service_references ?? []).map(ref=>ref.condition)),
       ];
       if (analyzeExpressionDependencies({request:route.request,selection:wsConditions,hash:effective.load_balancing?.hash_policy?.expression,rate:route.rate_limit?.key_expression},'request').requestBody || hasBodyModification(route.request?.body)) return reject(422,'websocket_body_rules_unsupported');
-      const rate = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route,trustedPeer:getTrustedWorkerPeer(request),context:expressionContext(),servingRevision,signal}),'onGatewayAdmission');
+      const rate = requireGatewayResult(await gatewayHooks().onGatewayAdmission.promise({route,trustedPeer:getTrustedWorkerPeer(request),context:rateLimitContext(),servingRevision,signal}),'onGatewayAdmission');
       if (!rate.allowed) { connectionCause = { kind: 'rejected', code: rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited' }; return {response:Response.json({error:rate.retryAfterMs===undefined?'rate_limit_unavailable':'rate_limited'},{status:rate.retryAfterMs===undefined?503:429,
         headers:rate.retryAfterMs===undefined?{}:{'retry-after':String(Math.max(1,Math.ceil(rate.retryAfterMs/1000)))}})};
       }

@@ -50,6 +50,39 @@ test('redacts daemon shutdown secrets from lifecycle diagnostics', () => {
   expect(serialized.message).toBe('shutdown_secret=[REDACTED] secret=[REDACTED]');
 });
 
+test('redacts bng_data_ keys, x-goog-api-key, and proxy-authorization across the full error chain', () => {
+  const dataKey = `bng_data_${'K'.repeat(43)}`;
+  const googleKey = 'AIzaSyFixtureSecretValue987654321';
+  const proxySecret = 'proxy-fixture-secret';
+  const named = new Error(`query ?key=${dataKey} custom x-client-access: ${dataKey}`);
+  named.name = `HookError:${dataKey}`;
+  const cause = new Error(`x-goog-api-key: ${googleKey} proxy-authorization: ${proxySecret}`);
+  const agg = new AggregateError([
+    new Error(`x-goog-api-key: ${dataKey}`),
+    new Error(`{"x-goog-api-key":"${googleKey}","proxy-authorization":"${proxySecret}"}`),
+    new Error(`?key=${dataKey}&keep=1`),
+  ], `outer x-goog-api-key=${googleKey} key=${dataKey}`, { cause });
+  const root = new Error(`x-custom-header: ${dataKey}`, { cause: new Error(named.message, { cause: agg }) });
+  root.name = named.name;
+  root.stack = `Error: x-goog-api-key: ${googleKey}\n    at handler (?key=${dataKey}:1:1)`;
+
+  const serialized = serializeErrorChain(root);
+  const output = JSON.stringify(serialized);
+
+  expect(serialized.name).toBe('HookError:[REDACTED]');
+  expect(serialized.message).toBe('x-custom-header: [REDACTED]');
+  expect(serialized.stack).toContain('x-goog-api-key: [REDACTED]');
+  expect(serialized.stack).toContain('?key=[REDACTED]:1:1');
+  expect(serialized.cause?.message).toBe('query ?key=[REDACTED] custom x-client-access: [REDACTED]');
+  expect(serialized.cause?.cause?.cause?.message).toBe('x-goog-api-key: [REDACTED] proxy-authorization: [REDACTED]');
+  expect(serialized.cause?.cause?.errors?.[0]?.message).toBe('x-goog-api-key: [REDACTED]');
+  expect(serialized.cause?.cause?.errors?.[1]?.message).toBe('{"x-goog-api-key":"[REDACTED]","proxy-authorization":"[REDACTED]"}');
+  expect(serialized.cause?.cause?.errors?.[2]?.message).toBe('?key=[REDACTED]&keep=1');
+  for (const secret of [dataKey, googleKey, proxySecret]) {
+    expect(output).not.toContain(secret);
+  }
+});
+
 
 test('unprintable values and throwing accessors cannot break error diagnostics', () => {
   const fallback = {name: 'Error', message: '[unserializable]'};
