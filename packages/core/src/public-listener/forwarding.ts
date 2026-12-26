@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '../logger';
-import { ANONYMOUS_PRINCIPAL, type DataPrincipal } from '../plugin-extensions';
+import { ANONYMOUS_PRINCIPAL, type DataAuthenticationResult } from '../plugin-extensions';
 import type { ServingConfigWorker } from '../config-publication/coordinator-types';
 import { parseWorkerTransportSecret, type TrustedServingTarget } from '../config-worker/private-transport';
 import { privateRequestHeaders, publicResponseHeaders, requestsUpgrade } from './headers';
@@ -28,7 +28,7 @@ export interface AdmittedWorkerSelector {
 export type ForwardPublicRequestOptions = {
   readonly admission: AdmittedWorkerSelector;
   readonly transportSecret: string;
-  readonly authenticate?: (request: Request) => DataPrincipal | null;
+  readonly authenticate?: (request: Request) => DataAuthenticationResult | null;
   readonly ownerId?: string;
   readonly requestLogWriter?: Pick<RequestLogFactWriter, 'beginRequest' | 'bindObservation' | 'patchTransport' | 'writeSemantic' | 'patchContent'>;
 };
@@ -84,8 +84,9 @@ async function forwardToSelectedWorker(
     });
   }
 
-  const principal = options.authenticate?.(request) ?? ANONYMOUS_PRINCIPAL;
-  const identity: import('../config-worker/private-transport').TrustedDataIdentity = { requestId, principal };
+  const auth = options.authenticate?.(request);
+  const identity: import('../config-worker/private-transport').TrustedDataIdentity = { requestId, principal: ANONYMOUS_PRINCIPAL,
+    ...(auth?.authentication && { authentication: auth.authentication }) };
   const lease = options.admission.acquire();
   const worker = lease.worker;
   if (worker === null) {

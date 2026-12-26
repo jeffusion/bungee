@@ -3,7 +3,6 @@ import { DEFAULT_WEBSOCKET_MAX_CONNECTIONS, DEFAULT_WEBSOCKET_MAX_MESSAGE_BYTES 
 import { createWebSocketBridge, isWebSocketUpgradeRequest, type WebSocketBridgeData } from '../websocket';
 import { observeTransportResponse, type TransportOutcome } from '../logger/transport-outcome';
 import { forwardPublicWebSocket } from './websocket';
-import type { DataPrincipal } from '../plugin-extensions';
 import { createPublicRequestForwarder, type AdmittedWorkerSelector, type ForwardPublicRequestOptions } from './forwarding';
 
 export interface PublicListener {
@@ -19,7 +18,7 @@ export class PublicListenerLifecycleError extends Error {
 export type IngressPublicListenerOptions = {
   readonly admission: AdmittedWorkerSelector;
   readonly transportSecret: string;
-  readonly authenticate?: (request: Request) => DataPrincipal | null;
+  readonly authenticate?: ForwardPublicRequestOptions['authenticate'];
   readonly hostname: string;
   readonly port: number;
   readonly ownerId?: string;

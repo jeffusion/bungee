@@ -5,7 +5,7 @@ import { credentialPolicyFromProvider, assertCredentialTarget, stripCredentialHe
 
 /** Uses the same exact endpoint/provider/origin credential policy as HTTP attempts. */
 export async function websocketCredential(upstream: RuntimeUpstream, url: URL, sourceHeaders: Headers,
-  revision: number, attemptId: string, signal: AbortSignal): Promise<Headers> {
+  revision: number, attemptId: string, signal: AbortSignal, extraHeaderNames: readonly string[] = []): Promise<Headers> {
   const endpoint = upstream as RuntimeUpstream & { provider?: { plugin?: unknown; provider?: unknown; profile?: unknown; ref?: unknown } };
   const marker = endpoint.provider;
   if (!marker) return sourceHeaders;
@@ -20,7 +20,7 @@ export async function websocketCredential(upstream: RuntimeUpstream, url: URL, s
   const source = new URL(upstream.target);
   const expected = url.href;
   const profile = assertCredentialTarget(url, source, policy, 'GET', url.pathname);
-  stripCredentialHeaders(sourceHeaders, policy);
+  stripCredentialHeaders(sourceHeaders, policy, extraHeaderNames);
   // WS subprotocol negotiation belongs to the transport, independent of fixed credential headers.
   const headers = profile.outboundHeaders ? applyOutboundHeaderProfile(sourceHeaders, profile.outboundHeaders) : sourceHeaders;
   const credentialMethod = control.rpc.find(entry => entry.name === 'getCredential');

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { Button } from '$components/ui/button';
+  import KeyRound from 'lucide-svelte/icons/key-round';
+  import RouteIcon from 'lucide-svelte/icons/route';
   import { onMount } from 'svelte';
   import { isLoading, _, locale } from 'svelte-i18n';
   import { getPluginText } from '$utils/plugin-i18n';
@@ -8,11 +10,12 @@
   import { getConfigSnapshot } from '$api/config';
   import { PluginsAPI } from '$api/plugins';
   import { keysApi, type ApiKey } from '$api/keys';
-  import { PanelCard, IndustrialDialog, LoadingIndicator, StatusBadge, SegmentedControl, BSwitch } from '$components/industrial';
+  import { PanelCard, IndustrialDialog, LoadingIndicator, StatusBadge, SegmentedControl, BSwitch, BEmptyState } from '$components/industrial';
   import { Input } from '$components/ui/input';
   import { Textarea } from '$components/ui/textarea';
   import { keyStatus, modelPatterns, latestRequest } from '$components/domain/credentials/policy-state';
-  import { createdCredential, publicationMessage, keyApplied, renderMessage, type Message } from './key-flow';
+  import AuthPolicyDialog from './AuthPolicyDialog.svelte';
+  import { createdCredential, publicationMessage, keyApplied, renderMessage, formatExtractor, DEFAULT_ROUTE_AUTH_POLICY, type RouteAuthPolicy, type Message } from './key-flow';
   let { pluginName = 'key-access' }: {pluginName?:string;apiBase?:string} = $props();
   let tab = $state('keys'), keys = $state<ApiKey[]>([]), routes = $state<{id:string;path:string}[]>([]), protectedIds = $state<string[]>([]);
   let loading = $state(true), busy = $state(false), error = $state<Message | null>(null), status = $state<Message | null>(null), ready = $state(false), inactive = $state(false);
@@ -22,6 +25,9 @@
   let routeConfigOpen = $state(false), selectedRoute = $state<{id:string;path:string}|null>(null);
   let routeKeyBindings = $state<Record<string,{id:string;name:string}[]>>({});
   let unrestrictedKeyIds = $state<string[]>([]);
+  let defaultAuth = $state<RouteAuthPolicy>(DEFAULT_ROUTE_AUTH_POLICY);
+  let routeAuth = $state<Record<string,RouteAuthPolicy>>({});
+  let authOpen = $state(false), authRoute = $state<{id:string;path:string}|null>(null), authSession = $state(0);
   const isKeyApplied = (routeId:string, keyId:string) => keyApplied(routeId, keyId, unrestrictedKeyIds, routeKeyBindings);
   const message = (key: string, values?: Message['values']): Message => ({ key, values });
   const t = (key: string, values?: Record<string, string | number>) => $isLoading ? '' : getPluginText(key, pluginName, (id, options) => $_(id, { ...options, values }));
@@ -42,7 +48,7 @@
       const known: Record<string, string> = {
         invalid_key_name: 'ui.invalidName', invalid_expiration: 'ui.expirationFuture', key_not_found: 'ui.keyNotFound',
         invalid_references: 'ui.invalidReferences', invalid_routes: 'ui.invalidRoutes', invalid_binding: 'ui.invalidBinding',
-        reference_validator_unavailable: 'ui.validationUnavailable', key_secret_unavailable: 'ui.secretFailed',
+        reference_validator_unavailable: 'ui.validationUnavailable', invalid_auth_policy: 'ui.invalidAuthPolicy', key_secret_unavailable: 'ui.secretFailed',
         'key-access.inactive': 'ui.inactive', 'key-access.invalid_write': 'ui.invalidWrite',
       };
       return known[code] ? message(known[code]) : message('ui.requestFailed', { status: e.status });
@@ -59,12 +65,26 @@
       keys = credentials.keys; routes = config.config.logical_configuration.routes.map(route => ({id:route.id,path:route.path}));
       inactive = !plugins.find(plugin => plugin.name === pluginName)?.enabled;
       if (inactive) { ready = false; status = message('ui.inactive'); return; }
-      const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];ready?:boolean}>('/routes','GET');
-      protectedIds = protection.protectedRouteIds; routeKeyBindings = protection.routeKeyBindings; unrestrictedKeyIds = protection.unrestrictedKeyIds ?? []; ready = protection.ready !== false;
+      const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean}>('/routes','GET');
+      protectedIds = protection.protectedRouteIds; routeKeyBindings = protection.routeKeyBindings; unrestrictedKeyIds = protection.unrestrictedKeyIds ?? [];
+      defaultAuth = protection.defaultAuth; routeAuth = protection.routeAuth; ready = protection.ready !== false;
       status = ready ? null : message('ui.configurationPending');
     } catch(e) { ready = false; failure(e); } finally { loading = false; }
   }
   onMount(() => { void refresh(); return () => guard.invalidate(); });
+  const routeOverride = (routeId: string) => Object.hasOwn(routeAuth, routeId) ? routeAuth[routeId] : undefined;
+  function openAuth(route:{id:string;path:string}|null) {
+    authRoute = route; authSession++; authOpen = true; error = null; status = null;
+  }
+  async function saveAuthPolicy(policy: RouteAuthPolicy | null) {
+    if (busy || (!authRoute && policy === null)) return;
+    busy = true; error = null;
+    try {
+      const body = authRoute ? {scope:'route',routeId:authRoute.id,policy} : {scope:'default',policy};
+      const result = await control<{defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean;published?:boolean}>('/auth-policy','PUT',body);
+      defaultAuth = result.defaultAuth; routeAuth = result.routeAuth; authOpen = false; status = message(publicationMessage(result)); ready = result.ready !== false;
+    } catch(e) { failure(e); } finally { busy = false; }
+  }
   function newKey(routeId?:string) { if (secretOpen) return; name = ''; expires = ''; allRoutes = false; allowed = routeId ? [routeId] : []; models = ''; error = null; createOpen = true; }
   async function edit(key:ApiKey) {
     target = key; name = key.name; expires = localDate(key.expiresAt); copied = false; policyOpen = true; policyLoading = true; policyReady = false; error = null;
@@ -151,21 +171,77 @@
 <div class="space-y-4" data-testid="access-control-settings">
   <div class="flex flex-wrap items-center justify-between gap-3"><SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => void refresh()} ariaLabel={t('ui.settings')} /><Button variant="ghost" disabled={busy || loading} onclick={refresh}>{t('ui.refresh')}</Button></div>
   {#if !ready && !inactive}<p role="alert" class="text-sm text-amber-400">{t('ui.notReady')}</p>{/if}
-  {#if status}<p role="status" class="text-sm text-zinc-300">{displayMessage(status)}</p>{/if}
-  {#if error && !createOpen && !policyOpen && !deleteOpen && !routeConfigOpen}<p role="alert" class="text-sm text-red-400">{displayMessage(error)}</p>{/if}
+  {#if status}<p role="status" class="border border-carbon-600 bg-carbon-900/50 px-3 py-2 text-sm text-zinc-300">{displayMessage(status)}</p>{/if}
+  {#if error && !createOpen && !policyOpen && !deleteOpen && !routeConfigOpen && !authOpen}<p role="alert" class="border border-red-700/60 bg-red-950/20 px-3 py-2 text-sm text-red-400">{displayMessage(error)}</p>{/if}
   {#if tab === 'keys'}
     <PanelCard title={t('ui.keys')} tag={t('ui.keyCount', { count: keys.length })}>
-      <div class="flex flex-wrap justify-between items-center gap-3 mb-4"><p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p><Button disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</Button></div>
-      {#if loading}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{:else if !keys.length}<p class="text-sm text-zinc-400">{t('ui.noKeys')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3">{key.name}</td><td class="px-2 py-3 font-mono">{key.prefix}…</td><td class="px-2 py-3">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3"><div class="flex gap-2"><Button variant="ghost" size="sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</Button><Button variant="ghost" size="sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</Button><Button variant="destructive" size="sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
+      {#if loading || keys.length}
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p>
+          {@render createKeyAction()}
+        </div>
+      {/if}
+      {#if loading}
+        <LoadingIndicator label={t('ui.loadingKeys')} height="sm" />
+      {:else if !keys.length}
+        <BEmptyState title={t('ui.noKeys')} description={t('ui.keyHelp')} dataTestId="key-access-empty-keys">
+          {#snippet icon()}<KeyRound class="h-5 w-5" />{/snippet}
+          {#snippet actions()}{@render createKeyAction()}{/snippet}
+        </BEmptyState>
+      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle">{key.name}</td><td class="px-2 py-3 align-middle font-mono">{key.prefix}…</td><td class="px-2 py-3 align-middle">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3 align-middle"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3 align-middle"><div class="flex justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</Button><Button variant="ghost" size="sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</Button><Button variant="destructive" size="sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
     </PanelCard>
   {:else}
     <PanelCard title={t('ui.routeAccess')} tag={t('ui.routeCount', { count: routes.length })}>
-      <p class="text-sm text-zinc-400 mb-4">{t('ui.routeHelp')}</p>
-      {#if loading}<LoadingIndicator label={t('ui.loadingRoutes')} height="sm" />{:else if !routes.length}<p class="text-sm text-zinc-400">{t('ui.noRoutes')}</p>{:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.route')}</th><th class="px-2 py-3">{t('ui.public')}</th><th class="px-2 py-3">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 font-mono">{route.path}</td><td class="px-2 py-3"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
-      </td><td class="px-2 py-3"><Button variant="ghost" size="sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</Button></td></tr>{/each}</tbody></table></div>{/if}
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/50 p-3">
+        <div class="min-w-0 space-y-1.5">
+          <p class="nx-field-label">{t('ui.defaultAuth')}</p>
+          <p class="text-sm text-zinc-400">{t('ui.authDefaultDescription')}</p>
+          {#if !loading && !inactive}{@render policySummary(defaultAuth)}{/if}
+        </div>
+        <Button variant="secondary" size="sm" disabled={busy || loading || !ready} onclick={() => openAuth(null)}>{t('ui.editDefaultAuth')}</Button>
+      </div>
+      {#if loading || routes.length}<p class="mb-4 text-sm text-zinc-400">{t('ui.routeHelp')}</p>{/if}
+      {#if loading}
+        <LoadingIndicator label={t('ui.loadingRoutes')} height="sm" />
+      {:else if !routes.length}
+        <BEmptyState title={t('ui.noRoutes')} description={t('ui.createRoutesFirst')} dataTestId="key-access-empty-routes">
+          {#snippet icon()}<RouteIcon class="h-5 w-5" />{/snippet}
+          {#snippet actions()}<Button variant="secondary" href="#/routes">{t('ui.manageRoutes')}</Button>{/snippet}
+        </BEmptyState>
+      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><caption class="sr-only">{t('ui.routeAccess')}</caption><thead class="text-zinc-400"><tr><th scope="col" class="px-2 py-3">{t('ui.route')}</th><th scope="col" class="px-2 py-3">{t('ui.public')}</th><th scope="col" class="px-2 py-3">{t('ui.authMethod')}</th><th scope="col" class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle font-mono">{route.path}</td><td class="px-2 py-3 align-middle"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
+      </td><td class="px-2 py-3 align-middle">
+        {#if protectedIds.includes(route.id)}
+          {@const override = routeOverride(route.id)}
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge variant={override ? 'online' : 'muted'}>{t(override ? 'ui.authBadgeCustom' : 'ui.authBadgeInherit')}</StatusBadge>
+              {#if !(override ?? defaultAuth).stripMatched}<StatusBadge variant="standby">{t('ui.authPassthrough')}</StatusBadge>{/if}
+            </div>
+            {@render extractorChips(override ?? defaultAuth)}
+          </div>
+        {:else}—{/if}
+      </td><td class="px-2 py-3 align-middle"><div class="flex flex-wrap justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy || loading || !ready || !protectedIds.includes(route.id)} onclick={() => openAuth(route)}>{t('ui.authMethod')}</Button><Button variant="ghost" size="sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
     </PanelCard>
   {/if}
 </div>
+{#snippet createKeyAction()}
+  <Button disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</Button>
+{/snippet}
+{#snippet extractorChips(policy: RouteAuthPolicy)}
+  <div class="flex flex-wrap items-center gap-1.5">
+    {#each policy.extractors as extractor}
+      <code class="break-all border border-carbon-600 bg-carbon-800 px-1.5 py-0.5 text-xs text-zinc-300">{formatExtractor(extractor)}</code>
+    {:else}
+      <span class="text-sm text-zinc-400">{t('ui.authNone')}</span>
+    {/each}
+  </div>
+{/snippet}
+{#snippet policySummary(policy: RouteAuthPolicy)}
+  <div class="flex flex-wrap items-center gap-2">
+    {@render extractorChips(policy)}
+    <StatusBadge variant={policy.stripMatched ? 'muted' : 'standby'}>{t(policy.stripMatched ? 'ui.authStripOn' : 'ui.authStripOff')}</StatusBadge>
+  </div>
+{/snippet}
 {#snippet basicFields()}
 <fieldset class="space-y-3"><legend class="nx-field-label">{t('ui.basicInfo')}</legend><div class="grid grid-cols-1 sm:grid-cols-2 gap-4"><label class="block space-y-2"><span class="nx-field-label">{t('ui.name')}</span><Input placeholder={t('ui.namePlaceholder')} bind:value={name} maxlength="128" required disabled={busy} /></label><label class="block space-y-2"><span class="nx-field-label">{t('ui.expiration')}</span><Input class="min-w-0" type="datetime-local" bind:value={expires} disabled={busy} /></label></div></fieldset>
 {/snippet}
@@ -191,7 +267,7 @@
     <p class="text-sm text-zinc-400">{t('ui.modelsHelp')}</p>
   </fieldset>
 {/snippet}
-<IndustrialDialog bind:open={createOpen} title={t('ui.createKey')} description={t('ui.createHelp')} width="48rem" {busy} scrollBody>
+<IndustrialDialog closeLabel={t('ui.close')} bind:open={createOpen} title={t('ui.createKey')} description={t('ui.createHelp')} width="48rem" {busy} scrollBody>
   {#snippet body()}
     <form id="create-api-key" class="space-y-5" onsubmit={create}>
       {@render basicFields()}
@@ -201,21 +277,27 @@
   {/snippet}
   {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => { createOpen = false; }}>{t('ui.cancel')}</Button><Button type="submit" form="create-api-key" disabled={busy}>{busy ? t('ui.saving') : t('ui.save')}</Button>{/snippet}
 </IndustrialDialog>
-<IndustrialDialog bind:open={policyOpen} title={t('ui.editKey', { name: target?.name ?? '' })} description={t('ui.editHelp')} width="48rem" {busy} scrollBody onOpenChange={open => { if (!open) { guard.invalidate(); } }}>
+<IndustrialDialog closeLabel={t('ui.close')} bind:open={policyOpen} title={t('ui.editKey', { name: target?.name ?? '' })} description={t('ui.editHelp')} width="48rem" {busy} scrollBody onOpenChange={open => { if (!open) { guard.invalidate(); } }}>
   {#snippet body()}{#if policyLoading}<LoadingIndicator label={t('ui.loadingPolicy')} height="sm" />{:else}<form id="key-route-policy" class="space-y-5" onsubmit={update}>{@render basicFields()}
       {@render routeFields()}{#if error}<p role="alert" class="text-sm text-red-400">{displayMessage(error)}</p>{/if}</form>{/if}{/snippet}
   {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => { policyOpen = false; guard.invalidate(); }}>{t('ui.cancel')}</Button><Button type="submit" form="key-route-policy" disabled={busy || policyLoading || !policyReady || !target || target.revokedAt !== null}>{busy ? t('ui.saving') : t('ui.save')}</Button>{/snippet}
 </IndustrialDialog>
-<IndustrialDialog bind:open={secretOpen} title={t('ui.viewKey')} description={t('ui.viewHelp')} busy={busy} onOpenChange={open => { if (!open) { secret = ''; secretStatus = null; guard.invalidate(); } }}>
+<IndustrialDialog closeLabel={t('ui.close')} bind:open={secretOpen} title={t('ui.viewKey')} description={t('ui.viewHelp')} busy={busy} onOpenChange={open => { if (!open) { secret = ''; secretStatus = null; guard.invalidate(); } }}>
   {#snippet body()}{#if secret}<code class="block select-all break-all border border-carbon-600 bg-carbon-950 p-3 font-mono text-zinc-200">{secret}</code>{:else if busy}<LoadingIndicator label={t('ui.loadingKeys')} height="sm" />{/if}{#if secretStatus}<p role="status" class="text-sm text-zinc-300 mt-3">{displayMessage(secretStatus)}</p>{/if}{#if copied}<p class="text-sm text-emerald-400 mt-3">{t('ui.copied')}</p>{/if}{/snippet}
   {#snippet footer()}<Button disabled={busy || !secret} onclick={() => copySecret()}>{copied ? t('ui.copyAgain') : t('ui.copyPlaintext')}</Button>{/snippet}
 </IndustrialDialog>
-<IndustrialDialog bind:open={deleteOpen} title={t('ui.deleteKey')} description={t('ui.deleteDescription', { name: target?.name ?? '' })} {busy}>
+<IndustrialDialog closeLabel={t('ui.close')} bind:open={deleteOpen} title={t('ui.deleteKey')} description={t('ui.deleteDescription', { name: target?.name ?? '' })} {busy}>
   {#snippet body()}<p class="text-sm text-zinc-300">{t('ui.deleteHelp')}</p>{#if error}<p role="alert" class="text-sm text-red-400 mt-3">{displayMessage(error)}</p>{/if}{/snippet}
   {#snippet footer()}<Button variant="destructive" disabled={busy || !ready} onclick={removeKey}>{busy ? t('ui.deleting') : t('ui.confirmDelete')}</Button>{/snippet}
 </IndustrialDialog>
+{#key authSession}
+  {#if authSession}
+    <AuthPolicyDialog bind:open={authOpen} routePath={authRoute?.path} override={authRoute ? routeOverride(authRoute.id) : undefined}
+      defaultPolicy={defaultAuth} {busy} error={displayMessage(error)} {t} summary={policySummary} onSave={saveAuthPolicy} />
+  {/if}
+{/key}
 
-<IndustrialDialog bind:open={routeConfigOpen} title={t('ui.configureKey')} description={t('ui.configureDescription', { path: selectedRoute?.path ?? '' })} {busy} scrollBody>
+<IndustrialDialog closeLabel={t('ui.close')} bind:open={routeConfigOpen} title={t('ui.configureKey')} description={t('ui.configureDescription', { path: selectedRoute?.path ?? '' })} {busy} scrollBody>
   {#snippet body()}
     <div class="space-y-4">
       <Button disabled={busy} onclick={() => { routeConfigOpen = false; newKey(selectedRoute?.id); }}>{t('ui.newKey')}</Button>

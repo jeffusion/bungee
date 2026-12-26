@@ -1,3 +1,7 @@
+import { authenticationHeaderNames, credentialCarrierKey, stripInboundCredentials } from '../data-admission/authentication';
+import type { CredentialCarrier } from '../plugin-extensions';
+import { redactHeaderRecord } from '../logger/sensitive-headers';
+import { sanitizeError } from '../worker/request/credential';
 import { messageForLog, urlForLog } from '../logger/log-url';
 import { PhysicalRequestBudget, serviceById, serviceLayer, layerEndpoints, layerReferences } from '../worker/upstream/service-execution';
 import { resolveReachableEndpoints, resolveReachableServices } from '../utils/endpoint-resolver';
@@ -236,14 +240,6 @@ function cloneResponseWithBody(response: Response, body: ReadableStream<Uint8Arr
     statusText: response.statusText,
     headers: response.headers,
   });
-}
-
-function redactRequestHeaders(headers: Record<string, string>): Record<string, string> {
-  const redacted = { ...headers };
-  for (const name of ['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'api-key', 'x-api-key', 'x-goog-api-key']) {
-    if (name in redacted) redacted[name] = '[REDACTED]';
-  }
-  return redacted;
 }
 
 function createPhaseContext(
@@ -586,7 +582,11 @@ async function executeHttpRequestInternal(
   const startTime = Date.now();
   const trustedIdentity = getTrustedDataIdentity(req);
   const requestId = trustedIdentity?.requestId ?? requestLog.requestId;
-  const keyId = trustedIdentity?.principal.domain === 'data' ? trustedIdentity.principal.keyId : null;
+  let effectivePrincipal = trustedIdentity?.principal;
+  let keyId: string | null = null;
+  const sensitiveInboundHeaders = authenticationHeaderNames(trustedIdentity?.authentication);
+  const strippedSecrets = new Set<string>();
+  const appliedStripCarriers = new Map<string, CredentialCarrier>();
   const leaseReleases: Array<() => void> = [];
   const leasedOwners = new Set<string>();
   const ownerLeases = new Map<string, () => void>();
@@ -598,6 +598,14 @@ async function executeHttpRequestInternal(
   };
   const admissionHandlers = requestRegistry?.getGlobalAdmissionHandlers?.() ?? [];
   let dataAdmission: WorkerRequestAdmission | null = null;
+  const createInboundAdmission = async (routeId: string, entryRouteId?: string): Promise<WorkerRequestAdmission> => {
+    for (const handler of admissionHandlers) retainOwner(handler.pluginName);
+    return requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({ handlers: admissionHandlers, identity: {
+      requestId, principal: trustedIdentity!.principal, authentication: trustedIdentity!.authentication, routeId,
+      ...(entryRouteId ? { entryRouteId } : {}), serviceId: null,
+    }, invoke: (plugin, method, payload, target, proof) => requestRegistry!.invokeAdmissionRpc(plugin, method, payload, target,
+      ownerLeases.get(`${plugin}\0global`)!, proof)}), 'onGatewayAdmissionSession');
+  };
   let success = true;
   let responseStatus: number | undefined;
   let routePath: string | undefined;
@@ -611,7 +619,7 @@ async function executeHttpRequestInternal(
   const closeServiceFrame = async (frame:ServiceFrame, ok:boolean, status?:number, error?:unknown) => {
     if(frame.closed)return;frame.closed=true;
     const context={...frame.context,body:frame.context.body,requestId,serviceName:frame.service.name,serviceId:frame.service.id,success:ok,statusCode:status,
-      originalUrl:new URL(req.url),clientIP:frame.context.clientIP ?? 'unknown',latencyMs:Date.now()-startTime,error:error instanceof Error?error:new Error('service_branch_failed')};
+      originalUrl:new URL(url),clientIP:frame.context.clientIP ?? 'unknown',latencyMs:Date.now()-startTime,error:error instanceof Error?error:new Error('service_branch_failed')};
     try {
       if(!ok)await frame.phase?.hooks.onError.promise(context);
     } finally {try{const finalContext={...context,phase:'request-level'};await frame.phase?.hooks.onFinally.promise(finalContext);}finally{frame.release();}}
@@ -778,7 +786,8 @@ async function executeHttpRequestInternal(
     return rootPersisting;
   };
 
-  const headersForRootError=()=>{const headers:Record<string,string>={};req.headers.forEach((value,key)=>{headers[key]=value;});return headers;};
+  const headersForRootError=()=>{const headers:Record<string,string>={};req.headers.forEach((value,key)=>{headers[key]=value;});
+    stripInboundCredentials(headers, new URL(url), [...appliedStripCarriers.values()]); return headers;};
   let requestBodySource: BodySource | undefined;
   const branchDisposers=new Set<()=>void>();
   const auxiliaryDisposers=new Set<()=>void>();
@@ -848,7 +857,7 @@ async function executeHttpRequestInternal(
     const finalHooks = scopedRegistry?.getPrecompiledHooks(routeId, finalUpstreamIdForFinally, finalServiceIds) ?? null;
     const finallyBaseContext = {
       method: req.method,
-      originalUrl: new URL(req.url),
+      originalUrl: new URL(url),
       clientIP: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'unknown',
       requestId,
       upstreamId: finalUpstreamIdForFinally ?? lastAttemptedUpstreamId,
@@ -1240,7 +1249,7 @@ async function executeHttpRequestInternal(
     req.headers.forEach((value, key) => {
       originalHeaders[key] = value;
     });
-    reqLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
+    reqLogger.setOriginalRequestHeaders(redactHeaderRecord(originalHeaders, sensitiveInboundHeaders));
 
     if (hasWorkerAdmissionSession() && !trustedIdentity) {
       reqLogger.recordExecutionCause({ kind: 'rejected', code: 'unauthorized' });
@@ -1278,6 +1287,34 @@ async function executeHttpRequestInternal(
     const requestSnapshot = await createRequestSnapshot(req, config.body_parser_limit, processingSignal, originalBody as ReadableStream<Uint8Array> | null,{requestId,attemptId:requestId,direction:'request',stage:'original-request',version:0,contentType:req.headers.get('content-type') ?? '',contentEncoding:req.headers.get('content-encoding') ?? ''});
     requestBodySource = requestSnapshot.bodySource;
     const entryRoute = route;
+    const entryId = entryRoute.id ?? entryRoute.path;
+    const entryForwardHeaders = { ...requestSnapshot.headers };
+    const applyInbound = (inbound: Awaited<ReturnType<WorkerRequestAdmission['resolveInbound']>>, session: WorkerRequestAdmission,
+      context?: HookMutableRequestContext) => {
+      effectivePrincipal = inbound.principal;
+      keyId = effectivePrincipal.domain === 'data' ? effectivePrincipal.keyId : null;
+      // Do not remove values that a dispatch hook created after the same carrier was stripped.
+      const unapplied = inbound.stripCarriers.filter(carrier => !appliedStripCarriers.has(credentialCarrierKey(carrier)));
+      stripInboundCredentials(requestSnapshot.headers, url, unapplied, strippedSecrets);
+      for (const carrier of unapplied) if (carrier.kind === 'header') delete entryForwardHeaders[carrier.name];
+      requestSnapshot.url = url.href;
+      if (context) {
+        stripInboundCredentials(context.headers, context.url, unapplied, strippedSecrets);
+        stripInboundCredentials({}, context.originalUrl, unapplied);
+      }
+      for (const carrier of unapplied) appliedStripCarriers.set(credentialCarrierKey(carrier), carrier);
+      session.pinInbound(effectivePrincipal, [...appliedStripCarriers.values()]);
+    };
+    if (trustedIdentity && hasWorkerAdmissionSession()) {
+      dataAdmission = await createInboundAdmission(entryId);
+      const inbound = await dataAdmission.resolveInbound({ attemptId: requestId, upstreamId: 'entry', url: url.origin + url.pathname, model: null }, processingSignal);
+      if (runtimeContext?.transport === 'websocket' && (trustedIdentity.principal.domain !== inbound.principal.domain
+        || trustedIdentity.principal.keyId !== inbound.principal.keyId
+        || trustedIdentity.principal.credentialVersion !== inbound.principal.credentialVersion)) {
+        throw new DataAdmissionError(409, 'admission_policy_changed');
+      }
+      applyInbound(inbound, dataAdmission);
+    }
     const dispatchContext = createPhaseContext(requestSnapshot,requestId,entryRoute.path,undefined);
     const dispatchHooks = requestRegistry?.getRoutePrecompiledHooks?.(entryRoute.path);
     const dispatchNeedsJson = dispatchHooks?.hooks.onDispatchRequest.hasCallbacks() &&
@@ -1290,12 +1327,25 @@ async function executeHttpRequestInternal(
     }
     for(const owner of requestRegistry?.getRoutePluginOwners?.(entryRoute.path,true) ?? [])retainOwner(owner.pluginName,owner.scopeKey);
     const dispatchWork=()=>gatewayHooks().onGatewayDispatch.promise({config,entry:entryRoute,context:dispatchContext,
-      signal:processingSignal,principal:trustedIdentity?.principal,trustedPeer:getTrustedWorkerPeer(req),servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection});
+      signal:processingSignal,principal:effectivePrincipal,trustedPeer:getTrustedWorkerPeer(req),servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection});
     let dispatch:import('./contracts').GatewayDispatchDecision;
     if(runtimeContext?.auxiliary){
       const locked=resolveDispatchTarget(config,entryRoute,runtimeContext.auxiliary.target,dispatchContext,'responses');
       dispatch={route:locked,effective:resolveEffectiveRoute(config,locked),context:dispatchContext,target:runtimeContext.auxiliary.target,pluginName:runtimeContext.auxiliary.pluginName,entryRouteId:entryRoute.id??entryRoute.path,protocol:'responses'};
     }else dispatch=requireGatewayResult(await (requestRegistry ? requestRegistry.runWithRequestLeases(ownerLeases,dispatchWork) : dispatchWork()), 'onGatewayDispatch');
+    const finalRouteId = dispatch.route.id ?? dispatch.route.path;
+    if (dataAdmission && (finalRouteId !== entryId || dispatch.entryRouteId)) {
+      const finalAdmission = await createInboundAdmission(finalRouteId, dispatch.entryRouteId ?? entryId);
+      const inbound = await finalAdmission.resolveInbound({ attemptId: requestId, upstreamId: 'entry',
+        url: dispatch.context.url.origin + dispatch.context.url.pathname, model: null }, processingSignal);
+      if (effectivePrincipal && effectivePrincipal.domain !== 'anonymous'
+        && (effectivePrincipal.domain !== inbound.principal.domain || effectivePrincipal.keyId !== inbound.principal.keyId
+          || effectivePrincipal.credentialVersion !== inbound.principal.credentialVersion)) {
+        throw new DataAdmissionError(409, 'admission_policy_changed');
+      }
+      applyInbound(inbound, finalAdmission, dispatch.context);
+      dataAdmission = finalAdmission;
+    }
     const nativeResponses = runtimeContext?.nativeResponses;
     const nativePath = runtimeContext?.transport === 'websocket' && dispatch.route.websocket?.enabled === true
       && (dispatch.protocol ?? 'responses') === 'responses' && !dispatch.target && !dispatch.adapter && !dispatch.prepareRequest;
@@ -1306,11 +1356,11 @@ async function executeHttpRequestInternal(
     if (nativeResponses && !nativePath) await nativeResponses.connection.reset();
     const crossModelHistory = runtimeContext?.crossModelHistory;
     if (crossModelHistory && (runtimeContext?.transport !== 'websocket' || !runtimeContext.webSocketConnection ||
-      !trustedIdentity || trustedIdentity.principal.domain === 'anonymous' ||
+      !effectivePrincipal || effectivePrincipal.domain === 'anonymous' ||
       !dispatch.target || dispatch.protocol !== 'chat_completions' || !dispatch.prepareRequest ||
       dispatch.context.body?.previous_response_id !== crossModelHistory.responseId)) {
       const reason = runtimeContext?.transport !== 'websocket' || !runtimeContext.webSocketConnection ||
-        !trustedIdentity || trustedIdentity.principal.domain === 'anonymous' ? 'session_context_invalid'
+        !effectivePrincipal || effectivePrincipal.domain === 'anonymous' ? 'session_context_invalid'
         : !dispatch.target ? 'dispatch_target_missing'
         : dispatch.protocol !== 'chat_completions' ? 'dispatch_protocol_mismatch'
         : !dispatch.prepareRequest ? 'dispatch_preparation_missing' : 'history_reference_mismatch';
@@ -1337,13 +1387,6 @@ async function executeHttpRequestInternal(
     const endpoints = resolveReachableEndpoints(effectiveRoute,config.services);
     const reachableServices = resolveReachableServices(effectiveRoute,config.services);
     const physicalBudget = new PhysicalRequestBudget(config,effectiveRoute,processingSignal);
-    if (trustedIdentity) {
-      for (const handler of admissionHandlers) retainOwner(handler.pluginName);
-      dataAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({handlers:admissionHandlers, identity:{
-        requestId, principal: trustedIdentity.principal, ...(dispatch.entryRouteId ? {entryRouteId:dispatch.entryRouteId} : {}), routeId: route.id ?? currentRouteId,
-        serviceId: null,
-      }, invoke:(plugin, method, payload, target) => requestRegistry!.invokeAdmissionRpc(plugin, method, payload, target, ownerLeases.get(`${plugin}\0global`)!)}), 'onGatewayAdmissionSession');
-    }
 
     if(dispatch.prepareRequest || runtimeContext?.auxiliary){
       reqLogger.addStep('request_identity',{requestId,...(runtimeContext?.auxiliary?{parentRequestId:runtimeContext.auxiliary.parentRequestId}:{})});
@@ -1352,7 +1395,7 @@ async function executeHttpRequestInternal(
       await dataAdmission?.inspect({attemptId:requestId,upstreamId:endpoint.id??'0',url:dispatch.context.url.href,
         model:typeof dispatch.context.body?.model==='string'?dispatch.context.body.model:null,body:dispatch.context.body,transport:runtimeContext?.transport},processingSignal);
       if(dispatch.prepareRequest){
-        const preparation=()=>dispatch.prepareRequest!({context:dispatch.context,principal:trustedIdentity?.principal,servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection,signal:processingSignal,
+        const preparation=()=>dispatch.prepareRequest!({context:dispatch.context,principal:effectivePrincipal,servingRevision:runtimeContext?.servingRevision,webSocketConnection:runtimeContext?.webSocketConnection,signal:processingSignal,
           ...(crossModelHistory ? {crossModelHistory: structuredClone(crossModelHistory)} : {}),
           executeAuxiliary:async input=>{
             // A finalized request no longer owns an auxiliary settlement slot:
@@ -1390,7 +1433,7 @@ async function executeHttpRequestInternal(
       ...effectiveRoute.endpoints.map(endpoint=>endpoint.condition),
       ...(effectiveRoute.service_references ?? []).map(reference=>reference.condition),
     ];
-    const principalForSelection = trustedIdentity?.principal ?? ANONYMOUS_PRINCIPAL;
+    const principalForSelection = effectivePrincipal ?? ANONYMOUS_PRINCIPAL;
     const selectionNeedsBody = analyzeExpressionDependencies({
       conditions:selectionConditionValues,hash:effectiveRoute.load_balancing?.hash_policy?.expression,
       rate:route.rate_limit?.key_expression,
@@ -1423,7 +1466,7 @@ async function executeHttpRequestInternal(
     requestPreparation = reqLogger.startPhase('request_preparation', snapshotEndedAt);
 
     // 构建表达式上下文（用于 upstream 条件过滤）
-    const expressionHeaders = dispatch.target ? requestSnapshot.headers : originalHeaders;
+    const expressionHeaders = dispatch.target ? requestSnapshot.headers : entryForwardHeaders;
     const expressionUrl = dispatch.target ? dispatch.context.url : url;
     const expressionContext: ExpressionContext = {
       headers: expressionHeaders,
@@ -1434,8 +1477,8 @@ async function executeHttpRequestInternal(
       env: process.env as Record<string, string>,
     };
 
-    const entryExpressionContext = dispatch.target ? { ...expressionContext, headers: originalHeaders, body: entryBody,
-      request: { headers: originalHeaders, body: entryBody },
+    const entryExpressionContext = dispatch.target ? { ...expressionContext, headers: entryForwardHeaders, body: entryBody,
+      request: { headers: entryForwardHeaders, body: entryBody },
       url: { pathname: url.pathname, search: url.search, host: url.hostname, protocol: url.protocol },
     } : expressionContext;
     if (dispatch.target && entryRoute.id !== route.id && !runtimeContext?.skipEntryRate) {
@@ -1636,7 +1679,7 @@ async function executeHttpRequestInternal(
         attemptStarted=true;finalAttemptLogger=currentLogger;
         if (currentLogger!==attemptLogger) {
           currentLogger.inheritOriginalBody(reqLogger);
-          currentLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
+          currentLogger.setOriginalRequestHeaders(redactHeaderRecord(originalHeaders, sensitiveInboundHeaders));
         }
         currentLogger.beginBodyLoggingAttempt();
         const attemptId = crypto.randomUUID();
@@ -1657,7 +1700,7 @@ async function executeHttpRequestInternal(
         endpointFinalizers.set(attemptId,async outcome=>{
           endpointFinalizers.delete(attemptId);
           const finalContext={requestId,attemptId,routeId:currentRouteId,upstreamId:selectedUpstream.upstream_id,
-            originalUrl:new URL(req.url),method:req.method,clientIP:branchContext.clientIP ?? 'unknown',
+            originalUrl:new URL(url),method:req.method,clientIP:branchContext.clientIP ?? 'unknown',
             latencyMs:Date.now()-startTime,success:outcome==='completed' && physicalStatus!==undefined && physicalStatus<400,statusCode:physicalStatus,phase:'final-upstream-level',serviceName:branchContext.serviceName};
           try{if(!finalContext.success && !endpointErrorNotified)await phaseAwareHooks?.upstreamPhase.hooks.onError.promise({...finalContext,headers:branchContext.headers,body:branchContext.body,error:physicalError instanceof Error?physicalError:new Error('upstream_http_error')});}
           finally{await phaseAwareHooks?.upstreamPhase.hooks.onFinally.promise(finalContext);}
@@ -1696,14 +1739,15 @@ async function executeHttpRequestInternal(
               onBeforeDispatch: runtimeContext?.onBeforeDispatch,
               nativeResponsesScope: nativePath && trustedIdentity ? JSON.stringify([
                 dispatch.entryRouteId ?? entryRoute.id ?? entryRoute.path, route.id ?? currentRouteId,
-                serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, trustedIdentity.principal,
+                serviceIds, selectedUpstream.upstream_id, runtimeContext?.servingRevision, effectivePrincipal,
               ]) : undefined,
               attemptId,requestOverride,requestDeadlineMonotonicMs,
+              inboundCredentialHeaderNames: sensitiveInboundHeaders, inboundCredentialSecrets: [...strippedSecrets],
               clock,
               requestLogApplicationFactory: attemptApplicationFactory,
-              beforeReuse: runtimeContext?.auxiliary ? async (identity,target) => {
-                await dataAdmission?.inspect({...target,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null},processingSignal);
-                return runtimeContext.auxiliary!.onIdentity(identity);
+              beforeReuse: runtimeContext?.auxiliary ? async (resolveIdentity,target) => {
+                await dataAdmission?.inspect({...target,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null,serviceIds,clientModel:clientRequestModel},processingSignal);
+                return runtimeContext.auxiliary!.onIdentity(resolveIdentity(dataAdmission ? effectivePrincipal : undefined));
               } : undefined,
               beforeSend: dataAdmission ? async (target) => {
                 preparedAdmission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionPrepare.promise({session:dataAdmission!,target:{...target,clientModel:clientRequestModel,transport:runtimeContext?.transport,attemptId,upstreamId:selectedUpstream.upstream_id,serviceId:serviceIds.at(-1) ?? null,serviceIds},signal:processingSignal,readBody:async optional => {
@@ -1954,7 +1998,7 @@ async function executeHttpRequestInternal(
               attemptNumber,attemptUpstream:endpoint.target,requestType:recoveryAttempt?'recovery':'final'});
             finalAttemptLogger=attemptLogger;
             attemptLogger.inheritOriginalBody(reqLogger);attemptLoggerCreated=true;
-            attemptLogger.setOriginalRequestHeaders(redactRequestHeaders(originalHeaders));
+            attemptLogger.setOriginalRequestHeaders(redactHeaderRecord(originalHeaders, sensitiveInboundHeaders));
             attemptLogger.addStep('upstream_selected',{target:urlForLog(endpoint.target),serviceIds});
             try{
               const result=await proxyWithRouteRetry(endpoint,attemptLogger,layer,context,serviceIds,attemptEdges);
@@ -2035,7 +2079,9 @@ async function executeHttpRequestInternal(
     (finalAttemptLogger ?? reqLogger).endPhase();
     (finalAttemptLogger ?? reqLogger).recordRequestAbort(req.signal);
     reqLogger.recordRequestAbort(requestProcessingSignal);
-    error=normalizeAdmissionError(error) ?? error;rootFailure=error;
+    const denial = normalizeAdmissionError(error);
+    error = denial ? sanitizeError(denial, [...strippedSecrets]) : error;
+    rootFailure=error;
     success = false;
     if (error instanceof DataAdmissionError) {
       reqLogger.recordExecutionCause({ kind: 'rejected', code: error.code });

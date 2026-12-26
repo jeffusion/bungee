@@ -1,6 +1,7 @@
 import {parseBodyParserLimit} from '../config-storage/global-scalars';
 import {createHash,randomUUID} from 'node:crypto';
 import type {AppConfig} from '@jeffusion/bungee-types';
+import type {DataPrincipal} from '../plugin-extensions';
 import type {GatewayAuxiliaryIdentity,GatewayAuxiliaryRequest,GatewayAuxiliaryResult} from './contracts';
 import type {HandleRequestRuntimeContext} from './request-plugin';
 import {runGatewayRequest} from './runtime';
@@ -11,11 +12,15 @@ import {controlledBodyHandle} from './controlled-views';
 import type {RawResponseCompletion} from '../plugin-control/contracts';
 import type {BodySettlementOutcome} from './body-observation-stream';
 
-/** Partition by actual outbound credentials and account selectors; request-body account claims never establish identity. */
-export function auxiliaryCredentialIdentity(headers:Headers,model:string,upstreamId:string,managedCredentials?:readonly string[]):GatewayAuxiliaryIdentity {
+/** Partition by outbound credentials, or by the authorized inbound principal when no outbound credential exists. */
+export function auxiliaryCredentialIdentity(headers:Headers,model:string,upstreamId:string,managedCredentials?:readonly string[],authorizedPrincipal?:DataPrincipal):GatewayAuxiliaryIdentity {
   const credentials=managedCredentials?.length ? [...managedCredentials] : ['authorization','x-api-key','api-key'].flatMap(name=>headers.has(name)?[`${name}:${headers.get(name)}`]:[]);
   const accountSelectors=['chatgpt-account-id','openai-organization','openai-project'].flatMap(name=>headers.has(name)?[`${name}:${headers.get(name)}`]:[]);
-  return Object.freeze({model,upstreamId,scope:credentials.length ? createHash('sha256').update(JSON.stringify(['gateway-credential-scope',upstreamId,credentials.sort(),accountSelectors])).digest('base64url'):null});
+  const partition=credentials.length ? ['gateway-credential-scope',upstreamId,credentials.sort(),accountSelectors]
+    : authorizedPrincipal && authorizedPrincipal.domain!=='anonymous'
+      ? ['gateway-principal-scope',upstreamId,[authorizedPrincipal.domain,authorizedPrincipal.keyId,authorizedPrincipal.credentialVersion],accountSelectors]
+      : null;
+  return Object.freeze({model,upstreamId,scope:partition ? createHash('sha256').update(JSON.stringify(partition)).digest('base64url') : null});
 }
 
 /** Bound by the host to a single parent and frozen serving configuration. */

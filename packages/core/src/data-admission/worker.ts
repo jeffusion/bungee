@@ -1,4 +1,5 @@
-import type { AdmissionTarget, AdmissionDenial } from '../plugin-extensions';
+import { credentialCarrierKey } from './authentication';
+import type { AdmissionTarget, AdmissionDenial, CredentialCarrier, DataPrincipal } from '../plugin-extensions';
 import type { DurableJson } from '../plugin-durable-state';
 import type { AttemptObservationEvent, AttemptObservationOutcome } from '../hooks/plugin-hooks';
 import type { TokenMeteringResult } from '../plugin-services';
@@ -45,9 +46,36 @@ export async function canStartRequestLogOperation(onRejected?: (reason: RequestL
     return false;
   }
 }
+type InboundDecision = { policyVersion: number; principal: DataPrincipal; stripCarriers: readonly CredentialCarrier[] };
+type InspectResponse = InboundDecision & { requirements: Record<string, {request:'none'|'json-read'|'json-if-present'}> };
 export class WorkerRequestAdmission {
   private grant: AdmissionGrant | null = null;
   private admittedBody: unknown;
+  private inbound: Pick<InboundDecision, 'principal' | 'stripCarriers'> | undefined;
+  get admittedPrincipal(): DataPrincipal | undefined { return this.grant?.principal; }
+  async resolveInbound(input: Pick<AdmissionTarget, 'attemptId' | 'upstreamId' | 'url' | 'model'>, signal: AbortSignal): Promise<InboundDecision> {
+    if (!session) throw new DataAdmissionError(503, 'admission_unavailable');
+    signal.throwIfAborted();
+    const target = {...this.targetBase, ...input, now: Date.now()};
+    const result = await session.admission('inspect', target, signal) as InspectResponse;
+    if (!result || !Number.isSafeInteger(result.policyVersion) || !result.principal || !Array.isArray(result.stripCarriers)) {
+      throw new DataAdmissionError(503, 'admission_inspect_failed');
+    }
+    return result;
+  }
+  pinInbound(principal: DataPrincipal, stripCarriers: readonly CredentialCarrier[]): void {
+    this.inbound = { principal, stripCarriers };
+  }
+  private checkInbound(result: InspectResponse): void {
+    if (!this.inbound) return;
+    const applied = new Set(this.inbound.stripCarriers.map(credentialCarrierKey));
+    const principal = this.inbound.principal;
+    if (result.principal?.domain !== principal.domain || result.principal.keyId !== principal.keyId
+      || result.principal.credentialVersion !== principal.credentialVersion || !Array.isArray(result.stripCarriers)
+      || result.stripCarriers.some(carrier => !applied.has(credentialCarrierKey(carrier)))) {
+      throw new DataAdmissionError(409, 'admission_policy_changed');
+    }
+  }
   constructor(private readonly plugins: readonly WorkerAdmissionPlugin[], private readonly targetBase: Omit<AdmissionTarget,'attemptId'|'upstreamId'|'url'|'model'|'now'>, private readonly invokeBudget: (plugin: string, method: string, payload: unknown, target: AdmissionTarget, proof?: ObservationProof) => Promise<unknown>) {}
   /** Access checks without planning, admission or budget reservation. */
   async inspect(input: {attemptId:string;upstreamId:string;url:string;model:string|null;clientModel?:string|null;body:unknown;transport?:'websocket';serviceId?:string|null;serviceIds?:readonly string[]},signal:AbortSignal):Promise<void> {
@@ -60,8 +88,9 @@ export class WorkerRequestAdmission {
     }
     const {body:_body,transport,...target}=input;
     const authorizationTarget={...this.targetBase,...target,model,now:Date.now()};
-    const result=await session.admission('inspect',authorizationTarget,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>};
+    const result=await session.admission('inspect',authorizationTarget,signal) as InspectResponse;
     if(!result || !Number.isSafeInteger(result.policyVersion) || !result.requirements)throw new DataAdmissionError(503,'admission_inspect_failed');
+    this.checkInbound(result);
     if (transport === 'websocket' && input.body === undefined && Object.values(result.requirements).some(value => value.request === 'json-read')) {
       throw new DataAdmissionError(422, 'websocket_body_rules_unsupported');
     }
@@ -80,8 +109,9 @@ export class WorkerRequestAdmission {
       // Retry/drain attempts remain bound to the original grant's policy and
       // identity. Only a new request inspects the current publication.
       const inspected = this.grant ? {policyVersion:this.grant.version, requirements:{}}
-        : await session.admission('inspect',target,signal) as {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>};
+        : await session.admission('inspect',target,signal) as InspectResponse;
       if (!inspected || !Number.isSafeInteger(inspected.policyVersion) || !inspected.requirements) throw new DataAdmissionError(503,'admission_inspect_failed');
+      if (!this.grant) this.checkInbound(inspected as InspectResponse);
       const requirements = Object.values(inspected.requirements);
       const needsRequiredBody = requirements.some(requirement => requirement.request === 'json-read');
       if (body === undefined && (needsRequiredBody || requirements.some(requirement => requirement.request === 'json-if-present'))) {
@@ -124,7 +154,7 @@ export class WorkerRequestAdmission {
         return prepared;
       } catch(error) {
         await Promise.allSettled(prepared.map(p=>p.cancel?.()));
-        if(error instanceof DataAdmissionError && error.status===409 && !this.grant) continue;
+        if(error instanceof DataAdmissionError && ['admission_version_changed', 'admission_preview_changed'].includes(error.code) && !this.grant) continue;
         if (error instanceof DataAdmissionError || signal.aborted) throw error;
         throw new DataAdmissionError(503, 'admission_prepare_failed');
       }

@@ -1,3 +1,4 @@
+import { redactDataKeys, SENSITIVE_HEADER_NAMES } from '../../logger/sensitive-headers';
 import type {
   CredentialLease,
   CredentialOutboundHeaderProfile,
@@ -11,10 +12,6 @@ const HOP_HEADERS = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host',
 ]);
 
-const INBOUND_SENSITIVE_HEADERS = new Set([
-  'authorization', 'proxy-authorization', 'x-api-key', 'api-key',
-  'cookie', 'set-cookie',
-]);
 const HTTP_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD', 'PUT']);
 const HEADER_TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 const MAX_OUTBOUND_HEADER_NAMES = 32;
@@ -167,13 +164,13 @@ export function providerProfileOrigin(manifest: unknown, providerId: string, pro
   return profile.origin;
 }
 
-export function stripCredentialHeaders(headers: Headers, policy: CredentialPolicy): void {
-  const declared = new Set(policy.allowedHeaderNames.map((name) => name.toLowerCase()));
+export function stripCredentialHeaders(headers: Headers, policy: CredentialPolicy, extraHeaderNames: readonly string[] = []): void {
+  const declared = new Set([...policy.allowedHeaderNames, ...extraHeaderNames].map((name) => name.toLowerCase()));
   const names: string[] = [];
   headers.forEach((_, name) => names.push(name));
   for (const name of names) {
     const normalized = name.toLowerCase();
-    if (HOP_HEADERS.has(normalized) || INBOUND_SENSITIVE_HEADERS.has(normalized) || declared.has(normalized)) {
+    if (HOP_HEADERS.has(normalized) || SENSITIVE_HEADER_NAMES.has(normalized) || declared.has(normalized)) {
       headers.delete(name);
     }
   }
@@ -238,10 +235,10 @@ export function sanitizeError(error: unknown, secrets: readonly string[] = []): 
   const needles = [...new Set(secrets.flatMap((secret) => [secret, ...secret.split(/\s+/)]))]
     .filter((secret) => secret.length >= 4)
     .sort((left, right) => right.length - left.length);
-  const redact = (text: string) => needles.reduce(
+  const redact = (text: string) => redactDataKeys(needles.reduce(
     (result, secret) => result.split(secret).join('[REDACTED]'),
     text,
-  );
+  ));
   const admission = normalizeAdmissionError(error);
   if (admission) {
     const redactName = (name: string | undefined) => name !== undefined && redact(name) !== name ? '[REDACTED]' : name;
