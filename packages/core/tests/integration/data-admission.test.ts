@@ -16,12 +16,14 @@ const { generateWorkerTransportSecret, restoreWorkerTransportRequest, getTrusted
 const { privateRequestHeaders } = await import('../../src/public-listener/headers');
 const { createPublicRequestForwarder } = await import('../../src/public-listener/forwarding');
 const { handleRequest } = await import('../../src/worker/request/handler');
-import type { AdmissionTarget } from '../../src/plugin-extensions';
+import type { AdmissionTarget, DataPrincipal } from '../../src/plugin-extensions';
 const { ANONYMOUS_PRINCIPAL } = await import('../../src/plugin-extensions');
 const { ScopedPluginRegistry, setScopedPluginRegistry } = await import('../../src/scoped-plugin-registry');
 import type {AppConfig} from '@jeffusion/bungee-types';
 import type {RateLimitWorkerIdentity} from '../../src/rate-limit';
-import type { AccessPublication } from '../../../../plugins/key-access/server/policy';
+const { registerRequestLogs, requestLogWriter } = await import('../helpers/request-log');
+import type { RequestLoggerDependencies } from '../../src/logger/request-logger';
+import type { AccessPublication, CredentialExtractor } from '../../../../plugins/key-access/server/policy';
 const { createIngress: accessIngress } = await import('../../../../plugins/key-access/server/policy');
 const { createIngress: rateIngress } = await import('../../../../plugins/key-rate-limit/server/policy');
 const { createIngress: budgetIngress } = await import('../../../../plugins/token-budget/server/policy');
@@ -29,24 +31,24 @@ const token = `bng_data_${'A'.repeat(43)}`;
 const principal = {domain: 'data', keyId: 'key', credentialVersion: 1};
 const worker: RateLimitWorkerIdentity = {role: 'worker', master_generation: randomUUID(), process_instance_id: randomUUID(), boot_nonce: randomUUID(), worker_slot: 0};
 const catalogHash = 'a'.repeat(64);
-const target = (): AdmissionTarget => ({requestId: randomUUID(), attemptId: randomUUID(), principal, routeId: 'route', serviceId: 'service', upstreamId: 'up', url: 'http://127.0.0.1/test', model: 'm', now: Date.now()});
+const target = (h?: InstanceType<typeof DataAdmissionHost>): AdmissionTarget => ({requestId: randomUUID(), attemptId: randomUUID(), ...(h?.authenticate(new Request('http://public', {headers: {authorization: `Bearer ${token}`}})) ?? {principal}), routeId: 'route', serviceId: 'service', upstreamId: 'up', url: 'http://127.0.0.1/test', model: 'm', now: Date.now()});
 function access(): AccessPublication {return {protectedRouteIds: ['route', 'other'], byKey: {key: {routes: ['route'], models: ['m']}}, credentials: [{id: 'key', domain: 'data', name: 'test', prefix: 'bng_data_A', digest: createHash('sha256').update(token).digest('hex'), createdAt: 1, expiresAt: null, revokedAt: null, credentialVersion: 1}]};}
 const accessPlugin = (value = access()): AdmissionPluginPublication => ({name: 'key-access', entry: 'access', catalogHash, policy: value as any});
 function host() {return new DataAdmissionHost({authorizeWorker: () => 'active', catalogHash: () => catalogHash, loadPlugin: async entry => ({createIngress: entry === 'access' ? accessIngress : entry === 'rate' ? rateIngress : budgetIngress})});}
 test('default public and invalid Bearer are anonymous; protection is explicit per route, never per service', async () => {
   const h = host(); await h.publish({version: 1, plugins: []});
-  expect(h.authenticate(new Request('http://public', {headers: {authorization: 'Bearer invalid'}}))).toEqual(ANONYMOUS_PRINCIPAL);
+  expect(h.authenticate(new Request('http://public', {headers: {authorization: 'Bearer invalid'}})).principal).toEqual(ANONYMOUS_PRINCIPAL);
   expect(h.admit(target(), worker).principal).toEqual(ANONYMOUS_PRINCIPAL);
   await h.publish({version: 2, plugins: [accessPlugin()], routeRequirements: [{plugin: 'key-access', routeIds: ['route', 'other']}]});
   expect(() => h.admit({...target(), principal: ANONYMOUS_PRINCIPAL}, worker)).toThrow('unauthorized');
   expect(h.admit({...target(), routeId: 'public'}, worker).principal).toEqual(ANONYMOUS_PRINCIPAL);
-  expect(() => h.admit({...target(), routeId: 'other'}, worker)).toThrow('key-access.scope_denied');
-  expect(h.admit({...target(), serviceId: null}, worker).principal).toEqual(principal);
+  expect(() => h.admit({...target(h), routeId: 'other'}, worker)).toThrow('key-access.scope_denied');
+  expect(h.admit({...target(h), serviceId: null}, worker).principal).toEqual(principal);
 });
 test('public requests carrying valid Keys never consume rate or token budget', async () => {
   const h = host(); await h.publish({version: 1, plugins: [accessPlugin(), {name: 'key-rate-limit', entry: 'rate', catalogHash, policy: {byKey: {key: {rps: 1, burst: 1}}}}, {name: 'token-budget', entry: 'budget', catalogHash, policy: {version: 1, rules: [{id: 'k-limit', name: 'K', enabled: true, match: {}, subject: {scope: 'per_key'}, unit: 'tokens', mode: 'cumulative', limit: 1}], buckets: [{ruleId: 'k-limit', bucketKey: 'key', cumulative: 1, monthly: {}, daily: {}, weekly: {}, hasUnknownTokens: false, hasUnknownMoney: false, cumulativeNanoUsd: 0, monthlyNanoUsd: {}, dailyNanoUsd: {}, weeklyNanoUsd: {}}]}}]});
   for (let i = 0; i < 3; i++) {
-    const grant = h.admit({...target(), routeId: 'public'}, worker);
+    const grant = h.admit({...target(h), routeId: 'public'}, worker);
     expect(grant.principal).toEqual(ANONYMOUS_PRINCIPAL); expect(grant.snapshots['key-rate-limit']).toBeNull(); expect(grant.snapshots['token-budget']).toBeNull();
   }
 });
@@ -61,26 +63,26 @@ test('persistent protections fail closed when plugin is removed, invalid, or fai
   expect(h.status().version).toBe(3); expect(() => h.admit(target(), worker)).toThrow('route_protection_unavailable');
 });
 test('revocation and expiry reject new admissions but existing grants survive, with pinned route and model scopes', async () => {
-  const h = host(); await h.publish({version: 1, plugins: [accessPlugin()]}); const t = target(), grant = h.admit(t, worker);
+  const h = host(); await h.publish({version: 1, plugins: [accessPlugin()]}); const t = target(h), grant = h.admit(t, worker);
   expect(h.admit(t, worker)).toBe(grant);
   const revoked = access(); revoked.credentials[0]!.revokedAt = Date.now(); revoked.credentials[0]!.credentialVersion++;
   await h.publish({version: 2, plugins: [accessPlugin(revoked)]});
-  expect(() => h.admit(target(), worker)).toThrow('unauthorized');
+  expect(() => h.admit(target(h), worker)).toThrow('unauthorized');
   expect(h.beforeAttempt(t, worker)).toBe(grant);
   expect(() => h.beforeAttempt({...t, routeId: 'other'}, worker)).toThrow('admission_identity_mismatch');
   expect(() => h.beforeAttempt({...t, model: 'm-suffix'}, worker)).toThrow('key-access.scope_denied');
-  expect(h.authenticate(new Request('http://localhost', {headers: {authorization: `Bearer ${token}`}}))).toEqual(ANONYMOUS_PRINCIPAL);
+  expect(h.authenticate(new Request('http://localhost', {headers: {authorization: `Bearer ${token}`}})).principal).toEqual(ANONYMOUS_PRINCIPAL);
   const expired = access(); expired.credentials[0]!.expiresAt = Date.now() - 1;
-  await h.publish({version: 3, plugins: [accessPlugin(expired)]}); expect(() => h.admit(target(), worker)).toThrow('unauthorized');
+  await h.publish({version: 3, plugins: [accessPlugin(expired)]}); expect(() => h.admit(target(h), worker)).toThrow('unauthorized');
 });
 test('staged plans are atomic and uncertain state freezes only affected authenticated scope', async () => {
   let reject = true; const states: unknown[] = [];
   const h = new DataAdmissionHost({authorizeWorker: () => 'active', catalogHash: () => catalogHash, loadPlugin: async entry => ({createIngress: () => entry === 'access' ? accessIngress() : entry === 'rate' ? {bodyRequirements() { return Object.freeze({ request: 'none' }); }, plan(_t, _p, state) {states.push(state); return {state: Number(state ?? 0)+1, snapshot: true};}} : {bodyRequirements() { return Object.freeze({ request: 'none' }); }, plan() {return reject ? {denial: {error: 'rejected', status: 403}} : {snapshot: null};}}})});
   const plugins = [accessPlugin(), {name: 'rate', entry: 'rate', catalogHash, policy: null}, {name: 'gate', entry: 'gate', catalogHash, policy: null}];
-  await h.publish({version: 1, plugins}); const t = target(); expect(() => h.admit(t, worker)).toThrow('rejected'); reject = false;
+  await h.publish({version: 1, plugins}); const t = target(h); expect(() => h.admit(t, worker)).toThrow('rejected'); reject = false;
   h.admit(t, worker); expect(states).toEqual([null, null]);
-  h.freezePluginKey('rate', principal.keyId); expect(() => h.admit(target(), worker)).toThrow('plugin_state_unavailable');
-  await h.publish({version: 2, plugins, unblock: [{plugin: 'rate', keyId: principal.keyId}]}); expect(h.admit(target(), worker)).toBeDefined();
+  h.freezePluginKey('rate', principal.keyId); expect(() => h.admit(target(h), worker)).toThrow('plugin_state_unavailable');
+  await h.publish({version: 2, plugins, unblock: [{plugin: 'rate', keyId: principal.keyId}]}); expect(h.admit(target(h), worker)).toBeDefined();
 });
 test('signed anonymous and Key transport preserve Authorization and reject forged identity', () => {
   const secret = generateWorkerTransportSecret();
@@ -130,7 +132,12 @@ test('worker prepare uses effective anonymous identity and publication changes c
     h.freeze(); expect(() => h.admit(target(), worker)).toThrow('admission_state_unavailable'); expect(h.beforeAttempt(t, worker).version).toBe(2);
   } finally {setWorkerAdmissionSession(null); await server.stop(true);}
 });
-async function pipeline(run: (ctx: {host: InstanceType<typeof DataAdmissionHost>; send: (path?: string, authorization?: string, body?: ReadableStream<Uint8Array>) => Promise<Response>; calls: () => number; headers: () => string | null}) => Promise<void>, upstreamFetch?: (request: Request, count: number, host: InstanceType<typeof DataAdmissionHost>) => Response | Promise<Response>, retry = false) {
+type PipelineOptions = {
+  endpointHeaders?: {add?: Record<string, string>; replace?: Record<string, string>};
+  beforeDispatch?: (host: InstanceType<typeof DataAdmissionHost>, principal: DataPrincipal | undefined) => Promise<void>;
+  logging?: RequestLoggerDependencies;
+};
+async function pipeline(run: (ctx: {host: InstanceType<typeof DataAdmissionHost>; send: (path?: string, authorization?: string, body?: ReadableStream<Uint8Array>) => Promise<Response>; calls: () => number; headers: () => string | null; forward: (request: Request) => Promise<Response>; settled: () => Promise<unknown[]>}) => Promise<void>, upstreamFetch?: (request: Request, count: number, host: InstanceType<typeof DataAdmissionHost>) => Response | Promise<Response>, retry = false, options: PipelineOptions = {}) {
   const secret = generateWorkerTransportSecret(), identity = {role: 'ingress' as const, process_instance_id: randomUUID(), boot_nonce: randomUUID()};
   const h = host(); await h.publish({version: 1, plugins: [accessPlugin()], routeRequirements: [{plugin: 'key-access', routeIds: ['route', 'other']}]});
   let calls = 0, auth: string | null = null;
@@ -138,12 +145,18 @@ async function pipeline(run: (ctx: {host: InstanceType<typeof DataAdmissionHost>
   const rpcServer = Bun.serve({hostname: '127.0.0.1', port: 0, fetch: createDataAdmissionRpcServer({host: h, transportSecret: secret, identity, authorizeWorker: () => 'active'})});
   const registry = new ScopedPluginRegistry(fileURLToPath(new URL('../../../../plugins', import.meta.url)));
   await registry.initializeFromConfig({plugins: [{name: 'key-access', path: fileURLToPath(new URL('../../../../plugins/key-access/server/index.ts', import.meta.url))}]}); setScopedPluginRegistry(registry);
-  const config = {services: [{id: 'service', name: 'shared', endpoints: [{id: 'up', target: `http://127.0.0.1:${upstream.port}`}]}], routes: ['route', 'public', 'other'].map(id => ({id, path: '/'+id, service_references:[{id:'ref-'+('shared'),service_id:'service',position:0,weight:100,priority:1,is_disabled:false}], auth: {enabled: false}, ...(retry ? {retry: {enabled: true, max_retries: 1, retry_on: [503]}} : {})}))} as AppConfig;
-  const server = Bun.serve({hostname: '127.0.0.1', port: 0, async fetch(request) {const restored = restoreWorkerTransportRequest(request, secret); return restored.ok ? handleRequest(restored.request, config) : new Response(null, {status: restored.status});}});
+  if (options.logging) registerRequestLogs(registry.getGatewayHooks());
+  if (options.beforeDispatch) registry.getGatewayHooks().onGatewayDispatch.tapPromise({name:'fixture.publish',stage:-100}, async input => {
+    await options.beforeDispatch!(h, input.principal);
+    return undefined;
+  });
+  const completions: Promise<unknown>[] = [];
+  const config = {services: [{id: 'service', name: 'shared', endpoints: [{id: 'up', target: `http://127.0.0.1:${upstream.port}`, request: {headers: options.endpointHeaders}}]}], routes: ['route', 'public', 'other'].map(id => ({id, path: '/'+id, service_references:[{id:'ref-'+('shared'),service_id:'service',position:0,weight:100,priority:1,is_disabled:false}], auth: {enabled: false}, ...(retry ? {retry: {enabled: true, max_retries: 1, retry_on: [503]}} : {})}))} as AppConfig;
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, async fetch(request) {const restored = restoreWorkerTransportRequest(request, secret); return restored.ok ? handleRequest(restored.request, config, {logging:options.logging, onCompletion: completion => completions.push(completion)}) : new Response(null, {status: restored.status});}});
   const forward = createPublicRequestForwarder({admission: localAdmissionSelector(() => servingWorker(0, server.port!)), transportSecret: secret, authenticate: h.authenticate.bind(h)});
   const send = (path = 'route', authorization = `Bearer ${token}`, body?: ReadableStream<Uint8Array>) => forward(new Request('http://public/'+path+'/chat/completions', {method: 'POST', headers: {'content-type': 'application/json', ...(authorization ? {authorization} : {})}, body: body ?? JSON.stringify({model: 'm'})}));
   setWorkerAdmissionSession({admission: createSignedWorkerRpcClient({transportSecret: secret, worker, expectedServer: identity, url: `http://127.0.0.1:${rpcServer.port}${DATA_ADMISSION_RPC_PATH}`})});
-  try {await run({host: h, send, calls: () => calls, headers: () => auth});} finally {setWorkerAdmissionSession(null); await upstream.stop(true); await rpcServer.stop(true); await server.stop(true); setScopedPluginRegistry(null); await registry.destroy();}
+  try {await run({host: h, send, calls: () => calls, headers: () => auth, forward, settled: () => Promise.all(completions)});} finally {setWorkerAdmissionSession(null); await upstream.stop(true); await rpcServer.stop(true); await server.stop(true); setScopedPluginRegistry(null); await registry.destroy(); h.dispose();}
 }
 test('actual public forwarder and worker permit anonymous/invalid Key on public route and enforce protected scopes', async () => {
   await pipeline(async ({send, calls, headers}) => {
@@ -151,7 +164,7 @@ test('actual public forwarder and worker permit anonymous/invalid Key on public 
     expect((await send('public', 'Bearer invalid')).status).toBe(200); expect(headers()).toBe('Bearer invalid');
     expect((await send('public')).status).toBe(200); expect(headers()).toBe(`Bearer ${token}`);
     expect((await send('route', '')).status).toBe(401); expect((await send('other')).status).toBe(403);
-    expect((await send()).status).toBe(200); expect(calls()).toBe(4); expect(headers()).toBe(`Bearer ${token}`);
+    expect((await send()).status).toBe(200); expect(calls()).toBe(4); expect(headers()).toBeNull();
   });
 });
 test('actual public forwarder and worker pass upstream Authorization through without access control', async () => {
@@ -161,6 +174,114 @@ test('actual public forwarder and worker pass upstream Authorization through wit
     expect(headers()).toBe('Basic upstream-credential');
   });
 });
+const raw = (name: string): CredentialExtractor => ({kind:'header', name, format:'raw'});
+const query: CredentialExtractor = {kind:'query', name:'key'};
+const configuredAccess = (extractors: CredentialExtractor[], stripMatched = true): AccessPublication => ({
+  ...access(), routeAuth:{route:{extractors, stripMatched}},
+});
+const carrierRequest = (headers: Record<string, string>, search = '', route = 'route') =>
+  new Request(`http://public/${route}/chat/completions${search}`, {
+    method:'POST', headers:{'content-type':'application/json', ...headers}, body:JSON.stringify({model:'m'}),
+  });
+
+test('configured Gemini, custom and query credentials are stripped without touching independent upstream auth', async () => {
+  const gemini = 'x-goog-api-key', custom = 'x-client-access';
+  const upstreamAuth = 'Bearer provider-fixture';
+  await pipeline(async ({host, forward, calls}) => {
+    const cases: {extractor: CredentialExtractor; headers: Record<string, string>; search: string}[] = [
+      {extractor:raw(gemini), headers:{[gemini]:token}, search:'?keep=1'},
+      {extractor:raw(custom), headers:{[custom]:token}, search:'?keep=1'},
+      {extractor:query, headers:{}, search:`?key=${token}&keep=1`},
+    ];
+    for (const [index, {extractor, headers, search}] of cases.entries()) {
+      const request = () => carrierRequest({authorization:upstreamAuth, ...headers}, search);
+      const denied = await forward(request());
+      expect(denied.status).toBe(401); await denied.text(); expect(calls()).toBe(index);
+      await host.publish({version:index+2, plugins:[accessPlugin(configuredAccess([extractor]))]});
+      const accepted = await forward(request());
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({gemini:null, custom:null, key:null, keep:'1', authorization:upstreamAuth});
+    }
+    await host.publish({version:5, plugins:[accessPlugin(configuredAccess([raw(custom)], false))]});
+    const kept = await forward(carrierRequest({[custom]:token}));
+    expect(kept.status).toBe(200); expect(await kept.json()).toMatchObject({custom:token});
+    expect(calls()).toBe(4);
+  }, request => {
+    const params = new URL(request.url).searchParams;
+    return Response.json({gemini:request.headers.get(gemini), custom:request.headers.get(custom), key:params.get('key'),
+      keep:params.get('keep'), authorization:request.headers.get('authorization')});
+  });
+});
+
+test.each(['replace', 'add'] as const)('endpoint %s sees the credential header after ingress stripping', async operation => {
+  const name = 'x-goog-api-key';
+  const upstreamKey = 'upstream-fixture';
+  await pipeline(async ({host, forward, calls}) => {
+    await host.publish({version:2, plugins:[accessPlugin(configuredAccess([raw(name)]))]});
+    const response = await forward(carrierRequest({[name]:token}));
+    expect(response.status).toBe(200); expect(await response.json()).toEqual({credential:operation === 'add' ? upstreamKey : null});
+    expect(calls()).toBe(1);
+    if (operation === 'replace') {
+      await host.publish({version:3, plugins:[accessPlugin(configuredAccess([raw(name)], false))]});
+      const replaced = await forward(carrierRequest({[name]:token}));
+      expect(replaced.status).toBe(200); expect(await replaced.json()).toEqual({credential:upstreamKey});
+      expect(calls()).toBe(2);
+    }
+  }, request => Response.json({credential:request.headers.get(name)}), false, {endpointHeaders:{[operation]:{[name]:upstreamKey}}});
+});
+
+test.each(['strip', 'extractor'] as const)('publication changing %s between early inspection and admission prevents upstream send', async change => {
+  const extractor = raw('x-client-access');
+  const next = configuredAccess(change === 'strip' ? [extractor] : [extractor, query]);
+  let publications = 0;
+  await pipeline(async ({host, forward, calls}) => {
+    await host.publish({version:2, plugins:[accessPlugin(configuredAccess([extractor], false))]});
+    const response = await forward(carrierRequest({[extractor.name]:token}));
+    expect(response.status).toBe(409); expect(await response.json()).toMatchObject({error:'admission_policy_changed'});
+    expect(publications).toBe(1); expect(calls()).toBe(0);
+  }, undefined, false, {beforeDispatch: async (host, effective) => {
+    expect(effective).toEqual(principal);
+    publications++;
+    await host.publish({version:3, plugins:[accessPlugin(next)]});
+  }});
+});
+
+test('overflow of bounded credential evidence rejects protected requests but leaves public requests anonymous', async () => {
+  const extractors = Array.from({length:9}, (_, index) => raw(`x-access-${index}`));
+  const headers = Object.fromEntries(extractors.map(({name}) => [name, token]));
+  const routed: unknown[] = [];
+  await pipeline(async ({host, forward, calls}) => {
+    const value = configuredAccess(extractors.slice(0, 8));
+    value.routeAuth!.other = {extractors:extractors.slice(8), stripMatched:true};
+    await host.publish({version:2, plugins:[accessPlugin(value)]});
+    const protectedResponse = await forward(carrierRequest(headers));
+    expect(protectedResponse.status).toBe(401); await protectedResponse.text(); expect(calls()).toBe(0);
+    const publicResponse = await forward(carrierRequest(headers, '', 'public'));
+    expect(publicResponse.status).toBe(200); await publicResponse.text();
+    expect(routed).toEqual([ANONYMOUS_PRINCIPAL]); expect(calls()).toBe(1);
+  }, undefined, false, {beforeDispatch:async (_host, effective) => {routed.push(effective);}});
+});
+
+test('persisted request headers redact matched carriers and key values in ordinary headers', async () => {
+  const {HeaderStorageManager} = await import('../../src/logger/header-storage');
+  const headerStorage = new HeaderStorageManager({}, dataPlaneRuntime.dataPlaneHeaderLogDir);
+  const {readdir} = await import('node:fs/promises');
+  const name = 'x-client-access';
+  await pipeline(async ({host, forward, settled}) => {
+    await host.publish({version:2, plugins:[accessPlugin(configuredAccess([raw(name)], false))]});
+    const response = await forward(carrierRequest({[name]:token, 'x-echo-context':`label ${token}`, 'x-visible-context':'plain'}));
+    expect(response.status).toBe(200); await response.text(); await settled();
+    const entries = await readdir(dataPlaneRuntime.dataPlaneHeaderLogDir, {recursive:true});
+    for (const type of ['original-request', 'request']) {
+      const files = entries.filter(entry => entry.split('/').at(-1)?.startsWith(`${type}-`) && entry.endsWith('.json'));
+      expect(files).toHaveLength(1);
+      expect(await headerStorage.load(files[0]!.slice(0, -5))).toMatchObject({
+        [name]:'[REDACTED]', 'x-echo-context':'[REDACTED]', 'x-visible-context':'plain',
+      });
+    }
+  }, undefined, false, {logging:{accessLogWriter:requestLogWriter, headerStorage}});
+});
+
 test('actual slow body admission rejects revoked credential; accepted retry retains original grant', async () => {
   await pipeline(async ({host, send, calls}) => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -189,10 +310,10 @@ test('preview pins admission month while final protected credential expiration u
   const h = new DataAdmissionHost({clock: () => now, authorizeWorker: () => 'active', catalogHash: () => catalogHash,
     loadPlugin: async entry => ({createIngress: entry === 'access' ? accessIngress : () => ({bodyRequirements() { return Object.freeze({ request: 'none' }); }, plan(t) {return {snapshot: {month: new Date(t.now).toISOString().slice(0, 7)}};}})})});
   const plugins = [accessPlugin(), {name: 'opaque', entry: 'opaque', catalogHash, policy: null}];
-  await h.publish({version: 1, plugins}); const t = target(), preview = h.admit(t, worker, true); now += 2;
+  await h.publish({version: 1, plugins}); const t = target(h), preview = h.admit(t, worker, true); now += 2;
   expect(h.admit(t, worker, false, preview.version).snapshots).toEqual(preview.snapshots);
   const expiring = access(); expiring.credentials[0]!.expiresAt = now+1;
-  await h.publish({version: 2, plugins: [accessPlugin(expiring)]}); const next = target(); h.admit(next, worker, true); now += 2;
+  await h.publish({version: 2, plugins: [accessPlugin(expiring)]}); const next = target(h); h.admit(next, worker, true); now += 2;
   expect(() => h.admit(next, worker, false, 2)).toThrow('unauthorized');
 });
 test('lost final-decision ACK replays exact signed operation without duplicate plugin debit', async () => {
@@ -301,7 +422,7 @@ test('separately bundled access plugin preserves 401 denial across artifact boun
     await h.publish({version:1,plugins:[{...accessPlugin(),entry:output}]});
     try {h.admit({...target(),principal:ANONYMOUS_PRINCIPAL},worker);throw Error('unexpected admission');}
     catch(error) {expect(error).toMatchObject({status:401,code:'unauthorized'});}
-    expect(h.admit(target(),worker).principal).toEqual(principal);
+    expect(h.admit(target(h),worker).principal).toEqual(principal);
   } finally {await rm(directory,{recursive:true,force:true});}
 });
 
@@ -346,7 +467,7 @@ test('signed access-only authorization enforces actual key scopes without planni
   const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:createDataAdmissionRpcServer({host:h,transportSecret:secret,identity,authorizeWorker:()=> 'active'})});
   try{
     const rpc=createSignedWorkerRpcClient({transportSecret:secret,worker,expectedServer:identity,url:`http://127.0.0.1:${server.port}${DATA_ADMISSION_RPC_PATH}`});
-    const t=target();
+    const t=target(h);
     expect(await rpc('authorize',{target:t,version:1})).toEqual({policyVersion:1});
     for(const denied of [{...t,routeId:'other'},{...t,model:'denied'},{...t,entryRouteId:'other'}]){
       expect(await rpc('inspect',denied)).toMatchObject({policyVersion:1});

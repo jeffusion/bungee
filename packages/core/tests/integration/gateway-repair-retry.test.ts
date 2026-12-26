@@ -37,7 +37,7 @@ test.each(['success','credential','http-error','network-error','cancel','deadlin
   const principal={domain:'data',keyId:'repair-key',credentialVersion:1};
   const grant={version:1,principal,snapshots:{'repair-attempt-fixture':true}};
   const admissionOps:string[]=[];
-  setWorkerAdmissionSession({async admission(operation){admissionOps.push(operation);return operation==='inspect'?{policyVersion:1,requirements:{}}:grant;}});
+  setWorkerAdmissionSession({async admission(operation){admissionOps.push(operation);return operation==='inspect'?{policyVersion:1,principal,stripCarriers:[],requirements:{}}:grant;}});
   const entries:any[]=[];
   const transports=new Map<string,{outcome:string;code?:string}>();const fileEntries:any[]=[];
   const logging={accessLogWriter:{...requestLogWriter,writeAttempt(entry:any){

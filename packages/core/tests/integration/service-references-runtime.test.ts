@@ -11,6 +11,7 @@ const {DataAdmissionError}=await import('../../src/data-admission/errors');
 const {generateWorkerTransportSecret,restoreWorkerTransportRequest}=await import('../../src/config-worker/private-transport');
 const {privateRequestHeaders}=await import('../../src/public-listener/headers');
 import type {AppConfig,Service,ServiceReference,Endpoint} from '@jeffusion/bungee-types';
+const fixturePrincipal={domain:'data',keyId:'fixture-key',credentialVersion:1};
 const originalFetch=globalThis.fetch;
 const originalRegistry=getScopedPluginRegistry();
 const logging={accessLogWriter:requestLogWriter,fileLogWriter:{async write(){}}};
@@ -44,7 +45,7 @@ describe('layered Service execution',()=>{
     config.plugins=[plugin('G')];config.routes[0].plugins=[plugin('R')];await install(config);
     let sends=0;fetchMock(()=>{sends++;return Response.json({unexpected:true});});
     setWorkerAdmissionSession({admission:async(operation,payload:any)=>{
-      if(operation==='inspect')return {policyVersion:1,requirements:{}};
+      if(operation==='inspect')return {policyVersion:1,principal:fixturePrincipal,stripCarriers:[],requirements:{}};
       if(operation==='authorize'){
         if(payload.target.model==='forbidden')throw new DataAdmissionError(403,'fixture.scope_denied');
         return {policyVersion:1};
@@ -54,7 +55,7 @@ describe('layered Service execution',()=>{
     }});
     const secret=generateWorkerTransportSecret();
     const source=new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/json'},body:'{"model":"allowed"}'});
-    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:crypto.randomUUID(),principal:{domain:'data',keyId:'fixture-key',credentialVersion:1}}),body:source.body});
+    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:crypto.randomUUID(),principal:fixturePrincipal}),body:source.body});
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');
     let writes=0;
     registerRequestLogs(registry!.getGatewayHooks());
@@ -74,7 +75,7 @@ describe('layered Service execution',()=>{
     await install(config);let sends=0;fetchMock(()=>{sends++;return Response.json({unexpected:true});});
     const authorized:any[]=[];
     setWorkerAdmissionSession({admission:async(operation,payload:any)=>{
-      if(operation==='inspect')return {policyVersion:1,requirements:{}};
+      if(operation==='inspect')return {policyVersion:1,principal:fixturePrincipal,stripCarriers:[],requirements:{}};
       if(operation==='authorize'){
         authorized.push(payload.target);
         if(payload.target.model!=='allowed')throw new DataAdmissionError(403,'fixture.scope_denied');
@@ -84,7 +85,7 @@ describe('layered Service execution',()=>{
     }});
     const secret=generateWorkerTransportSecret();
     const source=new Request('http://client/entry',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'allowed'})});
-    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:crypto.randomUUID(),principal:{domain:'data',keyId:'fixture-key',credentialVersion:1}}),body:source.body});
+    const transport=new Request(source.url,{method:'POST',headers:privateRequestHeaders(source,secret,'127.0.0.1',{requestId:crypto.randomUUID(),principal:fixturePrincipal}),body:source.body});
     const restored=restoreWorkerTransportRequest(transport,secret);if(!restored.ok)throw Error('trusted fixture request rejected');
     let completion:Promise<unknown>|undefined;
     const response=await handleRequest(restored.request,config,{runtimeState,logging,onCompletion:value=>{completion=value;}});

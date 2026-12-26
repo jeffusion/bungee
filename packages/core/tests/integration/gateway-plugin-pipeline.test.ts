@@ -85,7 +85,7 @@ describe('registered gateway pipeline',()=>{
     const grant={version:1,principal:{domain:'anonymous',keyId:'',credentialVersion:0},snapshots:{}};
     setWorkerAdmissionSession({async admission(operation){
       switch(operation){
-        case 'inspect': return {policyVersion:1,requirements:{}};
+        case 'inspect': return {policyVersion:1,principal:grant.principal,stripCarriers:[],requirements:{}};
         case 'authorize': return {policyVersion:1};
         case 'preview': case 'admit': return grant;
         case 'release': return;
@@ -271,21 +271,27 @@ describe('registered gateway pipeline',()=>{
       expect(providers[name].getStats().callCount).toBeGreaterThan(0);
   });
   test('successful local responses require current authorization without opening an upstream or reserving a budget', async () => {
-    const {providers, config, hooks, phase} = fixtures(true);
+    const {config, hooks, phase} = fixtures(true);
     phase.hasInterceptCallbacks = true;
     hooks.onInterceptRequest.tap('cached-response', () => ({action: 'respond', response: Response.json({cached: true})}));
     let denied = false, inspections = 0, fetches = 0;
-    providers.onGatewayAdmissionSession.tapPromise({name: 'cache-access', stage: -100}, async () => ({
-      async inspect() { inspections++; if (denied) throw new DataAdmissionError(403, 'cache_access_denied'); },
-      async prepare() { throw new Error('cached responses must not reserve upstream budgets'); },
-      async release() {},
-    }) as any);
+    const principal = {domain: 'data', keyId: 'key', credentialVersion: 1};
+    setWorkerAdmissionSession({async admission(operation) {
+      if (operation === 'inspect') return {policyVersion:1, principal, stripCarriers:[], requirements:{}};
+      if (operation === 'authorize') {
+        inspections++;
+        if (denied) throw new DataAdmissionError(403, 'cache_access_denied');
+        return {policyVersion:1};
+      }
+      if (operation === 'release') return null;
+      throw new Error('cached responses must not reserve upstream budgets');
+    }});
     globalThis.fetch = Object.assign(async () => { fetches++; throw new Error('cache must not connect upstream'); }, {preconnect() {}}) as typeof fetch;
     const secret = generateWorkerTransportSecret();
     const request = () => {
       const source = new Request('http://local/gateway-test');
       const transport = new Request(source.url, {headers: privateRequestHeaders(source, secret, '127.0.0.1', {
-        requestId: crypto.randomUUID(), principal: {domain: 'data', keyId: 'key', credentialVersion: 1},
+        requestId: crypto.randomUUID(), principal,
       })});
       const restored = restoreWorkerTransportRequest(transport, secret);
       if (!restored.ok) throw new Error('trusted cache fixture rejected');
