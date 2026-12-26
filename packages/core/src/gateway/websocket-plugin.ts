@@ -3,7 +3,7 @@ import { PhysicalRequestBudget, serviceById, serviceLayer, layerEndpoints, layer
 import { resolveReachableEndpoints, resolveReachableServices } from '../utils/endpoint-resolver';
 import { createStatusCodeMatcher } from '../worker/utils/status-code-matcher';
 import { isServiceReference, type EffectiveRouteConfig, type RuntimeCandidate } from '../worker/types';
-import { ANONYMOUS_PRINCIPAL } from '../plugin-extensions';
+import { ANONYMOUS_PRINCIPAL, type CredentialCarrier } from '../plugin-extensions';
 import type { PrecompiledHooks } from '../scoped-plugin-registry';
 import { randomUUID } from 'node:crypto';
 import type { Plugin, PluginHooks } from '@jeffusion/bungee-core/plugin';
@@ -131,6 +131,7 @@ export class WebSocketGatewayPlugin implements Plugin {
       const rateLimitUrl = new URL(url);
       const credentialHeaderNames = authenticationHeaderNames(identity?.authentication);
       let effectivePrincipal = identity?.principal;
+      let handshakeStrippedCarriers: CredentialCarrier[] = [];
       if (identity && hasWorkerAdmissionSession()) {
         const handlers = registry?.getGlobalAdmissionHandlers() ?? [];
         for (const handler of handlers) retain(handler.pluginName);
@@ -141,6 +142,7 @@ export class WebSocketGatewayPlugin implements Plugin {
             leases.get(`${plugin}\0global`)!, proof)}), 'onGatewayAdmissionSession');
         const inbound = await admission.resolveInbound({ attemptId: connectionId, upstreamId: 'entry', url: url.origin + url.pathname, model: null }, signal);
         effectivePrincipal = inbound.principal;
+        handshakeStrippedCarriers = [...inbound.stripCarriers];
         stripInboundCredentials(headers, url, inbound.stripCarriers);
         admission.pinInbound(effectivePrincipal, inbound.stripCarriers);
       }
@@ -224,7 +226,14 @@ export class WebSocketGatewayPlugin implements Plugin {
         }
         const sessionRequest = new Request(sessionUrl, { method: request.method, headers, signal: request.signal });
         deriveWorkerRequestIdentity(request, sessionRequest, connectionId, effectivePrincipal);
-        const session = new ResponsesWebSocketSession({ ...input, request: sessionRequest, logging }, gatewayHooks());
+        const inboundRateLimit = handshakeStrippedCarriers.length > 0
+          ? Object.freeze({
+              headers: Object.freeze({ ...rateLimitHeaders }),
+              url: rateLimitUrl.href,
+              strippedCarriers: Object.freeze(handshakeStrippedCarriers.map(carrier => Object.freeze({ ...carrier }))),
+            })
+          : undefined;
+        const session = new ResponsesWebSocketSession({ ...input, request: sessionRequest, logging }, gatewayHooks(), inboundRateLimit);
         const response = await bridge.upgradeSession(nativeRequest, server, {
           signal,
           onMessage: (transport, message, messageSequence) => {

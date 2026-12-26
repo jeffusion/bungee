@@ -10,6 +10,7 @@ import {controlledBodyHandle} from './controlled-views';
 import type {BodyHandle} from './body-contracts';
 import {DataAdmissionError, type DataAdmissionErrorDetails} from '../data-admission/errors';
 import type {DispatchRequestPreparationInput} from './contracts';
+import type {InboundRateLimitSnapshot} from './request-plugin';
 import type { RequestLogExecutionMetadata } from './request-log';
 import type { BodySettlementOutcome } from './body-observation-stream';
 import type { LogExecutionCause } from './request-log-contracts';
@@ -127,7 +128,11 @@ export class ResponsesWebSocketSession {
     if (this.transport && !this.transport.signal.aborted) this.transport.close(pending.code, pending.reason);
   }
 
-  constructor(private readonly input:GatewayWebSocketInput,private readonly hooks:PluginHooks){}
+  constructor(
+    private readonly input:GatewayWebSocketInput,
+    private readonly hooks:PluginHooks,
+    private readonly inboundRateLimit?:InboundRateLimitSnapshot,
+  ){}
   async dispose():Promise<void> {
     this.disposed = true; this.pendingClose = undefined; this.sendingTerminal = false;
     this.active?.abort();
@@ -339,7 +344,9 @@ export class ResponsesWebSocketSession {
         sourceModel:body.model,previousId:body.previous_response_id,reference:nativeReference,inboundHeaders:new Headers(headers)};
       stage = 'gateway_request';
       gatewayRequested = true;
-      response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,crossModelHistory,webSocketHistoryLookup,
+      response = await runWithGatewayHooks(this.hooks,()=>runGatewayRequest(request,this.input.config,{servingRevision:this.input.servingRevision,runtimeState:this.input.runtimeState,webSocketConnection:{id:this.connectionId,signal:session.signal},transport:'websocket',webSocketRequestId:requestId,websocketBridge:this.input.bridge,skipEntryRate:true,
+        ...(this.inboundRateLimit ? {inboundRateLimit:this.inboundRateLimit} : {}),
+        crossModelHistory,webSocketHistoryLookup,
         nativeResponses:nativeTurn,onNativeExecutionMetadata:receiveMetadata,
         onBeforeDispatch: () => {
           this.native?.pollUpstreamClose();
