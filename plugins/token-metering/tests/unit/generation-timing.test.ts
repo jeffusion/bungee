@@ -10,6 +10,7 @@ test.each([
   ['openai',{choices:[{text:'completion'}]},undefined],
   ['openai',{type:'response.output_text.delta',delta:'text'},undefined],
   ['openai',{type:'response.reasoning_summary_text.delta',delta:'reason'},undefined],
+  ['openai',{type:'response.custom_tool_call_input.delta',delta:'{'},undefined],
   ['openai',{delta:'{'},'response.function_call_arguments.delta'],
   ['anthropic',{type:'content_block_delta',delta:{type:'text_delta',text:'text'}},undefined],
   ['anthropic',{type:'content_block_delta',delta:{type:'thinking_delta',thinking:'reason'}},undefined],

@@ -7,6 +7,13 @@ const values = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const parameters = (value: unknown): boolean => text(value) || (record(value) && Object.keys(value).length > 0);
 const content = (value: unknown): boolean => text(value) || values(value).some(part => record(part) && (text(part.text) || text(part.thinking)));
 
+export function responsesOutputDelta(type: unknown, delta: unknown): boolean {
+  return typeof type === 'string' && text(delta) && [
+    'response.output_text.delta', 'response.reasoning_text.delta', 'response.reasoning_summary_text.delta',
+    'response.function_call_arguments.delta', 'response.custom_tool_call_input.delta', 'response.refusal.delta',
+  ].includes(type);
+}
+
 /** Protocol semantics stay in the metering provider; metadata and usage never start a timer. */
 export function generationSignals(provider: SupportedProvider, body: RecordValue, event?: string): { output: boolean; completed: boolean } {
   const type = event || body.type;
@@ -16,10 +23,7 @@ export function generationSignals(provider: SupportedProvider, body: RecordValue
       content(choice.delta.content) || text(choice.delta.reasoning_content) || text(choice.delta.reasoning)
       || (record(choice.delta.function_call) && text(choice.delta.function_call.arguments))
       || values(choice.delta.tool_calls).some(tool => record(tool) && record(tool.function) && text(tool.function.arguments))
-    ))) || (typeof type === 'string' && [
-      'response.output_text.delta', 'response.reasoning_text.delta', 'response.reasoning_summary_text.delta',
-      'response.function_call_arguments.delta', 'response.refusal.delta',
-    ].includes(type) && text(body.delta));
+    ))) || responsesOutputDelta(type, body.delta);
     return { output, completed: type === 'response.completed' || choices.some(choice => choice.finish_reason !== undefined && choice.finish_reason !== null) };
   }
   if (provider === 'anthropic') {

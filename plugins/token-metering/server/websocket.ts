@@ -1,13 +1,15 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { responsesOutputDelta } from './generation-timing';
 import type { AttemptObservationEvent, TokenMeteringResult, WebSocketObservationEvent } from '@jeffusion/bungee-core/plugin';
 
 type JsonRecord = Record<string, unknown>;
-type LogicalResponse = { requestId: string; attemptId: string; stream?: string; model?:string; bound?:boolean };
+type LogicalResponse = { requestId: string; attemptId: string; stream?: string; model?:string; bound?:boolean; sequence?: number };
 type Connection = {
   metadata: string;
   pending: LogicalResponse[];
   active: Map<string, LogicalResponse>;
   finished: Set<string>;
+  outputOwners: Map<string, LogicalResponse | null>;
   disabled: boolean;
 };
 export interface ResponsesWebSocketMeteringCallbacks {
@@ -28,7 +30,7 @@ const MAX_CONNECTION_RESPONSES = 64;
 const MAX_TOMBSTONES = 256;
 const record = (value: unknown): value is JsonRecord => typeof value === 'object' && value !== null && !Array.isArray(value);
 const identifier = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined;
-const count = (value: unknown): boolean => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 function metadata(event: WebSocketObservationEvent): string {
   return JSON.stringify([event.keyId ?? null, event.routeId, event.routeUid ?? null, event.upstreamId, event.upstreamUrl, event.servingRevision]);
 }
@@ -44,6 +46,12 @@ function mayBeResponsesMessage(
   return direction === 'client'
     ? message.mayContainJsonString('response.create')
     : message.mayContainJsonString('response.');
+}
+function consistentId(outer: unknown, inner: unknown): string | undefined | null {
+  const a = identifier(outer);
+  const b = identifier(inner);
+  if ((outer !== undefined && !a) || (inner !== undefined && !b) || (a && b && a !== b)) return null;
+  return a ?? b;
 }
 function stream(body: JsonRecord): string | undefined {
   return identifier(body.stream_id) ?? (record(body.response) ? identifier(body.response.stream_id) : undefined);
@@ -92,7 +100,7 @@ export class ResponsesWebSocketMetering {
       if (!disabled) this.callbacks.onCapacityReached?.(MAX_CONNECTIONS);
       return undefined;
     }
-    const created: Connection = { metadata: metadata(event), pending: [], active: new Map(), finished: new Set(), disabled };
+    const created: Connection = { metadata: metadata(event), pending: [], active: new Map(), finished: new Set(), outputOwners: new Map(), disabled };
     this.connections.set(event.connectionId, created);
     return created;
   }
@@ -131,22 +139,53 @@ export class ResponsesWebSocketMetering {
     const type = identifier(body.type);
     if (!type?.startsWith('response.')) return;
     const envelope = record(body.response) ? body.response : undefined;
-    const terminal = ['response.completed', 'response.failed', 'response.incomplete'].includes(type);
-    if (terminal && (!envelope || envelope.object !== 'response' || !Array.isArray(envelope.output))) return;
-    const responseId = identifier(envelope?.id) ?? identifier(body.response_id);
-    if (!responseId || connection?.finished.has(responseId)) return;
-    // A bare arbitrary { type, id } is not a generation envelope. Deltas must reference an admitted response.
+    const opening = type === 'response.created' || type === 'response.in_progress';
+    const terminal = type === 'response.completed' || type === 'response.failed' || type === 'response.incomplete' || type === 'response.cancelled';
+    if ((terminal || opening) && (envelope?.object !== 'response'
+      || ((terminal || envelope.output !== undefined) && !Array.isArray(envelope.output))
+      || (terminal && envelope.status !== undefined && envelope.status !== type.slice('response.'.length)))) return;
+    const responseId = consistentId(body.response_id, envelope?.id);
+    const key = consistentId(body.stream_id, envelope?.stream_id);
+    if (responseId === null || key === null) return;
+    if (responseId === undefined) {
+      if (opening || terminal || body.response !== undefined || !connection) return;
+      const itemAdded = type === 'response.output_item.added';
+      if (!itemAdded && !responsesOutputDelta(type, body.delta)) return;
+      const itemId = identifier(itemAdded && record(body.item) ? body.item.id : body.item_id);
+      if (!itemId) return;
+      const candidates = [...connection.active.values()].filter(item => key === undefined || item.stream === key);
+      // A pending create without a lane can claim any lane.
+      const pending = connection.pending.some(item => key === undefined || item.stream === undefined || item.stream === key);
+      const response = !pending && candidates.length === 1 ? candidates[0] : undefined;
+      const owner = connection.outputOwners.get(itemId);
+      if (!response) {
+        // Remember ambiguous item identities so a replay cannot claim another turn once the ambiguity clears.
+        if (owner === undefined) this.rememberOutputItem(connection, itemId, null);
+        return;
+      }
+      const sequence = body.sequence_number;
+      if (sequence !== undefined && (!count(sequence) || (response.sequence !== undefined && sequence <= response.sequence))) return;
+      if (itemAdded) {
+        if (owner !== undefined) return;
+        this.rememberOutputItem(connection, itemId, response);
+      } else if (owner !== response) return;
+      if (typeof sequence === 'number') response.sequence = sequence;
+      if (itemAdded) return;
+      this.touch(event.connectionId, connection);
+      await this.emit(response, event, { phase: 'response', status: 200, protocol: 'sse', body });
+      return;
+    }
+    if (connection?.finished.has(responseId)) return;
     let response = connection?.active.get(responseId);
+    if (response && key !== undefined && response.stream !== undefined && key !== response.stream) return;
     if (!response) {
-      if (!envelope || envelope.object !== 'response' || !Array.isArray(envelope.output)
-        || !['response.created', 'response.in_progress', 'response.completed', 'response.failed', 'response.incomplete'].includes(type)) return;
+      if (!envelope || !(opening || terminal)) return;
       connection ??= this.ensureConnection(event);
       if (!connection) return;
-      const key = stream(body);
       let pendingIndex = connection.pending.findIndex(item => item.stream === key);
       if (pendingIndex < 0 && key !== undefined) pendingIndex = connection.pending.findIndex(item => item.stream === undefined);
       // A terminal alone cannot prove it belongs to a pending create: it may be an old replay.
-      if (pendingIndex >= 0 && !terminal) response = connection.pending.splice(pendingIndex, 1)[0];
+      if (pendingIndex >= 0 && opening) response = connection.pending.splice(pendingIndex, 1)[0];
       else {
         if (!this.hasCapacity(connection)) { await this.interrupt(connection, event, 'failed'); return; }
         response = await this.start(event, identifier(envelope.model), key);
@@ -156,17 +195,37 @@ export class ResponsesWebSocketMetering {
     }
     if (!connection) return;
     this.touch(event.connectionId, connection);
-    const usage = record(envelope?.usage) ? envelope.usage : undefined;
-    if (!response.bound && !await this.bind(response,event,responseId)) return;
+    response.stream ??= key;
+    if (responsesOutputDelta(type, body.delta) && !this.acceptOutputItem(connection, response, body.item_id)) return;
+    if (type === 'response.output_item.added' && record(body.item)) this.acceptOutputItem(connection, response, body.item.id);
+    if (count(body.sequence_number)) response.sequence = Math.max(response.sequence ?? -1, body.sequence_number);
+    if (!response.bound && !await this.bind(response, event, responseId)) return;
     if (!await this.emit(response, event, { phase: 'response', status: 200, protocol: 'sse', body })) return;
     if (!terminal) return;
     connection.active.delete(responseId);
     connection.finished.add(responseId);
     // Earlier usage may be intermediate. Only a terminal envelope proves both final totals.
+    const usage = record(envelope?.usage) ? envelope.usage : undefined;
     const usageComplete = count(usage?.input_tokens) && count(usage?.output_tokens);
-    await this.finish(response, event, type === 'response.completed' && usageComplete ? 'completed' : 'failed', !usageComplete,
-      type === 'response.completed' ? body : undefined);
+    const outcome = type === 'response.cancelled' ? 'cancelled' : type === 'response.completed' && usageComplete ? 'completed' : 'failed';
+    await this.finish(response, event, outcome, !usageComplete, type === 'response.completed' ? body : undefined);
     if (connection.finished.size > MAX_TOMBSTONES) connection.finished.delete(connection.finished.values().next().value!);
+  }
+
+  private acceptOutputItem(connection: Connection, response: LogicalResponse, value: unknown): boolean {
+    if (value === undefined) return true;
+    const id = identifier(value);
+    if (!id) return false;
+    // Item IDs have connection-wide ownership, even after their response has settled.
+    const owner = connection.outputOwners.get(id);
+    if (owner) return owner === response;
+    this.rememberOutputItem(connection, id, response);
+    return true;
+  }
+
+  private rememberOutputItem(connection: Connection, id: string, response: LogicalResponse | null): void {
+    connection.outputOwners.set(id, response);
+    if (connection.outputOwners.size > MAX_TOMBSTONES) connection.outputOwners.delete(connection.outputOwners.keys().next().value!);
   }
 
   private hasCapacity(connection: Connection): boolean {
