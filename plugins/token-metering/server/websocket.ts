@@ -15,13 +15,14 @@ export interface ResponsesWebSocketMeteringCallbacks {
   prepareRequest(requestId: string): void;
   discardRequest(requestId: string, attemptId: string): void;
   hasDemand(): boolean;
+  onCapacityReached?(capacity: number): void;
 }
 export interface WebSocketMeteringSettlement {
   readonly accountingUsageIncomplete?: boolean;
   readonly generationResponse?: JsonRecord;
   readonly onMeteringResult?: (result: TokenMeteringResult) => void;
 }
-const MAX_CONNECTIONS = 128;
+const MAX_CONNECTIONS = 1024;
 const MAX_RESPONSES = 1024;
 const MAX_CONNECTION_RESPONSES = 64;
 const MAX_TOMBSTONES = 256;
@@ -31,8 +32,18 @@ const count = (value: unknown): boolean => typeof value === 'number' && Number.i
 function metadata(event: WebSocketObservationEvent): string {
   return JSON.stringify([event.keyId ?? null, event.routeId, event.routeUid ?? null, event.upstreamId, event.upstreamUrl, event.servingRevision]);
 }
-function responsesUrl(value: string): boolean {
-  try { return /\/(?:v1\/responses|backend-api\/codex\/responses)\/?$/.test(new URL(value).pathname); } catch { return false; }
+function upstreamHostOf(value: string): string | undefined {
+  try { return new URL(value).host; } catch { return undefined; }
+}
+function mayBeResponsesMessage(
+  message: Extract<WebSocketObservationEvent, { phase: 'message' }>['message'],
+  direction: 'client' | 'upstream',
+): boolean {
+  if (message.kind !== 'text') return false;
+  if (!message.mayContainJsonString) return true;
+  return direction === 'client'
+    ? message.mayContainJsonString('response.create')
+    : message.mayContainJsonString('response.');
 }
 function stream(body: JsonRecord): string | undefined {
   return identifier(body.stream_id) ?? (record(body.response) ? identifier(body.response.stream_id) : undefined);
@@ -55,30 +66,63 @@ export class ResponsesWebSocketMetering {
     }
   }
 
+  private touch(connectionId: string, connection: Connection): void {
+    this.connections.delete(connectionId);
+    this.connections.set(connectionId, connection);
+  }
+
+  private evictIdleConnection(): boolean {
+    for (const [id, candidate] of this.connections) {
+      if (candidate.pending.length === 0 && candidate.active.size === 0) {
+        this.connections.delete(id);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private ensureConnection(event: WebSocketObservationEvent, disabled = false): Connection | undefined {
+    const existing = this.connections.get(event.connectionId);
+    if (existing) {
+      this.touch(event.connectionId, existing);
+      return existing;
+    }
+    if (!(this.callbacks.hasDemand() || event.onMeteringResult)) return undefined;
+    if (this.connections.size >= MAX_CONNECTIONS && !this.evictIdleConnection()) {
+      if (!disabled) this.callbacks.onCapacityReached?.(MAX_CONNECTIONS);
+      return undefined;
+    }
+    const created: Connection = { metadata: metadata(event), pending: [], active: new Map(), finished: new Set(), disabled };
+    this.connections.set(event.connectionId, created);
+    return created;
+  }
+
   private async observeActive(event: WebSocketObservationEvent): Promise<void> {
     if (this.closed || !event.isActive()) return;
-    if (event.phase === 'open') {
-      if (!responsesUrl(event.upstreamUrl) || !(this.callbacks.hasDemand() || event.onMeteringResult) || this.connections.has(event.connectionId) || this.connections.size >= MAX_CONNECTIONS) return;
-      this.connections.set(event.connectionId, { metadata: metadata(event), pending: [], active: new Map(), finished: new Set(), disabled: false });
-      return;
-    }
-    const connection = this.connections.get(event.connectionId);
-    if (!connection) return;
-    if (connection.metadata !== metadata(event)) {
+    if (event.phase === 'open') return;
+    let connection = this.connections.get(event.connectionId);
+    if (connection && connection.metadata !== metadata(event)) {
       this.discard(connection);
       this.connections.delete(event.connectionId);
       return;
     }
     if (event.phase === 'close' || event.phase === 'incomplete') {
-      await this.interrupt(connection, event, event.phase === 'close' ? 'cancelled' : 'failed');
-      if (event.phase === 'close') this.connections.delete(event.connectionId);
+      if (connection) {
+        await this.interrupt(connection, event, event.phase === 'close' ? 'cancelled' : 'failed');
+        if (event.phase === 'close') this.connections.delete(event.connectionId);
+      } else if (event.phase === 'incomplete') {
+        this.ensureConnection(event, true);
+      }
       return;
     }
-    if (connection.disabled || event.phase !== 'message' || event.message.kind !== 'text') return;
+    if (connection?.disabled || event.phase !== 'message' || !mayBeResponsesMessage(event.message, event.direction)) return;
     const body = event.message.json();
     if (!record(body)) return;
     if (event.direction === 'client') {
       if (body.type !== 'response.create' || !(typeof body.input === 'string' || Array.isArray(body.input) || identifier(body.previous_response_id) || identifier(body.model))) return;
+      connection ??= this.ensureConnection(event);
+      if (!connection) return;
+      this.touch(event.connectionId, connection);
       if (!this.hasCapacity(connection)) { await this.interrupt(connection, event, 'failed'); return; }
       const response = await this.start(event, identifier(body.model), stream(body));
       if (response && event.isActive()) connection.pending.push(response);
@@ -90,12 +134,14 @@ export class ResponsesWebSocketMetering {
     const terminal = ['response.completed', 'response.failed', 'response.incomplete'].includes(type);
     if (terminal && (!envelope || envelope.object !== 'response' || !Array.isArray(envelope.output))) return;
     const responseId = identifier(envelope?.id) ?? identifier(body.response_id);
-    if (!responseId || connection.finished.has(responseId)) return;
+    if (!responseId || connection?.finished.has(responseId)) return;
     // A bare arbitrary { type, id } is not a generation envelope. Deltas must reference an admitted response.
-    let response = connection.active.get(responseId);
+    let response = connection?.active.get(responseId);
     if (!response) {
       if (!envelope || envelope.object !== 'response' || !Array.isArray(envelope.output)
         || !['response.created', 'response.in_progress', 'response.completed', 'response.failed', 'response.incomplete'].includes(type)) return;
+      connection ??= this.ensureConnection(event);
+      if (!connection) return;
       const key = stream(body);
       let pendingIndex = connection.pending.findIndex(item => item.stream === key);
       if (pendingIndex < 0 && key !== undefined) pendingIndex = connection.pending.findIndex(item => item.stream === undefined);
@@ -108,6 +154,8 @@ export class ResponsesWebSocketMetering {
       if (!response || !event.isActive()) return;
       connection.active.set(responseId, response);
     }
+    if (!connection) return;
+    this.touch(event.connectionId, connection);
     const usage = record(envelope?.usage) ? envelope.usage : undefined;
     if (!response.bound && !await this.bind(response,event,responseId)) return;
     if (!await this.emit(response, event, { phase: 'response', status: 200, protocol: 'sse', body })) return;
@@ -126,11 +174,12 @@ export class ResponsesWebSocketMetering {
   }
   private async start(event: WebSocketObservationEvent, model?: string, streamId?: string): Promise<LogicalResponse | undefined> {
     const response: LogicalResponse = { requestId: randomUUID(), attemptId: randomUUID(), stream: streamId, model };
+    const upstreamHost = upstreamHostOf(event.upstreamUrl);
     this.responseCount++;
     this.callbacks.prepareRequest(response.requestId);
     try {
       if (await this.emit(response, event, { phase: 'selected' })
-        && await this.emit(response, event, { phase: 'request', url: event.upstreamUrl, upstreamHost: new URL(event.upstreamUrl).host, body: { model, stream: true } })) return response;
+        && await this.emit(response, event, { phase: 'request', url: event.upstreamUrl, ...(upstreamHost ? { upstreamHost } : {}), body: { model, stream: true } })) return response;
     } catch (error) {
       this.responseCount--;
       this.callbacks.discardRequest(response.requestId, response.attemptId);
@@ -146,10 +195,11 @@ export class ResponsesWebSocketMetering {
       const hex=createHash('sha256').update(JSON.stringify(['bungee.ws.response.v1',event.connectionId,responseId,kind])).digest('hex');
       return `${hex.slice(0,8)}-${hex.slice(8,12)}-5${hex.slice(13,16)}-a${hex.slice(17,20)}-${hex.slice(20,32)}`;
     };
+    const upstreamHost = upstreamHostOf(event.upstreamUrl);
     response.requestId=uuid('request');response.attemptId=uuid('attempt');response.bound=true;
     this.callbacks.prepareRequest(response.requestId);
     return await this.emit(response,event,{phase:'selected'})
-      && await this.emit(response,event,{phase:'request',url:event.upstreamUrl,upstreamHost:new URL(event.upstreamUrl).host,body:{model:response.model,stream:true}});
+      && await this.emit(response,event,{phase:'request',url:event.upstreamUrl,...(upstreamHost ? { upstreamHost } : {}),body:{model:response.model,stream:true}});
   }
   private async emit(response: LogicalResponse, event: WebSocketObservationEvent, phase: Record<string, unknown>, settlement?: WebSocketMeteringSettlement): Promise<boolean> {
     if (this.closed || !event.isActive()) { this.callbacks.discardRequest(response.requestId, response.attemptId); return false; }
