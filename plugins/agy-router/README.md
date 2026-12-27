@@ -15,7 +15,7 @@ CLOUD_CODE_URL=http://127.0.0.1:8088 agy --model agy-ext-example
 
 新增模型会自动分配 `agy-ext-*` ID，上例使用的是 `agy-ext-example`。替换时输入 `agy models` 中区分大小写的原生模型 ID。目录保留该 ID 和所在位置，生成请求按绑定转给 Bungee。同一个客户端 ID 只能绑定一次。目录中找不到替换 ID 时不会追加条目。
 
-每个提供给 AGY 的模型都会携带 `iconDetails`，包括新增模型、替换模型和思考档位变体。插件优先使用高级设置中的显式图标，其次按上游模型名和单厂商提供商自动匹配内置彩色品牌图标，无法识别时默认使用 Gemini 图标。模型绑定编辑器和路由配置展示会同步显示图标；清空显式图标即可恢复自动识别。
+每个提供给 AGY 的模型都会携带 `iconDetails`，包括新增模型、替换模型和思考档位变体。插件优先使用高级设置中的显式图标，其次按上游模型名和单厂商提供商自动匹配内置彩色品牌图标，无法识别时默认使用 Gemini 图标。模型绑定编辑器和路由配置展示会同步显示图标；清空显式图标即可恢复自动识别。图标只影响目录和界面展示，不改变上游模型或路由。
 
 从模型目录选择上游时，插件会填入显示名称和上下文窗口，并按提供商、模型和接收协议自动发布可用的思考档位。用 `agy models` 查看档位对应的完整模型 ID，也可以对分组使用 `--effort`。显式绑定优先占用同名 ID。替换原生档位时，插件会从原生分组目录移除该档位的声明，并保留可直接调用的完整模型 ID。替换目标的档位列在该 ID 后。手动输入模型或目录没有可用档位时，客户端只显示一个条目。缺少目录上下文时，填写该模型实际支持的窗口。
 
@@ -29,7 +29,7 @@ CLOUD_CODE_URL=http://127.0.0.1:8088 agy --model agy-ext-example
 
 ## 路由与凭据
 
-- 入口和转发目标沿用 Bungee 配置的访问控制。Google 账号模式通过 `Authorization` 传递 Google Bearer，`key-access` 的 Bearer 认证也读取该请求头。
+- 入口和转发目标沿用 Bungee 配置的访问控制。Google 账号模式通过 `Authorization` 传递 Google Bearer，若入口受 Bungee Key 保护，默认 Bearer 提取也读取该请求头；需要同时保留 Google Bearer 时，为 Bungee Key 配置不同的[路由提取来源](../../docs/architecture/access-control.md#路由保护与-key-授权)。
 - 原生请求保留 Google Bearer，目标必须是 HTTPS 的 Google Cloud Code origin。本机 HTTP 回环上游可用于受控测试。入口路由的请求规则应保持原生正文和凭据。
 - Bungee 模型分支会移除客户端的请求头和查询串，并拆开 Cloud Code 请求。路由或服务随后注入该上游的独立凭据。
 - 注入模型时，插件按需关闭 Cloud Code 实验响应中的直连迁移开关，供生成留在代理链路上。Cloud Code 是客户端内部协议，升级 `agy` 后需要复核目录、模型选择和流式终态。

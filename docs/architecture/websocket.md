@@ -30,7 +30,7 @@
 
 Ingress 清除外部伪造的内部头，签名 requestId、principal、原始 URL 和可信 peer。Worker 使用还原后的 Request 执行业务，但保留原始 Bun Request 完成 native Upgrade。匿名/Key 的保护范围由现有 admission 策略决定。连接获准后保持原授予身份及 revision，撤销与配置更新影响新连接；已有连接遵守旧 worker 的有限排空。
 
-握手不使用 URL 中的 token，也不新增浏览器 ticket。握手按 inspect、preview、admit 顺序完成鉴权和限流，不为连接本身记 Token 账。必须读取 JSON 的准入策略在无正文握手时仍返回 422。
+握手沿用[路由访问策略](access-control.md#路由保护与-key-授权)：默认读取 Bearer 请求头，仅在策略显式配置时从指定查询参数提取 Key，不另发浏览器 ticket。握手按 inspect、preview、admit 顺序执行鉴权与限流，不为连接本身记 Token 账。`json-if-present` 不读取无正文握手；强制读取 JSON 的准入策略在此情形返回 422。
 
 托管 Responses 会话按每次实际发送的上游尝试计量。直通 Responses 连接复用握手授权，按已关联的上游 response ID 结算，不重复扣除握手限流额度。连接排空期间，Ingress 仍可依据未释放的握手授权，为已关联的响应签发有效期 15 秒的观测凭证。Master 校验 Worker 身份、连接、请求、插件和计量快照后，只允许该次观测入账，不创建新请求租约。连接释放后不能再签发凭证。直通计量受观察队列和可识别协议范围限制，无法据此在同一连接上逐帧预扣额度或拦截已发送的生成。详见 [Token Budget 集成契约](../../plugins/token-budget/INTEGRATION.md)。
 
@@ -48,7 +48,7 @@ Ingress 清除外部伪造的内部头，签名 requestId、principal、原始 U
 
 ## 请求日志的连接与操作
 
-启用请求日志采集后，WebSocket 连接本身有 `scope='connection'` 的生命周期记录；只有可靠识别的应用操作才另建 `scope='request'` 的记录。普通透明流量不因消息数量增加请求数。两类记录使用同一详情结构，但各自关联真实尝试：连接的尝试表示上游握手，操作的尝试表示实际执行，首次执行即 #1，不相互复制。本地预热或执行前拒绝不制造上游尝试。
+启用请求日志采集后，WebSocket 连接本身有 `scope='connection'` 的生命周期记录；只有可靠识别的应用操作才另建 `scope='request'` 的记录。普通透明流量不因消息数量增加请求数。透传握手发起上游尝试后，连接主记录补充匹配的路由和实际尝试的上游地址，不记录上游查询串。两类记录使用同一详情结构，但各自关联真实尝试：连接的尝试表示上游握手，操作的尝试表示实际执行，首次执行即 #1，不相互复制。本地预热或执行前拒绝不制造上游尝试。
 
 操作可通过与入口不同的传输访问上游，例如 WS 操作使用 HTTP 上游；尝试按真实出口记录。操作的 HTTP 响应码为空，握手状态和连接关闭码不充当应用操作结果。
 
@@ -62,7 +62,7 @@ Ingress 清除外部伪造的内部头，签名 requestId、principal、原始 U
 
 token-metering 识别 `/v1/responses` 与 `/backend-api/codex/responses`，消费共享 JSON 观察。一次 `response.create` 是一次逻辑生成，`response.created` / `response.in_progress` 绑定 response.id；stream_id lane 与默认 FIFO 分别关联，允许事件交错。只有 created/in_progress 会消费待绑定 create；未知终态独立处理，不能取走新 create，以免旧终态重放吞掉未完成生成。上游自行创建的 successor response 也独立计量。
 
-收到终态 response.completed / failed / incomplete 后才结算，优先使用官方 `response.usage.input_tokens/output_tokens` 和缓存/推理细节。相同 response ID 的近期终态不重复结算；最近 ID 缓存有界滚动，绑定的 request/attempt UUID 由连接 ID 和 response ID 派生，持久化 stats 的唯一 attempt_id 对旧事件重放继续去重。超过 256 次生成不会停用计量。缺失 usage、断连、观察失败均标记 incomplete/unknown，不使用增量 input 猜测整个上下文，不把未知记成零，不污染普通 WS 的 LLM 数据。
+收到终态 response.completed / failed / incomplete 后才结算，优先使用官方 `response.usage.input_tokens/output_tokens` 和缓存/推理细节。相同 response ID 的近期终态不重复结算；最近 ID 缓存有界滚动，绑定的 request/attempt UUID 由连接 ID 和 response ID 派生，持久化 stats 的唯一 attempt_id 对旧事件重放继续去重。终态去重缓存滚动保留最近 256 个响应 ID，不是连接的生成次数上限。计量优先保留出站 `response.create` 中的模型，未识别时才使用上游响应报告的模型。缺失 usage、断连、观察失败均标记 incomplete/unknown，不使用增量 input 猜测整个上下文，不把未知记成零，不污染普通 WS 的 LLM 数据。
 
 继续通过统一 token-metering service → token-stats 保存和查询，不新增私有 Token 数据库。连接日志只记 connectionId、revision、路由/上游、字节/消息数、时长与关闭码；每次生成拥有独立统计 ID。握手鉴权 header 和消息正文不进入连接日志。
 

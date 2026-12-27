@@ -155,7 +155,7 @@ PR 只使用 Ubuntu `ubuntu-24.04` 上的 `test` 任务。分支保护应将 `te
 
 合并到 `main` 不会自动发布。需要集中发布尚未发布的提交时，在 GitHub Actions 中为 `main` 手动运行 [Release 工作流](../../.github/workflows/release.yml)，或执行 `gh workflow run release.yml --ref main`。
 
-Release 在同一 Git 树上分别对 Linux 和 macOS 构建一次并执行全量单测和集成测试，同时运行 Docker 检查。验证失败、取消或跳过都会阻断发布。验证任务不访问发布环境或凭据。Windows 验证未启用。PR 的按范围验证结果不能替代发布验证。
+Release 在同一个待发布提交上分别对 Linux 和 macOS 构建一次并执行全量单测和集成测试，同时运行 Docker 检查。验证失败、取消或跳过都会阻断发布。验证任务不访问发布环境或凭据。Windows 验证未启用。PR 的按范围验证结果不能替代发布验证。
 
 ### 发布产物
 

@@ -128,7 +128,7 @@ bun run dev
 ### 启动后做什么
 
 1. **打开管理界面。** 默认访问 `http://127.0.0.1:8089/`，新实例默认无需登录。代理端口 `8088` 只转发业务流量，不提供管理界面；默认对外监听，请先在可信环境中试用。
-2. **创建并验证第一条路由。** 在「网关管理 → 路由管理」新增路由（例如 `/demo`），选择一个 Bungee 已能访问的 HTTP 上游。保存后等配置发布生效，再访问 `http://127.0.0.1:8088/demo`，与直接访问上游的预期响应核对。页面操作详见[管理界面指南](docs/guides/dashboard.md#配置路由与服务)。
+2. **创建并验证第一条路由。** 在「网关管理 → 路由管理」选择「新建路由」，设置路径（例如 `/demo`），选择一个 Bungee 已能访问的 HTTP 上游。保存后等配置发布生效，再访问 `http://127.0.0.1:8088/demo`，与直接访问上游的预期响应核对。页面操作详见[管理界面指南](docs/guides/dashboard.md#配置路由与服务)。
 3. **对外开放前设置访问控制。** 在「插件管理」启用 [`user-auth`](docs/guides/authentication.md) 并创建或验证管理员。需要用 API Key 保护代理路由时，单独启用 `key-access`，分别设置路由保护和 Key 授权；撤销最后一个 Key 不会使路由公开。
 
 **备份提醒：** `bungee.db` 保存配置，`plugin-state.db` 保存插件状态和加密凭据，`access.db` 保存观测数据。备份数据库时须保留匹配的加密密钥；配置快照不能代替[完整备份](docs/guides/deployment.md#备份与恢复)。库的职责与路径见[存储架构](docs/architecture/storage.md)。
@@ -140,9 +140,9 @@ bun run dev
 <details>
 <summary>路由与服务</summary>
 
-![路由列表，展示目标类型、功能和健康状态](docs/showcase/bungee-02-routes.png)
-![路由编辑器中的模型映射、协议适配和生成速度设置](docs/showcase/bungee-03-route-editor.png)
-![服务列表，展示上游预览、引用和健康状态](docs/showcase/bungee-04-services.png)
+![路由控制台，展示概览指标、筛选和上游摘要](docs/showcase/bungee-02-routes.png)
+![路由编辑器的目标配置，展示服务引用和路由条件](docs/showcase/bungee-03-route-editor.png)
+![服务管理模块卡，展示目标、健康状态和引用关系](docs/showcase/bungee-04-services.png)
 ![服务编辑器中的上游目标，以及流量调度和健康检查入口](docs/showcase/bungee-05-service-editor.png)
 
 </details>
@@ -151,21 +151,21 @@ bun run dev
 <summary>请求日志与插件管理</summary>
 
 ![请求日志列表，展示筛选条件、请求结果和上游尝试](docs/showcase/bungee-06-logs.png)
-![请求详情时间线，首次上游响应为 503，重试成功返回 200](docs/showcase/bungee-07-log-detail.png)
-![15 个随项目交付的插件，提供搜索、状态筛选和启用开关](docs/showcase/bungee-08-plugins.png)
+![请求详情和上游尝试时间线](docs/showcase/bungee-07-log-detail.png)
+![插件管理，提供搜索、状态筛选和启用开关](docs/showcase/bungee-08-plugins.png)
 
 </details>
 
 <details>
 <summary>AI 路由、用量、访问与托管上游</summary>
 
-![Antigravity 模型路由设置，展示新增、替换、规划者和执行者角色及转发预览](docs/showcase/bungee-17-agy-router.png)
-![Codex 模型路由编辑器，展示新增、替换及目标服务和协议](docs/showcase/bungee-18-codex-router.png)
-![Token 统计，展示用量趋势与模型分布](docs/showcase/bungee-09-token-stats.png)
-![针对 API Key 的 Token 预算策略](docs/showcase/bungee-10-token-budget.png)
-![API Key 列表和独立的路由访问选项卡](docs/showcase/bungee-11-key-access.png)
-![请求脱敏编辑器及本地 JSON 预览中的三处替换](docs/showcase/bungee-12-request-redaction.png)
-![尚未添加账号的 ChatGPT 账号管理页](docs/showcase/bungee-13-chatgpt-oauth.png)
+![Antigravity 模型路由的模型绑定与转发预览](docs/showcase/bungee-17-agy-router.png)
+![Codex 模型路由详情，展示两条模型绑定及其目标服务与协议](docs/showcase/bungee-18-codex-router.png)
+![Token 统计，展示用量趋势与明细](docs/showcase/bungee-09-token-stats.png)
+![Token 预算规则的额度和使用情况](docs/showcase/bungee-10-token-budget.png)
+![访问控制中的 API Key 与路由访问选项卡](docs/showcase/bungee-11-key-access.png)
+![请求脱敏编辑器及本地 JSON 预览](docs/showcase/bungee-12-request-redaction.png)
+![ChatGPT 账号管理，展示模拟额度、已挂载账号和自动重置设置](docs/showcase/bungee-13-chatgpt-oauth.png)
 
 </details>
 

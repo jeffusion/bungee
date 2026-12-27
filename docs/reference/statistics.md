@@ -100,7 +100,7 @@ Dashboard 的 `totalRequests`、`requestCounts` 和 `upstreams` 只包含请求�
 | `sortBy` | `timestamp`（默认）、`duration` 或 `status`。 |
 | `sortOrder` | `desc`（默认）或 `asc`。 |
 
-表中除 `status` 外均接受单值；非法值返回 `400`。分页总数是匹配的主记录数，不是请求数。尝试从同 scope 的关联详情读取，连接详情不卷入其上各个操作的尝试。
+表中除 `status` 外均接受单值；非法值返回 `400`。分页总数是匹配的主记录数，不是请求数。尝试从同 scope 的关联详情读取，连接详情不卷入其上各个操作的尝试。透传 WebSocket 发起上游握手后，连接主记录包含匹配路由和上游地址；这不表示握手已成功。
 
 实时更新使用持久单调的 `changeId` 游标；同一 `requestId` 从进行中变为终态时更新原行，不追加第二个请求。
 

@@ -64,15 +64,15 @@ bungee recover < recovery.json
 
 ### 恢复预算账务
 
-核验上游证据后，对待恢复 attempt 提交替换总数。示例只恢复 Token：
+核验上游证据后，按 `requestId` 与 `attemptId` 定位原尝试，提交核验后的总数而不是差额。不要提交 `keyId`，恢复命令不接受该字段。示例只恢复 Token：
 
 ```json
-{"kind":"plugin-state","plugin":"token-budget","payload":{"keyId":"KEY_ID","requestId":"REQUEST_ID","attemptId":"ATTEMPT_ID","inputTokens":100,"outputTokens":200,"reason":"已核验上游用量"}}
+{"kind":"plugin-state","plugin":"token-budget","payload":{"requestId":"REQUEST_ID","attemptId":"ATTEMPT_ID","inputTokens":100,"outputTokens":200,"reason":"已核验上游用量"}}
 ```
 
-`inputTokens` 与 `outputTokens` 必须成对提交。若费用也待恢复，可同时提供 `costUsd`；若只恢复费用，则只提供 `costUsd` 并省略两个 Token 字段。`costUsd` 是非负 JSON 数值，最多六位小数；只有核验结果确为零时才填 `0`。Token 和费用独立检查待恢复状态，只恢复 Token 不会解除未知费用的阻塞。
+分别检查 Token 和费用是否待恢复，只提交待恢复的项目，不要改写正常已结算的值。`inputTokens` 与 `outputTokens` 必须成对提交。若两项都待恢复，可同时提供 `costUsd`；若只恢复费用，则只提供 `costUsd` 并省略两个 Token 字段。`costUsd` 是非负 JSON 数值，最多六位小数；只有核验结果确为零时才填 `0`。只恢复 Token 不会将未知费用补记为已确认费用；未知费用本身不阻塞流量。
 
-补记按差额计入原周期；相同补记幂等、内容冲突拒绝。正常已结算的轴不能人工改写。详见[预算集成契约](../../plugins/token-budget/INTEGRATION.md#离线金额人工补记)。
+命令按差额对原尝试关联的全部账本桶执行原子补记，计入各桶的原周期，并保留不可变的审计记录。重复提交相同补记不会重复入账；与已记录补记冲突的提交会被拒绝。详见[预算集成契约](../../plugins/token-budget/INTEGRATION.md#同步结算与故障恢复)。
 
 ## 完成判断
 

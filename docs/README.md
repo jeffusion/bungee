@@ -44,7 +44,7 @@ Bungee 的反向代理核心可独立运行；随项目交付的插件提供 AI 
 | AI 与上游 | [`models-dev`](../plugins/models-dev/README.md) | 提供共享的 models.dev 模型目录、能力与价格元数据。 |
 | AI 与上游 | [`chatgpt-oauth`](../plugins/chatgpt-oauth/README.md) | 提供托管的 ChatGPT 与 Codex OAuth 上游账号，独立于管理登录。 |
 | 计量与预算 | [`token-metering`](../plugins/token-metering/manifest.json) | 为依赖它的插件提供共享 Token 计量。 |
-| 计量与预算 | [`token-stats`](../plugins/token-stats/README.md) | 汇总 Token 用量，并按目录价格估算费用。 |
+| 计量与预算 | [`token-stats`](../plugins/token-stats/README.md) | 按 API Key、模型和提供商查询 Token 用量，并按目录或自定义价格估算费用。 |
 | 计量与预算 | [`token-budget`](../plugins/token-budget/INTEGRATION.md) | 定义 Token 或美元预算，通过路由条件或插件绑定应用。 |
 | 计量与预算 | [`llm-tps`](../plugins/llm-tps/README.md) | 全局测量流式 LLM 的生成速度。 |
 | 访问与隐私 | [`user-auth`](../plugins/user-auth/README.md) | 提供独立于数据面 Key 的管理用户认证。 |
