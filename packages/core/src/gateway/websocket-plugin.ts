@@ -397,10 +397,12 @@ export class WebSocketGatewayPlugin implements Plugin {
                 },
                 onExecution: () => {
                   if (!binding || !logging?.accessLogWriter) return;
+                  const attemptUpstream = `${target.origin}${target.pathname}`;
+                  fact(() => logging.accessLogWriter?.patchMetadata({ ...binding, metadata: { routePath: route.path, upstream: attemptUpstream } }));
                   attempt = { requestId: randomUUID(), revision: 0, scope: 'connection', recordKind: 'attempt',
                     accessId: connectionId, parentRequestId: connectionId, timestamp: Date.now(), method: 'WS',
                     path: new URL(request.url).pathname, status: null, duration: 0, transportType: 'websocket',
-                    routePath: route.path, upstream: `${target.origin}${target.pathname}`, attemptUpstream: `${target.origin}${target.pathname}`,
+                    routePath: route.path, upstream: attemptUpstream, attemptUpstream,
                     attemptNumber: ++attemptNumber, requestType: 'final', transportOutcome: 'pending' };
                   writeAttempt();
                 },
