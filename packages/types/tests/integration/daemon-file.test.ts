@@ -272,6 +272,57 @@ describe('daemon metadata file primitive', () => {
     }
   });
 
+  test('retries a Linux deleted-realpath rename race and rejects containment escapes', async () => {
+    const { dir, path, launching } = await fixture();
+    await createLaunchingDaemonMetadataFile(path, launching, options(dir));
+    const canonicalTarget = await nativeRealpath(path);
+    let mockedRealpath: typeof fsPromises.realpath = nativeRealpath;
+    let armed = false;
+    let injections = 0;
+    mock.module('node:fs/promises', () => ({
+      ...fsPromises,
+      realpath: async (...args: Parameters<typeof fsPromises.realpath>) => {
+        if (!armed) return nativeRealpath(...args);
+        armed = false;
+        injections += 1;
+        return mockedRealpath(String(args[0])) as ReturnType<typeof fsPromises.realpath>;
+      },
+    }));
+    try {
+      let targetRealpaths = 0;
+      const replaceAndReportDeleted = async (target: string) => {
+        const replacement = `${target}.replacement`;
+        await writeFile(replacement, await readFile(target), { mode: 0o600 });
+        await fsPromises.rename(replacement, target);
+        return `${canonicalTarget} (deleted)`;
+      };
+      mockedRealpath = replaceAndReportDeleted;
+      const firstRead = readDaemonMetadataFile(path, {
+        ...options(dir), platform: 'linux', testHooks: { onStage: (stage) => {
+          if (stage === 'target_realpath') { targetRealpaths += 1; if (injections === 0) armed = true; }
+        } },
+      });
+      await expect(firstRead).resolves.toEqual(launching);
+      expect(injections).toBe(1);
+      expect(targetRealpaths).toBe(2);
+
+      const rejectsContainment = async (platform: NodeJS.Platform, realpath: (target: string) => Promise<string>) => {
+        mockedRealpath = realpath;
+        const before = injections;
+        armed = false;
+        await expect(readDaemonMetadataFile(path, {
+          ...options(dir), platform, testHooks: { onStage: (stage) => { if (stage === 'target_realpath') armed = true; } },
+        })).rejects.toMatchObject({ code: 'containment' });
+        expect(injections - before).toBe(1);
+      };
+      await rejectsContainment('linux', async (target) => `${target} (deleted)`);
+      await rejectsContainment('darwin', replaceAndReportDeleted);
+      await rejectsContainment('linux', async () => join(dir, 'escaped.json'));
+    } finally {
+      mock.restore();
+    }
+  });
+
   test('conditional owner-death delete treats absent and mismatched records as no-op', async () => {
     const { dir, path, launching } = await fixture();
     const expected = { bootNonce: BOOT, state: 'launching' as const, shutdownSecret: SECRET };

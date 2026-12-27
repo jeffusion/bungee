@@ -131,11 +131,25 @@ async function secureTarget(
     // not a hardlink: classify it as a retryable race so the read retry loop re-verifies.
     if (item.nlink === 0) fail('race', 'metadata file was detached by rename');
     if (typeof process.geteuid === 'function' && item.uid !== process.geteuid()) fail('owner', 'metadata owner is invalid');
+    const initial = identity(item);
     testStage(options, 'target_realpath');
     const canonical = await realpath(target);
     const relativeTarget = relative(canonicalRoot, canonical);
-    if (relativeTarget !== METADATA_FILENAME) fail('containment', 'metadata file escaped the fixed runtime target');
-    return { root: canonicalRoot, target, initial: identity(item) };
+    if (relativeTarget !== METADATA_FILENAME) {
+      if (currentPlatform(options) === 'linux' && relativeTarget === `${METADATA_FILENAME} (deleted)`) {
+        let current;
+        try { current = await lstat(target); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail('race', 'metadata file was detached by rename');
+          throw error;
+        }
+        if (current.isSymbolicLink()) fail('symlink', 'metadata file must not be a symlink');
+        if (!current.isFile() || current.nlink > 1) fail('file', 'metadata file must be a single regular file');
+        if (current.nlink === 0 || !sameIdentity(identity(current), initial)) fail('race', 'metadata file was detached by rename');
+      }
+      fail('containment', 'metadata file escaped the fixed runtime target');
+    }
+    return { root: canonicalRoot, target, initial };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || mustExist) throw error;
     return { root: canonicalRoot, target };
