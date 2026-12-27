@@ -166,6 +166,9 @@ export class RequestLogSession {
     dispatch.entry.parentRequestId = id;
     this.executions.set(id, dispatch);
     this.writeExecution(dispatch.entry);
+    if (this.binding && dispatch.entry.upstream) {
+      this.fact(writer => writer.patchMetadata({ ...this.binding!, requestId: id, metadata: { upstream: dispatch.entry.upstream } }));
+    }
   }
 
   constructor(
@@ -732,7 +735,7 @@ export function createRequestLog(
   const trusted = identity?.requestId === accessId ? identity.requestLog : undefined;
   const binding = trusted && trusted.observationOwnerId === logging.ownerId ? { requestId: accessId, ...trusted } : undefined;
   if (!binding) return;
-  if (transportType === 'http' && routePath) {
+  if (routePath) {
     try { logging.accessLogWriter.patchMetadata({ ...binding, metadata: { routePath } }); }
     catch { /* route metadata never owns traffic */ }
   }

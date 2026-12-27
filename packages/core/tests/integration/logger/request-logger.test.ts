@@ -113,6 +113,8 @@ describe('RequestLogSession facts and observation barriers', () => {
       expect(JSON.parse(attempts[1]!.processing_steps)).toContainEqual({
         step: 'websocket_dispatch', timestamp: startedAt, detail: { outcome: 'dispatching' },
       });
+      const wsChains = await query.queryChains({ scope: 'request', transportType: 'websocket' });
+      expect(wsChains.data).toMatchObject([{ path: '/responses', routePath: '/responses', upstream: ws }]);
     } finally {
       monotonic.mockRestore();
       wall.mockRestore();
