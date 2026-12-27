@@ -3,7 +3,18 @@ import type { EndpointProvider, EndpointProviderIndex } from '../../../src/api/e
 import { providerKey } from '../../../src/api/endpoint-providers';
 import type { RuntimeUpstream, RuntimeUpstreamsResponse } from '../../../src/api/runtime';
 import type { Service } from '../../../src/api/services';
-import { endpointDisplayLabel, endpointSearchValues, summarizeServiceTargets } from '../../../src/utils/route-service-view-model';
+import {
+  buildServiceRouteShareMap,
+  collectRouteInspectorTargets,
+  endpointDisplayLabel,
+  endpointSearchValues,
+  getRouteHealthBand,
+  getRouteHealthBreakdown,
+  getSharedRoutePeers,
+  summarizeRouteHealthBands,
+  summarizeServiceTargets,
+  summarizeUpstreamFleet,
+} from '../../../src/utils/route-service-view-model';
 
 const ref = (id: string, service_id: string, position: number, is_disabled = false) => ({ id, service_id, position, is_disabled, weight: 100, priority: 1 });
 function observation(state_key: string, upstream_id: string, circuit_state: RuntimeUpstream['circuit_state']): RuntimeUpstream {
@@ -110,4 +121,201 @@ test('labels and search values identify provider resources and never expose the 
   expect(endpointSearchValues(managed('gone', 'acct-removed'), index)).toEqual(['acct-removed', 'chatgpt-oauth']);
   expect(endpointSearchValues({ _uid: 'plain', target: 'https://pool.example', description: 'primary pool' }, index))
     .toEqual(['https://pool.example', 'primary pool']);
+});
+
+test('breaks down enabled health separately from disabled endpoints and special route kinds', () => {
+  expect(getRouteHealthBreakdown('service', {
+    total: 3, healthy: 1, halfOpen: 0, mixed: 0, unknown: 0, unhealthy: 0, disabled: 2, state: 'healthy',
+  })).toEqual({
+    enabledCount: 1,
+    disabledCount: 2,
+    allEnabledHealthy: true,
+    segments: [{ tone: 'ok', count: 1 }, { tone: 'disabled', count: 2 }],
+  });
+
+  expect(getRouteHealthBreakdown('service', {
+    total: 4, healthy: 1, halfOpen: 0, mixed: 0, unknown: 1, unhealthy: 2, disabled: 0, state: 'degraded',
+  })).toEqual({
+    enabledCount: 4,
+    disabledCount: 0,
+    allEnabledHealthy: false,
+    segments: [{ tone: 'ok', count: 1 }, { tone: 'danger', count: 2 }, { tone: 'warn', count: 1 }],
+  });
+
+  expect(getRouteHealthBreakdown('direct_response', {
+    total: 0, healthy: 0, halfOpen: 0, mixed: 0, unknown: 0, unhealthy: 0, disabled: 0, state: 'neutral',
+  }).segments).toEqual([]);
+  expect(getRouteHealthBreakdown('missing_service', {
+    total: 1, healthy: 0, halfOpen: 0, mixed: 0, unknown: 1, unhealthy: 0, disabled: 0, state: 'unknown',
+  }).segments).toEqual([]);
+});
+
+test('indexes shared active service references without counting disabled references or self', () => {
+  const routes = [
+    { _uid: 'r1', path: '/zai/oai/', service_references: [ref('a', 'svc-company', 0), ref('dup', 'svc-company', 1)] },
+    { _uid: 'r2', path: '/ds/oai/', service_references: [ref('b', 'svc-company', 0)] },
+    { _uid: 'r3', path: '/off/', service_references: [ref('c', 'svc-company', 0, true)] },
+    { _uid: 'r4', path: '/solo/', service_references: [ref('d', 'svc-openai', 0)] },
+  ];
+  const shareMap = buildServiceRouteShareMap(routes);
+  expect(shareMap.get('svc-company')?.map(route => route.path)).toEqual(['/zai/oai/', '/ds/oai/']);
+  expect(shareMap.get('svc-openai')?.map(route => route.path)).toEqual(['/solo/']);
+  expect(getSharedRoutePeers(routes[0], shareMap).map(route => route.path)).toEqual(['/ds/oai/']);
+  expect(getSharedRoutePeers(routes[2], shareMap)).toEqual([]);
+  expect(getSharedRoutePeers(routes[3], shareMap)).toEqual([]);
+});
+
+test('classifies every route into an orthogonal health band with exact count conservation', () => {
+  expect(getRouteHealthBand('missing_service', { state: 'unknown' })).toBe('attention');
+  expect(getRouteHealthBand('missing_service', { state: 'healthy' })).toBe('attention');
+  expect(getRouteHealthBand('service', { state: 'unhealthy' })).toBe('attention');
+  expect(getRouteHealthBand('custom_endpoints', { state: 'degraded' })).toBe('attention');
+  expect(getRouteHealthBand('mixed', { state: 'mixed' })).toBe('attention');
+  expect(getRouteHealthBand('service', { state: 'healthy' })).toBe('healthy');
+  expect(getRouteHealthBand('direct_response', { state: 'neutral' })).toBe('standby');
+  expect(getRouteHealthBand('service', { state: 'neutral' })).toBe('standby');
+  expect(getRouteHealthBand('empty', { state: 'empty' })).toBe('standby');
+  expect(getRouteHealthBand('custom_endpoints', { state: 'unknown' })).toBe('standby');
+
+  const summary = summarizeRouteHealthBands([
+    { targetKind: 'custom_endpoints', health: { state: 'healthy' } },   // /kimi/oai/ & /codex/
+    { targetKind: 'service', health: { state: 'healthy' } },            // /zai/oai/
+    { targetKind: 'custom_endpoints', health: { state: 'degraded' } },  // /claude/oai/
+    { targetKind: 'custom_endpoints', health: { state: 'unhealthy' } }, // all fault
+    { targetKind: 'missing_service', health: { state: 'unknown' } },    // /legacy-proxy/
+    { targetKind: 'direct_response', health: { state: 'neutral' } },    // /healthz
+    { targetKind: 'empty', health: { state: 'empty' } },                // unconfigured
+    { targetKind: 'service', health: { state: 'unknown' } },            // runtime pending
+  ]);
+
+  expect(summary).toEqual({
+    total: 8,
+    attention: 3,
+    healthy: 2,
+    standby: 3,
+    missing: 1,
+    unhealthy: 1,
+    degraded: 1,
+  });
+  expect(summary.attention + summary.healthy + summary.standby).toBe(summary.total);
+  expect(summary.missing + summary.unhealthy + summary.degraded).toBe(summary.attention);
+});
+
+test('deduplicates shared physical upstream endpoints across routes and keeps disabled separate', () => {
+  const sharedService: Service = {
+    _uid: 'svc-company',
+    name: 'company',
+    endpoints: [
+      { _uid: 'c1', target: 'https://company-1.example' },
+      { _uid: 'c2', target: 'https://company-2.example', is_disabled: true },
+    ],
+  };
+  const cyclicA: Service = { _uid: 'svc-a', name: 'a', service_references: [ref('ab', 'svc-b', 0)], endpoints: [] };
+  const cyclicB: Service = { _uid: 'svc-b', name: 'b', service_references: [ref('ba', 'svc-a', 0)], endpoints: [{ _uid: 'b1', target: 'https://b.example' }] };
+
+  const routes = [
+    // Disabled reference on route 1, enabled reference on route 2 -> c1 still counts as enabled once.
+    { _uid: 'r1', path: '/zai/oai/', service_references: [ref('r1-c', 'svc-company', 0, true)] },
+    { _uid: 'r2', path: '/ds/oai/', service_references: [ref('r2-c', 'svc-company', 0, false)] },
+    {
+      _uid: 'r3',
+      path: '/claude/oai/',
+      endpoints: [
+        { _uid: 'cl1', target: 'https://claude-1.example' },
+        { _uid: 'cl2', target: 'https://claude-2.example' },
+        { _uid: 'cl3', target: 'https://claude-3.example' },
+      ],
+    },
+    { _uid: 'r4', path: '/loop/', service_references: [ref('r4-a', 'svc-a', 0)] },
+    { _uid: 'r5', path: '/healthz', direct_response: { enabled: true, status: 200 } },
+  ];
+
+  const fleet = summarizeUpstreamFleet(
+    routes,
+    [sharedService, cyclicA, cyclicB],
+    runtime(
+      observation('svc-company', 'c1', 'HEALTHY'),
+      observation('r3', 'cl1', 'HEALTHY'),
+      observation('r3', 'cl2', 'UNHEALTHY'),
+      observation('r3', 'cl3', 'HALF_OPEN'),
+      // b1 omitted -> UNKNOWN
+    ),
+  );
+
+  expect(fleet).toEqual({
+    total: 6,
+    enabled: 5,
+    healthy: 2,
+    unhealthy: 1,
+    warning: 2,
+    halfOpen: 1,
+    mixed: 0,
+    unknown: 1,
+    disabled: 1,
+    segments: [
+      { tone: 'ok', value: 2 },
+      { tone: 'danger', value: 1 },
+      { tone: 'warn', value: 2 },
+      { tone: 'neutral', value: 1 },
+    ],
+  });
+  expect(fleet.healthy + fleet.unhealthy + fleet.warning + fleet.disabled).toBe(fleet.total);
+});
+
+test('prioritizes missing, fault, warning, active healthy, idle healthy, and disabled targets for inspector bay', () => {
+  const obsWithActive = (
+    state_key: string,
+    upstream_id: string,
+    circuit_state: RuntimeUpstream['circuit_state'],
+    active_request_count: number,
+  ): RuntimeUpstream => ({
+    ...observation(state_key, upstream_id, circuit_state),
+    active_request_count,
+  });
+
+  const svc: Service = {
+    _uid: 'svc-pool',
+    name: 'pool',
+    endpoints: [
+      { _uid: 's-idle', target: 'https://idle.example', priority: 1, weight: 100 },
+      { _uid: 's-busy', target: 'https://busy.example', priority: 2, weight: 50 },
+    ],
+  };
+
+  const route = {
+    _uid: 'r-inspect',
+    path: '/mix/',
+    endpoints: [
+      { _uid: 'e-dis', target: 'https://disabled.example', is_disabled: true, priority: 1 },
+      { _uid: 'e-ok', target: 'https://ok.example', priority: 1 },
+      { _uid: 'e-fault', target: 'https://fault.example', priority: 2 },
+      { _uid: 'e-warn', target: 'https://warn.example', priority: 3 },
+    ],
+    service_references: [
+      ref('ref-ok', 'svc-pool', 0),
+      ref('ref-missing', 'deleted-svc', 1),
+    ],
+  };
+
+  const nodes = collectRouteInspectorTargets(
+    route,
+    [svc],
+    runtime(
+      obsWithActive('r-inspect', 'e-ok', 'HEALTHY', 1),
+      obsWithActive('r-inspect', 'e-fault', 'UNHEALTHY', 0),
+      obsWithActive('r-inspect', 'e-warn', 'HALF_OPEN', 0),
+      obsWithActive('svc-pool', 's-idle', 'HEALTHY', 0),
+      obsWithActive('svc-pool', 's-busy', 'HEALTHY', 4),
+    ),
+  );
+
+  expect(nodes.map(node => [node.state, node.label, node.viaService ?? null, node.activeRequests])).toEqual([
+    ['missing', 'deleted-svc', null, null],
+    ['unhealthy', 'https://fault.example', null, 0],
+    ['halfOpen', 'https://warn.example', null, 0],
+    ['healthy', 'https://busy.example', 'pool', 4],
+    ['healthy', 'https://ok.example', null, 1],
+    ['healthy', 'https://idle.example', 'pool', 0],
+    ['disabled', 'https://disabled.example', null, null],
+  ]);
 });
