@@ -1,3 +1,26 @@
+# [6.37.0](https://github.com/jeffusion/bungee/compare/v6.36.4...v6.37.0) (2026-12-27)
+
+
+### Bug Fixes
+
+* **core:** fix rate-limit stripping, WS history dispatch, and error redaction ([71ec9fc](https://github.com/jeffusion/bungee/commit/71ec9fc51466fe6003efd7f72bdf4fed2ffad559))
+* **core:** preserve hosted WS pre-strip rate-limit context across dispatch ([a2bfe71](https://github.com/jeffusion/bungee/commit/a2bfe71c9b2be3457b6be6935072b087fff80b30))
+* **core:** 修复原生 Responses WebSocket 上游失效传播与 Hook 错误日志 ([f757e28](https://github.com/jeffusion/bungee/commit/f757e28915642ecb3630545973a24348c52933c7))
+* **core:** 关闭派发前上游失效竞态并保护 Hook 异常透传 ([54acc1e](https://github.com/jeffusion/bungee/commit/54acc1e099a71769b93f16a4d24e98285d1ceac4))
+* **core:** 透传 WebSocket 请求日志主记录补齐路由与上游元数据 ([21ccc0b](https://github.com/jeffusion/bungee/commit/21ccc0b8fe467893e651f871b22f4efec5527396))
+* **token-metering:** 优化透传 WebSocket 计量并保留出站请求模型 ([482accf](https://github.com/jeffusion/bungee/commit/482accf33c50bba563b477d89c504c26a265f5bd))
+* **token-stats:** 无完整 token 用量的失败记录不提示配置价格 ([1fb2fa5](https://github.com/jeffusion/bungee/commit/1fb2fa5e3b4eab23aef69fd6776fd9963bf4baaa))
+
+
+### Features
+
+* **access:** enforce route-specific credentials and expose policy controls ([9e4f487](https://github.com/jeffusion/bungee/commit/9e4f48730dee778188c320131c6254991093b33c))
+* **agy-router:** 支持内置模型图标、自动匹配与自定义覆盖 ([95465d0](https://github.com/jeffusion/bungee/commit/95465d08d68b28cf9cd89f4c24c163a9b2f9f2ab))
+* **token-stats,core,token-metering:** 统一价格引用规则并完善自定义提供商与路由归因 ([e5d77aa](https://github.com/jeffusion/bungee/commit/e5d77aab01a3b1e36743c985e2dc67b605e98dd5))
+* **token-stats,models-dev,core:** 重构 Token 定价与统计，支持自定义与目录提供商规则及按 Key 统计 ([13d5ef4](https://github.com/jeffusion/bungee/commit/13d5ef494ba05ae915e104deb924ec692cb611b8))
+* **ui:** provide a shared empty state and design examples ([d9bd4fe](https://github.com/jeffusion/bungee/commit/d9bd4fe111fb2d6a98769a58101548fbaa2d04a8))
+* **ui:** 重构路由条件表达式编辑器并支持插件条件选择器 ([dcf4039](https://github.com/jeffusion/bungee/commit/dcf403907ed8dc367cf46cc38e7a276b2ec2d41d))
+
 ## [6.36.4](https://github.com/jeffusion/bungee/compare/v6.36.3...v6.36.4) (2026-12-24)
 
 
