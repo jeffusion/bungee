@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { buildTimeSeries, formatAxisTick, formatBucketRange, niceAxisMax, OTHER_MODEL } from '../../ui/labels';
+import { buildTimeSeries, formatAxisTick, formatBucketRange, hasPriceableUsage, niceAxisMax, OTHER_MODEL } from '../../ui/labels';
 import { groupByFromUrl, pricingQuickAddFromUrl, pricingQuickAddUrl, providerFilterOptions, rangeFromUrl, urlWithGroupBy, urlWithRange, urlWithoutPricingQuickAdd } from '../../ui/key-filter';
 
 test('cost series retains free prices, excludes unknown costs, and totals visible groups', () => {
@@ -47,4 +47,11 @@ test('axis ticks are integer-friendly and bucket ranges are concise', () => {
   expect(niceAxisMax(1.81, 'cost')).toBe(2);
   expect(formatAxisTick(1, 'cost', compact)).toBe('$1');
   expect(formatBucketRange(Date.UTC(2026, 11, 24, 0), Date.UTC(2026, 11, 24, 1), 'en-US', 'UTC')).toContain('12/24');
+});
+
+test('hasPriceableUsage distinguishes failed or partial rows from complete token counts', () => {
+  expect(hasPriceableUsage({ upstreamAttempts: 2, inputTokens: 0, outputTokens: 0, authorityBreakdown: { input: { none: 2 }, output: { none: 2 } } })).toBe(false);
+  expect(hasPriceableUsage({ upstreamAttempts: 1, officialInputTokens: 100, officialOutputTokens: 0, authorityBreakdown: { input: { official: 1 }, output: { none: 1 } } })).toBe(false);
+  expect(hasPriceableUsage({ upstreamAttempts: 1, officialInputTokens: 0, officialOutputTokens: 0, authorityBreakdown: { input: { official: 1 }, output: { official: 1 } } })).toBe(true);
+  expect(hasPriceableUsage({ upstreamAttempts: 1, officialInputTokens: 100, officialOutputTokens: 20, authorityBreakdown: { input: { official: 1 }, output: { official: 1 } } })).toBe(true);
 });

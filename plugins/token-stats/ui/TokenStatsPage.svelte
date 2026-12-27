@@ -24,7 +24,7 @@
   import { Input } from '$components/ui/input';
   import UsageTimeChart from './UsageTimeChart.svelte';
   import { getStatsResource } from './stats';
-  import { formatCacheInputPercentage, formatEstimatedUsd, formatTokenCount, modelTokenTotal, tokenComposition, usagePresentation, type TokenPageRange } from './labels';
+  import { formatCacheInputPercentage, formatEstimatedUsd, formatTokenCount, hasPriceableUsage, modelTokenTotal, tokenComposition, usagePresentation, type TokenPageRange } from './labels';
   import type { StatsState, StatsResource } from './stats-resource';
 
   let { pluginName = 'token-stats' }: { pluginName?: string } = $props();
@@ -126,10 +126,10 @@
   );
   const breakdownTag = $derived(breakdownData ? (search.trim() ? `${rows.length} / ${breakdownData.data.length}` : t('page.itemCount', { count: fullCount(breakdownData.data.length) })) : '');
   const providerFilterTarget = (row: NonNullable<StatsState['data']>['data'][number]) => row.pricingProvider || UNASSIGNED_PROVIDER_ID;
-  const canConfigurePrice = (row: NonNullable<StatsState['data']>['data'][number]) => displayedGroup === 'model' && row.estimatedCostUsd == null && row.dimension !== 'unknown' && (!row.pricingProvider?.startsWith('custom:') || !providerMetaMap.get(row.pricingProvider)?.missing);
+  const canConfigurePrice = (row: NonNullable<StatsState['data']>['data'][number]) => displayedGroup === 'model' && row.estimatedCostUsd == null && hasPriceableUsage(row) && row.dimension !== 'unknown' && (!row.pricingProvider?.startsWith('custom:') || !providerMetaMap.get(row.pricingProvider)?.missing);
   const costDetail = $derived.by(() => {
     if (!breakdownData?.data.length) return '—';
-    const unpricedCount = breakdownData.data.filter(row => row.estimatedCostUsd == null).length;
+    const unpricedCount = breakdownData.data.filter(row => row.estimatedCostUsd == null && hasPriceableUsage(row)).length;
     if (unpricedCount) return t(displayedGroup === 'model' ? 'page.kpi.unpricedModels' : displayedGroup === 'provider' ? 'page.kpi.unpricedProviders' : 'page.kpi.unpricedKeys', { value: fullCount(unpricedCount) });
     return breakdownData.estimatedCostUsd == null ? '—' : t(displayedGroup === 'model' ? 'page.kpi.allPriced' : displayedGroup === 'provider' ? 'page.kpi.allProvidersPriced' : 'page.kpi.allKeysPriced');
   });
