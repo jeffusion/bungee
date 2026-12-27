@@ -11,16 +11,13 @@ import type { ModelsDevCatalogService, ModelsDevModelMatch } from '../../models-
 // The control artifact needs only authority names, not the worker conversion runtime.
 const TOKEN_ACCOUNTING_AUTHORITIES = ['official', 'local', 'heuristic', 'partial', 'none'] as const satisfies readonly CanonicalTokenAccountingEventV2['inputAuthority'][];
 import { SQLiteTokenStatsMetering } from './storage';
+import { resolveStoredProviderModelPricing, resolveUnassignedModelPricing } from './pricing';
 import { TOKEN_STATS_RANGES, TOKEN_STATS_RETENTION_MS } from '@jeffusion/bungee-core/plugin';
 import {
   PRICE_MODEL_MAPPINGS_KEY,
   PRICING_PROVIDERS_KEY,
   parsePriceModelMappings,
   parsePricingProviders,
-  customMappingToMatch,
-  priceMappingKey,
-  parseStoredPricingProvider,
-  toCatalogPricingProviderId,
   type PriceModelMapping,
   type PricingProvider,
 } from './model-mappings';
@@ -263,30 +260,20 @@ export class TokenStatsRepository {
     let input: Parameters<SQLiteTokenStatsMetering['queryWindowSnapshot']>[0] = window;
     if (this.metering.queryPricingModels) {
       const mappings = await this.mappings().catch(() => undefined);
-      if (mappings && (catalog || mappings.some(mapping => mapping.kind === 'custom'))) {
-        const pricingModels = await this.metering.queryPricingModels(window);
-        const entries = 'entries' in pricingModels && Array.isArray(pricingModels.entries)
-          ? pricingModels.entries
-          : pricingModels.models.map(model => ({ model, pricingProvider: null }));
-        const byKey = new Map(mappings.map(mapping => [priceMappingKey(mapping), mapping]));
-        const prices: Array<[string, string | null, ModelsDevModelMatch]> = [];
-        for (const entry of entries) {
-          const parsedProvider = parseStoredPricingProvider(entry.pricingProvider);
-          const lookup = (pricingProvider?: string) => byKey.get(priceMappingKey({ pricingProvider, source: entry.model }));
-          const scoped = parsedProvider.kind === 'unassigned' ? undefined : lookup(parsedProvider.stored);
-          let mapped = scoped ?? (parsedProvider.kind === 'custom' ? undefined : lookup());
-          let price: ModelsDevModelMatch | null = null;
-          if (!mapped && parsedProvider.kind !== 'custom' && catalog) {
-            price = catalog.resolveModel(parsedProvider.kind === 'catalog'
-              ? { model: entry.model, pricingProvider: parsedProvider.id, mode: 'estimate' }
-              : { model: entry.model, mode: 'estimate' });
-            if (price && parsedProvider.kind === 'unassigned') mapped = lookup(toCatalogPricingProviderId(price.provider));
-          }
-          if (mapped?.kind === 'custom') price = customMappingToMatch(mapped);
-          else if (mapped?.kind === 'catalog') price = catalog?.resolveModel({ model: mapped.model, pricingProvider: mapped.provider }) ?? null;
-          if (price !== null) prices.push([entry.model, entry.pricingProvider, price]);
+      if (mappings && (catalog || mappings.length > 0)) {
+        const { entries, unassignedModels, throughRow } = await this.metering.queryPricingModels(window);
+        const unassigned = new Map(unassignedModels.map(model => [model, resolveUnassignedModelPricing(catalog ?? null, model, mappings)]));
+        const reclassifiedProviders: Array<[string, string]> = [];
+        for (const [model, result] of unassigned) {
+          if (result.pricingProvider !== null) reclassifiedProviders.push([model, result.pricingProvider]);
         }
-        input = { ...window, pricing: { throughRow: pricingModels.throughRow, prices } };
+        const prices: Array<[string, string | null, ModelsDevModelMatch]> = [];
+        for (const { model, pricingProvider } of entries) {
+          const price = pricingProvider === null ? unassigned.get(model)?.match
+            : resolveStoredProviderModelPricing(catalog ?? null, pricingProvider, model, mappings);
+          if (price) prices.push([model, pricingProvider, price]);
+        }
+        input = { ...window, pricing: { throughRow, prices, reclassifiedProviders } };
       }
     }
     const snapshot = await this.metering.queryWindowSnapshot(input);
@@ -338,7 +325,7 @@ export class TokenStatsRepository {
     throw new TokenStatsRepositoryError('token-stats client models capability is required');
   }
 
-  async listPricingProviders(): Promise<{ providers: string[]; hasUnassigned: boolean }> {
+  async listPricingProviders(): ReturnType<NonNullable<TokenStatsMeteringStorage['listPricingProviders']>> {
     if (this.metering.listPricingProviders) return this.metering.listPricingProviders();
     throw new TokenStatsRepositoryError('token-stats pricing providers capability is required');
   }

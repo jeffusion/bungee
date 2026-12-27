@@ -29,10 +29,12 @@ const EMPTY_METRICS: Record<TokenStatsMetricName, number> = Object.fromEntries(
 type WindowQuery = Parameters<TokenStatsMeteringStorage['queryWindowSnapshot']>[0];
 type QueryPricing = {
   throughRow: number;
+  reclassifiedProviders?: readonly (readonly [string, string])[];
   prices: readonly (readonly [string, string | null, ModelsDevModelMatch])[];
 };
 type UnpricedUsage = Pick<TokenStatsAttempt, 'model' | 'key_id' | 'pricing_provider' | 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens'> & {
   bucketStartMs: number | null;
+  effective_pricing_provider?: string | null;
 };
 const UNATTRIBUTED_KEY_ID = '__unattributed__';
 
@@ -99,38 +101,45 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
     }
   }
 
-  async queryPricingModels(input: WindowQuery): Promise<{ models: string[]; entries: Array<{ model: string; pricingProvider: string | null }>; throughRow: number }> {
+  async queryPricingModels(input: WindowQuery): Promise<{ models: string[]; entries: Array<{ model: string; pricingProvider: string | null }>; throughRow: number; unassignedModels: string[] }> {
     const window = queryBounds(input);
     return this.observation.withDatabase((db) => db.transaction(() => {
       // Do not include newly inserted rows between the model lookup and the priced query.
       const { throughRow } = db.query<{ throughRow: number }, []>(
         'SELECT COALESCE(MAX(rowid), 0) AS throughRow FROM token_stats_attempts',
       ).get()!;
-      const { index, where, params } = attemptWindow({ ...window, throughRow });
+      const { index, where, params } = attemptWindow({ ...window, pricingProvider: undefined, throughRow });
       const rows = db.query<{ model: string; pricing_provider: string | null }, (number | string)[]>(`
         SELECT DISTINCT model, pricing_provider FROM token_stats_attempts INDEXED BY ${index}
         WHERE ${where} AND ${PRICEABLE_USAGE}
       `).all(...params);
       const entries = rows.map(row => ({ model: row.model, pricingProvider: row.pricing_provider ?? null }));
       const models = [...new Set(entries.map(entry => entry.model))];
-      return { models, entries, throughRow };
+      const unassignedModels = db.query<{ model: string }, (number | string)[]>(`
+        SELECT DISTINCT model FROM token_stats_attempts INDEXED BY ${index}
+        WHERE ${where} AND pricing_provider IS NULL AND cost_usd IS NULL AND model <> 'unknown'
+      `).all(...params).map(row => row.model);
+      return { models, entries, throughRow, unassignedModels };
     }).deferred());
   }
 
-  async listPricingProviders(): Promise<{ providers: string[]; hasUnassigned: boolean }> {
+  async listPricingProviders(): Promise<{ providers: string[]; hasUnassigned: boolean; settledUnassigned: boolean; unassignedModels: string[] }> {
     const since = Date.now() - TOKEN_STATS_RETENTION_MS;
-    return this.observation.withDatabase((db) => {
-      const rows = db.query<{ pricing_provider: string | null }, [number]>(
-        'SELECT DISTINCT pricing_provider FROM token_stats_attempts WHERE finished_at_ms >= ? ORDER BY pricing_provider ASC',
-      ).all(since);
-      let hasUnassigned = false;
-      const providers: string[] = [];
-      for (const row of rows) {
-        if (row.pricing_provider === null) hasUnassigned = true;
-        else providers.push(row.pricing_provider);
-      }
-      return { providers, hasUnassigned };
-    });
+    return this.observation.withDatabase((db) => db.transaction(() => {
+      const providers = db.query<{ pricing_provider: string }, [number]>(`
+        SELECT DISTINCT pricing_provider FROM token_stats_attempts
+        WHERE finished_at_ms >= ? AND pricing_provider IS NOT NULL ORDER BY pricing_provider ASC
+      `).all(since).map(row => row.pricing_provider);
+      const settledUnassigned = db.query(`
+        SELECT 1 FROM token_stats_attempts WHERE finished_at_ms >= ? AND pricing_provider IS NULL
+          AND (cost_usd IS NOT NULL OR model = 'unknown') LIMIT 1
+      `).get(since) !== null;
+      const unassignedModels = db.query<{ model: string }, [number]>(`
+        SELECT DISTINCT model FROM token_stats_attempts WHERE finished_at_ms >= ? AND pricing_provider IS NULL
+          AND cost_usd IS NULL AND model <> 'unknown'
+      `).all(since).map(row => row.model);
+      return { providers, settledUnassigned, unassignedModels, hasUnassigned: settledUnassigned || unassignedModels.length > 0 };
+    }).deferred());
   }
 
   async queryWindowSnapshot(input: WindowQuery & { pricing?: QueryPricing }): Promise<{
@@ -146,7 +155,7 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
     const providerTime = input.groupBy === 'provider-time';
     const keyTime = input.groupBy === 'key-time';
     const pricing = input.pricing;
-    const { sql, params, missingSql } = buildTokenStatsWindowSnapshotQuery({ ...window, throughRow: pricing?.throughRow });
+    const { sql, params, missingSql } = buildTokenStatsWindowSnapshotQuery({ ...window, throughRow: pricing?.throughRow, reclassifiedProviders: pricing?.reclassifiedProviders });
     return this.observation.withDatabase((db) => {
       const read = () => {
         const rows = db.query<Record<string, number | string | null>, (number | string)[]>(sql).all(...params);
@@ -172,13 +181,14 @@ export class SQLiteTokenStatsMetering implements TokenStatsMeteringStorage {
           if (nano === null) continue;
           const cost = nano / 1e9;
           total = (total ?? 0) + cost;
+          const effectiveProvider = row.effective_pricing_provider === undefined ? row.pricing_provider : row.effective_pricing_provider;
           const groupKey = input.groupBy === 'provider'
-            ? JSON.stringify([row.pricing_provider ?? UNASSIGNED_PRICING_PROVIDER, null])
+            ? JSON.stringify([effectiveProvider ?? UNASSIGNED_PRICING_PROVIDER, null])
             : input.groupBy === 'key'
               ? JSON.stringify([row.key_id ?? UNATTRIBUTED_KEY_ID, null])
             : input.groupBy === 'model'
-              ? JSON.stringify([row.model, row.pricing_provider ?? null, null])
-              : JSON.stringify([providerTime ? row.pricing_provider ?? UNASSIGNED_PRICING_PROVIDER : keyTime ? row.key_id ?? UNATTRIBUTED_KEY_ID : row.model, null, row.bucketStartMs]);
+              ? JSON.stringify([row.model, effectiveProvider ?? null, null])
+              : JSON.stringify([providerTime ? effectiveProvider ?? UNASSIGNED_PRICING_PROVIDER : keyTime ? row.key_id ?? UNATTRIBUTED_KEY_ID : row.model, null, row.bucketStartMs]);
           byGroup.set(groupKey, (byGroup.get(groupKey) ?? 0) + cost);
         }
         for (const row of rows) {
@@ -295,6 +305,7 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
   keyId?: string;
   pricingProvider?: string;
   throughRow?: number;
+  reclassifiedProviders?: QueryPricing['reclassifiedProviders'];
 }): { sql: string; missingSql: string; params: (number | string)[] } {
   const metrics = (alias: string) => `
     COALESCE(SUM(CASE WHEN ${alias}.input_source = 'usage' THEN ${alias}.input_tokens ELSE 0 END), 0) AS officialInputTokens,
@@ -316,7 +327,6 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
     SUM(${alias}.output_source = 'usage') AS outputAuthorityOfficial,
     0 AS outputAuthorityLocal, SUM(${alias}.output_source = 'estimated') AS outputAuthorityHeuristic,
     SUM(${alias}.output_source = 'partial') AS outputAuthorityPartial, SUM(${alias}.output_source = 'unknown') AS outputAuthorityNone`;
-  const window = tokenStatsWindow(input.range, input.asOfMs, input.timeZone);
   const timeGrouped = input.groupBy === 'time' || input.groupBy === 'provider-time' || input.groupBy === 'key-time';
   if (timeGrouped && (!Number.isSafeInteger(input.bucketMs) || input.bucketMs! <= 0)) {
     throw new Error('invalid token-stats bucketMs');
@@ -325,7 +335,36 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
     || input.bucketStarts.some((start, i, starts) => !Number.isSafeInteger(start) || start < 0 || i > 0 && start <= starts[i - 1]!))) {
     throw new Error('invalid token-stats bucketStarts');
   }
-  const { index, where, params } = attemptWindow(input);
+  const reclassified = input.reclassifiedProviders;
+  const dynamic = !!reclassified?.length;
+  const { index, where, params } = attemptWindow(dynamic ? { ...input, pricingProvider: undefined } : input);
+  let withReclassified = '';
+  let join = '';
+  let scanWhere = where;
+  let effective = 'attempt.pricing_provider';
+  if (dynamic) {
+    const seen = new Set<string>();
+    for (const pair of reclassified!) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || !pair[0] || seen.has(pair[0])
+        || typeof pair[1] !== 'string' || !/^catalog:.{1,128}$/u.test(pair[1])) throw new Error('invalid token-stats reclassification');
+      seen.add(pair[0]);
+    }
+    withReclassified = `reclassified(source_model, provider) AS MATERIALIZED (
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+    )`;
+    join = `LEFT JOIN reclassified ON attempt.pricing_provider IS NULL AND attempt.cost_usd IS NULL AND reclassified.source_model = attempt.model`;
+    effective = `CASE WHEN attempt.pricing_provider IS NULL AND attempt.cost_usd IS NULL
+      THEN reclassified.provider ELSE attempt.pricing_provider END`;
+    params.unshift(JSON.stringify(reclassified));
+    const filter = input.pricingProvider;
+    if (filter !== undefined) {
+      if (typeof filter !== 'string' || !filter || filter.length > 160) throw new Error('invalid token-stats pricingProvider');
+      scanWhere += filter === UNASSIGNED_PRICING_PROVIDER ? ` AND (${effective}) IS NULL` : ` AND (${effective}) = ?`;
+      if (filter !== UNASSIGNED_PRICING_PROVIDER) params.push(filter);
+    }
+  }
+  const providerColumn = dynamic ? 'attempt.effective_pricing_provider' : 'attempt.pricing_provider';
+  const scan = `FROM token_stats_attempts AS attempt INDEXED BY ${index} ${join} WHERE ${scanWhere}`;
   const origin = input.bucketStarts?.[0] ?? 0;
   const uniform = !input.bucketStarts || input.bucketStarts.every((start, i) => start === origin + i * input.bucketMs!);
   const bucketStart = !timeGrouped ? 'NULL' : uniform
@@ -333,12 +372,12 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
     : `CASE ${[...input.bucketStarts!].reverse().map(start => `WHEN attempt.finished_at_ms >= ${start} THEN ${start}`).join(' ')} END`;
   const providerTime = input.groupBy === 'provider-time';
   const keyTime = input.groupBy === 'key-time';
-  const providerDimension = `COALESCE(attempt.pricing_provider, '${UNASSIGNED_PRICING_PROVIDER}')`;
+  const providerDimension = `COALESCE(${providerColumn}, '${UNASSIGNED_PRICING_PROVIDER}')`;
   const grouped = input.groupBy === 'provider'
     ? `
     UNION ALL
-    SELECT 'data' AS kind, ${providerDimension} AS dimension, attempt.pricing_provider AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
-    FROM window_rows AS attempt GROUP BY attempt.pricing_provider`
+    SELECT 'data' AS kind, ${providerDimension} AS dimension, ${providerColumn} AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY ${providerColumn}`
     : input.groupBy === 'key'
       ? `
     UNION ALL
@@ -347,17 +386,16 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
     : input.groupBy === 'model'
       ? `
     UNION ALL
-    SELECT 'data' AS kind, attempt.model AS dimension, attempt.pricing_provider AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
-    FROM window_rows AS attempt GROUP BY attempt.model, attempt.pricing_provider`
+    SELECT 'data' AS kind, attempt.model AS dimension, ${providerColumn} AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY attempt.model, ${providerColumn}`
       : `
     UNION ALL
-    SELECT 'data' AS kind, ${providerTime ? providerDimension : keyTime ? `COALESCE(attempt.key_id, '${UNATTRIBUTED_KEY_ID}')` : 'attempt.model'} AS dimension, ${providerTime ? 'attempt.pricing_provider' : 'NULL'} AS pricingProvider, ${bucketStart} AS bucketStartMs, ${metrics('attempt')}, 0 AS present
-    FROM window_rows AS attempt GROUP BY ${providerTime ? 'attempt.pricing_provider' : keyTime ? 'attempt.key_id' : 'attempt.model'}, bucketStartMs`;
+    SELECT 'data' AS kind, ${providerTime ? providerDimension : keyTime ? `COALESCE(attempt.key_id, '${UNATTRIBUTED_KEY_ID}')` : 'attempt.model'} AS dimension, ${providerTime ? providerColumn : 'NULL'} AS pricingProvider, ${bucketStart} AS bucketStartMs, ${metrics('attempt')}, 0 AS present
+    FROM window_rows AS attempt GROUP BY ${providerTime ? providerColumn : keyTime ? 'attempt.key_id' : 'attempt.model'}, bucketStartMs`;
   return {
     sql: `
-      WITH window_rows AS MATERIALIZED (
-        SELECT * FROM token_stats_attempts INDEXED BY ${index}
-        WHERE ${where}
+      WITH ${dynamic ? `${withReclassified},` : ''} window_rows AS MATERIALIZED (
+        SELECT attempt.*${dynamic ? `, ${effective} AS effective_pricing_provider` : ''} ${scan}
       )
       SELECT 'all' AS kind, 'all' AS dimension, NULL AS pricingProvider, NULL AS bucketStartMs, ${metrics('attempt')}, (COUNT(*) > 0) AS present
       FROM window_rows AS attempt
@@ -365,9 +403,10 @@ export function buildTokenStatsWindowSnapshotQuery(input: {
       ORDER BY kind, bucketStartMs, dimension, pricingProvider
     `,
     missingSql: `
+      ${dynamic ? `WITH ${withReclassified}` : ''}
       SELECT model, key_id, pricing_provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, ${bucketStart} AS bucketStartMs
-      FROM token_stats_attempts AS attempt INDEXED BY ${index}
-      WHERE ${where} AND ${PRICEABLE_USAGE} AND model IN (SELECT value FROM json_each(?))
+        ${dynamic ? `, ${effective} AS effective_pricing_provider` : ''}
+      ${scan} AND ${PRICEABLE_USAGE} AND model IN (SELECT value FROM json_each(?))
     `,
     params,
   };

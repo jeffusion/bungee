@@ -4,7 +4,9 @@ import type { ModelsDevContextTier, ModelsDevModelMatch } from '../../models-dev
 export interface PriceRates { input: number; output: number; cacheRead: number | null; cacheWrite: number | null; tiered?: boolean; contextTiers?: readonly ModelsDevContextTier[] }
 export interface CatalogPriceModelMapping { source: string; pricingProvider?: string; kind: 'catalog'; provider: string; model: string }
 export interface CustomPriceModelMapping { source: string; pricingProvider?: string; kind: 'custom'; input: number; output: number; cacheRead: number | null; cacheWrite: number | null }
-export type PriceModelMapping = CatalogPriceModelMapping | CustomPriceModelMapping;
+export interface RulePriceModelMapping { source: string; pricingProvider?: string; kind: 'rule'; targetProvider?: string; targetModel: string }
+export type PriceModelMapping = CatalogPriceModelMapping | CustomPriceModelMapping | RulePriceModelMapping;
+export type ReferencePriceModelMapping = CatalogPriceModelMapping | RulePriceModelMapping;
 export type PriceModelMappingView = PriceModelMapping & { resolved: PriceRates | null };
 export interface PriceModelOption { provider: string; providerName: string; model: string; name: string; price?: PriceRates | null }
 
@@ -108,10 +110,7 @@ export function parsePricingProviders(value: unknown): PricingProvider[] {
   if (!Array.isArray(value) || value.length > MAX_PRICING_PROVIDERS) throw new Error('invalid_input');
   const ids = new Set<string>();
   const claimed: Record<typeof VALID_MATCH_KEYS[number], Set<string>> = {
-    endpoints: new Set(),
-    services: new Set(),
-    routes: new Set(),
-    hosts: new Set(),
+    endpoints: new Set(), services: new Set(), routes: new Set(), hosts: new Set(),
   };
   return value.map(item => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid_input');
@@ -129,17 +128,13 @@ export function parsePricingProviders(value: unknown): PricingProvider[] {
     const routes = parseMatchList(rawMatch.routes, value => validateText(value, 128));
     const hosts = parseMatchList(rawMatch.hosts, value => normalizePricingHost(value as string));
     const match: PricingProviderMatch = {
-      ...(endpoints ? { endpoints } : {}),
-      ...(services ? { services } : {}),
-      ...(routes ? { routes } : {}),
-      ...(hosts ? { hosts } : {}),
+      ...(endpoints ? { endpoints } : {}), ...(services ? { services } : {}),
+      ...(routes ? { routes } : {}), ...(hosts ? { hosts } : {}),
     };
     if (!endpoints && !services && !routes && !hosts) throw new Error('invalid_input');
-    for (const key of VALID_MATCH_KEYS) {
-      for (const target of match[key] ?? []) {
-        if (claimed[key].has(target)) throw new Error('invalid_input');
-        claimed[key].add(target);
-      }
+    for (const key of VALID_MATCH_KEYS) for (const target of match[key] ?? []) {
+      if (claimed[key].has(target)) throw new Error('invalid_input');
+      claimed[key].add(target);
     }
     return { id, name, match };
   });
@@ -149,18 +144,36 @@ export function priceMappingKey(mapping: Pick<PriceModelMapping, 'source' | 'pri
   return `${mapping.pricingProvider ?? ''}\0${mapping.source}`;
 }
 
+export function isReferencePriceModelMapping(mapping: PriceModelMapping): mapping is ReferencePriceModelMapping {
+  return mapping.kind !== 'custom';
+}
+
+export function referenceTargetOf(mapping: ReferencePriceModelMapping): { targetProvider: string | undefined; targetModel: string } {
+  return mapping.kind === 'catalog'
+    ? { targetProvider: toCatalogPricingProviderId(mapping.provider), targetModel: mapping.model }
+    : { targetProvider: mapping.targetProvider, targetModel: mapping.targetModel };
+}
+
+export function referenceTargetKey(mapping: ReferencePriceModelMapping): string {
+  const target = referenceTargetOf(mapping);
+  return priceMappingKey({ pricingProvider: target.targetProvider, source: target.targetModel });
+}
+
 export function customMappingToMatch(mapping: CustomPriceModelMapping): ModelsDevModelMatch {
-  return Object.freeze({ provider: mapping.pricingProvider ?? 'custom',
-    model: mapping.source, input: mapping.input, output: mapping.output,
+  return Object.freeze({ provider: mapping.pricingProvider ?? 'custom', model: mapping.source, input: mapping.input, output: mapping.output,
     cacheRead: mapping.cacheRead, cacheWrite: mapping.cacheWrite, tiered: false, contextTiers: Object.freeze([]) });
 }
 
 export function isUnchangedPriceModelMapping(mapping: PriceModelMapping, existing: readonly PriceModelMapping[]): boolean {
-  return existing.some(item => (item.pricingProvider ?? null) === (mapping.pricingProvider ?? null)
-    && item.source === mapping.source && item.kind === mapping.kind && (mapping.kind === 'catalog'
-      ? item.kind === 'catalog' && item.provider === mapping.provider && item.model === mapping.model
-      : item.kind === 'custom' && item.input === mapping.input && item.output === mapping.output
-        && item.cacheRead === mapping.cacheRead && item.cacheWrite === mapping.cacheWrite));
+  return existing.some(item => {
+    if (priceMappingKey(item) !== priceMappingKey(mapping)) return false;
+    switch (mapping.kind) {
+      case 'catalog': return item.kind === 'catalog' && item.provider === mapping.provider && item.model === mapping.model;
+      case 'custom': return item.kind === 'custom' && item.input === mapping.input && item.output === mapping.output
+        && item.cacheRead === mapping.cacheRead && item.cacheWrite === mapping.cacheWrite;
+      case 'rule': return item.kind === 'rule' && referenceTargetKey(item) === referenceTargetKey(mapping);
+    }
+  });
 }
 
 export function parsePriceModelMappings(value: unknown): PriceModelMapping[] {
@@ -177,7 +190,18 @@ export function parsePriceModelMappings(value: unknown): PriceModelMapping[] {
     const providerField = pricingProvider === undefined ? {} : { pricingProvider };
     if (row.kind === 'catalog') {
       if (Object.keys(row).some(key => !['source', 'pricingProvider', 'kind', 'provider', 'model'].includes(key))) throw new Error('invalid_input');
-      return { source, ...providerField, kind: 'catalog', provider: validateText(row.provider, 128), model: validateText(row.model, 256) };
+      const provider = validateText(row.provider, 128);
+      const model = validateText(row.model, 256);
+      if (pricingProvider === toCatalogPricingProviderId(provider) && model === source) throw new Error('invalid_input');
+      return { source, ...providerField, kind: 'catalog', provider, model };
+    }
+    if (row.kind === 'rule') {
+      if (Object.keys(row).some(key => !['source', 'pricingProvider', 'kind', 'targetProvider', 'targetModel'].includes(key))) throw new Error('invalid_input');
+      const targetProvider = row.targetProvider === undefined ? undefined : validateRulePricingProvider(row.targetProvider);
+      if (targetProvider?.startsWith(CATALOG_PRICING_PROVIDER_PREFIX)) throw new Error('invalid_input');
+      const targetModel = validateText(row.targetModel, 256);
+      if (targetProvider === pricingProvider && targetModel === source) throw new Error('invalid_input');
+      return { source, ...providerField, kind: 'rule', ...(targetProvider === undefined ? {} : { targetProvider }), targetModel };
     }
     if (row.kind === 'custom') {
       if (Object.keys(row).some(key => !['source', 'pricingProvider', 'kind', 'input', 'output', 'cacheRead', 'cacheWrite'].includes(key))) throw new Error('invalid_input');

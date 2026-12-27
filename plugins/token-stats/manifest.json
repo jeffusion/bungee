@@ -88,42 +88,54 @@
       },
       {
         "path": "/pricing/models",
-        "methods": ["GET"],
+        "methods": [
+          "GET"
+        ],
         "capability": "config.read",
         "handler": "getPricingModels",
         "execution": "control"
       },
       {
         "path": "/pricing/providers",
-        "methods": ["GET"],
+        "methods": [
+          "GET"
+        ],
         "capability": "config.read",
         "handler": "getPricingProviders",
         "execution": "control"
       },
       {
         "path": "/pricing/providers",
-        "methods": ["PUT"],
+        "methods": [
+          "PUT"
+        ],
         "capability": "config.write",
         "handler": "configurePricingProviders",
         "execution": "control"
       },
       {
         "path": "/pricing/mappings",
-        "methods": ["GET"],
+        "methods": [
+          "GET"
+        ],
         "capability": "config.read",
         "handler": "getPricingMappings",
         "execution": "control"
       },
       {
         "path": "/pricing/mappings",
-        "methods": ["PUT"],
+        "methods": [
+          "PUT"
+        ],
         "capability": "config.write",
         "handler": "configurePricingMappings",
         "execution": "control"
       },
       {
         "path": "/providers",
-        "methods": ["GET"],
+        "methods": [
+          "GET"
+        ],
         "capability": "logs.read",
         "handler": "getStatsProviders",
         "execution": "control"
@@ -172,7 +184,9 @@
       "settings.customPriceUnit": "USD per 1M tokens",
       "settings.tieredPricing": "Context tiers apply. See the catalog table for thresholds.",
       "settings.effectivePrice": "Effective rates",
-      "settings.catalogMapping": "Catalog price",
+      "settings.ruleReferencedCannotChain": "Other rules reference this rule’s price, so it cannot link to another price.",
+      "settings.removeReferencedRuleDescription": "Remove this model’s pricing rule? {count} referencing rules will become unpriced.",
+      "settings.removeProviderWithRefsDescription": "Remove this provider and its {count} pricing rules? {refs} references in other scopes will become unpriced.",
       "settings.customPrice": "Custom rates",
       "settings.pricingMode": "Pricing method",
       "settings.ruleDialogDescription": "Choose a provider scope and a pricing method for an exact, case-sensitive model ID.",
@@ -233,13 +247,13 @@
       "settings.error": "Operation failed. Please try again.",
       "settings.history": "Recorded costs are unchanged. Reports estimate missing costs with current rules or catalog prices without writing them back. The provider invoice is authoritative.",
       "settings.mappingsTitle": "Model pricing rules",
-      "settings.mappingsDescription": "Catalog provider rules take priority over global rules and automatic catalog prices. Custom providers use only their own rules.",
+      "settings.mappingsDescription": "Catalog provider rules take priority over global rules and automatic catalog prices. Custom providers use only their own rules, which can explicitly reference another scope’s price.",
       "settings.mappingsNoCatalog": "Catalog data could not be loaded. Custom pricing remains available.",
       "settings.modelsError": "Unable to load pricing models.",
       "settings.mappingSource": "Client model ID",
       "settings.mappingSourcePlaceholder": "e.g. deepseek-ai/deepseek-v4-flash",
-      "settings.mappingProvider": "Pricing provider",
-      "settings.mappingTarget": "Catalog model",
+      "settings.mappingProvider": "Source provider",
+      "settings.mappingTarget": "Reference model",
       "settings.mappingSearch": "Search model ID or name",
       "settings.modelSearchRetry": "Retry search",
       "settings.mappingUseCustom": "Use custom ID:",
@@ -248,8 +262,8 @@
       "settings.mappingAdd": "Add rule",
       "settings.mappingRetry": "Reload rules",
       "settings.mappingsSaved": "Pricing rules saved",
-      "settings.mappingsInvalid": "Enter a valid model ID and select a priced catalog model when using catalog pricing.",
-      "settings.mappingUnavailable": "Target is no longer in the price catalog. Its cost is unknown; select another model or remove this alias.",
+      "settings.mappingsInvalid": "Enter a valid model ID and select an available price when linking.",
+      "settings.mappingUnavailable": "Referenced price is unavailable. Cost is unknown; select another model or remove this rule.",
       "widgets.overview.title": "Token Overview",
       "widgets.time.title": "Token Trend",
       "page.title": "Token Statistics",
@@ -368,7 +382,10 @@
       "page.sortLabel": "Sort",
       "page.clearSearch": "Clear search",
       "page.itemCount": "{count} items",
-      "page.costBarLegend": "Cost share"
+      "page.costBarLegend": "Cost share",
+      "settings.referenceMapping": "Existing price",
+      "settings.customProviderTag": "Custom",
+      "settings.removeReferencedCatalogRuleDescription": "Remove this model’s pricing rule? {count} referencing rules will fall back to the catalog price if available, or become unpriced."
     },
     "zh-CN": {
       "settings.removeRuleDescription": "移除此模型的定价规则？后续可使用较低优先级的价格；自定义提供商不回退。",
@@ -391,7 +408,9 @@
       "settings.customPriceUnit": "美元 / 百万 Token",
       "settings.tieredPricing": "此模型采用上下文阶梯价，阈值见目录价格表。",
       "settings.effectivePrice": "生效单价",
-      "settings.catalogMapping": "关联目录价格",
+      "settings.ruleReferencedCannotChain": "已有其他规则引用此规则的价格，不能改为关联已有价格。",
+      "settings.removeReferencedRuleDescription": "移除此模型的定价规则？有 {count} 条规则引用了它的价格，移除后这些规则的费用将变为未知。",
+      "settings.removeProviderWithRefsDescription": "删除此提供商及其名下 {count} 条定价规则？其他作用域中有 {refs} 条引用将无法计价。",
       "settings.customPrice": "自定义单价",
       "settings.pricingMode": "定价方式",
       "settings.ruleDialogDescription": "为指定模型 ID 选择所属提供商与定价方式。模型 ID 区分大小写。",
@@ -452,13 +471,13 @@
       "settings.error": "操作失败，请稍后重试",
       "settings.history": "已记录的费用不变；统计查询使用当前规则或目录价格估算缺失费用，不写回历史记录。实际费用以提供商账单为准。",
       "settings.mappingsTitle": "模型定价规则",
-      "settings.mappingsDescription": "目录提供商规则优先于全局默认规则和目录自动价；自定义提供商只使用本组规则。",
+      "settings.mappingsDescription": "目录提供商规则优先于全局默认规则和目录自动价；自定义提供商仅匹配本组规则，但可显式引用其他作用域的价格。",
       "settings.mappingsNoCatalog": "无法加载目录数据，自定义定价仍然可用。",
       "settings.modelsError": "价格模型列表加载失败。",
       "settings.mappingSource": "客户端模型 ID",
       "settings.mappingSourcePlaceholder": "例如 deepseek-ai/deepseek-v4-flash",
-      "settings.mappingProvider": "价格提供商",
-      "settings.mappingTarget": "价格表模型",
+      "settings.mappingProvider": "来源提供商",
+      "settings.mappingTarget": "参考模型",
       "settings.mappingSearch": "搜索模型 ID 或名称",
       "settings.modelSearchRetry": "重试搜索",
       "settings.mappingUseCustom": "使用自定义标识：",
@@ -467,8 +486,8 @@
       "settings.mappingAdd": "新增规则",
       "settings.mappingRetry": "重新加载规则",
       "settings.mappingsSaved": "定价规则已保存",
-      "settings.mappingsInvalid": "请输入有效的模型 ID。关联目录时请选择有价格的目录模型。",
-      "settings.mappingUnavailable": "目标模型已不在价格目录中，费用将显示未知；请选择其他模型或移除此映射。",
+      "settings.mappingsInvalid": "请输入有效的模型 ID，并为关联规则选择可用的价格。",
+      "settings.mappingUnavailable": "引用的价格目标已不存在或不可用，费用将显示未知；请重新选择目标或移除此规则。",
       "widgets.overview.title": "Token 概览",
       "widgets.time.title": "Token 趋势",
       "page.title": "Token统计",
@@ -587,7 +606,10 @@
       "page.sortLabel": "排序",
       "page.clearSearch": "清除搜索",
       "page.itemCount": "{count} 项",
-      "page.costBarLegend": "费用占比"
+      "page.costBarLegend": "费用占比",
+      "settings.referenceMapping": "关联已有价格",
+      "settings.customProviderTag": "自定义",
+      "settings.removeReferencedCatalogRuleDescription": "移除此模型的定价规则？有 {count} 条规则引用了它的价格，移除后将改用目录价（若无目录价则费用未知）。"
     }
   },
   "builtin": true,

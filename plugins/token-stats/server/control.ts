@@ -19,10 +19,13 @@ import {
 } from './repository';
 import { TOKEN_STATS_RANGES, logger } from '@jeffusion/bungee-core/plugin';
 import { SQLiteTokenStatsMetering } from './storage';
+import { resolvePriceMappingMatch, resolveUnassignedModelPricing } from './pricing';
 import {
   CATALOG_PRICING_PROVIDER_PREFIX,
   CUSTOM_PRICING_PROVIDER_PREFIX,
-  customMappingToMatch,
+  priceMappingKey,
+  isReferencePriceModelMapping,
+  referenceTargetKey,
   parsePriceModelMappings,
   parsePricingProviders,
   isUnchangedPriceModelMapping,
@@ -32,6 +35,7 @@ import {
   type PriceModelOption,
   type PriceModelMapping,
   type PriceModelMappingView,
+  type CatalogPriceModelMapping,
   type PriceRates,
   type PricingProvider,
 } from './model-mappings';
@@ -182,11 +186,7 @@ class TokenStatsControl implements PluginControl {
   }
 
   private resolveMappingViews(mappings: readonly PriceModelMapping[], catalog: ModelsDevCatalogService | null): PriceModelMappingView[] {
-    return mappings.map(mapping => {
-      const resolved: PriceRates | null = mapping.kind === 'custom' ? toPriceRates(customMappingToMatch(mapping))
-        : toPriceRates(catalog?.resolveModel({ model: mapping.model, pricingProvider: mapping.provider }) ?? null);
-      return { ...mapping, resolved } as PriceModelMappingView;
-    });
+    return mappings.map(mapping => ({ ...mapping, resolved: toPriceRates(resolvePriceMappingMatch(catalog, mapping, mappings)) }));
   }
 
   private buildApi(): readonly ControlApiDeclaration[] {
@@ -299,8 +299,27 @@ class TokenStatsControl implements PluginControl {
         if (mappings.some(mapping => mapping.pricingProvider?.startsWith(CUSTOM_PRICING_PROVIDER_PREFIX) && !providerIds.has(mapping.pricingProvider))) {
           throw new ControlError('invalid_input');
         }
+        const byKey = new Map(mappings.map(mapping => [priceMappingKey(mapping), mapping]));
+        if (mappings.some(mapping => isReferencePriceModelMapping(mapping)
+          && byKey.get(referenceTargetKey(mapping)) !== mapping
+          && byKey.get(referenceTargetKey(mapping)) !== undefined
+          && isReferencePriceModelMapping(byKey.get(referenceTargetKey(mapping))!))) {
+          throw new ControlError('invalid_input');
+        }
         const changed = mappings.filter(mapping => !isUnchangedPriceModelMapping(mapping, existing));
-        const catalogTargets = changed.filter(mapping => mapping.kind === 'catalog');
+        const catalogTargets: CatalogPriceModelMapping[] = [];
+        for (const mapping of changed) {
+          if (!isReferencePriceModelMapping(mapping)) continue;
+          const targetKey = referenceTargetKey(mapping);
+          if (targetKey === priceMappingKey(mapping)) throw new ControlError('invalid_input');
+          const target = byKey.get(targetKey);
+          if (target) {
+            if (target.kind !== 'custom') throw new ControlError('invalid_input');
+            continue;
+          }
+          if (mapping.kind === 'rule') throw new ControlError('invalid_input');
+          catalogTargets.push(mapping);
+        }
         const catalogScopes = changed.filter(mapping => mapping.pricingProvider?.startsWith(CATALOG_PRICING_PROVIDER_PREFIX));
         const service = catalogTargets.length || catalogScopes.length ? this.catalogService() : this.tryCatalogService();
         if (catalogScopes.length) {
@@ -317,12 +336,13 @@ class TokenStatsControl implements PluginControl {
     }, {
       path: '/providers', methods: ['GET'], handler: 'getStatsProviders',
       invoke: invoke(async (context) => {
-        const [configured, observed] = await Promise.all([
+        const [configured, observed, mappings] = await Promise.all([
           this.repository.providers().catch(() => [] as PricingProvider[]),
           this.repository.listPricingProviders().catch(error => {
             if (error instanceof TokenStatsRepositoryError) throw new ControlError('storage_unavailable');
             throw error;
           }),
+          this.repository.mappings().catch(() => undefined),
         ]);
         const catalog = this.tryCatalogService();
         const catalogNames = new Map((catalog?.providers() ?? []).map(item => [item.provider, item.name]));
@@ -331,7 +351,17 @@ class TokenStatsControl implements PluginControl {
           const id = toCustomPricingProviderId(provider.id);
           items.set(id, { id, kind: 'custom', name: provider.name });
         }
-        for (const stored of observed.providers) {
+        const providerIds = new Set(observed.providers);
+        let hasUnassigned = observed.hasUnassigned;
+        if (mappings && observed.unassignedModels !== undefined) {
+          hasUnassigned = observed.settledUnassigned ?? observed.hasUnassigned;
+          for (const model of observed.unassignedModels) {
+            const { pricingProvider } = resolveUnassignedModelPricing(catalog, model, mappings);
+            if (pricingProvider === null) hasUnassigned = true;
+            else providerIds.add(pricingProvider);
+          }
+        }
+        for (const stored of providerIds) {
           if (items.has(stored)) continue;
           const parsed = parseStoredPricingProvider(stored);
           if (parsed.kind === 'custom') {
@@ -344,7 +374,7 @@ class TokenStatsControl implements PluginControl {
         const providers = [...items.values()].sort((a, b) =>
           a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'custom' ? -1 : 1);
         this.assertAlive(context.requestSignal);
-        return jsonResponse({ providers, hasUnassigned: observed.hasUnassigned });
+        return jsonResponse({ providers, hasUnassigned });
       }),
     }, {
       // Deliverable: real client/attempt model names for the free-input picker.

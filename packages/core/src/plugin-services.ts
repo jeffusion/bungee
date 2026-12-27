@@ -680,6 +680,8 @@ export type TokenMeteringSource = 'official' | 'estimated' | 'partial' | 'none';
 export type TokenMeteringAuthority = 'official' | 'local' | 'heuristic' | 'partial' | 'none';
 export interface TokenMeteringResult {
   readonly requestId: string; readonly attemptId: string; readonly routeId: string; readonly serviceIds?: readonly string[]; readonly upstreamId: string;
+  /** Trusted configured route UUID, separate from the route path. */
+  readonly routeUid?: string;
   /** Actual outbound URL.host, including a non-default port; never a full URL. */
   readonly upstreamHost?: string;
   readonly keyId?: string | null;
@@ -720,6 +722,7 @@ export interface TokenPricingService {
     model?: string;
     pricingProvider?: string;
     routeId?: string;
+    routeUid?: string;
     serviceIds?: readonly string[];
     upstreamId?: string;
     upstreamHost?: string;

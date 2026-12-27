@@ -14,6 +14,9 @@
     MAX_PRICE_MODEL_MAPPINGS,
     MAX_PRICING_PROVIDERS,
     parseStoredPricingProvider,
+    referenceTargetKey,
+    isReferencePriceModelMapping,
+    referenceTargetOf,
     toCatalogPricingProviderId,
     toCustomPricingProviderId,
     type PriceModelMappingView,
@@ -76,6 +79,12 @@
     return counts;
   });
   const removingProviderRuleCount = $derived(removingProvider ? ruleCounts.get(toCustomPricingProviderId(removingProvider.id)) ?? 0 : 0);
+  const mappingsByKey = $derived(new Map(mappings.map(item => [mappingKey(item), item])));
+  const removingReferencingCount = $derived(removing ? mappings.filter(item => isReferencePriceModelMapping(item) && referenceTargetKey(item) === mappingKey(removing!) && mappingKey(item) !== mappingKey(removing!)).length : 0);
+  const removingProviderScope = $derived(removingProvider ? toCustomPricingProviderId(removingProvider.id) : null);
+  const removingProviderExternalRefCount = $derived(removingProviderScope ? mappings.filter(item => item.kind === 'rule'
+    && referenceTargetOf(item).targetProvider === removingProviderScope && item.pricingProvider !== removingProviderScope
+    && mappingsByKey.has(referenceTargetKey(item))).length : 0);
   const visibleMappings = $derived(providerFilter ? mappings.filter(
     item => (item.pricingProvider ?? globalFilter) === providerFilter,
   ) : mappings);
@@ -427,11 +436,12 @@
             <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics when CSS changes the display on narrow containers.) -->
             <tbody role="rowgroup">{#each visibleMappings as row (mappingKey(row))}
               <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics when CSS changes the display on narrow containers.) -->
+              {@const explicitRates = row.kind === 'custom' || (isReferencePriceModelMapping(row) && mappingsByKey.get(referenceTargetKey(row))?.kind === 'custom')}
               <tr role="row" data-testid="price-model-mapping">
                 <th scope="row" role="rowheader" class="identity">
                   <span class="block font-mono text-zinc-100">{row.source}</span>
-                  {#if row.kind === 'catalog'}
-                    <span class="mt-1 block font-mono text-xs font-normal text-zinc-400">{row.provider} · {row.model}</span>
+                  {#if isReferencePriceModelMapping(row)}
+                    <span class="mt-1 block font-mono text-xs font-normal text-zinc-400">{pricingProviderDisplay(referenceTargetOf(row).targetProvider)} · {referenceTargetOf(row).targetModel}</span>
                     {#if !row.resolved}<p class="mt-1 text-xs font-normal text-amber-400">{t('mappingUnavailable')}</p>{/if}
                     {#if row.resolved?.tiered}<span class="mt-1 inline-block text-xs font-normal text-zinc-400" title={t('tieredPricing')}>{t('contextPricing')}</span>{/if}
                   {/if}
@@ -439,10 +449,10 @@
                 <td role="cell" class="provider"><StatusBadge variant={row.pricingProvider ? 'info' : 'muted'} class="binding">
                   {pricingProviderDisplay(row.pricingProvider)}
                 </StatusBadge></td>
-                <td role="cell" class="mode"><StatusBadge variant={row.kind === 'custom' ? 'online' : 'info'}>{t(row.kind === 'custom' ? 'customPrice' : 'catalogMapping')}</StatusBadge></td>
+                <td role="cell" class="mode"><StatusBadge variant={row.kind === 'custom' ? 'online' : 'info'}>{t(row.kind === 'custom' ? 'customPrice' : 'referenceMapping')}</StatusBadge></td>
                 {#each rateKeys as key}
                   {@const rawRate = row.resolved?.[key] ?? null}
-                  {@const inherited = row.kind === 'custom' && row.resolved !== null && rawRate === null}
+                  {@const inherited = explicitRates && row.resolved !== null && rawRate === null}
                   {@const rate = inherited ? row.resolved?.input ?? null : rawRate}
                   <td role="cell" class="rate">
                     <span class="rate-label text-xs text-zinc-400" aria-hidden="true">{t(`${key}Price`)}</span>
@@ -467,13 +477,13 @@
   <CatalogPriceTable {providers} {catalogVersion} {t} canConfigure={model => readyToWrite && (canAdd || mappings.some(row => row.pricingProvider === toCatalogPricingProviderId(model.provider) && row.source === model.model))} onConfigure={addRule} />
   <PriceRuleDialog bind:open row={editing} model={selectedModel} {initialSource} {customProviders} defaultProviderId={defaultRuleProviderId} rows={mappings} {providers} {catalogVersion} {t} onSave={saveMapping} />
   <PricingProviderDialog bind:open={providerDialogOpen} provider={editingProvider} providers={customProviders} {serviceOptions} {routeOptions} {endpointOptions} {t} onSave={saveProvider} />
-  <IndustrialDialog bind:open={deleteOpen} title={t('mappingRemove')} description={t('removeRuleDescription')} busy={saving} closeLabel={t('close')}>
+  <IndustrialDialog bind:open={deleteOpen} title={t('mappingRemove')} description={removingReferencingCount ? t(parseStoredPricingProvider(removing?.pricingProvider).kind === 'catalog' ? 'removeReferencedCatalogRuleDescription' : 'removeReferencedRuleDescription', { count: removingReferencingCount }) : t('removeRuleDescription')} busy={saving} closeLabel={t('close')}>
     {#snippet body()}<p class="break-all font-mono">{removing?.source}</p>{#if deleteError}<div class="mt-2 rounded-sm border border-red-500/30 border-l-2 border-l-red-500 bg-red-950/20 px-3 py-2 text-sm text-red-200">
         <p role="alert" class="flex min-w-0 items-start gap-2"><AlertCircle size={16} class="mt-0.5 shrink-0" aria-hidden="true" /><span>{t('error')}</span></p>
       </div>{/if}{/snippet}
     {#snippet footer()}<Button variant="ghost" disabled={saving} onclick={() => deleteOpen = false}>{t('cancel')}</Button><Button variant="destructive" pending={saving} pendingLabel={t('saving')} onclick={() => void removeMapping()}>{t('mappingRemove')}</Button>{/snippet}
   </IndustrialDialog>
-  <IndustrialDialog bind:open={deleteProviderOpen} title={t('removeProvider')} description={t('removeProviderDescription', { count: removingProviderRuleCount })} busy={saving} closeLabel={t('close')}>
+  <IndustrialDialog bind:open={deleteProviderOpen} title={t('removeProvider')} description={removingProviderExternalRefCount ? t('removeProviderWithRefsDescription', { count: removingProviderRuleCount, refs: removingProviderExternalRefCount }) : t('removeProviderDescription', { count: removingProviderRuleCount })} busy={saving} closeLabel={t('close')}>
     {#snippet body()}<p class="break-all font-medium text-zinc-100">{removingProvider?.name} <span class="font-mono text-xs text-zinc-400">({removingProvider?.id})</span></p>{#if deleteProviderError}<div class="mt-2 rounded-sm border border-red-500/30 border-l-2 border-l-red-500 bg-red-950/20 px-3 py-2 text-sm text-red-200">
         <p role="alert" class="flex min-w-0 items-start gap-2"><AlertCircle size={16} class="mt-0.5 shrink-0" aria-hidden="true" /><span>{t('error')}</span></p>
       </div>{/if}{/snippet}

@@ -14,6 +14,8 @@ export interface WebSocketSessionContext {
   readonly connectionId: string;
   readonly keyId?: string | null;
   readonly routeId: string;
+  /** Trusted configured route UUID, separate from the route path. */
+  readonly routeUid?: string;
   readonly upstreamId: string;
   readonly upstreamUrl: string;
   readonly servingRevision?: number;

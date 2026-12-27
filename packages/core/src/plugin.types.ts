@@ -680,7 +680,7 @@ export type TokenStatsSnapshotMetrics = Record<TokenStatsMetricName, number> & {
 
 export interface TokenStatsMeteringStorage {
   listClientModels?(input: {page?:number;pageSize?:number;keyword?:string}): Promise<{models:string[];total:number;page:number;pageSize:number}>;
-  listPricingProviders?(): Promise<{ providers: string[]; hasUnassigned: boolean }>;
+  listPricingProviders?(): Promise<{ providers: string[]; hasUnassigned: boolean; settledUnassigned?: boolean; unassignedModels?: string[] }>;
   recordAttempt(row: TokenStatsAttempt): Promise<void>;
   queryWindowSnapshot(input: {
     asOfMs: number;

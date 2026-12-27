@@ -80,23 +80,27 @@ test('missing catalog prices and invalid token measurements remain unknown', () 
 test('custom pricing providers match by priority, isolate missing rules and attribute catalog providers', () => {
   const providers: PricingProvider[] = [
     { id: 'ep-override', name: 'Endpoint', match: { endpoints: ['ep-1'] } },
+    { id: 'svc-outer', name: 'Outer Service', match: { services: ['svc-outer'] } },
     { id: 'svc-corp', name: 'Corp Service', match: { services: ['svc-1'] } },
     { id: 'route-corp', name: 'Corp Route', match: { routes: ['route-1'] } },
     { id: 'host-corp', name: 'Corp Host', match: { hosts: ['llm.corp.internal'] } },
   ];
   const rules: PriceModelMapping[] = [
     { source: 'gpt-6.1-sol', pricingProvider: 'custom:ep-override', kind: 'custom', input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+    { source: 'gpt-6.1-sol', pricingProvider: 'custom:svc-outer', kind: 'custom', input: 8, output: 8, cacheRead: null, cacheWrite: null },
     { source: 'gpt-6.1-sol', pricingProvider: 'custom:svc-corp', kind: 'custom', input: 2, output: 4, cacheRead: 0.5, cacheWrite: null },
     { source: 'gpt-6.1-sol', pricingProvider: 'custom:route-corp', kind: 'custom', input: 3, output: 6, cacheRead: null, cacheWrite: null },
     { source: 'gpt-6.1-sol', pricingProvider: 'custom:host-corp', kind: 'custom', input: 5, output: 5, cacheRead: null, cacheWrite: null },
     { source: 'gpt-6.1-sol', kind: 'custom', input: 10, output: 20, cacheRead: null, cacheWrite: null },
   ];
   const tokens = { inputTokens: 1_000_000, outputTokens: 1_000_000 };
-  // endpoint > service > route > host
-  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', upstreamId: 'ep-1', serviceIds: ['svc-1'], routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
+  // endpoint > service (innermost first) > route > host
+  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', upstreamId: 'ep-1', serviceIds: ['svc-outer', 'svc-1'], routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
     .toEqual({ cost: 2, pricingProvider: 'custom:ep-override' });
-  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', serviceIds: ['svc-1'], routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
+  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', serviceIds: ['svc-outer', 'svc-1'], routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
     .toEqual({ cost: 6, pricingProvider: 'custom:svc-corp' });
+  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', serviceIds: ['svc-outer', 'svc-unmatched'], routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
+    .toEqual({ cost: 16, pricingProvider: 'custom:svc-outer' });
   expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', routeId: 'route-1', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
     .toEqual({ cost: 9, pricingProvider: 'custom:route-corp' });
   expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', upstreamHost: 'llm.corp.internal:8443', ...tokens }, rules, providers))
@@ -133,4 +137,58 @@ test('catalog scope wins for the detected provider without isolating its other m
   expect(resolveTokenStatsPricing(catalog, { ...usage, provider: 'openai', routeId: 'custom' }, [global, scoped], [
     { id: 'corp', name: 'Corporate', match: { routes: ['custom'] } },
   ])).toEqual({ cost: null, pricingProvider: 'custom:corp' });
+});
+
+test('directory supplements honor exact ownership before approximate prices', () => {
+  const rule = (source: string, pricingProvider = 'catalog:openai'): PriceModelMapping =>
+    ({ source, pricingProvider, kind: 'custom', input: 7, output: 0, cacheRead: null, cacheWrite: null });
+  const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+  const model = 'gpt-6.2-sol';
+  const alias: PriceModelMapping = { source: model, pricingProvider: 'catalog:openai', kind: 'catalog', provider: 'mirror', model: 'gpt-6.1-sol' };
+  expect(resolveTokenStatsPricing(catalog, { model, ...usage }, [alias])).toEqual({ cost: 100, pricingProvider: 'catalog:openai' });
+  for (const service of [catalog, null]) {
+    expect(resolveTokenStatsPricing(service, { model, ...usage }, [rule(model)])).toEqual({ cost: 7, pricingProvider: 'catalog:openai' });
+  }
+  expect(resolveTokenStatsPricing(null, { model, ...usage }, [alias])).toEqual({ cost: null, pricingProvider: 'catalog:openai' });
+  expect(resolveTokenStatsPricing(catalog, { model, ...usage }, [{ ...alias, model: 'missing' }])).toEqual({ cost: null, pricingProvider: 'catalog:openai' });
+  expect(resolveTokenStatsPricing(catalog, { model, provider: 'unknown-vendor', ...usage }, [rule(model)])).toEqual({ cost: null, pricingProvider: null });
+  expect(resolveTokenStatsPricing(catalog, { model: 'gpt-6.1-sol', ...usage }, [rule('gpt-6.1-sol', 'catalog:anthropic')])).toEqual({ cost: 4, pricingProvider: 'catalog:openai' });
+  const variant = 'gpt-6.1-sol-high';
+  expect(resolveTokenStatsPricing(catalog, { model: variant, ...usage }, [rule(variant)])).toEqual({ cost: 7, pricingProvider: 'catalog:openai' });
+  for (const [source, owner] of [['mirror:plan', 'mirror'], ['mirror/plan', 'mirror'], ['o1-plan', 'openai'], [model, 'openai'], ['claude-plan', 'anthropic'], ['gemini-plan', 'google'], ['grok-plan', 'xai']]) {
+    expect(resolveTokenStatsPricing(null, { model: source, ...usage }, [rule(source!, 'catalog:other'), rule(source!, `catalog:${owner}`)])).toEqual({ cost: 7, pricingProvider: `catalog:${owner}` });
+  }
+  expect(resolveTokenStatsPricing(null, { model: 'shared', ...usage }, [rule('shared'), rule('shared', 'catalog:mirror')])).toEqual({ cost: null, pricingProvider: null });
+  expect(resolveTokenStatsPricing(null, { model: model.toUpperCase(), ...usage }, [rule(model)])).toEqual({ cost: null, pricingProvider: null });
+});
+
+test('rule mappings reuse custom prices without leaking scope or falling back', () => {
+  const mappings: PriceModelMapping[] = [
+    { kind: 'custom', pricingProvider: 'custom:corp', source: 'model-a', input: 2, output: 8, cacheRead: null, cacheWrite: null },
+    { kind: 'rule', pricingProvider: 'custom:corp', source: 'model-b', targetProvider: 'custom:corp', targetModel: 'model-a' },
+    { kind: 'rule', pricingProvider: 'custom:other', source: 'model-c', targetProvider: 'custom:corp', targetModel: 'model-a' },
+    { kind: 'rule', source: 'model-d', targetProvider: 'custom:corp', targetModel: 'model-a' },
+    { kind: 'rule', source: 'missing', targetProvider: 'custom:corp', targetModel: 'nope' },
+  ];
+  expect(calculateTokenStatsCost(null, { model: 'model-b', provider: 'https://corp.test', inputTokens: 1_000_000, outputTokens: 0 }, mappings, [{ id: 'corp', name: 'Corp', match: { hosts: ['corp.test'] } }])).toBe(2);
+  expect(resolveTokenStatsPricing(null, { model: 'model-c', provider: 'https://other.test', inputTokens: 1_000_000, outputTokens: 0 }, mappings, [{ id: 'other', name: 'Other', match: { hosts: ['other.test'] } }])).toMatchObject({ cost: 2, pricingProvider: 'custom:other' });
+  expect(resolveTokenStatsPricing(null, { model: 'model-d', inputTokens: 1_000_000, outputTokens: 0 }, mappings)).toMatchObject({ cost: 2, pricingProvider: null });
+  expect(calculateTokenStatsCost(null, { model: 'missing', inputTokens: 1_000_000, outputTokens: 0 }, mappings)).toBeNull();
+});
+
+test('catalog supplement references preserve attribution and never traverse another reference', () => {
+  const source = 'gpt-6.2-sol-2026-04';
+  const pricingProvider = 'catalog:openai';
+  const base: PriceModelMapping = { kind: 'custom', source: 'gpt-6.2-sol', pricingProvider, input: 7, output: 0, cacheRead: null, cacheWrite: null };
+  const alias = { kind: 'catalog', source, pricingProvider, provider: 'openai', model: base.source } as const;
+  const input = { model: source, inputTokens: 1_000_000, outputTokens: 0 };
+  for (const service of [catalog, null]) {
+    expect(resolveTokenStatsPricing(service, input, [base, alias])).toEqual({ cost: 7, pricingProvider });
+  }
+  const directoryAlias = { ...alias, model: 'base' };
+  const override = { ...base, source: 'base', input: 9 };
+  const chain: PriceModelMapping = { kind: 'rule', source: 'base', pricingProvider, targetModel: 'gpt-6.1-sol' };
+  for (const [rules, cost] of [[[], 2], [[override], 9], [[], 2], [[chain], null]] as const) {
+    expect(resolveTokenStatsPricing(catalog, input, [directoryAlias, ...rules])).toEqual({ cost, pricingProvider });
+  }
 });

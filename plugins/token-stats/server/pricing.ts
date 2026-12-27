@@ -9,7 +9,11 @@
 
 import type { ModelsDevCatalogService, ModelsDevModelMatch } from '../../models-dev/contract';
 import {
+  CATALOG_PRICING_PROVIDER_PREFIX,
   customMappingToMatch,
+  priceMappingKey,
+  referenceTargetOf,
+  parseStoredPricingProvider,
   normalizePricingHost,
   toCatalogPricingProviderId,
   toCustomPricingProviderId,
@@ -99,7 +103,7 @@ function hostMatches(configured: string, candidate: string): boolean {
 }
 
 /**
- * Priority: endpoint (upstreamId) > service (serviceIds) > route (routeId) > host (upstreamHost).
+ * Priority: endpoint (upstreamId) > service (serviceIds, innermost first) > route (routeId) > host (upstreamHost).
  */
 export function matchCustomPricingProvider(
   providers: readonly PricingProvider[],
@@ -111,7 +115,8 @@ export function matchCustomPricingProvider(
     if (match) return match;
   }
   if (input.serviceIds?.length) {
-    for (const serviceId of input.serviceIds) {
+    for (let i = input.serviceIds.length - 1; i >= 0; i--) {
+      const serviceId = input.serviceIds[i]!;
       const match = providers.find(provider => provider.match.services?.includes(serviceId));
       if (match) return match;
     }
@@ -147,69 +152,119 @@ function detectCatalogProvider(catalog: ModelsDevCatalogService | null, input: T
   return null;
 }
 
-function applyMapping(catalog: ModelsDevCatalogService | null, mapping: PriceModelMapping, input: TokenStatsPricingInput): number | null {
-  if (mapping.kind === 'custom') return costOf(customMappingToMatch(mapping), input);
-  if (catalog === null) return null;
-  const target = catalog.resolveModel({ model: mapping.model, pricingProvider: mapping.provider });
-  return target === null ? null : costOf(target, input);
+export function resolvePriceMappingMatch(
+  catalog: ModelsDevCatalogService | null, mapping: PriceModelMapping, mappings: readonly PriceModelMapping[],
+): ModelsDevModelMatch | null {
+  if (mapping.kind === 'custom') return customMappingToMatch(mapping);
+  const { targetProvider, targetModel } = referenceTargetOf(mapping);
+  const selfKey = priceMappingKey(mapping);
+  const targetKey = priceMappingKey({ pricingProvider: targetProvider, source: targetModel });
+  if (targetKey !== selfKey) {
+    const targetRule = findMapping(mappings, targetModel, targetProvider);
+    if (targetRule) return targetRule.kind === 'custom' ? customMappingToMatch(targetRule) : null;
+  }
+  if (mapping.kind === 'catalog') {
+    return catalog?.resolveModel({ model: mapping.model, pricingProvider: mapping.provider }) ?? null;
+  }
+  return null;
 }
 
-/**
- * Resolve both cost and pricing provider attribution.
- * When a custom pricing provider matches, ONLY its rules apply (strict isolation).
- */
+type ResolvedPricingRule = { match: ModelsDevModelMatch | null; pricingProvider: string | null };
+
+function extractModelPrefix(model: string): string | null {
+  return /^([^:/]+)[:/].+/.exec(model)?.[1]?.toLowerCase() ?? null;
+}
+
+function inferOriginalCatalogLab(model: string): string | null {
+  const name = model.trim().toLowerCase()
+    .replace(/^(?:projects\/[^/]+\/locations\/[^/]+\/)?publishers\/google\/models\//, '').replace(/^models\//, '');
+  if (/^(?:gpt-|o\d+(?:-|$))/.test(name)) return 'openai';
+  if (name.startsWith('claude-')) return 'anthropic';
+  if (name.startsWith('gemini-')) return 'google';
+  if (name.startsWith('grok-')) return 'xai';
+  return null;
+}
+
+function findMapping(mappings: readonly PriceModelMapping[], model: string, pricingProvider?: string): PriceModelMapping | undefined {
+  return mappings.find(item => item.pricingProvider === pricingProvider && item.source === model);
+}
+
+function resolveGlobalMapping(catalog: ModelsDevCatalogService | null, mapping: PriceModelMapping, detected: string | null, mappings: readonly PriceModelMapping[]): ResolvedPricingRule {
+  return { match: resolvePriceMappingMatch(catalog, mapping, mappings), pricingProvider: mapping.kind === 'catalog' ? toCatalogPricingProviderId(mapping.provider) : detected };
+}
+
+export function resolveUnassignedModelPricing(
+  catalog: ModelsDevCatalogService | null, model: string, mappings: readonly PriceModelMapping[], url?: string,
+): ResolvedPricingRule {
+  const global = findMapping(mappings, model);
+  if (global) return resolveGlobalMapping(catalog, global, null, mappings);
+  const lab = inferOriginalCatalogLab(model);
+  const exact = catalog?.resolveModel({ model, mode: 'exact', url })
+    ?? (lab === null ? null : catalog?.resolveModel({ model, pricingProvider: lab, mode: 'exact' }) ?? null);
+  const attributed = (match: ModelsDevModelMatch): ResolvedPricingRule => {
+    const pricingProvider = toCatalogPricingProviderId(match.provider);
+    const rule = findMapping(mappings, model, pricingProvider);
+    return { match: rule ? resolvePriceMappingMatch(catalog, rule, mappings) : match, pricingProvider };
+  };
+  if (exact) return attributed(exact);
+
+  const candidates = mappings.filter(item => item.source === model && item.pricingProvider?.startsWith(CATALOG_PRICING_PROVIDER_PREFIX));
+  const uniqueFor = (hint: string | null, ignoreCase = false) => {
+    if (hint === null) return undefined;
+    const matches = candidates.filter(item => {
+      const { id } = parseStoredPricingProvider(item.pricingProvider);
+      return (ignoreCase ? id?.toLowerCase() : id) === hint;
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const selected = candidates.length === 1 ? candidates[0] : uniqueFor(extractModelPrefix(model), true) ?? uniqueFor(lab);
+  if (selected) return { match: resolvePriceMappingMatch(catalog, selected, mappings), pricingProvider: selected.pricingProvider! };
+  const estimate = catalog?.resolveModel({ model, mode: 'estimate', url });
+  return estimate ? attributed(estimate) : { match: null, pricingProvider: null };
+}
+
+export function resolveStoredProviderModelPricing(
+  catalog: ModelsDevCatalogService | null, storedProvider: string, model: string, mappings: readonly PriceModelMapping[],
+): ModelsDevModelMatch | null {
+  const provider = parseStoredPricingProvider(storedProvider);
+  if (provider.kind === 'unassigned') return resolveUnassignedModelPricing(catalog, model, mappings).match;
+  const mapped = findMapping(mappings, model, provider.stored)
+    ?? (provider.kind === 'custom' ? undefined : findMapping(mappings, model));
+  if (mapped) return resolvePriceMappingMatch(catalog, mapped, mappings);
+  return provider.kind === 'catalog' ? catalog?.resolveModel({ model, pricingProvider: provider.id, mode: 'estimate' }) ?? null : null;
+}
+
+/** Resolve cost and attribution without leaking fallback prices into matching custom scopes. */
 export function resolveTokenStatsPricing(
   catalog: ModelsDevCatalogService | null,
   input: TokenStatsPricingInput,
   mappings: readonly PriceModelMapping[] = [],
   providers: readonly PricingProvider[] = [],
 ): TokenStatsPricingResolution {
+  const settle = ({ match, pricingProvider }: ResolvedPricingRule) => Object.freeze({
+    cost: match === null ? null : costOf(match, input), pricingProvider,
+  });
   const customProvider = matchCustomPricingProvider(providers, input);
-  const hasModel = typeof input.model === 'string' && input.model.length > 0;
+  const model = input.model;
   if (customProvider) {
     const pricingProvider = toCustomPricingProviderId(customProvider.id);
-    if (!hasModel) return Object.freeze({ cost: null, pricingProvider });
-    const mapping = mappings.find(item => item.pricingProvider === pricingProvider && item.source === input.model);
-    if (!mapping) return Object.freeze({ cost: null, pricingProvider });
-    return Object.freeze({ cost: applyMapping(catalog, mapping, input), pricingProvider });
+    const rule = model ? findMapping(mappings, model, pricingProvider) : undefined;
+    return settle({ match: rule ? resolvePriceMappingMatch(catalog, rule, mappings) : null, pricingProvider });
   }
 
-  const detectedProvider = detectCatalogProvider(catalog, input);
-  if (!hasModel) return Object.freeze({ cost: null, pricingProvider: detectedProvider });
-
-  const scopedMapping = detectedProvider === null ? undefined
-    : mappings.find(item => item.pricingProvider === detectedProvider && item.source === input.model);
-  if (scopedMapping) return Object.freeze({ cost: applyMapping(catalog, scopedMapping, input), pricingProvider: detectedProvider });
-
-  const globalMapping = mappings.find(item => item.pricingProvider === undefined && item.source === input.model);
-  if (globalMapping?.kind === 'custom') {
-    return Object.freeze({
-      cost: costOf(customMappingToMatch(globalMapping), input),
-      pricingProvider: detectedProvider,
-    });
+  const detected = detectCatalogProvider(catalog, input);
+  if (!model) return settle({ match: null, pricingProvider: detected });
+  const hint = input.provider;
+  const hintIsUrl = hint?.includes('://') || hint?.includes('/');
+  if (detected === null && (!hint || hintIsUrl)) {
+    return settle(resolveUnassignedModelPricing(catalog, model, mappings, hintIsUrl ? hint : input.url));
   }
-  if (globalMapping?.kind === 'catalog') {
-    const pricingProvider = toCatalogPricingProviderId(globalMapping.provider);
-    return Object.freeze({
-      cost: applyMapping(catalog, globalMapping, input),
-      pricingProvider,
-    });
-  }
-
-  if (catalog === null) return Object.freeze({ cost: null, pricingProvider: null });
-  const match = catalog.resolveModel({
-    model: input.model!,
-    mode: 'estimate',
-    ...(input.provider === undefined ? {} : { pricingProvider: input.provider }),
-    ...(input.url === undefined ? {} : { url: input.url }),
-  });
-  if (match !== null) {
-    const pricingProvider = toCatalogPricingProviderId(match.provider);
-    const inferredMapping = detectedProvider !== null ? undefined
-      : mappings.find(item => item.pricingProvider === pricingProvider && item.source === input.model);
-    return Object.freeze({ cost: inferredMapping ? applyMapping(catalog, inferredMapping, input) : costOf(match, input), pricingProvider });
-  }
-  return Object.freeze({ cost: null, pricingProvider: detectedProvider });
+  const scoped = detected === null ? undefined : findMapping(mappings, model, detected);
+  if (scoped) return settle({ match: resolvePriceMappingMatch(catalog, scoped, mappings), pricingProvider: detected });
+  const global = findMapping(mappings, model);
+  if (global) return settle(resolveGlobalMapping(catalog, global, detected, mappings));
+  const match = detected === null ? null : catalog?.resolveModel({ model, mode: 'estimate', pricingProvider: hint, url: input.url }) ?? null;
+  return settle({ match, pricingProvider: match ? toCatalogPricingProviderId(match.provider) : detected });
 }
 
 /**

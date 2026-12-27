@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
+import { rawCatalogService } from '../helpers/catalog-service';
 import { TokenStatsPricingService, TokenStatsPlugin } from '../../server';
-import type { TokenStatsPricing, TokenStatsPricingInput } from '../../server/pricing';
+import { TokenStatsPricing, type TokenStatsPricingInput } from '../../server/pricing';
 import { PluginServiceHost, TOKEN_PRICING_SERVICE_ID, type TokenMeteringResult, type TokenMeteringService, type TokenMeteringSubscription, type TokenPricingService } from '../../../../packages/core/src/plugin-services';
 import type { PluginStorage, TokenStatsAttempt } from '../../../../packages/core/src/plugin.types.ts';
 
@@ -36,15 +37,16 @@ test('shared public pricing service pins one result for reporting and budget thr
   const pricing = host.createContext('budget', 'global', {'token-stats':'^3.2.0'}).consume<TokenPricingService>('token-stats', TOKEN_PRICING_SERVICE_ID, 1);
   expect(Object.keys(pricing).sort()).toEqual(['canPrice', 'price']);
   try {
-    const input = result();
+    const input = result({ routeId: '/responses', routeUid: 'route-uuid' });
     await subscriber.onResult(input);
     const cost = await pricing.price(input);
     f.setPrice(9);
     expect(await pricing.price({...input})).toEqual(cost);
     await written;
     expect(cost).toEqual({costUsd:0.123456789,costNanoUsd:123456789});
-    expect(rows[0]).toMatchObject({cost_usd:cost.costUsd,key_id:'trusted-key'});
+    expect(rows[0]).toMatchObject({cost_usd:cost.costUsd,key_id:'trusted-key',route_id:'/responses'});
     expect(f.inputs).toHaveLength(1);
+    expect(f.inputs[0]?.routeId).toBe('route-uuid');
     expect(await pricing.price({...input,settlementVersion:2})).toEqual({costUsd:9,costNanoUsd:9e9});
   } finally { await plugin.onDestroy(); }
 });
@@ -93,4 +95,39 @@ test('pricing service cache key distinguishes upstream context and persists pric
   expect(await service.resolveAttempt(result({ upstreamId: 'official-ep' })))
     .toEqual({ costUsd: 2, costNanoUsd: 2_000_000_000, pricingProvider: 'catalog:openai' });
   expect(await service.canPrice({ model: 'gpt-6.1-sol', upstreamId: 'corp-ep' })).toBe(true);
+});
+
+test('route UUID selects the bound pricing scope and participates in the cache key', async () => {
+  const { TokenStatsPricing } = await import('../../server/pricing');
+  const pricing = new TokenStatsPricing(null);
+  pricing.setProviders([{ id: 'corp', name: 'Corp', match: { routes: ['route-uuid'] } }]);
+  pricing.setMappings([{ source: 'grok', pricingProvider: 'custom:corp', kind: 'custom', input: 1, output: 0, cacheRead: null, cacheWrite: null }]);
+  const service = new TokenStatsPricingService(pricing);
+  const observed = result({ routeId: '/responses', pricingProvider: undefined });
+  expect(await service.resolveAttempt(observed)).toMatchObject({ costNanoUsd: null, pricingProvider: null });
+  expect(await service.resolveAttempt({ ...observed, routeUid: 'route-uuid' })).toMatchObject({ costNanoUsd: 10_000, pricingProvider: 'custom:corp' });
+});
+
+test('budget admission and settlement resolve rule references including catalog tiers', async () => {
+  const catalog = rawCatalogService({ openai: { models: { sample: { cost: { input: 1, output: 2,
+    tiers: [{ input: 5, output: 2, tier: { type: 'context', size: 300_000 } }],
+  } } } } });
+  const pricing = new TokenStatsPricing(catalog);
+  const mappings = [
+    { kind: 'custom', source: 'base-rates', input: 3, output: 0, cacheRead: null, cacheWrite: null },
+    { kind: 'rule', source: 'alias-flat', targetModel: 'base-rates' },
+    { kind: 'catalog', source: 'alias-tier', provider: 'openai', model: 'sample' },
+  ] as const;
+  pricing.setMappings([...mappings]);
+  const service = new TokenStatsPricingService(pricing);
+  for (const [model, expected] of [['alias-flat', 3], ['alias-tier', 5]] as const) {
+    expect(await service.canPrice({ model })).toBe(true);
+    expect(await service.price(result({ model, pricingProvider: undefined, inputTokens: 1_000_000, outputTokens: 0 })))
+      .toEqual({ costUsd: expected, costNanoUsd: expected * 1e9 });
+  }
+  const attempt = result({ model: 'alias-tier', pricingProvider: undefined, inputTokens: 1_000_000, outputTokens: 0 });
+  pricing.setMappings([...mappings, { kind: 'custom', source: 'sample', pricingProvider: 'catalog:openai', input: 2, output: 0, cacheRead: null, cacheWrite: null }]);
+  expect(await service.price({ ...attempt, attemptId: 'override' })).toEqual({ costUsd: 2, costNanoUsd: 2e9 });
+  pricing.setMappings([...mappings]);
+  expect(await service.price({ ...attempt, attemptId: 'restored' })).toEqual({ costUsd: 5, costNanoUsd: 5e9 });
 });

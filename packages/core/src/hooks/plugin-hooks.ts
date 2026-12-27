@@ -114,6 +114,8 @@ export type AttemptObservationEvent = Readonly<{
   observedAtMonotonicMs?: number;
   requestId: string;
   routeId: string;
+  /** Trusted configured route UUID; routeId remains the route path. */
+  routeUid?: string;
   serviceIds?: readonly string[];
   attemptId: string;
   upstreamId: string;

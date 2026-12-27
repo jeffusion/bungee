@@ -202,7 +202,7 @@ describe('attempt observation lifecycle', () => {
     const events = state().events.filter(({ event }) => event.phase === 'request');
     expect(events).toHaveLength(1);
     expect(sentHost).toBe('[2001:db8::7]:8443');
-    expect(events[0]!.event).toMatchObject({ upstreamId: 'a', upstreamHost: sentHost, url: '/v1/chat/completions',
+    expect(events[0]!.event).toMatchObject({ routeId: '/attempt', routeUid: 'route-id', upstreamId: 'a', upstreamHost: sentHost, url: '/v1/chat/completions',
       body: { model: 'model', messages: [] }, view: { version: jsonWrite ? 1 : 0 } });
     expect(JSON.stringify(events)).not.toMatch(/secret|private|hidden|attempt-a\.test/);
   });

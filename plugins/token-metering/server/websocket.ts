@@ -29,7 +29,7 @@ const record = (value: unknown): value is JsonRecord => typeof value === 'object
 const identifier = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined;
 const count = (value: unknown): boolean => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 function metadata(event: WebSocketObservationEvent): string {
-  return JSON.stringify([event.keyId ?? null, event.routeId, event.upstreamId, event.upstreamUrl, event.servingRevision]);
+  return JSON.stringify([event.keyId ?? null, event.routeId, event.routeUid ?? null, event.upstreamId, event.upstreamUrl, event.servingRevision]);
 }
 function responsesUrl(value: string): boolean {
   try { return /\/(?:v1\/responses|backend-api\/codex\/responses)\/?$/.test(new URL(value).pathname); } catch { return false; }
@@ -153,7 +153,7 @@ export class ResponsesWebSocketMetering {
   }
   private async emit(response: LogicalResponse, event: WebSocketObservationEvent, phase: Record<string, unknown>, settlement?: WebSocketMeteringSettlement): Promise<boolean> {
     if (this.closed || !event.isActive()) { this.callbacks.discardRequest(response.requestId, response.attemptId); return false; }
-    await this.callbacks.emit({ requestId: response.requestId, attemptId: response.attemptId, observedAtMonotonicMs:event.observedAtMonotonicMs, keyId: event.keyId, routeId: event.routeId, serviceIds: event.serviceIds, upstreamId: event.upstreamId, isActive: event.isActive, ...phase } as AttemptObservationEvent, settlement);
+    await this.callbacks.emit({ requestId: response.requestId, attemptId: response.attemptId, observedAtMonotonicMs:event.observedAtMonotonicMs, keyId: event.keyId, routeId: event.routeId, ...(event.routeUid ? { routeUid: event.routeUid } : {}), serviceIds: event.serviceIds, upstreamId: event.upstreamId, isActive: event.isActive, ...phase } as AttemptObservationEvent, settlement);
     if (this.closed || !event.isActive()) { this.callbacks.discardRequest(response.requestId, response.attemptId); return false; }
     return true;
   }

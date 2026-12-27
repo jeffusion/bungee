@@ -673,7 +673,7 @@ async function executeHttpRequestInternal(
   const pendingAttemptEnds = new Map<string, (outcome: AttemptObservationOutcome, observedAtMonotonicMs?:number) => Promise<void>>();
   const observationStates = new Map<string, {
     readonly owners: readonly AttemptObservationOwner[];
-    readonly identity: Pick<AttemptObservationEvent, 'requestId' | 'routeId' | 'attemptId' | 'upstreamId' | 'keyId'>;
+    readonly identity: Pick<AttemptObservationEvent, 'requestId' | 'routeId' | 'routeUid' | 'serviceIds' | 'attemptId' | 'upstreamId' | 'keyId'>;
     disabled: Set<string>;
     incompleteReasons: Set<string>;
   }>();
@@ -824,6 +824,7 @@ async function executeHttpRequestInternal(
         requestId: event.requestId,
         keyId,
         routeId: event.routeId,
+        ...(event.routeUid ? { routeUid: event.routeUid } : {}),
         attemptId: event.attemptId,
         upstreamId: event.upstreamId,
         phase: 'request-end' as const,
@@ -1754,7 +1755,7 @@ async function executeHttpRequestInternal(
         for (const owner of owners) retainOwner(owner.pluginName, owner.scopeKey);
         for (const owner of scopedRegistry?.getBoundControlOwners?.(currentRouteId, selectedUpstream.upstream_id) ?? []) retainOwner(owner.pluginName, owner.scopeKey);
         let preparedAdmission: PreparedAdmissionAttempt[] = [];
-        const identity = { requestId, keyId, routeId: currentRouteId, serviceIds, attemptId, upstreamId: selectedUpstream.upstream_id };
+        const identity = { requestId, keyId, routeId: currentRouteId, ...(route.id ? { routeUid: route.id } : {}), serviceIds, attemptId, upstreamId: selectedUpstream.upstream_id };
         if (owners.length > 0) observationStates.set(attemptId, { owners, identity, disabled: new Set(), incompleteReasons: new Set() });
         const selectedEvent: AttemptObservationEvent = Object.freeze({ ...identity, phase: 'selected', observedAtMonotonicMs:performance.now(), isActive: () => true });
         for (const owner of owners) {
@@ -1828,7 +1829,7 @@ async function executeHttpRequestInternal(
                 try { runtimeState?.recordEdgeActivity(edges, tx, rx); } catch { /* Never interrupt forwarding for metering. */ }
               },
               observeRequest: owners.some(owner=>owner.observe?.request) ? async (rawEvent) => {
-                const event = Object.freeze({ ...rawEvent, keyId });
+                const event = Object.freeze({ ...rawEvent, keyId, ...(identity.routeUid ? { routeUid: identity.routeUid } : {}) });
                 for (const owner of owners) {
                   participatingObservationOwners.set(`${owner.pluginName}\0${owner.scopeKey}`, { owner, event });
                 }
@@ -1836,7 +1837,7 @@ async function executeHttpRequestInternal(
               } : undefined,
               shouldObserveResponse: protocol => owners.some(owner=>protocol === 'sse' ? owner.observe?.sse : owner.observe?.response) || preparedAdmission.some(prepared=>prepared.observeResponse !== undefined),
               observeResponse: owners.length > 0 || dataAdmission ? async (rawEvent) => {
-                const event = Object.freeze({ ...rawEvent, keyId });
+                const event = Object.freeze({ ...rawEvent, keyId, ...(identity.routeUid ? { routeUid: identity.routeUid } : {}) });
                 for (const owner of owners) {
                   participatingObservationOwners.set(`${owner.pluginName}\0${owner.scopeKey}`, { owner, event });
                 }

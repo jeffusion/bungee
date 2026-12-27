@@ -212,7 +212,7 @@ test('global custom rules save without a catalog and preserve unchanged catalog 
   const saved = await f.invoke('configurePricingMappings', 'PUT', payload);
   expect(saved.status).toBe(200);
   const view = await saved.json();
-  expect(view).toMatchObject({ mappings: [{ ...mappings[0], resolved: null }, { ...mappings[1], resolved: null },
+  expect(view).toMatchObject({ mappings: [{ ...mappings[0], resolved: { input: 2, output: 0 } }, { ...mappings[1], resolved: null },
     { ...scoped, resolved: { input: 2 } }, { ...custom, resolved: { input: 2, output: 0, cacheRead: 0, cacheWrite: null } }] });
   expect(await (await f.invoke('getPricingMappings')).json()).toEqual(view);
   expect(await f.storage.get(PRICE_MODEL_MAPPINGS_KEY)).toEqual(payload);
@@ -338,4 +338,134 @@ test('custom pricing providers reject conflicts, cascade delete rules, isolate s
   expect(await (await officialStats()).json()).toMatchObject({ estimatedCostUsd: 6 });
   expect((await f.invoke('configurePricingMappings', 'PUT', [])).status).toBe(200);
   expect(await (await officialStats()).json()).toMatchObject({ estimatedCostUsd: 1 });
+});
+
+test('reports merge unassigned attempts before filtering and counting without rewriting history', async () => {
+  const f = fixture();
+  const model = 'subscription-only';
+  const scope = 'catalog:deepseek';
+  expect((await f.invoke('configurePricingMappings', 'PUT', [{ ...custom, source: model, pricingProvider: scope }])).status).toBe(200);
+  const now = Date.now() - 1_000;
+  const record = (attempt_id: string, extra: Partial<Parameters<typeof f.storage.metering.recordAttempt>[0]> = {}) =>
+    f.storage.metering.recordAttempt({ attempt_id, request_id: 'shared-request', finished_at_ms: now, route_id: '/route', upstream_id: 'up',
+      provider: 'openai', outcome: 'completed', model, input_tokens: 1_000_000, output_tokens: 0, input_source: 'usage', output_source: 'usage',
+      cache_read_tokens: null, cache_write_tokens: null, cost_usd: null, observation_incomplete: false, key_id: 'key', ...extra });
+  await record('unassigned');
+  await record('failed', { outcome: 'failed', input_tokens: null, output_tokens: null, input_source: 'unknown', output_source: 'unknown' });
+  const providers = async () => {
+    const response = await f.invoke('getStatsProviders');
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await providers()).toEqual({ providers: [{ id: scope, kind: 'catalog', name: 'DeepSeek' }], hasUnassigned: false });
+  await record('assigned', { pricing_provider: scope, cost_usd: 3 });
+  await record('free', { cost_usd: 0 });
+  await record('unknown', { model: 'no-price-found' });
+  await record('isolated', { pricing_provider: 'custom:corp' });
+  const stats = async (groupBy: string, provider?: string) => {
+    const query = new URLSearchParams({ range: '1h', groupBy, keyId: 'key' });
+    if (provider) query.set('pricingProvider', provider);
+    const response = await f.invoke('getStats', 'GET', undefined, `?${query}`);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const merged = { pricingProvider: scope, estimatedCostUsd: 5, inputTokens: 2_000_000, upstreamAttempts: 3, logicalRequests: 1 };
+  for (const view of ['model', 'provider', 'provider-time']) {
+    expect((await stats(view)).data).toContainEqual(expect.objectContaining(merged));
+    expect(await stats(view, scope)).toMatchObject({ estimatedCostUsd: 5, totalInputTokens: 2_000_000, upstreamAttempts: 3, logicalRequests: 1, data: [merged] });
+  }
+  expect(await stats('model', '__unassigned__')).toMatchObject({ estimatedCostUsd: 0, upstreamAttempts: 2 });
+  expect(await stats('model', 'custom:corp')).toMatchObject({ estimatedCostUsd: null, upstreamAttempts: 1 });
+  expect(await providers()).toMatchObject({ hasUnassigned: true });
+  expect(f.db.query("SELECT pricing_provider, cost_usd FROM token_stats_attempts WHERE attempt_id IN ('unassigned', 'failed')").all())
+    .toEqual([{ pricing_provider: null, cost_usd: null }, { pricing_provider: null, cost_usd: null }]);
+  f.db.query('UPDATE plugin_storage SET value = ? WHERE key = ?').run('{broken', PRICE_MODEL_MAPPINGS_KEY);
+  expect(await stats('model', scope)).toMatchObject({ estimatedCostUsd: 3, upstreamAttempts: 1 });
+});
+
+test('rule mapping validates single-hop targets and resolves offline custom references', async () => {
+  expect(parsePriceModelMappings([{ kind: 'rule', source: 'b', pricingProvider: 'custom:corp', targetProvider: 'custom:corp', targetModel: 'a' }])).toEqual([{ kind: 'rule', source: 'b', pricingProvider: 'custom:corp', targetProvider: 'custom:corp', targetModel: 'a' }]);
+  expect(() => parsePriceModelMappings([{ kind: 'rule', source: 'a', targetModel: 'a' }])).toThrow('invalid_input');
+  const f = fixture(false);
+  const provider = { id: 'corp', name: 'Corp', match: { hosts: ['corp.test'] } };
+  expect((await f.invoke('configurePricingProviders', 'PUT', [provider])).status).toBe(200);
+  const customRule = { kind: 'custom' as const, pricingProvider: 'custom:corp', source: 'a', input: 2, output: 8, cacheRead: null, cacheWrite: null };
+  const alias = { kind: 'rule' as const, pricingProvider: 'custom:corp', source: 'b', targetProvider: 'custom:corp', targetModel: 'a' };
+  const response = await f.invoke('configurePricingMappings', 'PUT', [customRule, alias]);
+  expect(response.status).toBe(200);
+  expect((await response.json()).mappings).toContainEqual(expect.objectContaining({ source: 'b', resolved: expect.objectContaining({ input: 2 }) }));
+  expect((await f.invoke('configurePricingMappings', 'PUT', [customRule, alias, { kind: 'rule', source: 'c', targetProvider: 'custom:corp', targetModel: 'b' }])).status).toBe(400);
+  const save = (rules: unknown) => f.invoke('configurePricingMappings', 'PUT', rules);
+  const external = { ...alias, source: 'external', pricingProvider: undefined };
+  expect((await save([customRule, alias, { ...external, targetModel: 'absent' }])).status).toBe(400);
+  expect((await save([alias, { ...alias, source: 'a', targetModel: 'b' }])).status).toBe(400);
+  const changed = await save([{ ...customRule, input: 3 }, alias, external]);
+  expect(changed.status).toBe(200);
+  expect((await changed.json()).mappings).toContainEqual(expect.objectContaining({ source: 'b', resolved: expect.objectContaining({ input: 3 }) }));
+  const missing = await save([alias, external]);
+  expect(missing.status).toBe(200);
+  expect((await missing.json()).mappings).toContainEqual({ ...alias, resolved: null });
+  expect((await save([customRule, alias, external])).status).toBe(200);
+  const deleted = await f.invoke('configurePricingProviders', 'PUT', []);
+  expect(deleted.status).toBe(200);
+  expect((await deleted.json()).mappings).toEqual([{ ...external, resolved: null }]);
+  expect((await save([external, custom])).status).toBe(200);
+
+  const supplement = { ...custom, source: 'plan-only', pricingProvider: 'catalog:deepseek' };
+  const directoryAlias = { kind: 'catalog', source: 'plan-alias', provider: 'deepseek', model: supplement.source };
+  const self = { ...directoryAlias, source: supplement.source, pricingProvider: supplement.pricingProvider };
+  const ruleToDirectory = { kind: 'rule', source: 'outer', targetProvider: supplement.pricingProvider, targetModel: supplement.source };
+  for (const invalid of [self, ruleToDirectory]) {
+    expect(() => parsePriceModelMappings([invalid])).toThrow('invalid_input');
+    expect((await save([invalid])).status).toBe(400);
+  }
+  await f.storage.set(PRICE_MODEL_MAPPINGS_KEY, [supplement]);
+  const offline = await save([supplement, directoryAlias]);
+  expect(offline.status).toBe(200);
+  expect((await offline.json()).mappings[1].resolved).toMatchObject({ input: 2 });
+  for (const intermediate of [
+    { kind: 'rule', targetModel: custom.source },
+    { kind: 'catalog', provider: 'deepseek', model: custom.source },
+  ]) {
+    expect((await save([custom, { ...intermediate, source: supplement.source, pricingProvider: supplement.pricingProvider }, directoryAlias])).status).toBe(400);
+  }
+  expect((await save([supplement, directoryAlias, { kind: 'rule', source: 'outer', targetModel: directoryAlias.source }])).status).toBe(400);
+});
+
+test('references to directory rules price and group historical attempts without rewriting them', async () => {
+  const f = fixture();
+  const scope = 'catalog:deepseek';
+  const model = 'subscription-reference';
+  const provider = { id: 'corp', name: 'Corp', match: { hosts: ['corp.test'] } };
+  expect((await f.invoke('configurePricingProviders', 'PUT', [provider])).status).toBe(200);
+  const target = mappings[0]!;
+  const alias = { kind: 'catalog' as const, source: model, pricingProvider: scope, provider: 'deepseek', model: target.model };
+  const corpAlias = { ...alias, pricingProvider: 'custom:corp' };
+  const put = (rules: unknown) => f.invoke('configurePricingMappings', 'PUT', rules);
+  expect((await put([{ ...target, model: 'missing-price' }, alias])).status).toBe(400);
+  const saved = await put([target, alias, corpAlias]);
+  expect(saved.status).toBe(200);
+  expect((await saved.json()).mappings[1].resolved).toMatchObject({ input: 1, output: 2 });
+  for (const [id, pricing_provider] of [['unassigned', null], ['scoped', 'custom:corp']] as const) {
+    await f.storage.metering.recordAttempt({ attempt_id: id, request_id: id, finished_at_ms: Date.now() - 1000,
+      route_id: '/route', upstream_id: 'up', provider: 'unknown', pricing_provider, outcome: 'completed', model,
+      input_tokens: 1_000_000, output_tokens: 0, input_source: 'usage', output_source: 'usage',
+      cache_read_tokens: null, cache_write_tokens: null, cost_usd: null, observation_incomplete: false });
+  }
+  const stats = await f.invoke('getStats', 'GET', undefined, '?range=1h&groupBy=provider');
+  expect(stats.status).toBe(200);
+  expect((await stats.json()).data).toEqual(expect.arrayContaining([scope, 'custom:corp'].map(pricingProvider =>
+    expect.objectContaining({ pricingProvider, estimatedCostUsd: 1, upstreamAttempts: 1 }))));
+  const override = { ...custom, pricingProvider: scope, input: 9 };
+  for (const [extra, expected] of [[[override], 9], [[], 1]] as const) {
+    const updated = await put([target, alias, corpAlias, ...extra]);
+    expect(updated.status).toBe(200);
+    expect((await updated.json()).mappings.slice(1, 3).map((item: { resolved: { input: number } }) => item.resolved.input)).toEqual([expected, expected]);
+    const report = await f.invoke('getStats', 'GET', undefined, '?range=1h&groupBy=provider');
+    expect(report.status).toBe(200);
+    expect((await report.json()).data).toEqual(expect.arrayContaining([scope, 'custom:corp'].map(pricingProvider =>
+      expect.objectContaining({ pricingProvider, estimatedCostUsd: expected, upstreamAttempts: 1 }))));
+  }
+  expect(f.db.query('SELECT cost_usd, pricing_provider FROM token_stats_attempts WHERE attempt_id = ?').get('unassigned'))
+    .toEqual({ cost_usd: null, pricing_provider: null });
 });

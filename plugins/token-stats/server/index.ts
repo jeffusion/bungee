@@ -41,7 +41,7 @@ export class TokenStatsPricingService implements TokenPricingService {
     return this.pricing.estimate({
       model: input.model,
       provider: input.pricingProvider,
-      routeId: input.routeId,
+      routeId: input.routeUid ?? input.routeId,
       serviceIds: input.serviceIds,
       upstreamId: input.upstreamId,
       upstreamHost: input.upstreamHost,
@@ -54,7 +54,7 @@ export class TokenStatsPricingService implements TokenPricingService {
     const row = rowFromResult(result);
     const key = JSON.stringify([
       result.requestId, result.attemptId, result.settlementVersion,
-      result.routeId, result.serviceIds ?? null, result.upstreamId, result.upstreamHost ?? null,
+      result.routeId, result.routeUid ?? null, result.serviceIds ?? null, result.upstreamId, result.upstreamHost ?? null,
       result.model, result.pricingProvider,
       row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens,
     ]);
@@ -64,7 +64,7 @@ export class TokenStatsPricingService implements TokenPricingService {
       const input = {
         model: result.model,
         provider: result.pricingProvider,
-        routeId: result.routeId,
+        routeId: result.routeUid ?? result.routeId,
         serviceIds: result.serviceIds,
         upstreamId: result.upstreamId,
         upstreamHost: result.upstreamHost,
