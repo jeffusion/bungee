@@ -375,6 +375,401 @@ export function getRouteHealthAggregate(route: Partial<Route>, services: Service
   return getServiceHealthAggregate({_uid: route._uid, name: route.path, endpoints: route.endpoints, service_references: route.service_references}, runtime, services);
 }
 
+export interface RouteHealthBreakdown {
+  readonly enabledCount: number;
+  readonly disabledCount: number;
+  readonly allEnabledHealthy: boolean;
+  readonly segments: ReadonlyArray<{ readonly tone: 'ok' | 'danger' | 'warn' | 'disabled'; readonly count: number }>;
+}
+
+/** Orthogonal health bands for route filtering; every route belongs to exactly one band. */
+export type RouteHealthBand = 'attention' | 'healthy' | 'standby';
+
+export interface RouteHealthBandCounts {
+  readonly total: number;
+  readonly attention: number;
+  readonly healthy: number;
+  readonly standby: number;
+  readonly missing: number;
+  readonly unhealthy: number;
+  readonly degraded: number;
+}
+
+export interface UpstreamFleetHealthSummary {
+  readonly total: number;
+  readonly enabled: number;
+  readonly healthy: number;
+  readonly unhealthy: number;
+  readonly warning: number;
+  readonly halfOpen: number;
+  readonly mixed: number;
+  readonly unknown: number;
+  readonly disabled: number;
+  readonly segments: ReadonlyArray<{ readonly tone: 'ok' | 'danger' | 'warn' | 'neutral'; readonly value: number }>;
+}
+
+export type RouteInspectorNodeState =
+  | 'missing'
+  | 'unhealthy'
+  | 'halfOpen'
+  | 'mixed'
+  | 'unknown'
+  | 'healthy'
+  | 'disabled';
+
+export interface RouteInspectorTargetNode {
+  readonly kind: 'endpoint' | 'missing_service' | 'disabled_service';
+  readonly key: string;
+  readonly state: RouteInspectorNodeState;
+  readonly label: string;
+  readonly rawTarget?: string;
+  readonly description?: string;
+  readonly viaService?: string;
+  readonly serviceId?: string;
+  readonly provider?: EndpointPreviewProvider;
+  readonly weight: number;
+  readonly priority: number;
+  readonly activeRequests: number | null;
+  readonly lastUsedTime: number | null;
+  readonly ownerUid: string;
+  readonly endpointUid?: string;
+  readonly order: number;
+}
+
+/** Classifies a route into one of three mutually exclusive, collectively exhaustive health bands. */
+export function getRouteHealthBand(
+  kind: RouteTargetSummaryKind,
+  aggregate: Pick<ServiceHealthAggregate, 'state'>,
+): RouteHealthBand {
+  if (kind === 'missing_service') return 'attention';
+  if (aggregate.state === 'unhealthy' || aggregate.state === 'degraded' || aggregate.state === 'mixed') {
+    return 'attention';
+  }
+  if (aggregate.state === 'healthy') return 'healthy';
+  return 'standby';
+}
+
+/** Summarizes route counts across orthogonal health bands with exact conservation (attention + healthy + standby === total). */
+export function summarizeRouteHealthBands(
+  items: ReadonlyArray<{ readonly targetKind: RouteTargetSummaryKind; readonly health: Pick<ServiceHealthAggregate, 'state'> }>,
+): RouteHealthBandCounts {
+  let attention = 0;
+  let healthy = 0;
+  let standby = 0;
+  let missing = 0;
+  let unhealthy = 0;
+  let degraded = 0;
+
+  for (const item of items) {
+    const band = getRouteHealthBand(item.targetKind, item.health);
+    if (band === 'attention') {
+      attention++;
+      if (item.targetKind === 'missing_service') missing++;
+      else if (item.health.state === 'unhealthy') unhealthy++;
+      else degraded++;
+    } else if (band === 'healthy') {
+      healthy++;
+    } else {
+      standby++;
+    }
+  }
+
+  return {
+    total: items.length,
+    attention,
+    healthy,
+    standby,
+    missing,
+    unhealthy,
+    degraded,
+  };
+}
+
+/**
+ * Aggregates deduplicated physical upstream endpoints reachable from all routes.
+ * A physical endpoint reachable via both enabled and disabled paths counts as enabled.
+ */
+export function summarizeUpstreamFleet(
+  routes: readonly Route[],
+  services: readonly Service[] = [],
+  runtime: RuntimeUpstreamsResponse | null = null,
+): UpstreamFleetHealthSummary {
+  const servicesById = new Map(services.map(service => [service._uid, service]));
+  const physicalEndpoints = new Map<string, { ownerUid: string; endpointUid: string | undefined; enabled: boolean }>();
+
+  const collect = (
+    owner: Partial<Pick<Route, '_uid' | 'endpoints' | 'service_references'>>,
+    inheritedDisabled: boolean,
+    visitingServices: Set<string>,
+  ) => {
+    const ownerUid = owner._uid ?? '';
+    (owner.endpoints ?? []).forEach((endpoint, index) => {
+      const endpointIdentity = endpoint._uid ?? `${endpoint.target}#${index}`;
+      const key = JSON.stringify([ownerUid, endpointIdentity]);
+      const isEnabled = !inheritedDisabled && !endpoint.is_disabled;
+      const existing = physicalEndpoints.get(key);
+      if (existing) {
+        if (isEnabled) existing.enabled = true;
+      } else {
+        physicalEndpoints.set(key, { ownerUid, endpointUid: endpoint._uid, enabled: isEnabled });
+      }
+    });
+
+    for (const reference of owner.service_references ?? []) {
+      if (visitingServices.has(reference.service_id)) continue;
+      const service = servicesById.get(reference.service_id);
+      if (!service) continue;
+      const nextVisiting = new Set(visitingServices);
+      nextVisiting.add(reference.service_id);
+      collect(service, inheritedDisabled || Boolean(reference.is_disabled), nextVisiting);
+    }
+  };
+
+  for (const route of routes) {
+    collect(route, false, new Set());
+  }
+
+  let enabled = 0;
+  let healthy = 0;
+  let unhealthy = 0;
+  let halfOpen = 0;
+  let mixed = 0;
+  let unknown = 0;
+  let disabled = 0;
+
+  for (const entry of physicalEndpoints.values()) {
+    if (!entry.enabled) {
+      disabled++;
+      continue;
+    }
+    enabled++;
+    const circuit = findRuntimeUpstream(runtime, entry.ownerUid, entry.endpointUid)?.circuit_state ?? 'UNKNOWN';
+    if (circuit === 'HEALTHY') healthy++;
+    else if (circuit === 'UNHEALTHY') unhealthy++;
+    else if (circuit === 'HALF_OPEN') halfOpen++;
+    else if (circuit === 'MIXED') mixed++;
+    else unknown++;
+  }
+
+  const warning = halfOpen + mixed + unknown;
+  const total = enabled + disabled;
+  const segments = [
+    { tone: 'ok' as const, value: healthy },
+    { tone: 'danger' as const, value: unhealthy },
+    { tone: 'warn' as const, value: warning },
+    { tone: 'neutral' as const, value: disabled },
+  ].filter(segment => segment.value > 0);
+
+  return {
+    total,
+    enabled,
+    healthy,
+    unhealthy,
+    warning,
+    halfOpen,
+    mixed,
+    unknown,
+    disabled,
+    segments,
+  };
+}
+
+const inspectorStateRank: Record<RouteInspectorNodeState, number> = {
+  missing: 0,
+  unhealthy: 1,
+  halfOpen: 2,
+  mixed: 2,
+  unknown: 3,
+  healthy: 4,
+  disabled: 5,
+};
+
+/**
+ * Resolves a route's physical upstream targets (plus missing/disabled service markers)
+ * sorted by operational priority: missing → fault → degraded/warn → unknown → active healthy → idle healthy → disabled.
+ */
+export function collectRouteInspectorTargets(
+  route: Partial<Route>,
+  services: readonly Service[] = [],
+  runtime: RuntimeUpstreamsResponse | null = null,
+  providerIndex: EndpointProviderIndex = new Map(),
+): RouteInspectorTargetNode[] {
+  const servicesById = new Map(services.map(service => [service._uid, service]));
+  const nodes: RouteInspectorTargetNode[] = [];
+  const seenEndpoints = new Set<string>();
+  let order = 0;
+
+  const visit = (
+    owner: Partial<Pick<Route, '_uid' | 'endpoints' | 'service_references'>>,
+    inheritedDisabled: boolean,
+    viaService: string | undefined,
+    visitingServices: Set<string>,
+  ) => {
+    const ownerUid = owner._uid ?? '';
+    const directTargets = [
+      ...(owner.endpoints ?? []).map((endpoint, index) => ({
+        kind: 'endpoint' as const,
+        endpoint,
+        index,
+        priority: endpoint.priority ?? 1,
+        position: endpoint._position ?? index,
+      })),
+      ...(owner.service_references ?? []).map(reference => ({
+        kind: 'service' as const,
+        reference,
+        priority: reference.priority,
+        position: reference.position,
+      })),
+    ].sort((a, b) => a.priority - b.priority || a.position - b.position);
+
+    for (const entry of directTargets) {
+      if (entry.kind === 'endpoint') {
+        const { endpoint, index } = entry;
+        const endpointIdentity = endpoint._uid ?? `${endpoint.target}#${index}`;
+        const dedupeKey = JSON.stringify([ownerUid, endpointIdentity, viaService ?? '']);
+        if (seenEndpoints.has(dedupeKey)) continue;
+        seenEndpoints.add(dedupeKey);
+
+        const isDisabled = inheritedDisabled || Boolean(endpoint.is_disabled);
+        const obs = isDisabled ? undefined : findRuntimeUpstream(runtime, ownerUid, endpoint._uid);
+        const circuit = obs?.circuit_state ?? 'UNKNOWN';
+        const state: RouteInspectorNodeState = isDisabled
+          ? 'disabled'
+          : circuit === 'HEALTHY'
+            ? 'healthy'
+            : circuit === 'UNHEALTHY'
+              ? 'unhealthy'
+              : circuit === 'HALF_OPEN'
+                ? 'halfOpen'
+                : circuit === 'MIXED'
+                  ? 'mixed'
+                  : 'unknown';
+        const provider = providerPreview(endpoint, providerIndex);
+        const label = provider?.label ?? topologyTargetLabel(endpoint.target, false);
+
+        nodes.push({
+          kind: 'endpoint',
+          key: `ep:${ownerUid}:${endpointIdentity}:${viaService ?? 'direct'}`,
+          state,
+          label,
+          rawTarget: endpoint.target,
+          description: endpoint.description,
+          ...(viaService ? { viaService } : {}),
+          ...(provider ? { provider } : {}),
+          weight: endpoint.weight ?? 100,
+          priority: entry.priority,
+          activeRequests: !isDisabled && runtime?.availability === 'complete' ? (obs?.active_request_count ?? null) : null,
+          lastUsedTime: obs?.last_used_time ?? null,
+          ownerUid,
+          endpointUid: endpoint._uid,
+          order: order++,
+        });
+      } else {
+        const { reference } = entry;
+        const linked = servicesById.get(reference.service_id);
+        if (!linked) {
+          nodes.push({
+            kind: 'missing_service',
+            key: `missing:${reference.id}`,
+            state: reference.is_disabled ? 'disabled' : 'missing',
+            label: reference.service_id,
+            serviceId: reference.service_id,
+            weight: reference.weight ?? 100,
+            priority: reference.priority,
+            activeRequests: null,
+            lastUsedTime: null,
+            ownerUid,
+            order: order++,
+          });
+          continue;
+        }
+        if (visitingServices.has(reference.service_id)) continue;
+        const nextVisiting = new Set(visitingServices);
+        nextVisiting.add(reference.service_id);
+        const serviceLabel = viaService ? `${viaService} / ${linked.name}` : linked.name;
+        const beforeCount = nodes.length;
+        visit(linked, inheritedDisabled || Boolean(reference.is_disabled), serviceLabel, nextVisiting);
+        if (nodes.length === beforeCount && reference.is_disabled) {
+          nodes.push({
+            kind: 'disabled_service',
+            key: `disabled-svc:${reference.id}`,
+            state: 'disabled',
+            label: linked.name,
+            serviceId: reference.service_id,
+            weight: reference.weight ?? 100,
+            priority: reference.priority,
+            activeRequests: null,
+            lastUsedTime: null,
+            ownerUid,
+            order: order++,
+          });
+        }
+      }
+    }
+  };
+
+  visit(route, false, undefined, new Set());
+
+  return nodes.sort((a, b) => {
+    const rankDiff = inspectorStateRank[a.state] - inspectorStateRank[b.state];
+    if (rankDiff !== 0) return rankDiff;
+    if (a.state === 'healthy' && b.state === 'healthy') {
+      const aActive = a.activeRequests ?? 0;
+      const bActive = b.activeRequests ?? 0;
+      if (aActive !== bActive) return bActive - aActive;
+    }
+    return a.order - b.order;
+  });
+}
+
+/** Separates enabled upstream health from manually disabled endpoints so disabled items are never read as faults. */
+export function getRouteHealthBreakdown(kind: RouteTargetSummaryKind, aggregate: ServiceHealthAggregate): RouteHealthBreakdown {
+  const enabledCount = Math.max(0, aggregate.total - aggregate.disabled);
+  if (kind === 'direct_response' || kind === 'missing_service' || kind === 'empty' || aggregate.total === 0) {
+    return { enabledCount: 0, disabledCount: aggregate.disabled, allEnabledHealthy: false, segments: [] };
+  }
+  const warningCount = aggregate.halfOpen + aggregate.mixed + aggregate.unknown;
+  const segments = [
+    { tone: 'ok' as const, count: aggregate.healthy },
+    { tone: 'danger' as const, count: aggregate.unhealthy },
+    { tone: 'warn' as const, count: warningCount },
+    { tone: 'disabled' as const, count: aggregate.disabled },
+  ].filter(segment => segment.count > 0);
+  return {
+    enabledCount,
+    disabledCount: aggregate.disabled,
+    allEnabledHealthy: enabledCount > 0 && aggregate.healthy === enabledCount && aggregate.state === 'healthy',
+    segments,
+  };
+}
+
+/** Indexes routes referencing each service ID so shared services and upstream activity attribution stay explicit. */
+export function buildServiceRouteShareMap(routes: readonly Route[]): ReadonlyMap<string, readonly Route[]> {
+  const map = new Map<string, Route[]>();
+  for (const route of routes) {
+    const seen = new Set<string>();
+    for (const reference of route.service_references ?? []) {
+      if (reference.is_disabled || seen.has(reference.service_id)) continue;
+      seen.add(reference.service_id);
+      const list = map.get(reference.service_id);
+      if (list) list.push(route);
+      else map.set(reference.service_id, [route]);
+    }
+  }
+  return map;
+}
+
+export function getSharedRoutePeers(route: Partial<Route>, shareMap: ReadonlyMap<string, readonly Route[]>): Route[] {
+  const peers = new Map<string, Route>();
+  for (const reference of route.service_references ?? []) {
+    if (reference.is_disabled) continue;
+    for (const candidate of shareMap.get(reference.service_id) ?? []) {
+      if (candidate.path !== route.path) peers.set(candidate.path, candidate);
+    }
+  }
+  return [...peers.values()];
+}
+
 export function sortEndpointsForDisplay(endpoints: Upstream[]): Upstream[] {
   return sortBy(endpoints, (endpoint) => endpoint.priority ?? 1);
 }
