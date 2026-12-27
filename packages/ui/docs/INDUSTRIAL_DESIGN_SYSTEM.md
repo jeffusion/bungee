@@ -243,6 +243,10 @@ and at most one secondary alternative; omit actions when none are relevant.
 The caller supplies labels and behavior. `class` adds wrapper utilities, and
 `dataTestId` sets the wrapper's `data-testid`.
 
+**MetricBar contract:** use `size="sm"` (default) for dense rows and `size="md"` when the track needs more visual weight. `headless` hides the visible label and value, not the accessible meter; supply a meaningful `label` in either mode. Set `value` and `max` to the measured quantity and capacity. In single-fill mode, `tone="auto"` switches to warning at 70% and danger at 90% by default; override the thresholds or provide a semantic tone when the status is known.
+
+Use `segments` to show how the filled portion breaks down. Provide each segment's value, label and tone. Positive finite segments share the fill in proportion to their values, and their sum fills only its share of `max`; the recessed track shows the remainder. Keep the meter's `value` and visible labels consistent with the represented total; the component does not derive the accessible value from the segments. Do not render unknown usage as zero.
+
 **Searchable BSelect contract:** use `searchable` for local single-select
 filtering or `remoteSearch` for server-backed results. `creatable` shares the
 same single-select renderer. Multiple/tags and ordinary local single-select

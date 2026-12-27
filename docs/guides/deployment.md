@@ -150,7 +150,7 @@ docker compose down
 - **管理认证**默认不启用。启用「用户认证」插件 `user-auth` 后，管理使用管理员 Cookie 或 Bearer 会话，与代理 Key 独立。已选中的提供方故障不会恢复匿名访问；主动退出保护须走离线流程。插件从安装目录缺失时，启动会清理无效配置引用、保留插件业务状态；更换安装目录或镜像时应核对认证提供方仍在目录中。详见[认证与访问控制](authentication.md)。
 - **内部监听**仅供本机进程协调；不要发布私有 master/control 或 ingress 监督端口。
 
-客户端 WebSocket 连接数由系统设置的 `websocket_max_connections` 控制，默认 512；设为 `null` 可取消附加连接数限制，消息及缓冲预算仍有效。发布配置即可应用，无须重建容器，但 worker 排空可能需要客户端重连。参见[配置参考](../reference/configuration.md)和 [WebSocket 资源与关闭](../architecture/websocket.md#资源与关闭)。
+客户端 WebSocket 连接数由「系统管理 → 全局设置」中的 `websocket_max_connections` 控制，默认 512；设为 `null` 可取消附加连接数限制，消息及缓冲预算仍有效。发布配置即可应用，无须重建容器，但 worker 排空可能需要客户端重连。参见[配置参考](../reference/configuration.md)和 [WebSocket 资源与关闭](../architecture/websocket.md#资源与关闭)。
 
 ## 环境变量
 

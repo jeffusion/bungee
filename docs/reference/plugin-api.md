@@ -301,7 +301,7 @@ Stream 的读信用 `creditBytes` 和 duplex 的 `readCreditBytes` 均以字节�
 
 ### 条件提供者与应用绑定
 
-全局条件提供者用 `evaluateConditionOutcome(input)` 返回是否允许，并可在拒绝时附带 `429` / `503` 状态和错误码。表达式 `pluginCondition(plugin, key)` 只取 `allowed`。`global-and-scoped` 插件的 Route、Service、Endpoint 实例可用 `getBoundConditionKeys()` 声明消费同一全局提供者的条件；Route 及显式全局绑定在选路前拒绝请求，Service 与 Endpoint 在选路时过滤候选。自动全局提供者不自带绑定。`conditionBodyDemand` 可依据表达式和宿主按插件汇总的 `boundKeys` 声明动态 JSON 读取需求。
+全局条件提供者用 `evaluateConditionOutcome(input)` 返回是否允许，并可在拒绝时附带 `429` / `503` 状态和错误码。表达式 `pluginCondition(plugin, key)` 只取 `allowed`。`global-and-scoped` 插件的 Route、Service、Endpoint 实例可用 `getBoundConditionKeys()` 声明消费同一全局提供者的条件；Route 及显式全局绑定在选路前拒绝请求，Service 与 Endpoint 在选路时过滤候选。自动全局提供者不自带绑定。`conditionBodyDemand` 可依据表达式和宿主按插件汇总的 `boundKeys` 声明动态 JSON 读取需求。这里的 `json-read` 仅使 HTTP 选路在有 JSON 正文时读取，不等同于常规插件 Hook 的强制正文需求。见[需求、方向和版本](../architecture/http-body.md#需求方向和版本)。
 
 ### 端点提供方
 

@@ -13,7 +13,7 @@ Access `/#/design` in the browser to view the live design system showcase, inclu
 - Typography Scale
 - Button Variants
 - Form Elements
-- Layout Patterns
+- Layout Patterns, including empty panels and metric bars
 
 ## Key Principles
 1. **Utility-First**: Use Tailwind classes for layout and spacing.

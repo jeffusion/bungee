@@ -20,6 +20,8 @@ HTTP 核心阶段包括正文服务、HTTP 请求入口、路由、准入、选�
 
 全部 runtime 插件和 handler 使用 SDK 3，必须提供 `bodyRequirements(context)`；缺方法或无效需求不能初始化/执行。请求区分 none、json-read、json-write，响应选择 json/sse-json，replay 单独声明。可选 observe 不提升 mandatory 需求。缺少内容需求声明不能以旧 Hook 作为回退。
 
+选路表达式直接引用正文时，宿主按表达式需求读取。插件条件通过 `conditionBodyDemand` 申报的选路 JSON 需求只对存在正文的 JSON 媒体类型生效；普通二进制、空正文和 WebSocket 握手不因此解析。HTTP 准入的 `json-if-present` 同样只读取已有或可用的 JSON；它不是插件常规 `bodyRequirements` 的取值，也不会忽略非空 JSON 的解码或格式错误。其他规则明确要求正文时，仍执行各自的强制校验。参见[条件提供者与应用绑定](../reference/plugin-api.md#条件提供者与应用绑定)。
+
 正文身份包括 requestId、attemptId、direction、stage、version、contentType、contentEncoding，区分四种阶段：
 
 | 阶段 | 含义 |

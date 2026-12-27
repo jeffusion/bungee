@@ -129,7 +129,7 @@ bun run dev
 ### After startup
 
 1. **Open the dashboard.** The default management address is `http://127.0.0.1:8089/`. A new instance does not require sign-in. Port `8088` serves proxy traffic only and does not expose the dashboard. The default proxy binding accepts external connections, so try it on a trusted network first.
-2. **Create and test your first route.** In **Gateway → Routes**, add a path such as `/demo` and choose an HTTP upstream Bungee can already reach. Save, wait for publication, then request `http://127.0.0.1:8088/demo` and compare the result with the expected upstream response. See [routes and services](docs/guides/dashboard.md#配置路由与服务).
+2. **Create and test your first route.** In **Gateway → Routes**, select **New Route**, add a path such as `/demo`, and choose an HTTP upstream Bungee can already reach. Save, wait for publication, then request `http://127.0.0.1:8088/demo` and compare the result with the expected upstream response. See [routes and services](docs/guides/dashboard.md#配置路由与服务).
 3. **Set up access control before exposing the instance.** On the **Plugins** page, enable [`user-auth`](docs/guides/authentication.md) and create or verify an administrator. To protect proxy routes with API Keys, enable `key-access` separately and configure route protection and Key grants; revoking the last Key does not make a protected route public.
 
 **Backups:** `bungee.db` holds configuration, `plugin-state.db` holds plugin state and encrypted credentials, and `access.db` holds telemetry. Preserve the matching encryption key with the databases. Configuration snapshots do not replace a [full backup](docs/guides/deployment.md#备份与恢复). See [storage](docs/architecture/storage.md) for database roles and paths.
@@ -141,9 +141,9 @@ The screenshots use the Simplified Chinese dashboard and local demo data. Plugin
 <details>
 <summary>Routes and services</summary>
 
-![Route inventory with target types, features, and health](docs/showcase/bungee-02-routes.png)
-![Route editor with model mapping, protocol conversion, and generation-speed settings](docs/showcase/bungee-03-route-editor.png)
-![Service inventory with upstream previews, references, and health](docs/showcase/bungee-04-services.png)
+![Route console with overview metrics, filters, and upstream summaries](docs/showcase/bungee-02-routes.png)
+![Route target editor with a service reference and a routing condition](docs/showcase/bungee-03-route-editor.png)
+![Service management with wide module cards for targets, health, and references](docs/showcase/bungee-04-services.png)
 ![Service editor showing upstream targets and navigation to traffic scheduling and health checks](docs/showcase/bungee-05-service-editor.png)
 
 </details>
@@ -152,21 +152,21 @@ The screenshots use the Simplified Chinese dashboard and local demo data. Plugin
 <summary>Request logs and plugin management</summary>
 
 ![Request logs with filters, outcomes, and upstream attempts](docs/showcase/bungee-06-logs.png)
-![Request detail timeline showing an upstream 503 followed by a successful 200 retry](docs/showcase/bungee-07-log-detail.png)
-![All 15 bundled plugins, with search, status filters, and activation switches](docs/showcase/bungee-08-plugins.png)
+![Request detail and upstream attempt timeline](docs/showcase/bungee-07-log-detail.png)
+![Plugin management with search, status filters, and activation switches](docs/showcase/bungee-08-plugins.png)
 
 </details>
 
 <details>
 <summary>AI routing, usage, access, and managed upstreams</summary>
 
-![Antigravity Router settings with added and replaced models, planner and executor roles, and a forwarding preview](docs/showcase/bungee-17-agy-router.png)
-![Codex Router editor with added and replaced models, target services, and receiving protocols](docs/showcase/bungee-18-codex-router.png)
-![Token statistics with time trends and model breakdown](docs/showcase/bungee-09-token-stats.png)
-![Token budget policies for API Keys](docs/showcase/bungee-10-token-budget.png)
-![API Key list with a separate tab for route access](docs/showcase/bungee-11-key-access.png)
-![Request redaction editor and a local JSON preview with three replacements](docs/showcase/bungee-12-request-redaction.png)
-![ChatGPT account management before adding an account](docs/showcase/bungee-13-chatgpt-oauth.png)
+![Antigravity Router model bindings and forwarding preview](docs/showcase/bungee-17-agy-router.png)
+![Codex Router binding details showing two models, their target services, and receiving protocols](docs/showcase/bungee-18-codex-router.png)
+![Token statistics with usage trends and a breakdown](docs/showcase/bungee-09-token-stats.png)
+![Token budget rules with limits and usage](docs/showcase/bungee-10-token-budget.png)
+![Access Control with API Key and Route Access tabs](docs/showcase/bungee-11-key-access.png)
+![Request redaction editor and local JSON preview](docs/showcase/bungee-12-request-redaction.png)
+![ChatGPT account management with simulated quotas, an attached account, and automatic reset settings](docs/showcase/bungee-13-chatgpt-oauth.png)
 
 </details>
 
