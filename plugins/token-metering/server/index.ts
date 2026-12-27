@@ -17,6 +17,7 @@ interface AttemptState {
   requestId: string;
   keyId?: string | null;
   routeId: string;
+  routeUid?: string;
   serviceIds?: readonly string[];
   upstreamId: string;
   upstreamHost?: string;
@@ -90,6 +91,7 @@ function createAttempt(event: AttemptObservationEvent): AttemptState {
     requestId: event.requestId,
     keyId: event.keyId ?? null,
     routeId: event.routeId || 'unknown',
+    routeUid: event.routeUid,
     serviceIds: event.serviceIds ? [...event.serviceIds] : undefined,
     upstreamId: event.upstreamId || 'unknown',
     timing:new GenerationTiming(), provider: 'unknown', sent: false, llm: false, streaming: false, responseSeen: false, responseFailed: false,
@@ -114,6 +116,7 @@ function getAttempt(attempts: Map<string, AttemptState>, event: AttemptObservati
   }
   if (event.keyId !== undefined) attempt.keyId = event.keyId;
   attempt.routeId = event.routeId || attempt.routeId;
+  if (event.routeUid) attempt.routeUid = event.routeUid;
   if (event.serviceIds !== undefined) attempt.serviceIds = [...event.serviceIds];
   attempt.upstreamId = event.upstreamId || attempt.upstreamId;
   if (event.phase === 'request') attempt.upstreamHost = event.upstreamHost;
@@ -180,6 +183,7 @@ interface FinalizationTaskInput {
   requestId: string;
   keyId?: string | null;
   routeId: string;
+  routeUid?: string;
   serviceIds?: readonly string[];
   upstreamId: string;
   upstreamHost?: string;
@@ -256,6 +260,7 @@ function finalizeAttempt(input: FinalizationTaskInput): TokenMeteringResult {
     value === undefined || authority === 'none' ? 'none' : authority === 'official' ? 'official' : authority === 'partial' ? 'partial' : 'estimated';
   return Object.freeze({
     requestId: input.requestId, keyId: input.keyId ?? null, attemptId: input.attemptId, routeId: input.routeId,
+    ...(input.routeUid ? { routeUid: input.routeUid } : {}),
     ...(input.serviceIds ? { serviceIds: Object.freeze([...input.serviceIds]) } : {}),
     upstreamId: input.upstreamId,
     upstreamHost: input.upstreamHost,
@@ -505,6 +510,7 @@ export const TokenMeteringPlugin = definePlugin(
           requestId: attempt.requestId,
           keyId: attempt.keyId ?? null,
           routeId: attempt.routeId,
+          routeUid: attempt.routeUid,
           serviceIds: attempt.serviceIds,
           upstreamId: attempt.upstreamId,
           upstreamHost: attempt.upstreamHost,

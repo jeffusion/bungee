@@ -39,11 +39,11 @@ describe('shared token metering provider', () => {
   test('request observation failure still permits official response usage', async () => {
     const f=await fixture();const results:TokenMeteringResult[]=[];
     f.consumer('stats').subscribe({onResult:result=>{results.push(result);}});
-    await f.send({phase:'selected'});
+    await f.send({phase:'selected',routeUid:'route-uuid'});
     await f.send({phase:'incomplete',direction:'request',reason:'buffer-limit'});
     await f.send({phase:'response',status:200,protocol:'json',body:{model:'gpt-4o-mini',choices:[{message:{role:'assistant',content:'answer'}}],usage:{prompt_tokens:11,completion_tokens:3}}});
     await f.send({phase:'end',sent:true,outcome:'completed'});
-    expect(results[0]).toMatchObject({inputTokens:11,outputTokens:3,inputSource:'official',outputSource:'official',observationIncomplete:true});
+    expect(results[0]).toMatchObject({routeId:'route',routeUid:'route-uuid',inputTokens:11,outputTokens:3,inputSource:'official',outputSource:'official',observationIncomplete:true});
     expect(f.warns).toEqual([{ message: 'Token metering attempt observation incomplete', meta: { attemptId: 'request:attempt', reason: 'buffer-limit' } }]);
     await f.provider.onDestroy();
   });

@@ -360,7 +360,7 @@ export class WebSocketGatewayPlugin implements Plugin {
                     const prepared = await connectionAdmission.prepare({
                       attemptId: result.attemptId, upstreamId: upstream.upstream_id, url: upstreamUrl, model, clientModel: clientModel ?? null,
                       serviceId: ids.at(-1) ?? null, serviceIds: ids, body: { model, stream: true },
-                      observedMetering: { ...result, routeId, upstreamId: upstream.upstream_id, serviceIds: ids },
+                      observedMetering: { ...result, routeId, ...(route.id ? { routeUid: route.id } : {}), upstreamId: upstream.upstream_id, serviceIds: ids },
                     }, AbortSignal.timeout(bridge.limits.handshakeTimeoutMs));
                     const outcome = result.outcome === 'aborted' ? 'cancelled' : result.outcome;
                     const results = await Promise.allSettled(prepared.map(entry => entry.onResult?.({ sent: true, outcome })));
@@ -373,7 +373,7 @@ export class WebSocketGatewayPlugin implements Plugin {
                   pendingMetering.set(result.requestId, task);
                 } : undefined;
               const attemptObservers=new WebSocketObservers({connectionId,keyId:effectivePrincipal?.domain==='data'?effectivePrincipal.keyId:null,routeId:route.path,
-                upstreamId:upstream.upstream_id,upstreamUrl,servingRevision,serviceIds:Object.freeze([...ids])},
+                ...(route.id ? { routeUid: route.id } : {}), upstreamId:upstream.upstream_id,upstreamUrl,servingRevision,serviceIds:Object.freeze([...ids])},
               owners.map(owner => onMeteringResult && meteringProviders.has(owner.pluginName)
                 && serviceHost?.hasLocalService(owner.pluginName, owner.scopeKey, TOKEN_METERING_SERVICE_ID, TOKEN_METERING_CONTRACT_VERSION)
                 ? { ...owner, onMeteringResult } : owner));

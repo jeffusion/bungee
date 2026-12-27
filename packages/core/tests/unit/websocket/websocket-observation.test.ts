@@ -3,7 +3,7 @@ import { createPluginHooks } from '../../../src/hooks';
 import { WebSocketObservers, type WebSocketObservationFailureDetail } from '../../../src/websocket/observation';
 import { createWebSocketMessageView } from '../../../src/websocket';
 import type { WebSocketObservationEvent } from '../../../src/gateway/websocket-contracts';
-const context={connectionId:'conn',routeId:'/v1/responses',upstreamId:'up',upstreamUrl:'ws://localhost/v1/responses'};
+const context={connectionId:'conn',routeId:'/v1/responses',routeUid:'route-uuid',upstreamId:'up',upstreamUrl:'ws://localhost/v1/responses'};
 const close={phase:'close' as const,code:1000,reason:'',metrics:{durationMs:1,clientMessages:1,upstreamMessages:0,clientBytes:2,upstreamBytes:0}};
 test('metering submission is scoped to the selected owner and its delivery lease', async () => {
   const provider = createPluginHooks();
@@ -17,7 +17,7 @@ test('metering submission is scoped to the selected owner and its delivery lease
     retained = event.onMeteringResult;
     retained?.(result);
   });
-  other.onWebSocketObservation.tap('other', event => { expect(event.onMeteringResult).toBeUndefined(); });
+  other.onWebSocketObservation.tap('other', event => { expect(event.onMeteringResult).toBeUndefined(); expect(event).toMatchObject({ routeId: context.routeId, routeUid: context.routeUid }); });
   const observers = new WebSocketObservers(context, [
     { pluginName: 'provider', hooks: provider.onWebSocketObservation, onMeteringResult: value => { submissions.push(value.requestId); } },
     { pluginName: 'other', hooks: other.onWebSocketObservation },
