@@ -33,24 +33,38 @@ async function fixture(url = 'https://api.openai.com/v1/responses', onMeteringRe
 }
 
 describe('Responses WebSocket metering through the shared service', () => {
-  test('admission receives the observed response once with client and actual model even without a statistics subscriber', async () => {
+  test('admission preserves the request model over upstream echoes and falls back to response model when omitted', async () => {
     const settlements: Array<{ result: TokenMeteringResult; clientModel?: string }> = [];
     const f = await fixture(undefined, (result, clientModel) => settlements.push({ result, clientModel }));
     await f.create('client-alias');
-    await f.response('accounted', 'response.created', undefined, undefined, 'actual-model');
+    await f.response('accounted', 'response.created', undefined, undefined, 'custom_openai/client-alias');
     for (let i = 0; i < 2; i++) {
-      await f.response('accounted', 'response.completed', { input_tokens: 10, output_tokens: 5 }, undefined, 'actual-model');
+      await f.response('accounted', 'response.completed', { input_tokens: 10, output_tokens: 5 }, undefined, 'custom_openai/client-alias');
     }
+    await f.client({ type: 'response.create', previous_response_id: 'accounted', input: 'follow-up' });
+    await f.response('follow-up', 'response.created', undefined, undefined, 'fallback-model');
+    await f.response('follow-up', 'response.completed', { input_tokens: 4, output_tokens: 2 }, undefined, 'fallback-model');
     await f.create('unbound');
     await f.close();
-    expect(settlements).toEqual([{
-      clientModel: 'client-alias',
-      result: expect.objectContaining({ model: 'actual-model', inputTokens: 10, outputTokens: 5, complete: true }),
-    }]);
+    expect(settlements).toEqual([
+      {
+        clientModel: 'client-alias',
+        result: expect.objectContaining({ model: 'client-alias', inputTokens: 10, outputTokens: 5, complete: true }),
+      },
+      {
+        clientModel: undefined,
+        result: expect.objectContaining({ model: 'fallback-model', inputTokens: 4, outputTokens: 2, complete: true }),
+      },
+    ]);
     await f.provider.onDestroy();
   });
 
-  test.each(['https://api.openai.com/v1/responses', 'https://chatgpt.com/backend-api/codex/responses'])('multiple turns have logical UUIDs and preserve official identity on %s', async url => {
+  test.each([
+    'https://api.openai.com/v1/responses',
+    'https://chatgpt.com/backend-api/codex/responses',
+    'https://llm.example.com/responses',
+    'https://relay.example.com/custom/ws',
+  ])('multiple turns have logical UUIDs and preserve official identity on %s', async url => {
     const f = await fixture(url);
     for (const id of ['first', 'second']) {
       await f.create(); await f.response(id);
@@ -216,6 +230,51 @@ describe('Responses WebSocket metering through the shared service', () => {
     await f.close(); expect(f.results).toHaveLength(259);
     expect(f.results.at(-1)).toMatchObject({ complete:false,observationIncomplete:true });
     expect(f.provider.activeAttempts).toBe(0); await f.provider.onDestroy();
+  });
+
+  test('non-responses messages skip json parsing, idle connections evict via LRU, and active overflow warns', async () => {
+    let jsonCalls = 0;
+    const capacities: number[] = [];
+    const emitted: AttemptObservationEvent[] = [];
+    const helper = new ResponsesWebSocketMetering({
+      hasDemand: () => true,
+      prepareRequest() {},
+      discardRequest() {},
+      onCapacityReached: capacity => { capacities.push(capacity); },
+      emit: async event => { emitted.push(event); },
+    });
+    const base = (connectionId: string) => ({
+      connectionId, routeId: '/codex/', upstreamId: 'up', upstreamUrl: 'https://llm.example.com/responses', isActive: () => true,
+    });
+    // Non-responses text frame rejected by fast precheck never invokes json().
+    await helper.observe({ ...base('noise'), phase: 'open' });
+    await helper.observe({ ...base('noise'), phase: 'message', direction: 'client', message: {
+      kind: 'text', byteLength: 12, mayContainJsonString: () => false, json: () => { jsonCalls++; return { type: 'ping' }; },
+    } });
+    expect(jsonCalls).toBe(0);
+    // Completing >1024 sequential connections evicts idle entries instead of silently dropping new ones.
+    for (let i = 0; i < 1030; i++) {
+      const id = `idle-${i}`;
+      await helper.observe({ ...base(id), phase: 'message', direction: 'client', message: {
+        kind: 'text', byteLength: 1, json: () => ({ type: 'response.create', model: 'gpt-6.3-astra', input: 'hi' }),
+      } });
+      await helper.observe({ ...base(id), phase: 'message', direction: 'upstream', message: {
+        kind: 'text', byteLength: 1, json: () => ({ type: 'response.created', response: { id: `r-${i}`, object: 'response', output: [], model: 'gpt-6.3-astra' } }),
+      } });
+      await helper.observe({ ...base(id), phase: 'message', direction: 'upstream', message: {
+        kind: 'text', byteLength: 1, json: () => ({ type: 'response.completed', response: { id: `r-${i}`, object: 'response', output: [], model: 'gpt-6.3-astra', usage: { input_tokens: 1, output_tokens: 1 } } }),
+      } });
+    }
+    expect(capacities).toEqual([]);
+    expect(emitted.filter(event => event.phase === 'end')).toHaveLength(1030);
+    // When all 1024 connections have active turns, overflow reports capacity instead of staying silent.
+    for (let i = 0; i < 1025; i++) {
+      await helper.observe({ ...base(`active-${i}`), phase: 'message', direction: 'client', message: {
+        kind: 'text', byteLength: 1, json: () => ({ type: 'response.create', model: 'gpt-6.3-astra', input: 'hi' }),
+      } });
+    }
+    expect(capacities).toEqual([1024]);
+    helper.dispose();
   });
 });
 

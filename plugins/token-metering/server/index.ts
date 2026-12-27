@@ -42,6 +42,7 @@ const MAX_ACTIVE_ATTEMPTS = 1024;
 const LOG_INTERVAL_MS = 60_000;
 
 let lastCapacityWarningAt = 0;
+let lastWsCapacityWarningAt = 0;
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -293,6 +294,13 @@ export const TokenMeteringPlugin = definePlugin(
       prepareRequest: requestId => this.prepareRequest(requestId),
       discardRequest: (requestId, attemptId) => { this.attempts.delete(attemptId); this.requests.delete(requestId); this.droppedAttempts.delete(attemptId); },
       hasDemand: () => !this.closed && this.subscriptions.size > 0,
+      onCapacityReached: capacity => {
+        const now = Date.now();
+        if (now - lastWsCapacityWarningAt >= LOG_INTERVAL_MS) {
+          lastWsCapacityWarningAt = now;
+          this.logger?.warn('Token metering active WebSocket connection capacity reached; new Responses connection skipped', { capacity });
+        }
+      },
     });
     parsedResponses = 0;
     get activeAttempts(): number { return this.attempts.size; }
@@ -442,7 +450,7 @@ export const TokenMeteringPlugin = definePlugin(
       if (event.phase === 'response') {
         attempt.responseSeen = true;
         const body = event.body;
-        if (websocket && isRecord(body.response)) {
+        if (websocket && !attempt.model && isRecord(body.response)) {
           const model = detectModel(body.response);
           if (model) {
             attempt.model = model;
