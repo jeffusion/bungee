@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { accountSummary, accountUsage, authoritativeCreditCount, creditCountIsStale, accountNeedsAttention,
-  summarizeAccounts, filterAccounts } from '../../ui/account-model.js';
+  summarizeAccounts, filterAccounts, sortAccounts, resetOutcomeToast } from '../../ui/account-model.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -101,5 +101,81 @@ describe('filterAccounts', () => {
     expect(filterAccounts(accounts, { authFilter: 'codex', statusFilter: 'available' }, state).map(a => a.id)).toEqual(['1']);
     expect(filterAccounts(accounts, { authFilter: 'siwc', statusFilter: 'attention' }, state)).toEqual([]);
     expect(filterAccounts(accounts, {}, state)).toHaveLength(3);
+  });
+  test('keeps available filter aligned with summary.available even when available accounts need attention', () => {
+    const mixed = [
+      account({ id: 'ok', label: 'Healthy', email: 'ok@x.io' }),
+      account({ id: 'degraded', label: 'Degraded', available: true }),
+      account({ id: 'pending', label: 'Pending', available: true }),
+      account({ id: 'disabled', label: 'Disabled', status: 'disabled', available: false }),
+    ];
+    const mixedState = {
+      usageByAccount: { ok: usage(), degraded: usage() },
+      usageErrors: { degraded: true },
+      pendingResetByAccount: { pending: { creditId: 'c', redeemRequestId: 'r', unknown: true } },
+      now: NOW,
+    };
+    const summary = summarizeAccounts(mixed, mixedState.usageByAccount, mixedState.usageErrors, mixedState.pendingResetByAccount, NOW);
+    expect(summary.available).toBe(3);
+    expect(summary.attention).toBe(3);
+    expect(filterAccounts(mixed, { statusFilter: 'available' }, mixedState)).toHaveLength(summary.available);
+    expect(filterAccounts(mixed, { statusFilter: 'available' }, mixedState).map(a => a.id).sort()).toEqual(['degraded', 'ok', 'pending']);
+    expect(filterAccounts(mixed, { statusFilter: 'attention' }, mixedState)).toHaveLength(summary.attention);
+    expect(filterAccounts(mixed, { statusFilter: 'pending' }, mixedState).map(a => a.id)).toEqual(['pending']);
+  });
+});
+
+describe('resetOutcomeToast', () => {
+  test('maps each definitive consume outcome to accurate user feedback', () => {
+    expect(resetOutcomeToast({ outcome: 'reset', windowsReset: 2 })).toEqual({
+      type: 'success', key: 'ui.toast.resetSuccessWithWindows', values: { count: 2 },
+    });
+    expect(resetOutcomeToast({ outcome: 'reset', windowsReset: 0 })).toEqual({
+      type: 'success', key: 'ui.toast.resetSuccess',
+    });
+    expect(resetOutcomeToast({ outcome: 'already_redeemed', windowsReset: 0 })).toEqual({
+      type: 'info', key: 'ui.toast.resetAlreadyRedeemed',
+    });
+    expect(resetOutcomeToast({ outcome: 'nothing_to_reset', windowsReset: 0 })).toEqual({
+      type: 'warning', key: 'ui.toast.resetNothingToReset',
+    });
+    expect(resetOutcomeToast({ outcome: 'no_credit', windowsReset: 0 })).toEqual({
+      type: 'warning', key: 'ui.toast.resetNoCredit',
+    });
+  });
+});
+
+describe('sortAccounts', () => {
+  test('orders by operational triage priority and highest active usage among healthy accounts', () => {
+    const highUsage = accountUsage({
+      usage: { state: 'fresh', value: { availableCount: 0, primary: { usedPercent: 85, windowSeconds: 18000, resetAt: NOW + 3_600_000 } } },
+      resetCredits: { state: 'fresh', value: { availableCount: 0, credits: [] } },
+    });
+    const lowUsage = accountUsage({
+      usage: { state: 'fresh', value: { availableCount: 0, primary: { usedPercent: 20, windowSeconds: 18000, resetAt: NOW + 3_600_000 } } },
+      resetCredits: { state: 'fresh', value: { availableCount: 0, credits: [] } },
+    });
+    const noUsage = accountUsage({
+      usage: { state: 'fresh', value: { primary: undefined, secondary: undefined } },
+      resetCredits: { state: 'unavailable', value: undefined },
+    });
+    const list = [
+      account({ id: 'revoked', label: 'A revoked', status: 'revoked', available: false }),
+      account({ id: 'disabled', label: 'B disabled', status: 'disabled', available: false }),
+      account({ id: 'none', label: 'C no usage', available: true }),
+      account({ id: 'low', label: 'D low', available: true }),
+      account({ id: 'high', label: 'E high', available: true }),
+      account({ id: 'degraded', label: 'F degraded', available: true }),
+      account({ id: 'reauth', label: 'G reauth', status: 'reauth_required', available: false }),
+      account({ id: 'pending', label: 'H pending', available: true }),
+    ];
+    const sorted = sortAccounts(list, {
+      usageByAccount: { none: noUsage, low: lowUsage, high: highUsage, degraded: usage() },
+      usageErrors: { degraded: true },
+      pendingResetByAccount: { pending: { creditId: 'c', redeemRequestId: 'r', unknown: true } },
+      now: NOW,
+    });
+    expect(sorted.map(a => a.id)).toEqual(['pending', 'reauth', 'degraded', 'high', 'low', 'none', 'disabled', 'revoked']);
+    expect(list.map(a => a.id)).toEqual(['revoked', 'disabled', 'none', 'low', 'high', 'degraded', 'reauth', 'pending']);
   });
 });

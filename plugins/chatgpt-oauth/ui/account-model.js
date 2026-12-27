@@ -196,6 +196,15 @@ export function resetOutcome(input) {
   if (typeof windowsReset !== 'number' || !Number.isSafeInteger(windowsReset) || windowsReset < 0) throw new Error('invalid_response');
   return { outcome: value.outcome, windowsReset };
 }
+/** @param {ReturnType<typeof resetOutcome>} result */
+export function resetOutcomeToast(result) {
+  if (result.outcome === 'reset') return result.windowsReset > 0
+    ? { type: 'success', key: 'ui.toast.resetSuccessWithWindows', values: { count: result.windowsReset } }
+    : { type: 'success', key: 'ui.toast.resetSuccess' };
+  if (result.outcome === 'already_redeemed') return { type: 'info', key: 'ui.toast.resetAlreadyRedeemed' };
+  if (result.outcome === 'nothing_to_reset') return { type: 'warning', key: 'ui.toast.resetNothingToReset' };
+  return { type: 'warning', key: 'ui.toast.resetNoCredit' };
+}
 const errorCodes = new Set(['invalid_input', 'invalid_response', 'not_found', 'expired', 'cancelled', 'busy', 'login_failed',
   'reset_outcome_unknown', 'reset_in_progress', 'credits_unavailable', 'credit_unavailable', 'upstream_unavailable', 'request_cancelled',
   'disabled', 'revoked', 'reauth_required', 'identity_mismatch', 'invalid_identity', 'disposed', 'version_conflict']);
@@ -316,7 +325,7 @@ export function summarizeAccounts(accounts, usageByAccount, usageErrors, pending
  * Combine a free-text query with status and sign-in filters. The query matches label,
  * email and plan case-insensitively.
  * @param {ReturnType<typeof accountSummary>[]} accounts
- * @param {{query?: string, statusFilter?: 'all'|'available'|'attention', authFilter?: 'all'|'codex'|'siwc'}} filters
+ * @param {{query?: string, statusFilter?: 'all'|'available'|'attention'|'pending', authFilter?: 'all'|'codex'|'siwc'}} filters
  * @param {{usageByAccount: Record<string, ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}>,
  *   usageErrors: Record<string, boolean>, pendingResetByAccount: Record<string, unknown>, now?: number}} state
  */
@@ -326,8 +335,55 @@ export function filterAccounts(accounts, { query = '', statusFilter = 'all', aut
     if (authFilter !== 'all' && account.authType !== authFilter) return false;
     if (needle && ![account.label, account.email, account.plan].some(field => typeof field === 'string' && field.toLowerCase().includes(needle))) return false;
     if (statusFilter === 'all') return true;
-    const needs = accountNeedsAttention(account, state.usageByAccount[account.id], !!state.usageErrors[account.id],
-      !!state.pendingResetByAccount[account.id], state.now);
-    return statusFilter === 'attention' ? needs : !needs;
+    if (statusFilter === 'available') return account.available === true;
+    if (statusFilter === 'pending') return Boolean(state?.pendingResetByAccount?.[account.id]);
+    const needs = accountNeedsAttention(account, state?.usageByAccount?.[account.id], !!state?.usageErrors?.[account.id],
+      !!state?.pendingResetByAccount?.[account.id], state?.now);
+    return needs;
+  });
+}
+/**
+ * Sort accounts in operational triage order: pending resets first, then blocked/reauth
+ * accounts, degraded available accounts, healthy available accounts ordered by highest
+ * active window usage, disabled accounts, and finally revoked accounts.
+ * @param {ReturnType<typeof accountSummary>[]} accounts
+ * @param {{usageByAccount?: Record<string, ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}>,
+ *   usageErrors?: Record<string, boolean>, pendingResetByAccount?: Record<string, unknown>, now?: number}} [state]
+ */
+export function sortAccounts(accounts, state = {}) {
+  const now = state.now ?? Date.now();
+  const usageByAccount = state.usageByAccount ?? {};
+  const usageErrors = state.usageErrors ?? {};
+  const pendingResetByAccount = state.pendingResetByAccount ?? {};
+  const priorityOf = (/** @type {ReturnType<typeof accountSummary>} */ account) => {
+    if (pendingResetByAccount[account.id]) return 0;
+    if (!account.available && account.status !== 'disabled' && account.status !== 'revoked') return 1;
+    if (account.status === 'disabled') return 4;
+    if (account.status === 'revoked') return 5;
+    const needs = accountNeedsAttention(account, usageByAccount[account.id], !!usageErrors[account.id], false, now);
+    return account.available ? (needs ? 2 : 3) : 1;
+  };
+  const maxUsedPercentOf = (/** @type {ReturnType<typeof accountSummary>} */ account) => {
+    const snapshot = usageByAccount[account.id];
+    if (!snapshot || !('usage' in snapshot) || !snapshot.usage.value) return -1;
+    let max = -1;
+    for (const window of [snapshot.usage.value.primary, snapshot.usage.value.secondary]) {
+      if (!window || typeof window.usedPercent !== 'number' || !Number.isFinite(window.usedPercent)) continue;
+      if (typeof window.resetAt === 'number' && window.resetAt <= now) continue;
+      if (window.usedPercent > max) max = window.usedPercent;
+    }
+    return max;
+  };
+  return [...accounts].sort((a, b) => {
+    const pa = priorityOf(a);
+    const pb = priorityOf(b);
+    if (pa !== pb) return pa - pb;
+    if (pa === 3) {
+      const diff = maxUsedPercentOf(b) - maxUsedPercentOf(a);
+      if (diff !== 0) return diff;
+    }
+    const labelDiff = (a.label ?? '').localeCompare(b.label ?? '', undefined, { sensitivity: 'base', numeric: true });
+    if (labelDiff !== 0) return labelDiff;
+    return (a.id ?? '').localeCompare(b.id ?? '');
   });
 }

@@ -23,13 +23,13 @@
 
   let {
     account, snapshot, status, creditStatus, credits = [], pending = undefined, count = undefined, staleCount = false,
-    usageRefreshing = false, actionBusy = false, clock = Date.now(),
+    usageRefreshing = false, actionBusy = false, clock = Date.now(), referencesSummary = null,
     t, dateText, resetTime, formatWindow, windowLabel, resetTypeLabel,
     onRefreshUsage, onOpenReset, onOpenPendingReset, onOpenAction, onOpenLogin,
   }: {
     account: Account; snapshot: UsageSnapshot; status: string; creditStatus: string; credits?: Credit[];
     pending?: PendingReset; count?: number; staleCount?: boolean; usageRefreshing?: boolean;
-    actionBusy?: boolean; clock?: number;
+    actionBusy?: boolean; clock?: number; referencesSummary?: { services: number; routes: number } | null;
     t: (key: string, values?: Record<string, string | number>) => string;
     dateText: (value: number) => string; resetTime: (value: unknown) => string; formatWindow: (seconds: unknown) => string;
     windowLabel: (seconds: unknown) => string; resetTypeLabel: (resetType: unknown) => string;
@@ -44,33 +44,68 @@
   let reauth = $derived(account.status !== 'revoked' && (!account.available && account.status === 'active' || account.status === 'reauth_required'));
   let expired = $derived(typeof account.expiresAt === 'number' && account.expiresAt <= clock);
   let usageBadge = $derived(status === 'failed' || status === 'refreshFailed' ? 'fault' : status === 'stale' || status === 'expired' || status === 'partialExpired' ? 'standby' : 'muted');
+  let usageStatusHelp = $derived(
+    status === 'failed' ? t('ui.usageLoadFailed')
+    : status === 'refreshFailed' ? t('ui.usageRefreshFailed')
+    : status === 'stale' ? t('ui.usageStale')
+    : status === 'expired' ? t('ui.usageAllWindowsExpired')
+    : status === 'partialExpired' ? t('ui.usageSomeWindowsExpired')
+    : undefined
+  );
   let windows = $derived('usage' in snapshot ? [snapshot.usage.value?.primary, snapshot.usage.value?.secondary].filter(Boolean) : []);
   let windowExpired = (window: { resetAt?: unknown }) => typeof window.resetAt === 'number' && window.resetAt <= clock;
   let canUse = $derived(eligible && account.available && 'usage' in snapshot && snapshot.resetCredits.state === 'fresh'
     && !!snapshot.resetCredits.value && snapshot.resetCredits.value.availableCount > 0);
+  let showEmail = $derived(!!account.email && account.email !== account.label);
+  let hasMeta = $derived(showEmail || !!account.plan || typeof account.expiresAt === 'number');
+  let resetCardsStale = $derived(creditStatus === 'stale' || creditStatus === 'refreshFailed' || staleCount);
+  let hasNoCreditsCollapsed = $derived(!pending && !credits.length && count === 0);
+  let usageWindowEveryLineHasPrefix = $derived(windows.length > 0 && windows.every(window => {
+    const label = windowLabel(window.windowSeconds);
+    return label !== t('ui.usageWindow') && label.length > 0;
+  }));
+  let refCount = $derived(referencesSummary ? referencesSummary.services + referencesSummary.routes : null);
 </script>
 
-<PanelCard title={account.label} titleClass="normal-case tracking-tight" {stripe} corners={false} variant="flat" flush fillBody
-  class="min-w-0 flex-1">
-  <span slot="actions" class="border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs uppercase tracking-chiseled text-zinc-400">
-    {t(account.authType === 'siwc' ? 'ui.authBadge.siwc' : 'ui.authBadge.codex')}
-  </span>
-  <span slot="tag" data-testid="account-status" title={account.available ? t('ui.accountAvailabilityHelp') : undefined}>
-    <StatusBadge variant={badgeVariant} dot>{statusText}</StatusBadge>
-  </span>
+<PanelCard title={account.label} titleClass="normal-case tracking-tight" {stripe} corners={false} variant="flat" flush
+  class="min-w-0">
+  <div slot="tag" class="flex flex-wrap items-center justify-end gap-1.5">
+    <StatusBadge class="leading-4" variant={account.authType === 'siwc' ? 'muted' : 'info'}>{t(account.authType === 'siwc' ? 'ui.authBadge.siwc' : 'ui.authBadge.codex')}</StatusBadge>
+    <span class="inline-flex" data-testid="account-status" title={account.available ? t('ui.accountAvailabilityHelp') : undefined}>
+      <StatusBadge class="leading-4" variant={badgeVariant} dot>{statusText}</StatusBadge>
+    </span>
+  </div>
 
   <div class="account-body flex flex-1 flex-col" data-testid="account-identity">
-    <dl class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 border-b border-carbon-600/80 bg-carbon-900/50 px-4 py-2.5 text-xs text-zinc-400">
-      <dt class="nx-label">// {t('ui.account')}</dt>
-      <dd class="min-w-0 break-all text-sm text-zinc-200">{#if account.email && account.email !== account.label}{account.email}{:else if !account.email}<span class="text-zinc-500">{t('ui.noEmail')}</span>{:else}{account.label}{/if}</dd>
-      {#if account.plan}<dt class="nx-label">// {t('ui.plan')}</dt><dd data-testid="account-type" class="font-mono uppercase text-zinc-300">{account.plan}</dd>{/if}
-      {#if typeof account.expiresAt === 'number'}<dt class="nx-label">// {t('ui.expiry')}</dt>
-        <dd class="tabular-nums {expired ? 'text-amber-300' : 'text-zinc-300'}">{t(expired ? 'ui.credentialExpired' : 'ui.credentialExpiry', { date: dateText(account.expiresAt) })}</dd>{/if}
-    </dl>
+    {#if hasMeta}
+      <div class="space-y-1 border-b border-carbon-600/80 bg-carbon-900/50 px-4 py-2 text-xs text-zinc-400">
+        {#if showEmail}
+          <div class="break-all text-sm text-zinc-200">{account.email}</div>
+        {:else if !account.email}
+          <div class="text-zinc-500">{t('ui.noEmail')}</div>
+        {/if}
+        {#if account.plan || typeof account.expiresAt === 'number'}
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+            {#if account.plan}
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="nx-label">// {t('ui.plan')}</span>
+                <span data-testid="account-type" class="font-mono uppercase text-zinc-200">{account.plan}</span>
+              </span>
+            {/if}
+            {#if typeof account.expiresAt === 'number'}
+              <span class="inline-flex items-baseline gap-1.5">
+                <span class="nx-label">// {t(expired ? 'ui.credentialExpiredLabel' : 'ui.credentialExpiryLabel')}</span>
+                <span class="font-mono tabular-nums {expired ? 'text-amber-300' : 'text-zinc-300'}">{dateText(account.expiresAt)}</span>
+              </span>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if account.authType === 'siwc'}
       <section class="space-y-2.5 px-4 py-3.5" data-testid="siwc-usage">
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-h-control-sm flex-wrap items-center justify-between gap-2">
           <span class="nx-field-label">{t('ui.usageLabel')}</span>
           <StatusBadge variant="muted">{t('ui.externalUsage')}</StatusBadge>
         </div>
@@ -81,38 +116,43 @@
       </section>
     {:else}
       <section class="space-y-3 px-4 py-3.5" data-testid="account-usage">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="nx-field-label">{t('ui.usageLabel')}</span>
-          <div class="flex flex-wrap items-center gap-2">
-            {#if ['failed', 'refreshFailed', 'stale', 'expired', 'partialExpired'].includes(status)}<StatusBadge variant={usageBadge}>{t(`ui.usageStatus.${status}`)}</StatusBadge>{/if}
-            <Button variant="ghost" size="sm" disabled={!eligible || usageRefreshing} pending={usageRefreshing && eligible}
-              aria-label={t('ui.refreshUsageAndCards')} title={t('ui.refreshUsageAndCards')} onclick={onRefreshUsage}>
-              {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.refresh')}
-            </Button>
+        <div class="flex min-h-control-sm flex-wrap items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <span class="nx-field-label">{t('ui.usageLabel')}</span>
+            {#if ['failed', 'refreshFailed', 'stale', 'expired', 'partialExpired'].includes(status)}
+              <span class="inline-flex" title={usageStatusHelp}>
+                <StatusBadge class="leading-4" variant={usageBadge}>{t(`ui.usageStatus.${status}`)}</StatusBadge>
+              </span>
+            {/if}
           </div>
+          <Button variant="ghost" size="sm" disabled={!eligible || usageRefreshing} pending={usageRefreshing && eligible}
+            aria-label={t('ui.refreshUsageAndCards')} title={t('ui.refreshUsageAndCards')} onclick={onRefreshUsage}>
+            {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.refresh')}
+          </Button>
         </div>
 
         {#if status === 'loading'}<LoadingIndicator label={t('ui.usageLoading')} size="sm" height="none" />
         {:else if status === 'failed'}<p role="alert" class="border-l-2 border-red-500 pl-2.5 text-sm text-red-300">{t('ui.usageLoadFailed')}</p>
-        {:else if status === 'refreshFailed'}<p role="alert" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageRefreshFailed')}</p>
-        {:else if status === 'stale'}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageStale')}</p>
+        {:else if status === 'refreshFailed' && !windows.length}<p role="alert" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageRefreshFailed')}</p>
+        {:else if status === 'stale' && !windows.length}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageStale')}</p>
         {:else if status === 'unavailable'}<p role="status" class="border-l-2 border-carbon-500 pl-2.5 text-sm text-zinc-400">{t('ui.usageUnavailable')}</p>
         {:else if status === 'skipped'}<p role="status" class="border-l-2 border-carbon-500 pl-2.5 text-sm text-zinc-400">{t('ui.accountUsageSkipped')}</p>
         {:else if status === 'noWindows'}<p role="status" class="text-sm text-zinc-400">{t('ui.noUsageWindows')}</p>
-        {:else if status === 'expired'}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageAllWindowsExpired')}</p>
-        {:else if status === 'partialExpired'}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageSomeWindowsExpired')}</p>{/if}
+        {:else if status === 'expired' && !windows.length}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageAllWindowsExpired')}</p>
+        {:else if status === 'partialExpired' && !windows.length}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.usageSomeWindowsExpired')}</p>{/if}
 
         {#if windows.length}
-          <div class="usage-windows grid gap-3" data-testid="usage-windows">
+          <div class="usage-windows grid gap-x-4 gap-y-3 {windows.length > 1 ? 'usage-windows-multi' : ''}" data-testid="usage-windows">
             {#each windows as window, index (index)}
               <div class="min-w-0 space-y-1">
                 {#if windowExpired(window)}
                   <p role="status" class="text-sm text-amber-300">{t('ui.usageWindowExpired', { value: resetTime(window.resetAt!) })}</p>
                 {:else}
                   <MetricBar label={windowLabel(window.windowSeconds)} value={window.usedPercent!} valueLabel={`${window.usedPercent}% ${t('ui.used')}`} />
-                  <p class="tabular-nums text-2xs text-zinc-400">
-                    {#if window.windowSeconds !== undefined}{t('ui.window', { duration: formatWindow(window.windowSeconds) })}{/if}
-                    {#if window.resetAt !== undefined} · {t('ui.resetAt', { value: resetTime(window.resetAt) })}{/if}
+                  <p class="tabular-nums text-xs text-zinc-400">
+                    {#if !usageWindowEveryLineHasPrefix}{#if window.windowSeconds !== undefined}{t('ui.window', { duration: formatWindow(window.windowSeconds) })}{/if}{/if}
+                    {#if !usageWindowEveryLineHasPrefix && window.resetAt !== undefined} · {/if}
+                    {#if window.resetAt !== undefined}{t('ui.resetAt', { value: resetTime(window.resetAt) })}{/if}
                   </p>
                 {/if}
               </div>
@@ -122,70 +162,90 @@
       </section>
 
       <section class="space-y-2.5 border-t border-carbon-600/80 px-4 py-3" data-testid="account-reset-cards">
-        <div class="flex flex-wrap items-center gap-2" data-testid="reset-heading">
+        <div class="flex min-h-control-sm flex-wrap items-center gap-2" data-testid="reset-heading">
           <span class="nx-field-label">{t('ui.resetCards')}</span>
           {#if count !== undefined}
-            <span class="border border-carbon-600 bg-carbon-950 px-1.5 py-0.5 font-mono text-2xs tabular-nums {staleCount ? 'text-amber-300' : 'text-zinc-200'}">
-              {t(staleCount ? 'ui.resetCardCountLastKnown' : 'ui.resetCardCountAvailable', { count })}
+            <span class="inline-flex" title={resetCardsStale ? t('ui.resetCardDataStale') : undefined}>
+              <StatusBadge variant={resetCardsStale ? 'standby' : count > 0 ? 'active' : 'muted'} class="leading-4 tabular-nums">
+                {t(staleCount ? 'ui.resetCardCountLastKnown' : 'ui.resetCardCountAvailable', { count })}
+              </StatusBadge>
             </span>
           {:else}<span role="status" class="text-sm text-zinc-400">{t(creditStatus === 'loading' ? 'ui.resetCardCountLoading' : 'ui.resetCardCountUnavailable')}</span>{/if}
         </div>
-        {#if creditStatus === 'stale' || creditStatus === 'refreshFailed' || staleCount}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.resetCardDataStale')}</p>
-        {:else if count === 0}<p class="text-sm text-zinc-400">{t('ui.noResetCards')}</p>
-        {:else if count !== undefined && credits.length < count && creditStatus === 'fresh'}<p class="text-sm text-amber-300">{t('ui.resetCardPartialDetails')}</p>
-        {:else if count !== undefined && credits.length === 0}<p class="text-sm text-zinc-400">{t('ui.resetCardDetailsUnavailable')}</p>{/if}
-        {#if pending || credits.length}
-          <!-- Native keyboard scrolling must also work when no credit action is available. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <div class="credit-viewport max-h-36 overscroll-contain space-y-1 pr-1" data-testid="credit-viewport" role="region" aria-label={t('ui.resetCards')} tabindex="0">
-            {#if pending}
-              <div class="space-y-2 border border-amber-700/60 bg-carbon-900 p-2.5">
-                <p class="text-sm text-amber-300">{t('ui.resetPending')}</p>
-                <p class="text-sm text-zinc-300">{resetTypeLabel(pending.credit.resetType)}</p>
-                <Button variant="outline" size="sm" title={t('ui.resolveUnknownReset')} aria-label={t('ui.resolveUnknownReset')} onclick={onOpenPendingReset}>
-                  {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.resolveReset')}
-                </Button>
-              </div>
-            {/if}
-            {#each credits as credit (credit.creditId)}
-              <div class="flex items-center gap-3 border-b border-carbon-600/50 py-1.5 last:border-b-0" data-testid="reset-credit">
-                <div class="min-w-0 flex-1 space-y-1 text-sm text-zinc-300">
-                  <div class="flex flex-wrap items-baseline gap-x-2">
-                    <span>{resetTypeLabel(credit.resetType)}</span>
-                    <span class={`text-xs ${credit.status === 'available' ? 'text-emerald-400' : 'text-zinc-400'}`}>{t(`ui.credit.${credit.status}`)}</span>
+        {#if !hasNoCreditsCollapsed}
+          {#if count === undefined && resetCardsStale}<p role="status" class="border-l-2 border-amber-500 pl-2.5 text-sm text-amber-300">{t('ui.resetCardDataStale')}</p>
+          {:else if count === 0 && !pending}<p class="text-sm text-zinc-400">{t('ui.noResetCards')}</p>
+          {:else if count !== undefined && credits.length < count && creditStatus === 'fresh'}<p class="text-sm text-amber-300">{t('ui.resetCardPartialDetails')}</p>
+          {:else if count !== undefined && count > 0 && credits.length === 0}<p class="text-sm text-zinc-400">{t('ui.resetCardDetailsUnavailable')}</p>{/if}
+          {#if pending || credits.length}
+            <!-- Native keyboard scrolling must also work when no credit action is available. -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div class="credit-viewport max-h-36 space-y-1 pr-1" data-testid="credit-viewport" role="region" aria-label={t('ui.resetCards')} tabindex="0">
+              {#if pending}
+                <div class="flex flex-wrap items-center justify-between gap-3 border border-amber-700/60 bg-carbon-900 px-3 py-2.5">
+                  <div class="min-w-0 space-y-1">
+                    <p class="text-sm text-amber-300">{t('ui.resetPending')}</p>
+                    <p class="text-sm text-zinc-300">{resetTypeLabel(pending.credit.resetType)}</p>
                   </div>
-                  <p class="break-words tabular-nums text-xs text-zinc-400">{#if credit.expiresAt !== undefined}{t('ui.creditExpiry', { date: dateText(credit.expiresAt) })}{:else}{t('ui.creditExpiryUnknown')}{/if}</p>
-                </div>
-                {#if canUse && credit.status === 'available'}
-                  <Button variant="outline" size="sm" class="shrink-0 border-carbon-500" title={t('ui.resetConfirmTitle')} onclick={() => onOpenReset(credit)}>
-                    {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.useCredit')}
+                  <Button variant="warn" size="sm" class="shrink-0" disabled={usageRefreshing || actionBusy} title={t('ui.resolveUnknownReset')} aria-label={t('ui.resolveUnknownReset')} onclick={onOpenPendingReset}>
+                    {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.resolveReset')}
                   </Button>
-                {/if}
-              </div>
-            {/each}
-          </div>
+                </div>
+              {/if}
+              {#each credits as credit (credit.creditId)}
+                <div class="flex items-center gap-3 border-b border-carbon-600/50 py-1.5 last:border-b-0" data-testid="reset-credit">
+                  <div class="min-w-0 flex-1 space-y-1 text-sm text-zinc-300">
+                    <div class="flex flex-wrap items-baseline gap-x-2">
+                      <span>{resetTypeLabel(credit.resetType)}</span>
+                      <span class={`text-xs ${credit.status === 'available' ? 'text-emerald-400' : 'text-zinc-400'}`}>{t(`ui.credit.${credit.status}`)}</span>
+                    </div>
+                    <p class="break-words tabular-nums text-xs text-zinc-400">{#if credit.expiresAt !== undefined}{t('ui.creditExpiry', { date: dateText(credit.expiresAt) })}{:else}{t('ui.creditExpiryUnknown')}{/if}</p>
+                  </div>
+                  {#if canUse && credit.status === 'available'}
+                    <Button variant="outline" size="sm" class="shrink-0 border-carbon-500" title={t('ui.resetConfirmTitle')} disabled={usageRefreshing || actionBusy} onclick={() => onOpenReset(credit)}>
+                      {#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.useCredit')}
+                    </Button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
         {/if}
       </section>
 
       <section class="space-y-2.5 border-t border-carbon-600/80 px-4 py-3" data-testid="account-reset-strategies">
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-h-control-sm flex-wrap items-center justify-between gap-2">
           <span class="nx-field-label">{t('ui.autoResetSettingsTitle')}</span>
-          <Button variant="outline" size="sm" disabled={actionBusy || account.status === 'revoked'} data-testid="auto-reset-settings" onclick={() => onOpenAction('auto-reset', account)}>
+          <Button variant="ghost" size="sm" disabled={actionBusy || account.status === 'revoked'} data-testid="auto-reset-settings" onclick={() => onOpenAction('auto-reset', account)}>
             {#snippet icon()}<Pencil class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.configureAutoReset')}
           </Button>
         </div>
-        <ul class="grid grid-cols-1 gap-1.5 text-xs text-zinc-300 sm:grid-cols-2">
-          <li class="flex items-center gap-2" data-testid="auto-reset-status"><StatusDot status={account.autoResetCredits ? 'ok' : 'idle'} />{t(account.autoResetCredits ? 'ui.strategy.nearExpiryOn' : 'ui.strategy.nearExpiryOff', { minutes: account.autoResetLeadMinutes })}</li>
-          <li class="flex items-center gap-2"><StatusDot status={account.autoResetOnLowBalance ? 'ok' : 'idle'} />{t(account.autoResetOnLowBalance ? 'ui.strategy.lowBalanceOn' : 'ui.strategy.lowBalanceOff', { percent: account.autoResetRemainingPercent })}</li>
+        <ul class="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+          <li class="flex items-center gap-2 {account.autoResetCredits ? 'text-zinc-200' : 'text-zinc-500'}" data-testid="auto-reset-status"><StatusDot status={account.autoResetCredits ? 'ok' : 'idle'} />{t(account.autoResetCredits ? 'ui.strategy.nearExpiryOn' : 'ui.strategy.nearExpiryOff', { minutes: account.autoResetLeadMinutes })}</li>
+          <li class="flex items-center gap-2 {account.autoResetOnLowBalance ? 'text-zinc-200' : 'text-zinc-500'}"><StatusDot status={account.autoResetOnLowBalance ? 'ok' : 'idle'} />{t(account.autoResetOnLowBalance ? 'ui.strategy.lowBalanceOn' : 'ui.strategy.lowBalanceOff', { percent: account.autoResetRemainingPercent })}</li>
         </ul>
       </section>
     {/if}
   </div>
 
-  <div slot="foot" class="flex flex-wrap items-center justify-between gap-2" data-testid="account-actions">
-    <span class="font-mono text-2xs uppercase tracking-chiseled text-zinc-500">{t('ui.attachFromEditorHint')}</span>
+  <div slot="foot" class="flex min-h-control-sm flex-wrap items-center justify-between gap-2" data-testid="account-actions">
+    <button
+      type="button"
+      class="inline-flex min-h-control-sm min-w-0 items-center gap-1.5 bg-transparent p-0 text-left font-mono text-label uppercase tracking-chiseled transition-colors focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-nexus-500 {refCount !== null && refCount > 0 ? 'text-zinc-300 hover:text-nexus-300' : 'text-zinc-400 hover:text-zinc-200'}"
+      title={refCount === 0 ? t('ui.referencesNoneHint') : t('ui.referencesTitle')}
+      onclick={() => onOpenAction('references', account)}
+    >
+      <Link2 class="h-3 w-3 shrink-0" aria-hidden="true" />
+      <span class="truncate">
+        {#if referencesSummary}
+          {refCount && refCount > 0 ? t('ui.referencesSummary', { services: referencesSummary.services, routes: referencesSummary.routes }) : t('ui.referencesNone')}
+        {:else}
+          {t('ui.referencesTitle')}
+        {/if}
+      </span>
+    </button>
     <div class="flex items-center gap-2">
-      {#if reauth}<Button variant="outline" size="sm" onclick={() => onOpenLogin(account.id)}>{#snippet icon()}<LogIn class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.relogin')}</Button>{/if}
+      {#if reauth}<Button variant="warn" size="sm" onclick={() => onOpenLogin(account.id)}>{#snippet icon()}<LogIn class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.relogin')}</Button>{/if}
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild let:builder>
           <Button variant="ghost" size="icon-sm" builders={[builder]} disabled={actionBusy} aria-label={`${t('ui.more')}: ${account.label}`} title={t('ui.more')}>
@@ -213,5 +273,5 @@
 <style>
   .account-body { container-type: inline-size; }
   .credit-viewport { overflow-y: auto; scrollbar-gutter: stable; }
-  @container (min-width: 26rem) { .usage-windows { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @container (min-width: 36rem) { .usage-windows-multi { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>
