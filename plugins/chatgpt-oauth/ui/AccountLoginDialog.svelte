@@ -32,7 +32,7 @@
   let methodLong = $derived(kind === 'device' ? 'ui.deviceHelp' : kind === 'siwc' ? 'ui.siwcHelp' : 'ui.pkceHelp');
 </script>
 
-<IndustrialDialog bind:open {busy} scrollBody closeLabel={t('ui.close')} {onOpenChange}
+<IndustrialDialog bind:open {busy} scrollBody width={methods.length >= 3 ? '48rem' : '38rem'} closeLabel={t('ui.close')} {onOpenChange}
   title={t(isReauth ? 'ui.relogin' : 'ui.addAccount')}
   description={isReauth ? t('ui.accountIdentity', { label: accountLabel }) : t('ui.credentialsHelp')}>
   {#snippet body()}
@@ -41,15 +41,15 @@
         <span class="nx-field-label">{t('ui.loginMethod')}</span>
         <RadioGroup.Root bind:value={kind} aria-label={t('ui.loginMethod')} class="grid gap-2 {methods.length === 1 ? 'grid-cols-1' : methods.length === 2 ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}">
           {#each methods as method (method)}
-            <label for={`${id}-${method}`} class="block cursor-pointer border-2 bg-carbon-950/60 p-3 transition-colors {kind === method ? 'border-nexus-500 bg-nexus-500/5' : 'border-carbon-600 hover:border-carbon-500'}">
+            <label for={`${id}-${method}`} class="block cursor-pointer border-2 bg-carbon-950/60 p-3 transition-colors has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-nexus-500 {kind === method ? 'border-nexus-500 bg-nexus-500/5' : 'border-carbon-600 hover:border-carbon-500'}">
               <RadioGroup.Item id={`${id}-${method}`} value={method} class="sr-only" />
-              <span class="nx-field-label text-zinc-200">{t(`ui.${method}`)}</span>
-              <p class="mt-1.5 text-xs leading-relaxed text-zinc-400">{t(method === 'device' ? 'ui.deviceShort' : method === 'siwc' ? 'ui.siwcShort' : 'ui.pkceShort')}</p>
+              <span class="block nx-field-label text-zinc-200">{t(`ui.${method}`)}</span>
+              <p class="mt-1.5 text-xs leading-relaxed text-zinc-400 text-pretty">{t(method === 'device' ? 'ui.deviceShort' : method === 'siwc' ? 'ui.siwcShort' : 'ui.pkceShort')}</p>
             </label>
           {/each}
         </RadioGroup.Root>
       </div>
-      <p class="text-sm text-zinc-400">{t(methodLong)}</p>
+      <p class="text-sm leading-relaxed text-zinc-400 text-pretty">{t(methodLong)}</p>
     {/if}
 
     {#if session}
@@ -78,22 +78,22 @@
           <form onsubmit={onSubmitCallback} class="space-y-3 border-t border-carbon-600/80 pt-3">
             <label class="block space-y-1.5">
               <span class="nx-field-label">{t('ui.callbackUrl')}</span>
-              <Input bind:value={callback} autocomplete="off" spellcheck={false}
+              <Input bind:value={callback} autocomplete="off" spellcheck={false} disabled={submitting}
                 placeholder={kind === 'siwc' ? 'http://127.0.0.1:1455/auth/callback?…' : 'http://localhost:…/auth/callback?…'} />
             </label>
-            <p class="text-sm text-zinc-400">{t('ui.callbackHelp')}</p>
+            <p class="text-sm leading-relaxed text-zinc-400 text-pretty">{t('ui.callbackHelp')}</p>
             <Button type="submit" pending={submitting} disabled={!callback.trim()}>{#snippet icon()}<Send class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.submitCallback')}</Button>
           </form>
         {/if}
-        <p class="text-sm text-zinc-400">{t(status === 'committing' ? 'ui.committingHelp' : status === 'success' ? 'ui.successHelp' : terminal(status) ? 'ui.terminalHelp' : 'ui.activeHelp')}</p>
+        <p class="text-sm leading-relaxed text-zinc-400 text-pretty">{t(status === 'committing' ? 'ui.committingHelp' : status === 'success' ? 'ui.successHelp' : terminal(status) ? 'ui.terminalHelp' : 'ui.activeHelp')}</p>
       </div>
     {/if}
     {#if notice}<p role="status" class="text-sm text-amber-300">{t(notice)}</p>{/if}
   {/snippet}
   {#snippet footer()}
-    {#if session}<Button variant="outline" disabled={polling} pending={polling} onclick={onPoll}>{#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.refreshStatus')}</Button>{/if}
+    {#if session}<Button variant="outline" disabled={polling || submitting || cancelling} pending={polling} onclick={onPoll}>{#snippet icon()}<RefreshCw class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.refreshStatus')}</Button>{/if}
     {#if active}
-      <Button variant="outline" disabled={cancelling || status === 'committing'} pending={cancelling} onclick={onCancel}>{#snippet icon()}<X class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.cancelLogin')}</Button>
+      <Button variant="outline" disabled={cancelling || submitting || status === 'committing'} pending={cancelling} onclick={onCancel}>{#snippet icon()}<X class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.cancelLogin')}</Button>
     {:else}
       <Button pending={starting} onclick={onStart}>{#snippet icon()}<LogIn class="h-3.5 w-3.5" aria-hidden="true" />{/snippet}{t('ui.startLogin')}</Button>
     {/if}
