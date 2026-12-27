@@ -95,6 +95,12 @@ export function modelTokenTotal(row: UsageSnapshot): number | undefined {
   return usage.input === undefined && usage.output === undefined ? undefined : (usage.input ?? 0) + (usage.output ?? 0);
 }
 
+/** Pricing requires observed input and output token counts; failed/incomplete rows without both stay unpriceable. */
+export function hasPriceableUsage(row: UsageSnapshot): boolean {
+  const usage = usagePresentation(row);
+  return usage.input !== undefined && usage.output !== undefined;
+}
+
 /** Cache is an input detail, never an extra amount to add to the token total. Aggregate zero lacks reporting evidence. */
 export function cacheDetail(value: unknown): number | undefined {
   const amount = tokenAmount(value);
