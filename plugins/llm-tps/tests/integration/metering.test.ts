@@ -44,22 +44,22 @@ test('HTTP and WebSocket generation from multiple routes reach TPS storage globa
     await ws({ phase: 'open' });
     for (const [id, usage] of [['official', { output_tokens: 10 }], ['estimated', undefined]] as const) {
       await message('client', { type: 'response.create', model: 'gpt-4o', input: 'question' }, 10);
-      await message('upstream', { type: 'response.created', response: { id, object: 'response', output: [] } }, 20);
-      await message('upstream', { type: 'response.output_text.delta', response_id: id, delta: 'generated answer' }, 100);
+      await message('upstream', { type: 'response.created', sequence_number: 0, response: { id, object: 'response', status: 'in_progress' } }, 20);
+      await message('upstream', { type: 'response.output_item.added', output_index: 0, sequence_number: 1, item: { id: `msg-${id}`, type: 'message', role: 'assistant', content: [] } }, 40);
+      await message('upstream', { type: 'response.output_text.delta', item_id: `msg-${id}`, output_index: 0, content_index: 0, sequence_number: 2, delta: 'generated answer' }, 100);
       await message('upstream', { type: 'response.completed', response: { id, object: 'response', status: 'completed', error: null, usage,
         output: [{ type: 'message', content: [{ type: 'output_text', text: 'generated answer' }] }] } }, 600);
     }
     await provider.onDestroy();
     await tps.onDestroy();
     const stats = await store.adapter.queryStats({ range: '1h', asOfMs: Date.now() });
-    expect(stats.total.sampleCount).toBe(4);
-    expect(stats.total.estimatedSampleCount).toBe(1);
+    expect(stats.total).toMatchObject({ sampleCount: 4, estimatedSampleCount: 1, generationDurationMs: 2000 });
     expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'shared.actual.test:8443')).toMatchObject({ sampleCount: 2, tps: 400, outputTokens: 400, generationDurationMs: 1000 });
-    expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'ws.actual.test:9443')).toMatchObject({ sampleCount: 2 });
+    expect(stats.endpoints.find(endpoint => endpoint.upstreamHost === 'ws.actual.test:9443')).toMatchObject({ sampleCount: 2, estimatedSampleCount: 1, generationDurationMs: 1000 });
     expect(JSON.stringify(stats)).not.toMatch(/secret|private|fragment|http-endpoint|ws-endpoint|http-request/);
     expect(stats.models).toHaveLength(1);
-    expect(stats.models[0]).toMatchObject({ model: 'gpt-4o', sampleCount: 4, estimatedSampleCount: 1 });
-    expect(stats.routes.map(row => [row.routeId, row.sampleCount])).toEqual([['route-b', 1], ['route-a', 3]]);
+    expect(stats.models[0]).toMatchObject({ model: 'gpt-4o', sampleCount: 4, estimatedSampleCount: 1, generationDurationMs: 2000 });
+    expect(stats.routes.map(row => [row.routeId, row.sampleCount, row.generationDurationMs])).toEqual([['route-b', 1, 500], ['route-a', 3, 1500]]);
     expect(await store.storage.get('reporting:incomplete')).toBeNull();
   } finally {
     await provider.onDestroy(); await tps.onDestroy(); store.close();

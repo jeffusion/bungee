@@ -33,6 +33,36 @@ async function fixture(url = 'https://api.openai.com/v1/responses', onMeteringRe
 }
 
 describe('Responses WebSocket metering through the shared service', () => {
+  test('cancelled Responses settle once without TPS and release the connection for the next turn', async () => {
+    const f = await fixture();
+    try {
+      const timed = (body: Record<string, unknown>, observedAtMonotonicMs: number) => f.send({ phase: 'message', direction: 'upstream',
+        observedAtMonotonicMs, message: { kind: 'text', byteLength: 1, json: () => body } });
+      await f.create('cancelled');
+      await timed({ type: 'response.created', sequence_number: 0, response: { id: 'cancelled-id', object: 'response' } }, 10);
+      await timed({ type: 'response.output_item.added', sequence_number: 1, item: { id: 'message-cancelled', type: 'message' } }, 80);
+      await timed({ type: 'response.output_text.delta', sequence_number: 2, item_id: 'message-cancelled', delta: 'partial' }, 100);
+      await f.upstream({ type: 'response.cancelled', response: { object: 'response', output: [] } });
+      expect(f.results).toHaveLength(0);
+      await f.response('cancelled-id', 'response.cancelled', { input_tokens: 1, output_tokens: 1 });
+      await f.response('cancelled-id', 'response.completed', { input_tokens: 1, output_tokens: 1 });
+      expect(f.results).toHaveLength(1);
+      expect(f.results[0]).toMatchObject({ model: 'cancelled', outcome: 'aborted' });
+      expect(f.results[0]?.generationDurationMs).toBeUndefined();
+      expect(f.provider.activeAttempts).toBe(0);
+
+      await f.create('next');
+      await timed({ type: 'response.created', sequence_number: 0, response: { id: 'next-id', object: 'response' } }, 200);
+      await timed({ type: 'response.output_text.delta', response_id: 'cancelled-id', delta: 'replay' }, 220);
+      await timed({ type: 'response.output_text.delta', sequence_number: 2, item_id: 'message-cancelled', delta: 'partial' }, 230);
+      await timed({ type: 'response.output_item.added', sequence_number: 1, item: { id: 'tool-next', type: 'custom_tool_call' } }, 240);
+      await timed({ type: 'response.custom_tool_call_input.delta', sequence_number: 2, item_id: 'tool-next', delta: '{"ok":true}' }, 300);
+      await timed({ type: 'response.completed', response: { id: 'next-id', object: 'response', output: [], usage: { input_tokens: 1, output_tokens: 4 } } }, 500);
+      expect(f.results).toHaveLength(2);
+      expect(f.results[1]).toMatchObject({ model: 'next', generationDurationMs: 200, generationOutput: { tokens: 4, source: 'official' } });
+    } finally { await f.close(); await f.provider.onDestroy(); }
+  });
+
   test('admission preserves the request model over upstream echoes and falls back to response model when omitted', async () => {
     const settlements: Array<{ result: TokenMeteringResult; clientModel?: string }> = [];
     const f = await fixture(undefined, (result, clientModel) => settlements.push({ result, clientModel }));
@@ -294,13 +324,26 @@ test('helper checks the delivery lease after await and never retains request inp
 test('interleaved WS responses keep independent original timing even with overlapping intervals',async()=>{
   const f=await fixture();
   const timed=(body:Record<string,unknown>,observedAtMonotonicMs:number)=>f.send({phase:'message',direction:'upstream',observedAtMonotonicMs,message:{kind:'text',byteLength:1,json:()=>body}});
+  await timed({type:'response.output_text.delta',delta:'orphan'},1);
   await f.create('a','a');await f.create('b','b');
-  for(const id of ['a','b'])await timed({type:'response.created',stream_id:id,response:{id,object:'response',output:[]}},10);
-  await timed({type:'response.output_text.delta',response_id:'a',delta:'a'},100);
-  await timed({type:'response.function_call_arguments.delta',response_id:'b',delta:'{'},100);
+  await timed({type:'response.created',stream_id:'a',response:{id:'a',object:'response',output:[]}},10);
+  await timed({type:'response.output_text.delta',delta:'pending ambiguity'},11);
+  await timed({type:'response.output_text.delta',stream_id:'b',delta:'pending only'},12);
+  await timed({type:'response.created',stream_id:'b',response:{id:'b',object:'response',output:[]}},13);
+  const ambiguous = { type: 'response.output_text.delta', item_id: 'ambiguous-item', delta: 'ambiguous' };
+  await timed(ambiguous,20);
+  await timed({type:'response.output_item.added',stream_id:'a',item:{id:'a-item',type:'message'}},25);
+  await timed({type:'response.output_item.added',stream_id:'b',item:{id:'b-item',type:'function_call'}},26);
+  await timed({type:'response.output_text.delta',stream_id:'a',response_id:'b',delta:'conflict'},30);
+  await timed({type:'response.output_text.delta',stream_id:'a',response_id:null,delta:'invalid ID'},40);
+  await timed({type:'response.output_text.delta',stream_id:'missing',delta:'unknown stream'},50);
+  await timed({type:'response.function_call_arguments.delta',stream_id:'b',item_id:'b-item',delta:'{'},100);
   await timed({type:'response.completed',response:{id:'b',object:'response',output:[],usage:{input_tokens:1,output_tokens:2}}},300);
+  await timed({type:'response.output_item.added',item:{id:'ambiguous-item',type:'message'}},310);
+  await timed(ambiguous,320);
+  await timed({type:'response.output_text.delta',response_id:'a',stream_id:'a',item_id:'ambiguous-item',delta:'explicit ownership'},350);
   await timed({type:'response.completed',response:{id:'a',object:'response',output:[],usage:{input_tokens:1,output_tokens:3}}},500);
-  expect(f.results.map(result=>[result.model,result.generationDurationMs])).toEqual([['b',200],['a',400]]);
+  expect(f.results.map(result=>[result.model,result.generationDurationMs])).toEqual([['b',200],['a',150]]);
   await f.create();await timed({type:'response.completed',response:{id:'snapshot',object:'response',output:[{type:'message',content:[{type:'output_text',text:'only final'}]}],usage:{input_tokens:1,output_tokens:2}}},600);
   expect(f.results.at(-1)?.generationDurationMs).toBeUndefined();
   await f.close();await f.provider.onDestroy();
