@@ -799,3 +799,238 @@ export function getRouteDisplayViewModel(route: Partial<Route>, services: Servic
     preview,
   };
 }
+
+export type ServiceNodeCellState =
+  | 'healthy'
+  | 'unhealthy'
+  | 'halfOpen'
+  | 'mixed'
+  | 'unknown'
+  | 'disabled'
+  | 'missing';
+
+export interface ServiceNodeCell {
+  readonly kind: 'endpoint' | 'service';
+  readonly key: string;
+  readonly state: ServiceNodeCellState;
+  readonly label: string;
+  readonly rawTarget?: string;
+  readonly description?: string;
+  readonly serviceId?: string;
+  readonly provider?: EndpointPreviewProvider;
+  readonly priority: number;
+  readonly weight: number;
+  readonly activeRequests: number | null;
+  readonly lastUsedTime: number | null;
+  readonly ownerUid: string;
+  readonly endpointUid?: string;
+  readonly childSummary: ServiceHealthAggregate | null;
+}
+
+export interface ServicePriorityGroup {
+  readonly priority: number;
+  readonly cells: readonly ServiceNodeCell[];
+}
+
+function stripHttpProtocol(value: string): string {
+  return value.replace(/^https?:\/\//i, '');
+}
+
+function mapChildHealthToCellState(aggregate: ServiceHealthAggregate): ServiceNodeCellState {
+  if (aggregate.state === 'healthy') return 'healthy';
+  if (aggregate.state === 'unhealthy') return 'unhealthy';
+  if (aggregate.state === 'mixed') return 'mixed';
+  if (aggregate.state === 'degraded') {
+    return aggregate.halfOpen > 0 && aggregate.unhealthy === 0 ? 'halfOpen' : 'mixed';
+  }
+  if (aggregate.state === 'neutral') return 'disabled';
+  return 'unknown';
+}
+
+/**
+ * Collects a service's direct physical endpoints and direct child service references
+ * ordered by (priority asc, position asc) for LED matrix rendering and priority inspection.
+ */
+export function collectServiceNodeCells(
+  service: Partial<Service>,
+  services: readonly Service[] = [],
+  runtime: RuntimeUpstreamsResponse | null = null,
+  providerIndex: EndpointProviderIndex = new Map(),
+): ServiceNodeCell[] {
+  const ownerUid = service._uid ?? '';
+  const servicesById = new Map(services.map(item => [item._uid, item]));
+  const directTargets = [
+    ...(service.endpoints ?? []).map((endpoint, index) => ({
+      kind: 'endpoint' as const,
+      endpoint,
+      index,
+      priority: endpoint.priority ?? 1,
+      position: endpoint._position ?? index,
+    })),
+    ...(service.service_references ?? []).map(reference => ({
+      kind: 'service' as const,
+      reference,
+      priority: reference.priority,
+      position: reference.position,
+    })),
+  ].sort((a, b) => a.priority - b.priority || a.position - b.position);
+
+  const cells: ServiceNodeCell[] = [];
+  for (const entry of directTargets) {
+    if (entry.kind === 'endpoint') {
+      const { endpoint, index, priority } = entry;
+      const endpointIdentity = endpoint._uid ?? `${endpoint.target}#${index}`;
+      const isDisabled = Boolean(endpoint.is_disabled);
+      const obs = isDisabled ? undefined : findRuntimeUpstream(runtime, ownerUid, endpoint._uid);
+      const circuit = obs?.circuit_state ?? 'UNKNOWN';
+      const state: ServiceNodeCellState = isDisabled
+        ? 'disabled'
+        : circuit === 'HEALTHY'
+          ? 'healthy'
+          : circuit === 'UNHEALTHY'
+            ? 'unhealthy'
+            : circuit === 'HALF_OPEN'
+              ? 'halfOpen'
+              : circuit === 'MIXED'
+                ? 'mixed'
+                : 'unknown';
+      const provider = providerPreview(endpoint, providerIndex);
+      const sanitizedTarget = topologyTargetLabel(endpoint.target, false);
+      const label = provider ? provider.label : stripHttpProtocol(sanitizedTarget);
+
+      cells.push({
+        kind: 'endpoint',
+        key: `ep:${ownerUid}:${endpointIdentity}`,
+        state,
+        label,
+        ...(provider ? {} : { rawTarget: sanitizedTarget }),
+        ...(endpoint.description ? { description: endpoint.description } : {}),
+        ...(provider ? { provider } : {}),
+        priority,
+        weight: endpoint.weight ?? 100,
+        activeRequests: !isDisabled && runtime?.availability === 'complete' ? (obs?.active_request_count ?? null) : null,
+        lastUsedTime: !isDisabled ? (obs?.last_used_time ?? null) : null,
+        ownerUid,
+        endpointUid: endpoint._uid,
+        childSummary: null,
+      });
+    } else {
+      const { reference, priority } = entry;
+      const linked = servicesById.get(reference.service_id);
+      const isDisabled = Boolean(reference.is_disabled);
+      const childSummary = linked && !isDisabled ? getServiceHealthAggregate(linked, runtime, [...services]) : null;
+      const state: ServiceNodeCellState = isDisabled
+        ? 'disabled'
+        : !linked
+          ? 'missing'
+          : mapChildHealthToCellState(childSummary!);
+
+      cells.push({
+        kind: 'service',
+        key: `svc:${reference.id}`,
+        state,
+        label: linked?.name ?? reference.service_id,
+        serviceId: reference.service_id,
+        priority,
+        weight: reference.weight ?? 100,
+        activeRequests: null,
+        lastUsedTime: null,
+        ownerUid,
+        childSummary,
+      });
+    }
+  }
+
+  return cells;
+}
+
+/** Groups service node cells by ascending priority (P1, P2, P3, ...), preserving intra-tier order. */
+export function groupServiceNodesByPriority(cells: readonly ServiceNodeCell[]): ServicePriorityGroup[] {
+  const byPriority = new Map<number, ServiceNodeCell[]>();
+  for (const cell of cells) {
+    const bucket = byPriority.get(cell.priority);
+    if (bucket) bucket.push(cell);
+    else byPriority.set(cell.priority, [cell]);
+  }
+  return [...byPriority.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([priority, groupCells]) => ({ priority, cells: groupCells }));
+}
+
+/** Detects whether a service has any enabled direct child service reference pointing to a missing service. */
+export function hasMissingChildService(service: Partial<Service>, services: readonly Service[] = []): boolean {
+  const references = service.service_references;
+  if (!references?.length) return false;
+  const serviceIds = new Set(services.map(item => item._uid).filter((id): id is string => Boolean(id)));
+  return references.some(reference => !reference.is_disabled && !serviceIds.has(reference.service_id));
+}
+
+/**
+ * Aggregates deduplicated direct physical endpoints across all services by (service._uid, endpoint._uid).
+ * Disabled endpoints are counted separately so they are never mixed into enabled health denominators.
+ */
+export function summarizeServicePoolFleet(
+  services: readonly Service[],
+  runtime: RuntimeUpstreamsResponse | null = null,
+): UpstreamFleetHealthSummary {
+  const physicalEndpoints = new Map<string, { ownerUid: string; endpointUid: string | undefined; enabled: boolean }>();
+
+  for (const service of services) {
+    const ownerUid = service._uid ?? '';
+    (service.endpoints ?? []).forEach((endpoint, index) => {
+      const endpointIdentity = endpoint._uid ?? `${endpoint.target}#${index}`;
+      const key = JSON.stringify([ownerUid, endpointIdentity]);
+      const isEnabled = !endpoint.is_disabled;
+      const existing = physicalEndpoints.get(key);
+      if (existing) {
+        if (isEnabled) existing.enabled = true;
+      } else {
+        physicalEndpoints.set(key, { ownerUid, endpointUid: endpoint._uid, enabled: isEnabled });
+      }
+    });
+  }
+
+  let enabled = 0;
+  let healthy = 0;
+  let unhealthy = 0;
+  let halfOpen = 0;
+  let mixed = 0;
+  let unknown = 0;
+  let disabled = 0;
+
+  for (const entry of physicalEndpoints.values()) {
+    if (!entry.enabled) {
+      disabled++;
+      continue;
+    }
+    enabled++;
+    const circuit = findRuntimeUpstream(runtime, entry.ownerUid, entry.endpointUid)?.circuit_state ?? 'UNKNOWN';
+    if (circuit === 'HEALTHY') healthy++;
+    else if (circuit === 'UNHEALTHY') unhealthy++;
+    else if (circuit === 'HALF_OPEN') halfOpen++;
+    else if (circuit === 'MIXED') mixed++;
+    else unknown++;
+  }
+
+  const warning = halfOpen + mixed + unknown;
+  const total = enabled + disabled;
+  const segments = [
+    { tone: 'ok' as const, value: healthy },
+    { tone: 'danger' as const, value: unhealthy },
+    { tone: 'warn' as const, value: warning },
+    { tone: 'neutral' as const, value: disabled },
+  ].filter(segment => segment.value > 0);
+
+  return {
+    total,
+    enabled,
+    healthy,
+    unhealthy,
+    warning,
+    halfOpen,
+    mixed,
+    unknown,
+    disabled,
+    segments,
+  };
+}

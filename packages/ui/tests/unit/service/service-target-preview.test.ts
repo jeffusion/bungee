@@ -6,12 +6,16 @@ import type { Service } from '../../../src/api/services';
 import {
   buildServiceRouteShareMap,
   collectRouteInspectorTargets,
+  collectServiceNodeCells,
   endpointDisplayLabel,
   endpointSearchValues,
   getRouteHealthBand,
   getRouteHealthBreakdown,
   getSharedRoutePeers,
+  groupServiceNodesByPriority,
+  hasMissingChildService,
   summarizeRouteHealthBands,
+  summarizeServicePoolFleet,
   summarizeServiceTargets,
   summarizeUpstreamFleet,
 } from '../../../src/utils/route-service-view-model';
@@ -318,4 +322,148 @@ test('prioritizes missing, fault, warning, active healthy, idle healthy, and dis
     ['healthy', 'https://idle.example', 'pool', 0],
     ['disabled', 'https://disabled.example', null, null],
   ]);
+});
+
+test('collectServiceNodeCells orders by priority/position, separates disabled from faults, and protects provider URLs', () => {
+  const obsWithActive = (
+    state_key: string,
+    upstream_id: string,
+    circuit_state: RuntimeUpstream['circuit_state'],
+    active_request_count: number,
+    last_used_time: number | null = null,
+  ): RuntimeUpstream => ({
+    ...observation(state_key, upstream_id, circuit_state),
+    active_request_count,
+    last_used_time,
+    last_used_complete: last_used_time !== null,
+  });
+
+  const childBackup: Service = {
+    _uid: 'svc-backup',
+    name: 'azure-backup',
+    endpoints: [
+      { _uid: 'b1', target: 'https://backup-1.example' },
+      { _uid: 'b2', target: 'https://backup-2.example' },
+    ],
+  };
+
+  const index = providerIndex({
+    ref: 'acct-pro',
+    label: 'Pro Account',
+    profile: 'codex',
+    badge: 'Codex',
+  });
+
+  const service: Service = {
+    _uid: 'svc-core',
+    name: 'openai-core-cluster',
+    endpoints: [
+      { _uid: 'ep-p2-dis', target: 'https://dis.example', priority: 2, _position: 2, is_disabled: true, weight: 50 },
+      { _uid: 'ep-p1-fault', target: 'https://user:secret@fault.example/v1?token=xyz#h', priority: 1, _position: 2, weight: 100 },
+      { ...managed('ep-p1-pvd', 'acct-pro', { priority: 1, _position: 0, weight: 80 }) },
+      { _uid: 'ep-p1-half', target: 'https://half.example', priority: 1, _position: 1, weight: 100 },
+    ],
+    service_references: [
+      { id: 'ref-backup', service_id: 'svc-backup', priority: 2, position: 0, weight: 100, is_disabled: false },
+      { id: 'ref-missing', service_id: 'svc-deleted-999', priority: 3, position: 0, weight: 100, is_disabled: false },
+      { id: 'ref-disabled-missing', service_id: 'svc-disabled-gone', priority: 3, position: 1, weight: 100, is_disabled: true },
+    ],
+  };
+
+  const cells = collectServiceNodeCells(
+    service,
+    [service, childBackup],
+    runtime(
+      obsWithActive('svc-core', 'ep-p1-pvd', 'HEALTHY', 3, 1700000000000),
+      obsWithActive('svc-core', 'ep-p1-half', 'HALF_OPEN', 1),
+      obsWithActive('svc-core', 'ep-p1-fault', 'UNHEALTHY', 0),
+      obsWithActive('svc-backup', 'b1', 'HEALTHY', 0),
+      obsWithActive('svc-backup', 'b2', 'HEALTHY', 0),
+    ),
+    index,
+  );
+
+  expect(cells.map(cell => [cell.priority, cell.kind, cell.state, cell.label, cell.activeRequests])).toEqual([
+    [1, 'endpoint', 'healthy', 'Pro Account', 3],
+    [1, 'endpoint', 'halfOpen', 'half.example', 1],
+    [1, 'endpoint', 'unhealthy', 'fault.example/v1', 0],
+    [2, 'service', 'healthy', 'azure-backup', null],
+    [2, 'endpoint', 'disabled', 'dis.example', null],
+    [3, 'service', 'missing', 'svc-deleted-999', null],
+    [3, 'service', 'disabled', 'svc-disabled-gone', null],
+  ]);
+
+  // Provider privacy: never expose raw target URL on provider cells; strip credentials/query on plain endpoints.
+  expect(cells[0].rawTarget).toBeUndefined();
+  expect(cells[0].provider).toMatchObject({ plugin: 'chatgpt-oauth', label: 'Pro Account', badge: 'Codex', unresolved: false });
+  expect(cells[2].rawTarget).toBe('https://fault.example/v1');
+  expect(cells[3].childSummary).toMatchObject({ total: 2, healthy: 2, state: 'healthy' });
+
+  const groups = groupServiceNodesByPriority(cells);
+  expect(groups.map(group => [group.priority, group.cells.length])).toEqual([
+    [1, 3],
+    [2, 2],
+    [3, 2],
+  ]);
+});
+
+test('hasMissingChildService detects active broken references while ignoring disabled references', () => {
+  const existing: Service = { _uid: 'svc-ok', name: 'ok', endpoints: [] };
+  expect(hasMissingChildService({ service_references: [ref('r1', 'svc-ok', 0)] }, [existing])).toBe(false);
+  expect(hasMissingChildService({ service_references: [ref('r1', 'svc-gone', 0, true)] }, [existing])).toBe(false);
+  expect(hasMissingChildService({ service_references: [ref('r1', 'svc-gone', 0, false)] }, [existing])).toBe(true);
+  expect(hasMissingChildService({ endpoints: [] }, [existing])).toBe(false);
+});
+
+test('summarizeServicePoolFleet deduplicates direct physical endpoints and isolates disabled items', () => {
+  const services: Service[] = [
+    {
+      _uid: 'svc-a',
+      name: 'pool-a',
+      endpoints: [
+        { _uid: 'a1', target: 'https://a1.example' },
+        { _uid: 'a1', target: 'https://a1.example', is_disabled: true }, // duplicate uid; enabled wins
+        { _uid: 'a2', target: 'https://a2.example' },
+        { _uid: 'a3', target: 'https://a3.example', is_disabled: true },
+      ],
+      service_references: [ref('a-to-b', 'svc-b', 0)],
+    },
+    {
+      _uid: 'svc-b',
+      name: 'pool-b',
+      endpoints: [
+        { _uid: 'b1', target: 'https://b1.example' },
+        { _uid: 'b2', target: 'https://b2.example' },
+      ],
+    },
+  ];
+
+  const fleet = summarizeServicePoolFleet(
+    services,
+    runtime(
+      observation('svc-a', 'a1', 'HEALTHY'),
+      observation('svc-a', 'a2', 'UNHEALTHY'),
+      observation('svc-b', 'b1', 'HALF_OPEN'),
+      // b2 omitted -> UNKNOWN
+    ),
+  );
+
+  expect(fleet).toEqual({
+    total: 5,
+    enabled: 4,
+    healthy: 1,
+    unhealthy: 1,
+    warning: 2,
+    halfOpen: 1,
+    mixed: 0,
+    unknown: 1,
+    disabled: 1,
+    segments: [
+      { tone: 'ok', value: 1 },
+      { tone: 'danger', value: 1 },
+      { tone: 'warn', value: 2 },
+      { tone: 'neutral', value: 1 },
+    ],
+  });
+  expect(fleet.healthy + fleet.unhealthy + fleet.warning + fleet.disabled).toBe(fleet.total);
 });
