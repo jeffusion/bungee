@@ -176,7 +176,12 @@ export function prepareExternalRequest(
         signal.throwIfAborted();
         const url = new URL(outbound.url);
         const suffix = gemini ? ':streamGenerateContent' : chat ? '/chat/completions' : '/responses';
-        if (!url.pathname.endsWith(suffix)) {
+        const convertedPath = chat ? outbound.annotations?.['llm.chatToResponsesPath'] : undefined;
+        // A provider that converts Chat owns the reverse conversion as well.
+        // A URL rewrite alone must not authorize a protocol change.
+        const matches = convertedPath === undefined ? url.pathname.endsWith(suffix)
+          : url.pathname === convertedPath && url.pathname.endsWith('/responses');
+        if (!matches) {
           throw new DataAdmissionError(422, 'agy_router_target_protocol_mismatch');
         }
       });

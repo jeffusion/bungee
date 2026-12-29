@@ -60,6 +60,13 @@ const SIWC_FORBIDDEN_FIELDS = [
 ];
 
 type AdaptationTarget = 'chat' | 'responses' | 'models';
+
+// Dispatch adapters validate the protocol they handed off. Record the exact
+// Responses path only after converting Chat and installing its response adapter.
+function markChatConversion(context: MutableRequestContext): void {
+  context.annotations = { ...context.annotations, 'llm.chatToResponsesPath': context.url.pathname };
+}
+
 type AdaptedRequest = Readonly<{
   target: AdaptationTarget;
   stream: boolean;
@@ -486,6 +493,7 @@ export class ChatgptOauthAdapter {
         target, stream, includeUsage, siwc: true, allowMissingContentType: target !== 'models',
         adaptedResponses: new WeakSet<Response>(),
       }));
+      if (target === 'chat') markChatConversion(context);
       return context;
     }
     if (context.method.toUpperCase() === 'POST' && context.url.pathname === SEARCH_PATH) {
@@ -542,6 +550,7 @@ export class ChatgptOauthAdapter {
         && context.url.pathname === CODEX_RESPONSES_PATH,
       adaptedResponses: new WeakSet<Response>(),
     }));
+    if (target === 'chat') markChatConversion(context);
     return context;
   }
 

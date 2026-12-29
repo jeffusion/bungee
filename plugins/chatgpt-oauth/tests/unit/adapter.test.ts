@@ -13,6 +13,7 @@ import { setPluginRegistry } from '../../../../packages/core/src/worker/state/pl
 import { CHAT_COMPLETIONS_PATH, CODEX_COMPATIBILITY_VERSION, CODEX_MODELS_PATH, CODEX_MODELS_USER_AGENT, CODEX_RESPONSES_PATH, CODEX_RESPONSES_USER_AGENT, CODEX_SEARCH_PATH, MODELS_PATH, RESPONSES_PATH, SEARCH_PATH } from '../../server/adapter';
 import ChatgptOauthPlugin from '../../server/index';
 import { ModelMappingPlugin } from '../../../model-mapping/server';
+import { prepareExternalRequest } from '../../../agy-router/server/protocol';
 
 const responseStream = (body: string, status = 200, contentType = 'text/event-stream'): Response =>
   new Response(body, { status, headers: { 'content-type': contentType } });
@@ -73,6 +74,31 @@ function completion(status: 'completed' | 'failed' | 'incomplete' | 'cancelled' 
 }
 
 describe('ChatGPT OAuth adapter', () => {
+  test('AGY accepts a converted Chat attempt but rejects a bare or subsequent path rewrite', async () => {
+    const signal = new AbortController().signal;
+    const { body, adapter } = prepareExternalRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { model: 'gpt-6.2-sol', protocol: 'chat_completions', effort: 'high', contextWindow: 131072 }, signal);
+    const dispatch = createPluginHooks();
+    adapter.register(dispatch);
+    const validate = (ctx: MutableRequestContext) => dispatch.onValidateOutbound.promise({
+      ...ctx, url: ctx.url.href, model: ctx.body.model, attemptId: ctx.requestId, signal,
+    });
+    for (const profile of ['codex', 'siwc'] as const) {
+      const ctx = request(CHAT_COMPLETIONS_PATH, true, body);
+      await validate(ctx);
+      const provider = new ChatgptOauthAdapter(() => profile);
+      provider.beforeRequest(ctx);
+      provider.reconcileOutboundRequest(ctx);
+      expect(ctx.body.reasoning.effort).toBe('high');
+      expect(ctx.url.pathname).toBe(profile === 'codex' ? CODEX_RESPONSES_PATH : '/v1/responses');
+      await validate(ctx);
+      await expect(validate({ ...ctx, annotations: undefined })).rejects.toThrow('agy_router_target_protocol_mismatch');
+      ctx.url.pathname = '/other/responses';
+      await expect(validate(ctx)).rejects.toThrow('agy_router_target_protocol_mismatch');
+      provider.endRequest(ctx.requestId);
+    }
+  });
+
   test('registered search hooks preserve the opaque request and JSON response across repeated passes', async () => {
     const plugin = new ChatgptOauthPlugin();
     const hooks = createPluginHooks();
