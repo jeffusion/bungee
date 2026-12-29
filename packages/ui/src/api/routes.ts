@@ -110,7 +110,7 @@ export class RoutesAPI {
     return { route: toEditorRoute(existing, logical.services), baseline: structuredClone(persistedRoute(existing, logical)), catalog: logical.logging?.redaction };
   }
 
-  static async create(route: Route, redaction?: RedactionCommitContext): Promise<RouteBaseline> {
+  static async create(route: Route, redaction?: RedactionCommitContext, onCommitted?: (commit: {revision: number; mutationId: string}) => void): Promise<RouteBaseline> {
     // Snapshot reactive drafts before the first await.
     route = cloneDeep(route);
     redaction = redaction ? cloneDeep(redaction) : undefined;
@@ -120,14 +120,15 @@ export class RoutesAPI {
     const position = logical.routes.reduce((maximum, candidate) => Math.max(maximum, candidate.position), -1) + 1;
     const created = toV2Route(route, logical, undefined, position);
     const merged = mergeRedactionForCommit(logical, created.plugins, redaction);
-    await saveLogicalConfiguration(snapshot, {
+    const committed = await saveLogicalConfiguration(snapshot, {
       ...merged,
       routes: [...logical.routes, created],
     });
+    onCommitted?.({revision:committed.operation.committed_revision, mutationId:committed.operation.mutation_id});
     return created;
   }
 
-  static async update(originalPath: string, updatedRoute: Route, baseline?: RouteBaseline, redaction?: RedactionCommitContext): Promise<RouteBaseline> {
+  static async update(originalPath: string, updatedRoute: Route, baseline?: RouteBaseline, redaction?: RedactionCommitContext, onCommitted?: (commit: {revision: number; mutationId: string}) => void): Promise<RouteBaseline> {
     // Snapshot reactive drafts before the first await.
     updatedRoute = cloneDeep(updatedRoute);
     baseline = cloneDeep(baseline);
@@ -149,10 +150,11 @@ export class RoutesAPI {
     }
     const replacement = toV2Route(updatedRoute, logical, existing, existing.position);
     const merged = mergeRedactionForCommit(logical, replacement.plugins, redaction);
-    await saveLogicalConfiguration(snapshot, {
+    const committed = await saveLogicalConfiguration(snapshot, {
       ...merged,
       routes: logical.routes.map((route) => route.id === existing.id ? replacement : route),
     });
+    onCommitted?.({revision:committed.operation.committed_revision, mutationId:committed.operation.mutation_id});
     return replacement;
   }
 

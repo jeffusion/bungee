@@ -1,4 +1,7 @@
 <script lang="ts">
+  import DispatchAuthConfirmDialog from '$components/domain/plugin/DispatchAuthConfirmDialog.svelte';
+  import { extractDeclaredRouteTargets, getRouteDispatchAuthorization, type DispatchAuthorization } from '$api/dispatch-authorization';
+  let dispatchReview = $state.raw<{review: DispatchAuthorization; signature: string} | null>(null);
   import { Button } from '$components/ui/button';
   import { onMount, onDestroy } from 'svelte';
   import { get } from 'svelte/store';
@@ -228,7 +231,8 @@
     return () => clearTimeout(timer);
   });
 
-  async function handleSave(confirmed = false) {
+  async function handleSave(confirmed = false, reviewedSignature?: string) {
+    if (reviewedSignature !== undefined && reviewedSignature !== draftSignature) return null;
     if (!isValid || saving || loading || reloading || conflictMessage || !currentEditor()) {
       toast.show($_('routeEditor.saveFailed', { values: { error: $_('common.error') } }), 'error');
       return;
@@ -262,6 +266,20 @@
         return;
       }
       if (submitted !== draftSignature || !currentEditor()) return;
+      const entryId = baseline?.id ?? '';
+      if (reviewedSignature === undefined) {
+        const ids = extractDeclaredRouteTargets(route.plugins ?? [], pluginCatalog?.schemas ?? {}, entryId);
+        if (ids.length) {
+          const review = await getRouteDispatchAuthorization(entryId, ids);
+          if (submitted !== draftSignature || !currentEditor()) return null;
+          if (review.targets.some(item => item.protected && !item.authorized)) {
+            dispatchReview = {review, signature: submitted};
+            return null;
+          }
+        }
+      }
+      let commit: {revision: number; mutationId: string} | undefined;
+      const onCommitted = (value: {revision: number; mutationId: string}) => { commit = value; };
       const hasDirectResponse = route.direct_response?.enabled || route.redirect?.enabled;
       const sortedRoute = {
         ...route,
@@ -275,10 +293,10 @@
       const redactionContext = { pluginNames, pendingRules: pendingRedactionRules, baselineRules: redactionCatalog.rules };
       if (isEditMode) {
         if (!baseline) throw new Error($_('routeEditor.routeStale'));
-        baseline = await RoutesAPI.update(originalPath, sortedRoute, baseline, redactionContext);
+        baseline = await RoutesAPI.update(originalPath, sortedRoute, baseline, redactionContext, onCommitted);
         originalPath = sortedRoute.path;
       } else {
-        baseline = await RoutesAPI.create(sortedRoute, redactionContext);
+        baseline = await RoutesAPI.create(sortedRoute, redactionContext, onCommitted);
         originalPath = sortedRoute.path;
         isEditMode = true;
         localStorage.removeItem('bungee-route-draft');
@@ -290,6 +308,7 @@
       if (currentEditor()) replaceEditorPath(sortedRoute.path);
       savedSignature = beforeSave;
       toast.show($_('editor.saved'), 'success');
+      return commit ? {id: baseline.id, ...commit} : null;
     } catch (e: any) {
       if (e instanceof RouteStaleError || e instanceof ConfigurationStaleError || e instanceof RedactionRuleConflictError) {
         if (e instanceof RedactionRuleConflictError) {
@@ -861,3 +880,9 @@
     oncancel={() => { redactionReviewOpen = false; }}
   />
 </div>
+
+{#if dispatchReview}
+  <DispatchAuthConfirmDialog review={dispatchReview.review} entryPath={route.path}
+    save={async () => (await handleSave(true, dispatchReview?.signature)) ?? null}
+    close={() => { dispatchReview = null; }} />
+{/if}

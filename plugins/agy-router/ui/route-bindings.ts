@@ -9,7 +9,7 @@ export async function loadAgyRoutes(): Promise<AgyRouteBinding[]> {
   return (await getConfigSnapshot()).config.logical_configuration.routes.map(projectAgyRoute);
 }
 
-export async function saveAgyRouteBinding(baseline: AgyRouteBinding, models: AgyModelBinding[] | null): Promise<AgyRouteBinding> {
+export async function saveAgyRouteBinding(baseline: AgyRouteBinding, models: AgyModelBinding[] | null): Promise<{route: AgyRouteBinding; revision: number; mutationId: string}> {
   baseline = cloneDeep(baseline);
   const nextModels = models === null ? null : JSON.parse(JSON.stringify(models)) as AgyModelBinding[];
   const snapshot = await getConfigSnapshot();
@@ -20,10 +20,10 @@ export async function saveAgyRouteBinding(baseline: AgyRouteBinding, models: Agy
 
   const nextRoute = applyAgyRouteBinding(route, nextModels, uuidv4());
   try {
-    await saveLogicalConfiguration(snapshot, { ...logical, routes: logical.routes.map(item => item.id === route.id ? nextRoute : item) });
+    const saved = await saveLogicalConfiguration(snapshot, { ...logical, routes: logical.routes.map(item => item.id === route.id ? nextRoute : item) });
+    return {route: projectAgyRoute(nextRoute), revision: saved.operation.committed_revision, mutationId: saved.operation.mutation_id};
   } catch (error) {
     if (error instanceof ConfigurationStaleError) throw new AgyRouteConflictError();
     throw error;
   }
-  return projectAgyRoute(nextRoute);
 }
