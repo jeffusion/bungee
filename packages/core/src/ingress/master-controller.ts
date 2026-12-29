@@ -1,4 +1,4 @@
-import { verifyObservation, type ObservationProof, type ObservationScope } from '../data-admission/rpc';
+import { verifyInternalAnonymousAdmission, type InternalAnonymousProof, verifyObservation, type ObservationProof, type ObservationScope } from '../data-admission/rpc';
 import type { CandidateDataAdmission, DataAdmissionPublication } from '../data-admission/host';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -382,6 +382,11 @@ export class MasterIngressController implements WorkerAdmissionController {
     // A replacement master can attach to an ingress it did not spawn.
     const identity = this.authenticatedIngressIdentity;
     return identity !== null && verifyObservation(this.credential(identity).process_key, scope, proof);
+  }
+
+  verifyInternalAnonymousAdmission(worker: import('../rate-limit').RateLimitWorkerIdentity, target: import('../plugin-extensions').AdmissionTarget, proof: InternalAnonymousProof): boolean {
+    const identity = this.authenticatedIngressIdentity;
+    return identity !== null && verifyInternalAnonymousAdmission(this.credential(identity).process_key, worker, target, proof);
   }
 
   trustedActiveAdmissionIfFresh(): AdmissionSet | null {

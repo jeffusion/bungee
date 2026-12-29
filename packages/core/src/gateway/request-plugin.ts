@@ -608,13 +608,14 @@ async function executeHttpRequestInternal(
   };
   const admissionHandlers = requestRegistry?.getGlobalAdmissionHandlers?.() ?? [];
   let dataAdmission: WorkerRequestAdmission | null = null;
-  const createInboundAdmission = async (routeId: string, entryRouteId?: string): Promise<WorkerRequestAdmission> => {
+  const createInboundAdmission = async (routeId: string, entryRouteId?: string,
+    internalDispatch?: import('../plugin-extensions').AdmissionTarget['internalDispatch']): Promise<WorkerRequestAdmission> => {
     for (const handler of admissionHandlers) retainOwner(handler.pluginName);
     return requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({ handlers: admissionHandlers, identity: {
       requestId, principal: trustedIdentity!.principal, authentication: trustedIdentity!.authentication, routeId,
-      ...(entryRouteId ? { entryRouteId } : {}), serviceId: null,
-    }, invoke: (plugin, method, payload, target, proof) => requestRegistry!.invokeAdmissionRpc(plugin, method, payload, target,
-      ownerLeases.get(`${plugin}\0global`)!, proof)}), 'onGatewayAdmissionSession');
+      ...(entryRouteId ? { entryRouteId } : {}), ...(internalDispatch ? { internalDispatch } : {}), serviceId: null,
+    }, invoke: (plugin, method, payload, target, proof, admissionProof) => requestRegistry!.invokeAdmissionRpc(plugin, method, payload, target,
+      ownerLeases.get(`${plugin}\0global`)!, proof, admissionProof)}), 'onGatewayAdmissionSession');
   };
   let success = true;
   let responseStatus: number | undefined;
@@ -1358,7 +1359,12 @@ async function executeHttpRequestInternal(
     }else dispatch=requireGatewayResult(await (requestRegistry ? requestRegistry.runWithRequestLeases(ownerLeases,dispatchWork) : dispatchWork()), 'onGatewayDispatch');
     const finalRouteId = dispatch.route.id ?? dispatch.route.path;
     if (dataAdmission && (finalRouteId !== entryId || dispatch.entryRouteId)) {
-      const finalAdmission = await createInboundAdmission(finalRouteId, dispatch.entryRouteId ?? entryId);
+      const internalDispatch = dispatch.target && dispatch.pluginName ? {
+        plugin: dispatch.pluginName,
+        targetType: dispatch.target.type,
+        ...(runtimeContext?.auxiliary ? { auxiliary: true as const } : {}),
+      } : undefined;
+      const finalAdmission = await createInboundAdmission(finalRouteId, dispatch.entryRouteId ?? entryId, internalDispatch);
       const inbound = await finalAdmission.resolveInbound({ attemptId: requestId, upstreamId: 'entry',
         url: dispatch.context.url.origin + dispatch.context.url.pathname, model: null }, processingSignal);
       if (effectivePrincipal && effectivePrincipal.domain !== 'anonymous'

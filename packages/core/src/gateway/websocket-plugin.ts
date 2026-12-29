@@ -138,8 +138,8 @@ export class WebSocketGatewayPlugin implements Plugin {
         admission = requireGatewayResult(await gatewayHooks().onGatewayAdmissionSession.promise({ handlers,
           identity: { requestId: connectionId, principal: identity.principal, authentication: identity.authentication,
             routeId: route.id ?? route.path, serviceId: null },
-          invoke: (plugin, method, payload, target, proof) => registry!.invokeAdmissionRpc(plugin, method, payload, target,
-            leases.get(`${plugin}\0global`)!, proof)}), 'onGatewayAdmissionSession');
+          invoke: (plugin, method, payload, target, proof, admissionProof) => registry!.invokeAdmissionRpc(plugin, method, payload, target,
+            leases.get(`${plugin}\0global`)!, proof, admissionProof)}), 'onGatewayAdmissionSession');
         const inbound = await admission.resolveInbound({ attemptId: connectionId, upstreamId: 'entry', url: url.origin + url.pathname, model: null }, signal);
         effectivePrincipal = inbound.principal;
         handshakeStrippedCarriers = [...inbound.stripCarriers];

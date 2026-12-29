@@ -92,6 +92,13 @@
         }
       },
       {
+        "path": "/dispatch-allowlist/:targetRouteId/:entryRouteId",
+        "methods": ["DELETE"],
+        "handler": "revokeDispatch",
+        "execution": "control",
+        "methodCapabilities": { "DELETE": "keys.write" }
+      },
+      {
         "path": "/route-key",
         "methods": [
           "PUT"
@@ -144,6 +151,10 @@
       "ui.keyCount": "{count, plural, one {# KEY} other {# KEYS}}",
       "ui.routeCount": "{count, plural, one {# ROUTE} other {# ROUTES}}",
       "ui.isRoutePublic": "Public access for {path}",
+      "ui.dispatchSources": "Authorized forwarding entries",
+      "ui.revokeDispatch": "Revoke",
+      "ui.revokeDispatchLabel": "Revoke forwarding from {source}",
+      "ui.dispatchRevoked": "Forwarding authorization revoked",
       "ui.deletedRoute": "Deleted route: {id} (remove it)",
       "ui.inactive": "The plugin is disabled; Keys are read-only. Enable it to manage Keys and route protection.",
       "ui.configurationPending": "Configuration saved; publication is still pending.",
@@ -297,6 +308,10 @@
       "ui.keyCount": "{count} 个密钥",
       "ui.routeCount": "{count} 条路由",
       "ui.isRoutePublic": "{path} 是否公开",
+      "ui.dispatchSources": "已授权转发入口",
+      "ui.revokeDispatch": "撤销授权",
+      "ui.revokeDispatchLabel": "撤销来自 {source} 的转发授权",
+      "ui.dispatchRevoked": "已撤销转发授权",
       "ui.deletedRoute": "已删除路由：{id}（请移除）",
       "ui.inactive": "插件已停用，密钥只读。启用插件后可管理密钥与路由保护。",
       "ui.configurationPending": "配置已保存，当前发布尚未完成。",
