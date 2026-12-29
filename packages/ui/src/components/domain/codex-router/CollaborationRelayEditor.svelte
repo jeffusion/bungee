@@ -10,7 +10,7 @@
   import { loadCodexGatewayTargets, type CodexGatewayTarget } from './gateway-targets';
 
   type RelayDraft = { target?: { type: 'route' | 'service'; id: string; protocol?: string }; model?: string };
-  let { value, onchange, onvalidate }: { value?: RelayDraft; onchange: (value: RelayDraft | undefined) => void; onvalidate: (error: string | null) => void } = $props();
+  let { value, excludeRouteId, onchange, onvalidate }: { excludeRouteId?: string; value?: RelayDraft; onchange: (value: RelayDraft | undefined) => void; onvalidate: (error: string | null) => void } = $props();
   const id = `codex-relay-${Math.random().toString(36).slice(2, 10)}`;
   const t = (key: string) => $isLoading ? '' : getPluginText(key, 'codex-router', (key, options) => $_(key, options));
   let targets = $state<CodexGatewayTarget[]>([]), loading = $state(true), failed = $state(false);
@@ -25,7 +25,7 @@
   $effect(() => { if (!$isLoading) { const next = validation; untrack(() => onvalidate(next)); } });
   async function loadTargets() {
     loading = true; failed = false;
-    try { const next = await loadCodexGatewayTargets(); if (alive) targets = next; }
+    try { const next = await loadCodexGatewayTargets(); if (alive) targets = next.filter(target => target.type !== 'route' || target.id !== excludeRouteId); }
     catch { if (alive) failed = true; }
     finally { if (alive) loading = false; }
   }

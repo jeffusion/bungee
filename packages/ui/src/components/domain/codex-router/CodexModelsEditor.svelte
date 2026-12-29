@@ -18,7 +18,7 @@
   type ModelBinding = Omit<SavedModelBinding, 'target'> & { target: Omit<SavedModelBinding['target'], 'protocol'> & { protocol?: SavedModelBinding['target']['protocol'] } };
   const defaultAllowedTools = 'exec_command, write_stdin, apply_patch, view_image, request_user_input, request_permissions, collaboration.*';
 
-  let { value = $bindable([]), onchange, onvalidate }: { value?: ModelBinding[]; onchange?: (value: ModelBinding[]) => void; onvalidate?: (error: string | null) => void } = $props();
+  let { value = $bindable([]), excludeRouteId, onchange, onvalidate }: { excludeRouteId?: string; value?: ModelBinding[]; onchange?: (value: ModelBinding[]) => void; onvalidate?: (error: string | null) => void } = $props();
   const componentId = `codex-bindings-${Math.random().toString(36).slice(2, 10)}`;
   let rowIds = $state<number[]>(untrack(() => value.map((_, index) => index))), nextRowId = untrack(() => value.length);
   let manualSources = $state<Record<number, boolean>>({});
@@ -126,7 +126,7 @@
     try {
       const next = await loadCodexGatewayTargets();
       if (!alive) return;
-      targets = next;
+      targets = next.filter(target => target.type !== 'route' || target.id !== excludeRouteId);
     } catch { if (alive) targetsError = true; }
     finally { if (alive) targetsLoading = false; }
   }

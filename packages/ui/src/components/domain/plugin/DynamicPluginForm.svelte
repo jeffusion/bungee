@@ -9,8 +9,8 @@
   import { Textarea } from '$components/ui/textarea';
   import { BCheckbox, BSelect } from '$components/industrial';
 
-  let { schema = [], value = $bindable({}), errors = $bindable({}), pluginName = '', onchange, onvalidate }:
-    { schema?: any[]; value?: Record<string, any>; errors?: Record<string, string>; pluginName?: string;
+  let { schema = [], value = $bindable({}), errors = $bindable({}), pluginName = '', excludeRouteId, onchange, onvalidate }:
+    { schema?: any[]; value?: Record<string, any>; errors?: Record<string, string>; pluginName?: string; excludeRouteId?: string;
       onchange?: (value: Record<string, any>) => void; onvalidate?: (errors: Record<string, string>) => void } = $props();
 
   let formattedValues = $derived(schema.reduce((acc, field) => {
@@ -288,9 +288,9 @@
           />
 
         {:else if pluginName === 'codex-router' && field.name === 'models'}
-          <CodexModelsEditor value={Array.isArray(formattedValues[field.name]) ? formattedValues[field.name] : []} onchange={models=>handleChange(field.name,models)} onvalidate={error=>handleFieldValidation(field.name,error)}/>
+          <CodexModelsEditor {excludeRouteId} value={Array.isArray(formattedValues[field.name]) ? formattedValues[field.name] : []} onchange={models=>handleChange(field.name,models)} onvalidate={error=>handleFieldValidation(field.name,error)}/>
         {:else if pluginName === 'codex-router' && field.name === 'collaborationRelay'}
-          <CollaborationRelayEditor value={formattedValues[field.name]} onchange={relay => handleChange(field.name, relay)}
+          <CollaborationRelayEditor {excludeRouteId} value={formattedValues[field.name]} onchange={relay => handleChange(field.name, relay)}
             onvalidate={error => handleFieldValidation(field.name, error)} />
         {:else if field.type === 'json'}
           <Textarea

@@ -378,7 +378,7 @@
 
 {#snippet editBody()}
   {#if editSchema}
-    <DynamicPluginForm pluginName={editName} schema={editSchema.configSchema} bind:value={pluginConfig} bind:errors={configErrors} />
+    <DynamicPluginForm excludeRouteId={scope === 'route' ? scopeId : undefined} pluginName={editName} schema={editSchema.configSchema} bind:value={pluginConfig} bind:errors={configErrors} />
     {#if submitAttempted}
       {#each missingPluginConfigFields(pluginConfig, editSchema) as field (field.name)}
         <p role="alert" class="text-sm text-red-300">{$_('plugin.fieldRequired', { values: { field: getPluginText(field.label, editName, $_) } })}</p>
