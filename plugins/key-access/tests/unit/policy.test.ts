@@ -107,6 +107,25 @@ test('first protected route selects the carrier without changing Key route scope
   expect(() => plugin.resolveIdentity!(inbound, value as any)).toThrow('admission_policy_changed');
 });
 
+test('explicit route delegation keeps entry identity and strips only recognized credentials', () => {
+  const plugin = createIngress(), value = publication();
+  value.routeDispatchAllowlist = {other: ['public', 'route']};
+  const policy = value as any;
+  const internalDispatch = {plugin: 'router', targetType: 'route' as const};
+  for (const [header, strip] of [[`Bearer ${token}`, true], [`Bearer bng_data_${'X'.repeat(43)}`, true], ['Bearer oauth-token', false]] as const) {
+    const call = {...source(request({authorization: header}), value), routeId:'other', entryRouteId:'public', internalDispatch};
+    expect(plugin.resolveIdentity!(call, policy)).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(plugin.resolveStripCarriers!(call, policy)).toEqual(strip ? [{kind:'header', name:'authorization'}] : []);
+    expect(plugin.allowsInternalAnonymous!(call, policy)).toBe(true);
+    expect(plugin.plan(call, policy, null)).toEqual({snapshot:null});
+  }
+  const call = {...source(request({authorization:`Bearer ${token}`}), value), routeId:'other', entryRouteId:'route', internalDispatch};
+  expect(plugin.resolveIdentity!(call, policy)).toEqual(target.principal);
+  expect(plugin.resolveStripCarriers!(call, policy)).toEqual([{kind:'header', name:'authorization'}]);
+  expect(plugin.plan({...call, principal:target.principal}, policy, null).snapshot).toMatchObject({scopes:['route']});
+  expect(plugin.authorize!({...call, principal:target.principal, internalDispatch:undefined}, policy)).toMatchObject({status:403});
+});
+
 test('multiple agreeing carriers select one principal; conflicting and ambiguous credentials are denied', () => {
   const plugin = createIngress(), value = publication();
   value.defaultAuth = authPolicy([gemini, query]);

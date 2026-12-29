@@ -274,6 +274,25 @@ for(const [name,routes,models] of [
   try{const response=await env.send();expect(response.status).toBe(403);await response.text();expect(env.prepares).toBe(1);expect(reused).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);
   }finally{await env.close();host.dispose();}
 });
+test.each([false, true])('explicit delegation covers main dispatch and auxiliary calls (protected entry: %s)', async protectedEntry => {
+  const publication = {...accessPolicy(['entry'], null), protectedRouteIds: protectedEntry ? ['entry','final','aux'] : ['final','aux'],
+    routeDispatchAllowlist:{final:['entry'], aux:['entry']}};
+  const host = new DataAdmissionHost({authorizeWorker:()=> 'active', catalogHash:()=>accessCatalogHash, loadPlugin:async()=>({createIngress:accessIngress})});
+  await host.publish({version:1, plugins:[{name:'key-access', entry:'access', catalogHash:accessCatalogHash, policy:publication as any}],
+    routeRequirements:[{plugin:'key-access', routeIds:publication.protectedRouteIds}]});
+  const env = gatewayPreparationFixture({admissionHost:host, credential:protectedEntry ? accessCredential : undefined, prepare:async input=>{
+    const result = await input.executeAuxiliary(auxiliary);
+    if (result.kind !== 'response') throw Error('expected auxiliary response');
+    try { await result.bodyHandle.json(); await result.completion; } finally { result.dispose(); }
+    return {};
+  }});
+  try {
+    const response = await env.send();
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(env.calls.map(call=>call.body.model)).toEqual(['relay-model','main-model']);
+  } finally { await env.close(); host.dispose(); }
+});
 test('reuse rechecks real access policy after credential selection and cannot use a revoked cached target',async()=>{
   const host=await actualAccessHost(['entry','final','aux'],null);let reused=0,auxiliaryInspections=0;
   const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,onInspection:async target=>{

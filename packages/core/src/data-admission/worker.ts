@@ -3,7 +3,7 @@ import type { AdmissionTarget, AdmissionDenial, CredentialCarrier, DataPrincipal
 import type { DurableJson } from '../plugin-durable-state';
 import type { AttemptObservationEvent, AttemptObservationOutcome } from '../hooks/plugin-hooks';
 import type { TokenMeteringResult } from '../plugin-services';
-import type { ObservationProof } from './rpc';
+import type { InternalAnonymousProof, ObservationProof } from './rpc';
 import type { AdmissionGrant } from './host';
 import { DataAdmissionError } from './host';
 export interface PreparedAdmissionAttempt {
@@ -76,7 +76,7 @@ export class WorkerRequestAdmission {
       throw new DataAdmissionError(409, 'admission_policy_changed');
     }
   }
-  constructor(private readonly plugins: readonly WorkerAdmissionPlugin[], private readonly targetBase: Omit<AdmissionTarget,'attemptId'|'upstreamId'|'url'|'model'|'now'>, private readonly invokeBudget: (plugin: string, method: string, payload: unknown, target: AdmissionTarget, proof?: ObservationProof) => Promise<unknown>) {}
+  constructor(private readonly plugins: readonly WorkerAdmissionPlugin[], private readonly targetBase: Omit<AdmissionTarget,'attemptId'|'upstreamId'|'url'|'model'|'now'>, private readonly invokeBudget: (plugin: string, method: string, payload: unknown, target: AdmissionTarget, proof?: ObservationProof, admissionProof?: InternalAnonymousProof) => Promise<unknown>) {}
   /** Access checks without planning, admission or budget reservation. */
   async inspect(input: {attemptId:string;upstreamId:string;url:string;model:string|null;clientModel?:string|null;body:unknown;transport?:'websocket';serviceId?:string|null;serviceIds?:readonly string[]},signal:AbortSignal):Promise<void> {
     if (!session) throw new DataAdmissionError(503,'admission_unavailable');
@@ -128,7 +128,7 @@ export class WorkerRequestAdmission {
       target = Object.freeze({...targetBase,...targetInput,now:Date.now()});
       const snapshot = (observedMetering
         ? await session.admission('observed-attempt', { connectionId: this.targetBase.requestId, target }, signal)
-        : await session.admission(this.grant ? 'attempt' : 'preview', target, signal)) as AdmissionGrant & { proofs?: Record<string, ObservationProof> };
+        : await session.admission(this.grant ? 'attempt' : 'preview', target, signal)) as AdmissionGrant & { proofs?: Record<string, ObservationProof>; admissionProof?: InternalAnonymousProof };
       if (observedMetering && (snapshot?.requestId !== target.requestId || snapshot.version !== this.grant?.version)) {
         throw new DataAdmissionError(503, 'admission_observation_failed');
       }
@@ -141,7 +141,8 @@ export class WorkerRequestAdmission {
           const result=await plugin.prepareAdmissionAttempt({target: effectiveTarget,snapshot:snapshot.snapshots[plugin.pluginName]!,body,
             ...(observedMetering && { observedMetering }),
             callBudget: (method,payload) => {
-              return this.invokeBudget(plugin.pluginName, method, payload, effectiveTarget, observedMetering ? snapshot.proofs?.[plugin.pluginName] : undefined);
+              return this.invokeBudget(plugin.pluginName, method, payload, effectiveTarget, observedMetering ? snapshot.proofs?.[plugin.pluginName] : undefined,
+                !observedMetering && method === 'prepare' ? snapshot.admissionProof : undefined);
             }});
           prepared.push(result);
           if(result.denial) throw new DataAdmissionError(result.denial.status,result.denial.error,result.denial.retryAfter);

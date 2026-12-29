@@ -55,6 +55,12 @@ export interface ManagementProvider {
 export interface AdmissionTarget {
   /** Host-pinned entry scope for one internal handoff. */
   readonly entryRouteId?: string;
+  /** Host-selected dispatch, not a claim supplied by the external client. */
+  readonly internalDispatch?: {
+    readonly plugin: string;
+    readonly targetType: 'route' | 'service';
+    readonly auxiliary?: true;
+  };
   readonly requestId: string;
   readonly attemptId: string;
   readonly principal: DataPrincipal;
@@ -95,6 +101,8 @@ export interface IngressPlugin {
   authenticate?(request: Request, policy: DurableJson, now: number): DataAuthenticationResult | null;
   resolveStripCarriers?(target: AdmissionTarget, policy: DurableJson): readonly CredentialCarrier[];
   resolveIdentity?(target: AdmissionTarget, policy: DurableJson): DataPrincipal;
+  /** Explicit authorization by this protector for a target-only anonymous handoff. */
+  allowsInternalAnonymous?(target: AdmissionTarget, policy: DurableJson): boolean;
   /** Pure access decision before preparation/cache reuse; never plans or debits state. */
   authorize?(target: AdmissionTarget, policy: DurableJson): AdmissionDenial | null;
   plan(target: AdmissionTarget, policy: DurableJson, state: DurableJson, policyActivatedAt?: number): AdmissionPlan;

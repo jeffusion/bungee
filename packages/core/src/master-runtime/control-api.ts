@@ -23,6 +23,8 @@ import { coldStartSnapshot, publicationCleanup, runtimeHealthSnapshot, type Conf
 export type { ConfigControlRuntimeHealth } from './runtime-status';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' } as const;
+const DISPATCH_AUTHORIZATION_PATH = '/api/routes/dispatch-authorization';
+const DISPATCH_AUTHORIZATION_FIELDS = new Set(['entryRouteId', 'targetRouteIds', 'expectedRevision']);
 const PUT_FIELDS = new Set(['expected_revision', 'aggregate', 'mutation_id', 'kind', 'managementSetup']);
 const VALIDATE_FIELDS = new Set(['aggregate', 'envelope']);
 const EXPORT_FORMAT = 'bungee-config-snapshot';
@@ -48,6 +50,7 @@ export interface ConfigControlRepository {
 }
 
 export type ConfigControlApiOptions = {
+  readonly dispatchAuthorization?: (snapshot: RepositorySnapshot, entryRouteId: string, targetRouteIds: readonly string[], mode: 'read' | 'grant', canGrant: boolean) => Promise<Response>;
   readonly updates?: { handle(request: Request): Promise<Response> };
   readonly managementProviderMetadata?: (name:string) => {name:string;loginComponent?:string;setupComponent?:string};
   readonly managementAuth?: ManagementAuthentication;
@@ -797,6 +800,7 @@ function isMutationRequest(
 ): boolean {
   return (path === '/api/config' && method === 'PUT')
     || (path === '/api/routes/duplicate' && method === 'POST')
+    || (path === DISPATCH_AUTHORIZATION_PATH && method === 'POST')
     || (path === '/api/config/import' && method === 'POST')
     || (upstreamToggleMatch !== null && (method === 'POST' || method === 'PUT'))
     || (pluginToggleMatch !== null && method === 'POST');
@@ -1175,7 +1179,7 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
       const updatesRequest = serializedOptions.updates !== undefined && ['/api/system/updates', '/api/system/updates/check', '/api/system/updates/confirm'].includes(path);
       const mutationRequest = isMutationRequest(path, request.method, upstreamToggleMatch, pluginToggleMatch);
       const managed = path === '/api/auth/setup' || path === '/api/config' || path === '/api/config/runtime' || path === '/api/runtime/upstreams' || path === '/api/runtime/routes'
-        || path === '/api/routes/duplicate'
+        || path === '/api/routes/duplicate' || path === DISPATCH_AUTHORIZATION_PATH
         || path === '/api/config/validate'
         || path === '/api/config/export' || path === '/api/config/import'
         || operationMatch !== null || retryMatch !== null
@@ -1188,6 +1192,7 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
         if (!identity) return json({ error: 'unauthorized' }, 401);
         const writing = !['GET','HEAD','OPTIONS'].includes(request.method);
         const capability = pluginControlMatch ? serializedOptions.pluginCapability?.(request) ?? null
+          : path === DISPATCH_AUTHORIZATION_PATH && writing ? 'keys.write'
           : path === '/api/auth/logout' ? 'self.logout'
           : path.startsWith('/api/resources/api-key') ? 'keys.read'
           : pluginToggleMatch ? 'plugins.toggle'
@@ -1250,6 +1255,42 @@ export function createConfigControlApi(options: ConfigControlApiOptions): Config
         }
         if (path === '/api/config' && request.method === 'GET') return json(snapshotBody(snapshot));
         if (path === '/api/config' && request.method === 'PUT') return await putConfig(request, serializedOptions);
+        if (path === DISPATCH_AUTHORIZATION_PATH) {
+          const dispatch = serializedOptions.dispatchAuthorization;
+          if (!dispatch) return notFound();
+          const validTargets = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0
+            && value.length <= 64 && value.every(isLowercaseUuid) && new Set(value).size === value.length;
+          const auth = serializedOptions.managementAuth;
+          if (!auth) return json({error:'management_provider_unavailable'}, 503);
+          if (request.method === 'GET') {
+            const query = new URL(request.url).searchParams;
+            const entry = query.get('entryRouteId') ?? '';
+            const targets = query.get('targetRouteIds')?.split(',');
+            if ((entry && !isLowercaseUuid(entry)) || !validTargets(targets) || targets.includes(entry)) return json({error:'invalid_request'}, 422);
+            return await dispatch(snapshot, entry, targets, 'read', await auth.authorized(request, 'keys.write'));
+          }
+          if (request.method !== 'POST') return methodNotAllowed('GET, POST');
+          const initial = auth.identity(request)!;
+          const body = await readControlJson(request);
+          if (!body.ok) return json({error:body.error}, body.status);
+          const values = exactObject(body.value, DISPATCH_AUTHORIZATION_FIELDS);
+          if (!values) return json({error:'invalid_request'}, 422);
+          const {entryRouteId, targetRouteIds, expectedRevision} = values;
+          if (typeof entryRouteId !== 'string' || !isLowercaseUuid(entryRouteId) || !validTargets(targetRouteIds) || targetRouteIds.includes(entryRouteId)
+            || !Number.isSafeInteger(expectedRevision)) return json({error:'invalid_request'}, 422);
+          return await serializeMutation(serializedOptions, async () => {
+            if (!await auth.recheck(request)) return json({error:'unauthorized'}, 401);
+            const identity = auth.identity(request);
+            if (!identity || identity.provider !== initial.provider || identity.subject.id !== initial.subject.id
+              || identity.subject.provider !== initial.subject.provider) return json({error:'unauthorized'}, 401);
+            if (!await auth.authorized(request, 'keys.write')) return json({error:'forbidden'}, 403);
+            const current = safeSnapshot(serializedOptions);
+            if (current instanceof Response) return current;
+            if (!matchesCurrentAuth(request, current, serializedOptions)) return json({error:'unauthorized'}, 401);
+            if (current.revision !== expectedRevision) return json({error:'configuration_revision_changed', currentRevision:current.revision}, 409);
+            return dispatch(current, entryRouteId, targetRouteIds, 'grant', true);
+          });
+        }
         if (path === '/api/routes/duplicate') {
           if (request.method !== 'POST') return methodNotAllowed('POST');
           return await duplicateRoute(request, serializedOptions);

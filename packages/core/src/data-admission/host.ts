@@ -31,7 +31,7 @@ export interface PreparedDataAdmission { commit(): () => void; abort(): void }
 export type CandidateDataAdmission = Pick<DataAdmissionPublication, 'plugins'> & {
   readonly routeRequirements: NonNullable<DataAdmissionPublication['routeRequirements']>;
 };
-interface StoredGrant { entryRouteId?: string; routeId: string; sourcePrincipal: DataPrincipal; worker: string; grant: AdmissionGrant; plugins: readonly PluginRuntime[]; expires: number | null }
+interface StoredGrant { entryRouteId?: string; internalDispatch?: AdmissionTarget['internalDispatch']; routeId: string; sourcePrincipal: DataPrincipal; worker: string; grant: AdmissionGrant; plugins: readonly PluginRuntime[]; expires: number | null }
 function workerKey(worker: RateLimitWorkerIdentity): string {
   return JSON.stringify([worker.master_generation, worker.process_instance_id, worker.boot_nonce, worker.worker_slot]);
 }
@@ -265,7 +265,7 @@ export class DataAdmissionHost {
   }
   /** Policy inspection performs identity/protection checks without planning or debiting. */
   inspect(target: AdmissionTarget, worker: RateLimitWorkerIdentity): {policyVersion:number;requirements:Record<string,{request:'none'|'json-read'|'json-if-present'}>; principal: DataPrincipal; stripCarriers: readonly CredentialCarrier[]} {
-    const principal = this.resolveTargetIdentity(target,worker);
+    const { principal } = this.resolveTargetIdentity(target,worker);
     const requirements: Record<string,{request:'none'|'json-read'|'json-if-present'}> = {};
     const stripCarriers = new Map<string, CredentialCarrier>();
     const context = {...target, principal, now:this.now()};
@@ -286,7 +286,7 @@ export class DataAdmissionHost {
   /** Access-only stage: no plan, preview ticket, state write or model reservation. */
   authorize(target: AdmissionTarget, worker: RateLimitWorkerIdentity, expectedVersion: number): {policyVersion:number} {
     if (expectedVersion !== this.version) throw new DataAdmissionError(409,'admission_version_changed');
-    const principal = this.resolveTargetIdentity(target,worker);
+    const { principal } = this.resolveTargetIdentity(target,worker);
     for (const runtime of this.plugins) if (runtime.plugin.authorize) {
       let denial: AdmissionDenial | null;
       try { denial = runtime.plugin.authorize({...target,principal,now:this.now()},structuredClone(runtime.publication.policy)); }
@@ -295,51 +295,66 @@ export class DataAdmissionHost {
     }
     return {policyVersion:this.version};
   }
-  private resolveTargetIdentity(target: AdmissionTarget, worker: RateLimitWorkerIdentity): DataPrincipal {
-    if (this.blocked) throw new DataAdmissionError(503,'admission_state_unavailable');
-    if (this.publicationAdmissionSequence !== undefined && this.options.admissionSequence?.() !== this.publicationAdmissionSequence) throw new DataAdmissionError(503,'admission_worker_set_changed');
-    if (this.options.authorizeWorker(worker) !== 'active') throw new DataAdmissionError(503,'admission_worker_not_active');
-    for (const requirement of this.routeRequirements) if ((requirement.routeIds.includes(target.routeId) || !!target.entryRouteId && requirement.routeIds.includes(target.entryRouteId))
-      && !this.plugins.some(runtime=>runtime.publication.name === requirement.plugin && runtime.plugin.resolveIdentity)) throw new DataAdmissionError(503,'route_protection_unavailable');
-    let principal = ANONYMOUS_PRINCIPAL;
-    for (const runtime of this.plugins) if (runtime.plugin.resolveIdentity) {
-      try { principal = runtime.plugin.resolveIdentity({...target,now:this.now()},structuredClone(runtime.publication.policy)); }
-      catch (error) { throw normalizeAdmissionError(error) ?? new DataAdmissionError(503,'route_protection_unavailable'); }
+  private resolveTargetIdentity(target: AdmissionTarget, worker: RateLimitWorkerIdentity): { principal: DataPrincipal; internalAnonymousAllowed: boolean } {
+    const unavailable = () => new DataAdmissionError(503, 'route_protection_unavailable');
+    if (this.blocked) throw new DataAdmissionError(503, 'admission_state_unavailable');
+    if (this.publicationAdmissionSequence !== undefined && this.options.admissionSequence?.() !== this.publicationAdmissionSequence) throw new DataAdmissionError(503, 'admission_worker_set_changed');
+    if (this.options.authorizeWorker(worker) !== 'active') throw new DataAdmissionError(503, 'admission_worker_not_active');
+    const entry = target.entryRouteId;
+    const requirements = this.routeRequirements.filter(requirement => requirement.routeIds.includes(target.routeId) || !!entry && requirement.routeIds.includes(entry));
+    const eligible = target.internalDispatch?.targetType === 'route' && !!entry && entry !== target.routeId;
+    for (const requirement of requirements) {
+      if (!this.plugins.some(runtime => runtime.publication.name === requirement.plugin && runtime.plugin.resolveIdentity)) throw unavailable();
     }
-    if (principal.domain === 'anonymous' && this.routeRequirements.some(requirement=>(requirement.routeIds.includes(target.routeId) || !!target.entryRouteId && requirement.routeIds.includes(target.entryRouteId)))) throw new DataAdmissionError(503,'route_protection_unavailable');
-    return principal;
+    let principal = ANONYMOUS_PRINCIPAL;
+    const resolved = new Map<string, DataPrincipal>();
+    for (const runtime of this.plugins) if (runtime.plugin.resolveIdentity) {
+      try { principal = runtime.plugin.resolveIdentity({...target, now: this.now()}, structuredClone(runtime.publication.policy)); }
+      catch (error) { throw normalizeAdmissionError(error) ?? unavailable(); }
+      if (eligible) resolved.set(runtime.publication.name, principal);
+    }
+    let delegated = false;
+    if (eligible) for (const requirement of requirements) {
+      if (resolved.get(requirement.plugin)?.domain !== 'anonymous') continue;
+      if (requirement.routeIds.includes(entry!)) throw unavailable();
+      const runtime = this.plugins.find(item => item.publication.name === requirement.plugin)!;
+      try {
+        if (runtime.plugin.allowsInternalAnonymous?.({...target, principal: ANONYMOUS_PRINCIPAL, now: this.now()}, structuredClone(runtime.publication.policy)) !== true) throw unavailable();
+        delegated = true;
+      } catch { throw unavailable(); }
+    }
+    if (delegated) {
+      principal = ANONYMOUS_PRINCIPAL;
+      for (const candidate of resolved.values()) {
+        if (candidate.domain === 'anonymous') continue;
+        if (principal.domain !== 'anonymous' && !canonicalJsonEquals(principal, candidate)) throw new DataAdmissionError(401, 'unauthorized');
+        principal = candidate;
+      }
+    }
+    if (!delegated && principal.domain === 'anonymous' && requirements.length) throw unavailable();
+    return { principal, internalAnonymousAllowed: delegated && principal.domain === 'anonymous' };
+  }
+  preview(target: AdmissionTarget, worker: RateLimitWorkerIdentity): { grant: AdmissionGrant; internalAnonymousAllowed: boolean } {
+    return this.admitCore(target, worker, true);
   }
   admit(target: AdmissionTarget, worker: RateLimitWorkerIdentity, preview = false, expectedVersion?: number): AdmissionGrant {
+    return this.admitCore(target, worker, preview, expectedVersion).grant;
+  }
+  private admitCore(target: AdmissionTarget, worker: RateLimitWorkerIdentity, preview: boolean, expectedVersion?: number): { grant: AdmissionGrant; internalAnonymousAllowed: boolean } {
     if (expectedVersion !== undefined && expectedVersion !== this.version) throw new DataAdmissionError(409, 'admission_version_changed');
     for (const [id, grant] of this.grants) if (grant.expires !== null && grant.expires <= this.now()) this.grants.delete(id);
     const previous = this.grants.get(target.requestId);
     if (previous) {
       this.assertGrant(previous, target, worker);
-      return previous.grant;
+      return { grant: previous.grant, internalAnonymousAllowed: false };
     }
-    if (this.blocked) throw new DataAdmissionError(503, 'admission_state_unavailable');
-    if (this.publicationAdmissionSequence !== undefined && this.options.admissionSequence?.() !== this.publicationAdmissionSequence) throw new DataAdmissionError(503, 'admission_worker_set_changed');
-    if (this.options.authorizeWorker(worker) !== 'active') throw new DataAdmissionError(503, 'admission_worker_not_active');
-    for (const requirement of this.routeRequirements) {
-      if ((requirement.routeIds.includes(target.routeId) || !!target.entryRouteId && requirement.routeIds.includes(target.entryRouteId)) && !this.plugins.some(p => p.publication.name === requirement.plugin && p.plugin.resolveIdentity)) {
-        throw new DataAdmissionError(503, 'route_protection_unavailable');
-      }
-    }
-    let principal = ANONYMOUS_PRINCIPAL;
-    for (const runtime of this.plugins) if (runtime.plugin.resolveIdentity) {
-      try { principal = runtime.plugin.resolveIdentity({...target, now: this.now()}, structuredClone(runtime.publication.policy)); }
-      catch (error) {
-        const denial = normalizeAdmissionError(error);
-        if (denial) throw denial;
-        throw new DataAdmissionError(503, 'route_protection_unavailable');
-      }
-    }
-    if (principal.domain === 'anonymous' && this.routeRequirements.some(r => (r.routeIds.includes(target.routeId) || !!target.entryRouteId && r.routeIds.includes(target.entryRouteId)))) throw new DataAdmissionError(503, 'route_protection_unavailable');
+    const { principal, internalAnonymousAllowed } = this.resolveTargetIdentity(target, worker);
     const ticket = this.previews.get(target.requestId);
     if (!preview && expectedVersion !== undefined && (!ticket || ticket.version !== this.version || ticket.expires <= this.now()
       || ticket.worker !== workerKey(worker) || ticket.target.attemptId !== target.attemptId
       || ticket.target.url !== target.url || ticket.target.model !== target.model || ticket.target.routeId !== target.routeId || ticket.target.entryRouteId !== target.entryRouteId
       || JSON.stringify(ticket.target.principal) !== JSON.stringify(principal)
+      || !canonicalJsonEquals(ticket.target.internalDispatch ?? null, target.internalDispatch ?? null)
       || JSON.stringify(ticket.target.authentication) !== JSON.stringify(target.authentication)
       || ticket.target.serviceId !== target.serviceId || ticket.target.upstreamId !== target.upstreamId)) {
       throw new DataAdmissionError(409, 'admission_preview_changed');
@@ -373,7 +388,7 @@ export class DataAdmissionHost {
       for (const [id, previous] of this.previews) if (previous.expires <= this.now()) this.previews.delete(id);
       if (this.previews.size >= 10000) throw new DataAdmissionError(503, 'admission_prepare_capacity');
       this.previews.set(target.requestId, { target: nowTarget, worker: workerKey(worker), version: this.version, expires: this.now() + 15000 });
-      return grant;
+      return { grant, internalAnonymousAllowed };
     }
     if (this.grants.size >= 100000) throw new DataAdmissionError(503, 'admission_capacity');
     const mirrored: { runtime: PluginRuntime; value: DurableJson; expires?: number }[] = [];
@@ -402,8 +417,8 @@ export class DataAdmissionHost {
       else plan.runtime.state = plan.value;
     }
     this.previews.delete(target.requestId);
-    this.grants.set(target.requestId, { entryRouteId:target.entryRouteId, routeId: target.routeId, sourcePrincipal: structuredClone(target.principal), worker: workerKey(worker), grant, plugins: this.plugins.map(runtime => ({publication: runtime.publication, plugin: runtime.plugin, state: null})), expires: null });
-    return grant;
+    this.grants.set(target.requestId, { entryRouteId:target.entryRouteId, internalDispatch: structuredClone(target.internalDispatch), routeId: target.routeId, sourcePrincipal: structuredClone(target.principal), worker: workerKey(worker), grant, plugins: this.plugins.map(runtime => ({publication: runtime.publication, plugin: runtime.plugin, state: null})), expires: null });
+    return { grant, internalAnonymousAllowed };
   }
   beforeAttempt(target: AdmissionTarget, worker: RateLimitWorkerIdentity, connectionId?: string): AdmissionGrant {
     const stored = this.grants.get(connectionId ?? target.requestId);
@@ -436,7 +451,7 @@ export class DataAdmissionHost {
     if (stored) stored.expires = this.now() + 15000;
   }
   private assertGrant(stored: StoredGrant, target: AdmissionTarget, worker: RateLimitWorkerIdentity): void {
-    if (stored.worker !== workerKey(worker) || stored.routeId !== target.routeId || stored.entryRouteId !== target.entryRouteId || JSON.stringify(stored.sourcePrincipal) !== JSON.stringify(target.principal)
+    if (stored.worker !== workerKey(worker) || stored.routeId !== target.routeId || stored.entryRouteId !== target.entryRouteId || !canonicalJsonEquals(stored.internalDispatch ?? null, target.internalDispatch ?? null) || JSON.stringify(stored.sourcePrincipal) !== JSON.stringify(target.principal)
       || !['active', 'retired'].includes(this.options.authorizeWorker(worker))) throw new DataAdmissionError(403, 'admission_identity_mismatch');
   }
 }

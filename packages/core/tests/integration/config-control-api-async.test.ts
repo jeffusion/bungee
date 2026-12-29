@@ -52,6 +52,7 @@ function fixture(
   isMutationReady: () => boolean = () => true,
   isRecoveryReady: () => boolean = () => true,
   useProvider = true,
+  dispatchAuthorization?: ConfigControlApiOptions['dispatchAuthorization'],
 ) {
   const repository = ConfigRepository.open(':memory:');
   repositories.push(repository);
@@ -67,7 +68,7 @@ function fixture(
   const apiOptions = { managementAuth: credential.managementAuth, repository: configurationRepositoryFixture(repository), admission: new WorkerAdmissionRegistry(), workerCount: 1,
     clock: { now: () => 1 }, resolveAuthToken: (value: string) => value,
     parseAggregate: parseNormalizeCompileAggregate,
-    publicationTasks: { wake }, pluginControlPreflight: preflight, isMutationReady, isRecoveryReady,
+    publicationTasks: { wake }, pluginControlPreflight: preflight, isMutationReady, isRecoveryReady, dispatchAuthorization,
   };
   const api = createConfigControlApi(apiOptions);
   return { api, repository, publishedOperationIds, credential };
@@ -88,6 +89,27 @@ describe('asynchronous configuration control with an explicit management provide
   test('default anonymous writes require no credential', async () => {
     const {api}=fixture(undefined,undefined,undefined,false);
     expect((await put(api,1,disabledAggregate(),'anonymous-default',{authorization:''}))?.status).toBe(202);
+  });
+  test('dispatch authorization checks the committed revision and passes only valid route pairs to its authority', async () => {
+    const entryRouteId = 'a0000000-0000-4000-8000-000000000001';
+    const targetRouteId = 'b0000000-0000-4000-8000-000000000002';
+    const calls: unknown[] = [];
+    const {api, repository} = fixture(undefined, undefined, undefined, true, async (snapshot, entry, targets, mode, canGrant) => {
+      calls.push({revision: snapshot.revision, entry, targets, mode, canGrant});
+      return Response.json({});
+    });
+    const path = 'http://control.test/api/routes/dispatch-authorization';
+    const revision = repository.getSnapshot().revision;
+    const grant = (expectedRevision: number, target: string, authorization = `Bearer ${OLD}`) => api.handle(new Request(path, {
+      method:'POST', headers:{authorization, 'content-type':'application/json'},
+      body: JSON.stringify({entryRouteId, targetRouteIds:[target], expectedRevision}),
+    }));
+    expect((await grant(revision, targetRouteId, ''))?.status).toBe(401);
+    expect((await grant(revision, entryRouteId))?.status).toBe(422);
+    expect((await grant(revision + 1, targetRouteId))?.status).toBe(409);
+    expect(calls).toEqual([]);
+    expect((await grant(revision, targetRouteId))?.status).toBe(200);
+    expect(calls).toEqual([{revision, entry:entryRouteId, targets:[targetRouteId], mode:'grant', canGrant:true}]);
   });
   test('rechecks readiness around preflight and never commits after recovery begins', async () => {
     let checks = 0;

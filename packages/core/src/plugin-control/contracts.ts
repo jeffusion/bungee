@@ -149,6 +149,11 @@ export interface PluginControl {
   readonly rpc: readonly ControlRpcDeclaration[];
   readonly management?: ManagementProvider;
   readonly policy?: () => PluginPolicyPublication;
+  readInternalDispatchAuthorization?(entryRouteId: string, targetRouteId: string):
+    | { readonly authorized: boolean; readonly published: boolean }
+    | Promise<{ readonly authorized: boolean; readonly published: boolean }>;
+  grantInternalDispatch?(entryRouteId: string, targetRouteIds: readonly string[]):
+    Promise<{ readonly published: boolean; readonly version: number }>;
   /** Set false only when ingress decisions are independent of settlement and cancellation. */
   readonly settlementAffectsPolicy?: boolean;
   start(): void | Promise<void>;

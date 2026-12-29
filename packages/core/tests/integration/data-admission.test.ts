@@ -10,7 +10,7 @@ import {expect, test} from 'bun:test';
 import {createHash, randomUUID} from 'node:crypto';
 import type { AdmissionPluginPublication } from '../../src/data-admission/host';
 const { DataAdmissionHost } = await import('../../src/data-admission/host');
-const { verifyObservation, createDataAdmissionRpcServer, createSignedWorkerRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
+const { verifyInternalAnonymousAdmission, verifyObservation, createDataAdmissionRpcServer, createSignedWorkerRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH, parseAdmissionTarget } = await import('../../src/data-admission/rpc');
 const { WorkerRequestAdmission, setWorkerAdmissionSession } = await import('../../src/data-admission/worker');
 const { generateWorkerTransportSecret, restoreWorkerTransportRequest, getTrustedDataIdentity } = await import('../../src/config-worker/private-transport');
 const { privateRequestHeaders } = await import('../../src/public-listener/headers');
@@ -102,6 +102,43 @@ test('signed anonymous and Key transport preserve Authorization and reject forge
   }
   expect(parseAdmissionTarget({...target(), principal: ANONYMOUS_PRINCIPAL}).principal).toEqual(ANONYMOUS_PRINCIPAL);
   expect(() => parseAdmissionTarget({...target(), principal: {...ANONYMOUS_PRINCIPAL, keyId: 'key'}})).toThrow();
+});
+test('another plugin identity cannot satisfy a protector that did not delegate', async () => {
+  const h = new DataAdmissionHost({authorizeWorker: () => 'active', catalogHash: () => catalogHash,
+    loadPlugin: async entry => ({createIngress: () => ({
+      bodyRequirements: () => ({request:'none' as const}), plan: () => ({snapshot:null}),
+      resolveIdentity: () => entry === 'authenticated' ? principal : ANONYMOUS_PRINCIPAL,
+    })}),
+  });
+  try {
+    await h.publish({version:1, plugins:['guard', 'authenticated'].map(name => ({name, entry:name, catalogHash, policy:null})),
+      routeRequirements:[{plugin:'guard', routeIds:['route']}]});
+    expect(() => h.inspect({...target(), entryRouteId:'public', internalDispatch:{plugin:'router', targetType:'route'}}, worker))
+      .toThrow('route_protection_unavailable');
+  } finally { h.dispose(); }
+});
+test('delegated preview proof and grant are bound to the request and dispatch', async () => {
+  const h = host();
+  const policy = {...access(), routeDispatchAllowlist: {route:['public']}};
+  await h.publish({version:1, plugins:[accessPlugin(policy)], routeRequirements:[{plugin:'key-access', routeIds:['route']}]});
+  const secret = generateWorkerTransportSecret();
+  const identity = {role:'ingress' as const, process_instance_id:randomUUID(), boot_nonce:randomUUID()};
+  const observationKey = crypto.getRandomValues(new Uint8Array(32));
+  const server = Bun.serve({hostname:'127.0.0.1', port:0, fetch:createDataAdmissionRpcServer({host:h, observationKey, transportSecret:secret, identity, authorizeWorker:()=> 'active'})});
+  try {
+    const rpc = createSignedWorkerRpcClient({transportSecret:secret, worker, expectedServer:identity, url:`http://127.0.0.1:${server.port}${DATA_ADMISSION_RPC_PATH}`});
+    const request = {...target(), principal:ANONYMOUS_PRINCIPAL, entryRouteId:'public', internalDispatch:{plugin:'router', targetType:'route' as const}};
+    const {admissionProof, version} = await rpc('preview', request) as {admissionProof: import('../../src/data-admission/rpc').InternalAnonymousProof; version:number};
+    expect(verifyInternalAnonymousAdmission(observationKey, worker, request, admissionProof)).toBe(true);
+    expect(verifyInternalAnonymousAdmission(observationKey, {...worker, worker_slot:1}, request, admissionProof)).toBe(false);
+    expect(verifyInternalAnonymousAdmission(observationKey, worker, request, {...admissionProof, policyVersion:version + 1})).toBe(false);
+    expect(verifyInternalAnonymousAdmission(observationKey, worker, request, {...admissionProof, expires:0})).toBe(false);
+    const changed = {...request, internalDispatch:{...request.internalDispatch, plugin:'different'}};
+    expect(verifyInternalAnonymousAdmission(observationKey, worker, changed, admissionProof)).toBe(false);
+    expect(() => h.admit(changed, worker, false, version)).toThrow('admission_preview_changed');
+    expect(h.admit(request, worker, false, version).principal).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(() => h.beforeAttempt(changed, worker)).toThrow('admission_identity_mismatch');
+  } finally { await server.stop(true); h.dispose(); }
 });
 test('worker prepare uses effective anonymous identity and publication changes cancel and retry before atomic debit', async () => {
   let plans = 0, prepared = 0, cancelled = 0;
@@ -739,6 +776,22 @@ test('protected route rate_limit key_expression evaluates unstripped credentials
     expect(upstreamHttpHeaders).toHaveLength(3);
     expect(upstreamHttpHeaders[2]).toEqual({ auth: null, google: null });
 
+    const delegatedPolicy = {...authPub, routeDispatchAllowlist: {target: ['entry-dispatch']}};
+    const sendDelegated = (header: string) => forward(carrierRequest({[googleHeader]: header}, '', 'entry-dispatch'));
+    await h.publish({version: 2, plugins: [accessPlugin(delegatedPolicy)], routeRequirements: [{plugin:'key-access', routeIds:authPub.protectedRouteIds}]});
+    counts.clear();
+    const external = await sendDelegated('upstream-only');
+    expect(external.status).toBe(200);
+    await external.text();
+    expect(upstreamHttpHeaders.at(-1)?.google).toBe('upstream-only');
+    const delegated = await sendDelegated(token);
+    expect(delegated.status).toBe(200);
+    await delegated.text();
+    expect(upstreamHttpHeaders.at(-1)?.google).toBeNull();
+    const limited = await sendDelegated(token);
+    expect(limited.status).toBe(429);
+    await limited.text();
+
     // 4. Protected entry dispatching to target where dispatch hook writes a new value for the stripped header:
     //    rate limit must NOT overwrite the dispatch hook's header.
     counts.clear();
@@ -752,7 +805,7 @@ test('protected route rate_limit key_expression evaluates unstripped credentials
       },
     };
     await h.publish({
-      version: 2,
+      version: 3,
       plugins: [accessPlugin(entryProtectedPub)],
       routeRequirements: [{ plugin: 'key-access', routeIds: ['route', 'target', 'ws-auth', 'ws-google', 'entry-dispatch'] }],
     });

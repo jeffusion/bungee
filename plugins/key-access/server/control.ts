@@ -5,7 +5,7 @@ import type { DataPrincipal } from '@jeffusion/bungee-core/plugin';
 import { validatePolicy, validatePublication, stringIds, validPrincipal, validateRouteAuthId, validateRouteAuthPolicy, DEFAULT_ROUTE_AUTH_POLICY, type AccessPublication, type AccessCredential } from './policy';
 
 type ReadState = Pick<PluginDurableState, 'get' | 'list'>;
-const empty = (): AccessPublication => ({byKey: {}, protectedRouteIds: [], defaultAuth: DEFAULT_ROUTE_AUTH_POLICY, routeAuth: {}, credentials: []});
+const empty = (): AccessPublication => ({byKey: {}, protectedRouteIds: [], routeDispatchAllowlist: {}, defaultAuth: DEFAULT_ROUTE_AUTH_POLICY, routeAuth: {}, credentials: []});
 async function current(state: ReadState): Promise<AccessPublication> {
   const value = (await state.get('policies'))?.value;
   return value === undefined ? empty() : structuredClone(validatePublication(value));
@@ -18,7 +18,7 @@ function routeKeyBindings(value: AccessPublication) {
   }).map(key => ({id: key.id, name: key.name}))]));
 }
 function routeAccess(value: AccessPublication) {
-  return {protectedRouteIds: value.protectedRouteIds, defaultAuth: value.defaultAuth ?? DEFAULT_ROUTE_AUTH_POLICY, routeAuth: value.routeAuth ?? {}, routeKeyBindings: routeKeyBindings(value),
+  return {protectedRouteIds: value.protectedRouteIds, routeDispatchAllowlist: value.routeDispatchAllowlist ?? {}, defaultAuth: value.defaultAuth ?? DEFAULT_ROUTE_AUTH_POLICY, routeAuth: value.routeAuth ?? {}, routeKeyBindings: routeKeyBindings(value),
     unrestrictedKeyIds: value.credentials.filter(key => validatePolicy(value.byKey[key.id] ?? null)?.routes == null).map(key => key.id)};
 }
 function metadata(key: AccessCredential) { const {digest: _digest, ...value} = key; return value; }
@@ -58,7 +58,28 @@ export function createControl(host: ControlHostContext): PluginControl {
     });
     writes = task; return task;
   }
-  return {policy, rpc: [], api: [
+  return {policy, rpc: [],
+    async readInternalDispatchAuthorization(entryId, targetId) {
+      const value = await current(state);
+      const authorized = value.routeDispatchAllowlist?.[targetId]?.includes(entryId) === true;
+      const published = !authorized || ready();
+      return {authorized: authorized && published, published};
+    },
+    async grantInternalDispatch(entryId, targetIds) {
+      const response = await write(async () => {
+        const next = await current(state);
+        if (!validateRouteAuthId(entryId) || !targetIds.length || targetIds.some(id => id === entryId || !next.protectedRouteIds.includes(id))
+          || !await host.validateRouteReferences?.([entryId, ...targetIds])) return json({error:'invalid_references'},422);
+        const allowlist = new Map(Object.entries(next.routeDispatchAllowlist ?? {}));
+        for (const id of targetIds) allowlist.set(id, [...new Set([...(allowlist.get(id) ?? []), entryId])]);
+        next.routeDispatchAllowlist = Object.fromEntries(allowlist);
+        validatePublication(next);
+        return save(next, {});
+      });
+      const result = await response.json() as { published?: boolean; version?: number; error?: string };
+      if (typeof result.published !== 'boolean' || result.version === undefined) throw new Error(result.error ?? 'dispatch_authorization_failed');
+      return {published:result.published, version:result.version};
+    }, api: [
     {path: '/credentials', methods: ['GET', 'POST'], handler: 'credentials', async invoke(ctx) {
       if (ctx.request.method === 'GET') {
         const keys = await Promise.all((await current(state)).credentials.map(async key => ({...metadata(key),
@@ -140,6 +161,19 @@ export function createControl(host: ControlHostContext): PluginControl {
         if (!host.validateRouteReferences) return json({error: 'reference_validator_unavailable'}, 503);
         if (!await host.validateRouteReferences(protectedRouteIds)) return json({error: 'invalid_references'}, 422);
         const next = {...await current(state), protectedRouteIds};
+        next.routeDispatchAllowlist = Object.fromEntries(Object.entries(next.routeDispatchAllowlist ?? {}).filter(([id]) => protectedRouteIds.includes(id)));
+        return save(next, routeAccess(next));
+      });
+    }},
+    {path: '/dispatch-allowlist/:targetRouteId/:entryRouteId', methods: ['DELETE'], handler: 'revokeDispatch', async invoke(ctx) {
+      return write(async () => {
+        const [targetId, entryId] = new URL(ctx.request.url).pathname.split('/').slice(-2).map(decodeURIComponent);
+        if (!validateRouteAuthId(targetId) || !validateRouteAuthId(entryId)) return json({error:'invalid_references'},422);
+        const next = await current(state);
+        const allowlist = new Map(Object.entries(next.routeDispatchAllowlist ?? {}));
+        const remaining = (allowlist.get(targetId) ?? []).filter(id => id !== entryId);
+        if (remaining.length) allowlist.set(targetId, remaining); else allowlist.delete(targetId);
+        next.routeDispatchAllowlist = Object.fromEntries(allowlist);
         return save(next, routeAccess(next));
       });
     }},

@@ -82,6 +82,7 @@ export function validateRouteAuthPolicy(value: unknown): RouteAuthPolicy {
 
 export interface AccessPublication {
   protectedRouteIds: string[];
+  routeDispatchAllowlist?: Record<string, string[]>;
   defaultAuth?: RouteAuthPolicy;
   routeAuth?: Record<string, RouteAuthPolicy>;
   byKey: Record<string, AccessPolicy | null>;
@@ -127,7 +128,18 @@ export function validatePublication(value: unknown): AccessPublication {
     if (unique.size > MAX_GLOBAL_UNIQUE_EXTRACTORS) return invalidAuth();
     return [id, checked];
   }));
-  return {...p, protectedRouteIds, defaultAuth, routeAuth};
+  const rawAllowlist = Object.hasOwn(p, 'routeDispatchAllowlist') ? p.routeDispatchAllowlist : {};
+  if (!isRecord(rawAllowlist) || Object.keys(rawAllowlist).length > 1000) throw new Error('invalid_policy');
+  const entries: [string, string[]][] = [];
+  for (const [id, raw] of Object.entries(rawAllowlist)) {
+    const sources = stringIds(raw);
+    if (!protectedRouteIds.includes(id) || !validateRouteAuthId(id) || sources.length > 256
+      || sources.some(source => !validateRouteAuthId(source) || source === id)) throw new Error('invalid_policy');
+    if (sources.length) entries.push([id, sources]);
+  }
+  const routeDispatchAllowlist = Object.fromEntries(entries);
+  if (Buffer.byteLength(JSON.stringify(routeDispatchAllowlist)) > 128 * 1024) throw new Error('invalid_policy');
+  return {...p, protectedRouteIds, defaultAuth, routeAuth, routeDispatchAllowlist};
 }
 export function validPrincipal(principal: DataPrincipal, value: AccessPublication, now: number): boolean {
   const key = value.credentials.find(key => key.id === principal.keyId);
@@ -149,8 +161,14 @@ function matchesModel(pattern: string, model: string): boolean {
   }
   return cursor <= end;
 }
+function isInternalDispatchAllowed(target: AdmissionTarget, publication: AccessPublication): boolean {
+  const entry = target.entryRouteId;
+  return target.internalDispatch?.targetType === 'route' && !!entry && entry !== target.routeId
+    && publication.protectedRouteIds.includes(target.routeId)
+    && publication.routeDispatchAllowlist?.[target.routeId]?.includes(entry) === true;
+}
 function protectedScopes(target: AdmissionTarget, publication: AccessPublication): string[] {
-  return [...new Set([target.entryRouteId,target.routeId].filter((id): id is string => !!id && publication.protectedRouteIds.includes(id)))];
+  return [...new Set([target.entryRouteId,isInternalDispatchAllowed(target, publication) ? undefined : target.routeId].filter((id): id is string => !!id && publication.protectedRouteIds.includes(id)))];
 }
 function activeExtractors(p: AccessPublication): Map<string, CredentialExtractor> {
   const extractors = new Map<string, CredentialExtractor>();
@@ -238,6 +256,22 @@ function resolveCredential(target: AdmissionTarget, p: AccessPublication): {prin
   return {principal, stripCarriers: [...carriers.values()]};
 }
 
+function delegatedStripCarriers(target: AdmissionTarget, publication: AccessPublication): CredentialCarrier[] {
+  const evidence = target.authentication;
+  if (!isInternalDispatchAllowed(target, publication) || !evidence || evidence.overflow) return [];
+  const policy = effectiveRouteAuth(publication, target.routeId);
+  if (!policy.stripMatched) return [];
+  const allowed = new Map(policy.extractors.map(extractor => [extractorId(extractor), extractor]));
+  const carriers = new Map<string, CredentialCarrier>();
+  for (const item of [...evidence.matches, ...(evidence.rejections ?? []).filter(item => item.reason !== 'ambiguous')]) {
+    const carrier = allowed.get(item.extractorId);
+    if (carrier?.kind === item.carrier.kind && carrier.name === item.carrier.name) {
+      carriers.set(`${carrier.kind}\0${carrier.name}`, {kind: carrier.kind, name: carrier.name});
+    }
+  }
+  return [...carriers.values()];
+}
+
 function check(target: AdmissionTarget, policy: AccessPolicy | null, scopes: string[] = [target.routeId]): AdmissionDenial | null {
   if (target.principal.domain === 'anonymous') return null;
   if (policy && ((policy.routes !== null && !scopes.every(id => policy.routes!.includes(id)))
@@ -264,7 +298,15 @@ export function createIngress(): IngressPlugin { return {
   },
   authenticate(request, value, now) { return authenticate(request, validatePublication(value), now); },
   resolveIdentity(target, value) { return resolveCredential(target, validatePublication(value)).principal; },
-  resolveStripCarriers(target, value) { return resolveCredential(target, validatePublication(value)).stripCarriers; },
+  resolveStripCarriers(target, value) {
+    const publication = validatePublication(value);
+    const carriers = [...resolveCredential(target, publication).stripCarriers, ...delegatedStripCarriers(target, publication)];
+    return [...new Map(carriers.map(carrier => [`${carrier.kind}\0${carrier.name}`, carrier])).values()];
+  },
+  allowsInternalAnonymous(target, value) {
+    const publication = validatePublication(value);
+    return isInternalDispatchAllowed(target, publication) && !publication.protectedRouteIds.includes(target.entryRouteId!);
+  },
   plan(target, value) {
     try {
       const p = validatePublication(value);
