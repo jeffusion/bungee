@@ -29,7 +29,7 @@ CLOUD_CODE_URL=http://127.0.0.1:8088 agy --model agy-ext-example
 
 ## 路由与凭据
 
-- 入口和转发目标默认沿用 Bungee 配置的访问控制。保存模型绑定时可显式授权指定入口转发到受保护目标，不必绑定目标密钥；直连目标仍需鉴权。只需复用上游时可选择 Service。Google 账号模式通过 `Authorization` 传递 Google Bearer，若入口受 Bungee Key 保护，默认 Bearer 提取也读取该请求头；需要同时保留 Google Bearer 时，为 Bungee Key 配置不同的[路由提取来源](../../docs/architecture/access-control.md#路由保护与-key-授权)。
+- 访问控制按客户端命中的入口路由生效。将转发目标路由设为受保护只限制对该目标路由的直接外部访问，不影响经由入口路由的 `agy-router` 内部转发；入口 Key 无需额外绑定目标路由。Google 账号模式通过 `Authorization` 传递 Google Bearer，若入口受 Bungee Key 保护，默认 Bearer 提取也读取该请求头；需要同时保留 Google Bearer 时，为 Bungee Key 配置不同的[路由提取来源](../../docs/architecture/access-control.md#路由保护与-key-授权)。
 - 原生请求保留 Google Bearer，目标必须是 HTTPS 的 Google Cloud Code origin。本机 HTTP 回环上游可用于受控测试。入口路由的请求规则应保持原生正文和凭据。
 - Bungee 模型分支会移除客户端的请求头和查询串，并拆开 Cloud Code 请求。路由或服务随后注入该上游的独立凭据。
 - 注入模型时，插件按需关闭 Cloud Code 实验响应中的直连迁移开关，供生成留在代理链路上。Cloud Code 是客户端内部协议，升级 `agy` 后需要复核目录、模型选择和流式终态。

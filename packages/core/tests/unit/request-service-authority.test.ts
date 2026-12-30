@@ -16,6 +16,7 @@ test('anonymous request RPC requires confirmed public entry and associated route
  expect(protections.allowsAnonymous(anonymousTarget)).toBe(true);
  expect(protections.allowsAnonymous({...anonymousTarget, routeId: 'protected'})).toBe(false);
  expect(protections.allowsAnonymous({...anonymousTarget, entryRouteId: 'protected'})).toBe(false);
+ expect(protections.allowsAnonymous({...anonymousTarget, entryRouteId: 'public', routeId: 'protected'})).toBe(true);
  for (const principal of [
   {domain: 'anonymous', keyId: 'forged', credentialVersion: 0},
   {domain: 'anonymous', keyId: '', credentialVersion: 1},

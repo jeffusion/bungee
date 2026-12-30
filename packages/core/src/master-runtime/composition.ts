@@ -1,4 +1,3 @@
-import { declaredDispatchTargets } from '../gateway/dispatch-targets';
 import {requestServiceDeclared, RequestRouteProtections} from '../plugin-control/request-service-authority';
 import type { UpdateController } from '../updates/controller';
 import type { ConfirmedLogOwnerEnd } from '../gateway/request-log-contracts';
@@ -1100,7 +1099,7 @@ export async function startMasterComposition(
           const target = parseAdmissionTarget(host.target);
           const identity = {role: 'worker' as const, process_instance_id: worker.worker_instance_id, boot_nonce: worker.boot_nonce, master_generation: worker.master_generation, worker_slot: worker.worker_slot};
           if (!['active', 'retired'].includes(authorizeStateWorker(identity))) throw new Error('worker_not_admitted');
-          return Object.freeze({kind: 'admission', target, worker: identity, proof: host.proof, admissionProof: host.admissionProof});
+          return Object.freeze({kind: 'admission', target, worker: identity, proof: host.proof});
         }
         if (host?.kind === 'bound') {
           if (!resources.pluginControlBridge || !Number.isSafeInteger(host.revision) || typeof host.endpointId !== 'string' || typeof host.attemptId !== 'string') throw new Error('bound_identity_invalid');
@@ -1185,7 +1184,7 @@ export async function startMasterComposition(
       runAdmissionOperation: (name, method, payload, callee, task) => {
         const frame = callee as any;
         if (frame?.kind !== 'admission' || !frame.worker || !frame.target) return Promise.reject(new Error('admission_frame_required'));
-        return executeStateOperation({plugin: name, method, payload, target: frame.target, proof: frame.proof, admissionProof: frame.admissionProof}, frame.worker, task);
+        return executeStateOperation({plugin: name, method, payload, target: frame.target, proof: frame.proof}, frame.worker, task);
       },
       publishPolicy: async (name) => {
         if (['prepare', 'settle', 'cancel', 'observe'].includes(stateCall.getStore() ?? '') || prospectiveOnly(name)) return;
@@ -1231,8 +1230,9 @@ export async function startMasterComposition(
     await protections.initialize();
     const routeProtections = protections.routes;
     const allowsDurableAnonymous = ({routeId, entryRouteId}: {routeId: string; entryRouteId?: string}): boolean => {
+      const accessRouteId = entryRouteId ?? routeId;
       for (const ids of routeProtections.values()) {
-        if (ids.includes(routeId) || entryRouteId !== undefined && ids.includes(entryRouteId)) return false;
+        if (ids.includes(accessRouteId)) return false;
       }
       return true;
     };
@@ -1472,12 +1472,6 @@ export async function startMasterComposition(
         if (call.method === 'prepare') {
           if (!requestLease) {
             let verified = call.target.principal.domain === 'anonymous' && allowsDurableAnonymous(call.target);
-            if (!verified && call.target.principal.domain === 'anonymous'
-              && call.target.internalDispatch?.targetType === 'route' && call.target.entryRouteId
-              && call.target.entryRouteId !== call.target.routeId
-              && allowsDurableAnonymous({routeId: call.target.entryRouteId}) && call.admissionProof) {
-              verified = resources.ingressController?.verifyInternalAnonymousAdmission(worker, call.target, call.admissionProof) === true;
-            }
             if (!verified && call.target.principal.domain !== 'anonymous') {
               for (const activation of serving?.aggregate.plugin_activations ?? []) {
                 if (await resources.pluginControl!.verifyDataPrincipal(activation.plugin_name,call.target.principal)) { verified = true; break; }
@@ -3219,69 +3213,6 @@ export async function startMasterComposition(
       managementProviderMetadata: name => ({name,...(catalog.records?.() ?? []).find(value=>value.name===name)?.manifest.management}),
       resourceCollection: readKeyCollection,
       resourceExtensions: readKeyExtensions,
-      async dispatchAuthorization(snapshot, entryId, targets, mode, canGrant) {
-        const { logical_configuration: {routes}, plugin_activations } = snapshot.aggregate;
-        const entry = routes.find(route => route.id === entryId);
-        if (targets.some(id => !routes.some(route => route.id === id)) || (entryId && !entry)) {
-          return Response.json({error:'invalid_references'}, {status:422});
-        }
-        const activeNames = new Set(plugin_activations.map(activation => activation.plugin_name));
-        if (mode === 'grant') {
-          const declared = new Set((entry?.plugins ?? []).flatMap(binding => {
-            const schema = compileOptions.pluginSchemas.get(binding.name);
-            return binding.enabled && activeNames.has(binding.name) && schema
-              ? declaredDispatchTargets(binding.options ?? {}, schema).filter(target => target.type === 'route').map(target => target.id) : [];
-          }));
-          if (targets.some(id => !declared.has(id))) return Response.json({error:'dispatch_target_not_declared'}, {status:422});
-        }
-        await refreshRouteProtections();
-        const protectors = (id: string) => [...routeProtections].filter(([, ids]) => ids.includes(id)).map(([name]) => name);
-        const control = (name: string) => {
-          const handle = resources.pluginControl!.get(name);
-          return activeNames.has(name) && handle?.status === 'ready' && !handle.lifetime.signal.aborted ? handle.control : undefined;
-        };
-        if (mode === 'read') {
-          return Response.json({revision:snapshot.revision, canGrant, entryProtected:protectors(entryId).length > 0,
-            targets:await Promise.all(targets.map(async routeId => {
-              const plugins = protectors(routeId);
-              const states = await Promise.all(plugins.map(async name => {
-                const owner = control(name);
-                const state = await owner?.readInternalDispatchAuthorization?.(entryId, routeId);
-                return {authorized:state?.authorized === true && state.published, pending:state?.published === false,
-                  grantable:!!owner?.grantInternalDispatch};
-              }));
-              return {routeId, path:routes.find(route => route.id === routeId)!.path, protected:plugins.length > 0, plugins,
-                authorized:states.every(state => state.authorized), publicationPending:states.some(state => state.pending),
-                grantable:plugins.length > 0 && states.every(state => state.authorized || state.grantable)};
-            }))});
-        }
-        const byOwner = new Map<string, string[]>();
-        for (const id of targets) {
-          const names = protectors(id);
-          if (!names.length) return Response.json({error:'dispatch_protection_changed'}, {status:409});
-          for (const name of names) {
-            if (!control(name)) return Response.json({error:'plugin_unavailable'}, {status:503});
-            if (!control(name)?.grantInternalDispatch) return Response.json({error:'dispatch_authorization_unsupported'}, {status:422});
-            const ids = byOwner.get(name) ?? [];
-            ids.push(id); byOwner.set(name, ids);
-          }
-        }
-        const active = resources.ingressController?.trustedActiveAdmissionIfFresh();
-        if (!active || active.revision !== snapshot.revision || active.content_hash !== snapshot.content_hash) {
-          return Response.json({error:'configuration_publication_pending', activeRevision:active?.revision ?? null,
-            committedRevision:snapshot.revision}, {status:503});
-        }
-        for (const [name, ids] of byOwner) {
-          try {
-            const outcome = await control(name)?.grantInternalDispatch?.(entryId, ids);
-            if (!outcome?.published) return Response.json({error:'policy_publication_pending', persisted:!!outcome, published:false}, {status:503});
-          } catch (error) {
-            if (error instanceof Error && error.message === 'invalid_references') return Response.json({error:'invalid_references'}, {status:422});
-            return Response.json({error:'plugin_unavailable'}, {status:503});
-          }
-        }
-        return Response.json({granted:targets, published:true, revision:snapshot.revision});
-      },
       guardDataTransition,
       pluginCapability: request => pluginControlRoute(request).capability,
       validateManagementTransition: (request, active, next) => validateManagementTransition(

@@ -35,8 +35,8 @@ export class RequestRouteProtections {
 
   allowsAnonymous(target: Pick<AdmissionTarget, 'principal' | 'routeId' | 'entryRouteId'>): boolean {
     const {principal, routeId, entryRouteId} = target;
+    const accessRouteId = entryRouteId ?? routeId;
     return principal.domain === 'anonymous' && principal.keyId === '' && principal.credentialVersion === 0
-      && this.protectedRoutes !== null && !this.protectedRoutes.has(routeId)
-      && (entryRouteId === undefined || !this.protectedRoutes.has(entryRouteId));
+      && this.protectedRoutes !== null && !this.protectedRoutes.has(accessRouteId);
   }
 }

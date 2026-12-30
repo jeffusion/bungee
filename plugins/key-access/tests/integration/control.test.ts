@@ -38,16 +38,6 @@ test('plugin manages credentials and protections; publication failures preserve 
     expect(JSON.stringify(await (await invoke('credentials', 'GET', '/credentials')).json())).not.toContain(issued.token);
     expect((await invoke('routeProtection', 'PUT', '/routes', {protectedRouteIds: ['missing']})).status).toBe(422);
     expect((await invoke('routeProtection', 'PUT', '/routes', {protectedRouteIds: ['r', 's']})).status).toBe(200);
-    fail = true;
-    expect(await control.grantInternalDispatch!('r', ['s'])).toMatchObject({published:false});
-    expect(await control.readInternalDispatchAuthorization!('r', 's')).toEqual({authorized:false, published:false});
-    fail = false;
-    expect(await control.grantInternalDispatch!('r', ['s'])).toMatchObject({published:true});
-    expect(await control.readInternalDispatchAuthorization!('r', 's')).toEqual({authorized:true, published:true});
-    for (let i = 0; i < 2; i++) {
-      expect((await invoke('revokeDispatch', 'DELETE', '/dispatch-allowlist/s/r')).status).toBe(200);
-    }
-    expect(await control.readInternalDispatchAuthorization!('r', 's')).toEqual({authorized:false, published:true});
     const admission = createIngress();
     const plan = (routeId: string, key = principal) => admission.plan({requestId:'request',attemptId:'attempt',principal:key,routeId,serviceId:null,upstreamId:'up',url:'http://example.test',model:'m',now:Date.now()},control.policy!().value,null);
     // No follow-up (connection lost), or rejected scope write, leaves no authority.

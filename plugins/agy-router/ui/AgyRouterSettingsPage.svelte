@@ -1,7 +1,4 @@
 <script lang="ts">
-  import DispatchAuthConfirmDialog from '$components/domain/plugin/DispatchAuthConfirmDialog.svelte';
-  import { getRouteDispatchAuthorization, type DispatchAuthorization } from '$api/dispatch-authorization';
-  let dispatchReview = $state.raw<{review: DispatchAuthorization; signature: string} | null>(null);
   import { isEqual } from 'lodash-es';
   import { onMount } from 'svelte';
   import { querystring } from 'svelte-spa-router';
@@ -128,8 +125,7 @@
     return error instanceof Error ? error.message : '';
   }
 
-  async function commit(removing: boolean, reviewedSignature?: string) {
-    if (reviewedSignature !== undefined && reviewedSignature !== JSON.stringify(draft)) return null;
+  async function commit(removing: boolean) {
     const baseline = route;
     if (!baseline || conflict || busy || !(removing ? canRemove : canCommit)) return;
     if (removing && !await confirmAction({
@@ -143,25 +139,11 @@
     saveErrorDetail = '';
     notice = null;
     try {
-      const models = removing ? null : $state.snapshot(draft);
-      const signature = JSON.stringify(draft);
-      if (models && reviewedSignature === undefined) {
-        const ids = [...new Set(models.flatMap(model => model.target?.type === 'route' && model.target.id !== baseline.id ? [model.target.id] : []))];
-        if (ids.length) {
-          const review = await getRouteDispatchAuthorization(baseline.id, ids);
-          if (!mounted || route !== baseline || signature !== JSON.stringify(draft)) return null;
-          if (review.targets.some(item => item.protected && !item.authorized)) {
-            dispatchReview = {review, signature};
-            return null;
-          }
-        }
-      }
-      const {route: result, revision: committedRevision, mutationId} = await saveAgyRouteBinding($state.snapshot(baseline), models);
+      const result = await saveAgyRouteBinding($state.snapshot(baseline), removing ? null : $state.snapshot(draft));
       if (!mounted) return;
       routes = routes.map(item => item.id === result.id ? result : item);
       openRoute(result.id);
       notice = removing ? 'removed' : 'saved';
-      return {id: result.id, revision: committedRevision, mutationId};
     } catch (error) {
       if (!mounted) return;
       conflict = error instanceof AgyRouteConflictError;
@@ -271,9 +253,3 @@
     </PluginScopeWorkspace>
   {/if}
 </div>
-
-{#if dispatchReview && route}
-  <DispatchAuthConfirmDialog review={dispatchReview.review} entryPath={route.path}
-    save={async () => (await commit(false, dispatchReview?.signature)) ?? null}
-    close={() => { dispatchReview = null; }} />
-{/if}
