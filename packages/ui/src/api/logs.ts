@@ -24,11 +24,6 @@ export type RequestResult =
   | { readonly state: 'unconfirmed'; readonly reason: string }
   | { readonly state: 'succeeded' | 'failed' | 'cancelled' | 'incomplete'; readonly basis: 'http' | 'protocol' | 'gateway' | 'transport'; readonly code?: string };
 
-export type ContentPart =
-  | { readonly type: 'text'; readonly group?: string; readonly text: string }
-  | { readonly type: 'json'; readonly group?: string; readonly value: unknown; readonly nativeType?: string }
-  | { readonly type: 'blob'; readonly group?: string; readonly ref: string; readonly mediaType: string };
-
 export type ContentAvailability =
   | { readonly state: 'pending' | 'empty' }
   | { readonly state: 'available'; readonly ref: string }
@@ -248,29 +243,6 @@ export async function queryChains(params: LogQueryParams = {}): Promise<ChainQue
  */
 export async function getChainDetail(chainId: string): Promise<ChainDetail> {
   return api.get<ChainDetail>(`/logs/chain/${encodeURIComponent(chainId)}`);
-}
-
-/**
- * 根据 Request ID 获取单条日志（主记录或诊断记录）
- */
-export async function getLogById(requestId: string): Promise<LogEntry | LogDiagnosticEntry> {
-  return api.get<LogEntry | LogDiagnosticEntry>(`/logs/${encodeURIComponent(requestId)}`);
-}
-
-/**
- * 获取规范化 Input/Output 内容视图与部件
- */
-export async function getContent(
-  requestId: string,
-  direction: 'input' | 'output',
-): Promise<{
-  requestId: string;
-  direction: 'input' | 'output';
-  view: ContentView;
-  parts: ContentPart[];
-  redaction?: RedactionEvidence;
-}> {
-  return api.get(`/logs/${encodeURIComponent(requestId)}/content/${direction}`);
 }
 
 /**

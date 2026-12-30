@@ -86,6 +86,7 @@
 
 {/if}
 <style>
+  .dashboard-card { container-type: inline-size; }
   .dashboard-card-body { container-type: size; }
   :global(.dashboard-kpi-card) { container-type: inline-size; }
   :global(.dashboard-kpi-card .nx-panel-head.editable), .dashboard-card-head.editable { height: 42px; padding: 0 4px 0 8px; gap: 10px; cursor: grab; background: var(--nx-panel); }

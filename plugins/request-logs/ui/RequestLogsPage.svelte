@@ -7,13 +7,15 @@
   import { onMount, onDestroy, tick, untrack } from 'svelte';
   import { _ } from '$i18n';
   import { queryChains, exportLogs, type ChainEntry, type LogQueryParams, type ResultState, type TransportType, type RequestLogScope } from '$api/logs';
-  import { RESULT_STATES, resultStateTone, listResultPresentation, transportTypeLabel, httpStatusLabel, parseStatusFilter } from '$components/domain/log/outcomes';
+  import { RESULT_STATES, listResultPresentation, transportTypeLabel, httpStatusLabel, parseStatusFilter } from '$components/domain/log/outcomes';
   import ChainDetailModal from '$components/domain/log/ChainDetailModal.svelte';
   import { BSwitch, LoadingIndicator, PanelCard, BDropdownAction } from '$components/industrial';
   import { BSelect as Select } from '$components/industrial';
   import { toast } from '$stores/toast';
   import * as Sheet from '$components/ui/sheet';
   import { ChevronDown, Download, Menu, RefreshCw, Search, Settings, SlidersHorizontal } from 'lucide-svelte';
+
+  import LogResultBadge from '$components/domain/log/LogResultBadge.svelte';
 
   // ---- Select option arrays (i18n-safe, constructed in reactive blocks) ----
 import { isLoading } from 'svelte-i18n';
@@ -941,7 +943,7 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
             <col class="w-20" />
             <col class="w-48" />
             <col class="w-36" />
-            <col class="w-[100px]" />
+            <col class="w-40" />
             <col class="w-24" />
             <col class="w-44" />
             <col class="w-28" />
@@ -977,21 +979,13 @@ let refreshIntervalOptions = $derived($isLoading ? [] : [
                 </td>
                 <td class="py-2.5 px-4"><span class="nx-feature-tag">{httpStatusLabel(log.chainStatus ?? log.status)}</span></td>
                 <td class="py-2.5 px-4">
-                  <span
-                    class={`inline-flex border px-2 py-0.5 font-mono text-label ${resultStateTone(log.result.state)}`}
-                    title={presentation.title || undefined}
-                  >
-                    {presentation.text}
-                  </span>
+                  <LogResultBadge chain={log} {presentation} />
                 </td>
                 <td class="py-2.5 px-4 text-right font-mono text-label text-zinc-300 tabular-nums">
                   {log.result.state === 'running' ? '—' : formatDuration(log.chainDurationMs ?? log.duration)}
                 </td>
                 <td class="py-2.5 px-4 font-mono text-label text-zinc-400 truncate max-w-xs" title={log.upstream || '-'}>
                   {log.upstream || '—'}
-                  {#if log.chainAttempts > 1}
-                    <span class="ml-1 text-amber-300 text-2xs">{$_('logs.chain.attemptsSummary', { values: { count: log.chainAttempts } })}</span>
-                  {/if}
                 </td>
                 <td class="py-2.5 px-4 text-right">
                   <Button

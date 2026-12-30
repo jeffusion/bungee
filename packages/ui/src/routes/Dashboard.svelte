@@ -8,11 +8,11 @@
   import RouteTopologyGraph from '$components/domain/route/RouteTopologyGraph.svelte';
   import RouteTopologyDetailDrawer, { type TopologyNodeSelection } from '$components/domain/route/RouteTopologyDetailDrawer.svelte';
   import HealthSummary from '$components/domain/service/HealthSummary.svelte';
-  import type { RouteUpstreamAttemptsSnapshot, StatsHistoryV2, TimeRange, TopologyEdgeStatsSnapshot, UpstreamOutcomeStats } from '$types';
+  import type { RouteUpstreamAttemptsSnapshot, StatsHistoryV2, TimeRange, TopologyEdgeStatsSnapshot } from '$types';
   import DashboardBoard from '$components/dashboard/DashboardBoard.svelte';
   import TrendChart from '$components/dashboard/TrendChart.svelte';
   import Sparkline from '$components/dashboard/Sparkline.svelte';
-  import { dashboardMetrics, successHistory, failureHistory, rankFailures } from '$components/dashboard/outcomes';
+  import { dashboardMetrics, successHistory, failureHistory, groupUpstreams, rankFailures, type DashboardUpstream } from '$components/dashboard/outcomes';
   import { bucketTrend, completedBuckets } from '$components/dashboard/trends';
   import { GRID_COLUMNS, type CardDefinition, type KpiMetric } from '$components/dashboard/layout';
   import { getDashboardStats } from '$api/stats';
@@ -47,7 +47,7 @@
   } from '$components/industrial';
 
   let history: StatsHistoryV2 | null = $state(null);
-  let upstreamStats: UpstreamOutcomeStats[] = $state([]);
+  let upstreamStats: DashboardUpstream[] = $state([]);
   let routeUpstreamSnapshot: RouteUpstreamAttemptsSnapshot | null = $state(null);
   let topologyEdgeSnapshot: TopologyEdgeStatsSnapshot | null = $state(null);
   let topologySelection: TopologyNodeSelection | null = $state(null);
@@ -139,7 +139,7 @@
       if (version !== requestVersion || disposed || layoutEditing) return;
       history = snapshot.history;
       calculatedStats = dashboardMetrics(snapshot);
-      upstreamStats = snapshot.upstreams;
+      upstreamStats = groupUpstreams(snapshot.upstreams);
       routeUpstreamSnapshot = snapshot.routeUpstreams && Array.isArray(snapshot.routeUpstreams.rows) ? snapshot.routeUpstreams : null;
       topologyEdgeSnapshot = snapshot.topologyEdges && Array.isArray(snapshot.topologyEdges.rows) ? snapshot.topologyEdges : null;
       lastUpdated = snapshot.endTime;
@@ -408,7 +408,6 @@
   function trendTone(id: string): 'orange' | 'sky' | 'emerald' | 'red' {
     return id.includes('latency') ? 'sky' : id.includes('success') ? 'emerald' : id.includes('errors') ? 'red' : 'orange';
   }
-  function upstreamHost(upstream: string): string { try { return new URL(upstream).host; } catch { return upstream; } }
   function kpiMetric(definition: CardDefinition): KpiMetric {
     if (definition.id === 'kpi.cluster') return {
       value: servicesStats ? `${servicesStats.totalServices} / ${routesData.length}` : null, unit: 'SVC / RT',
@@ -439,8 +438,8 @@
       tone: success && value != null ? rateTone(value) : 'auto', trend,
       trendChange: isNew ? 'up' : undefined,
       trendLabel: isNew ? $_('dashboardLayout.newActivity') : trend == null ? '—' : `${trend >= 0 ? '+' : ''}${trend.toFixed(1)}${success ? ' pp' : '%'}`,
-      trendCaption: $_(selectedRange === '1h' ? 'dashboardLayout.previousMinute' : selectedRange === '24h' ? 'dashboardLayout.previousHour' : 'dashboardLayout.previousBucket')
-        + (cancelledRequests > 0 && !$isLoading ? ` · ${$_('dashboardLayout.cancelledRequests')} ${cancelledRequests.toLocaleString()}` : ''),
+      trendCaption: $_(selectedRange === '1h' ? 'dashboardLayout.previousMinute' : selectedRange === '24h' ? 'dashboardLayout.previousHour' : 'dashboardLayout.previousBucket'),
+      trendDetail: cancelledRequests > 0 && !$isLoading ? `${$_('dashboardLayout.cancelledRequests')} ${cancelledRequests.toLocaleString()}` : '',
       trendTitle,
       trendDirection: definition.id === 'kpi.latency' ? 'down' : 'up',
     };
@@ -461,7 +460,7 @@
   ];
 </script>
 
-{#snippet outcomeSummary(row: UpstreamOutcomeStats)}
+{#snippet outcomeSummary(row: DashboardUpstream)}
   <div class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-2xs leading-relaxed">
     <span class="text-zinc-300">{$_('dashboardLayout.successfulRequests')} {row.successRequests ?? '—'} · {row.successRate != null ? `${row.successRate.toFixed(2)}%` : '—'}</span>
     <span class:text-red-300={(row.failedRequests ?? 0) > 0} class="text-zinc-400">{$_('dashboardLayout.failedRequests')} {row.failedRequests ?? '—'} · {row.failureRate != null ? `${row.failureRate.toFixed(2)}%` : '—'}</span>
@@ -548,7 +547,7 @@
         {@const header = panel && widgetHeaders[`${panel.pluginName}:${panel.id}`]}
         {#if header}
           {#if header.actions}{@render header.actions()}{/if}
-          <span class="max-w-[140px] truncate text-xs text-zinc-400" title={header.summary} role="status" data-testid="native-widget-summary">{header.summary}</span>
+          <span class="widget-summary max-w-[140px] truncate text-xs text-zinc-400" title={header.summary} role="status" data-testid="native-widget-summary">{header.summary}</span>
           <Button variant="link" size="icon" class="!h-6 !w-6 !p-0" aria-label={header.refresh.label} title={header.refresh.label} aria-busy={header.refresh.busy}
             disabled={header.refresh.busy || header.refresh.disabled} onclick={header.refresh.run}>
             {#if header.refresh.busy}<LoadingIndicator size="xs" centered={false} label="" />{:else}<RefreshCw class="h-3.5 w-3.5" />{/if}
@@ -573,7 +572,7 @@
         {@const total = samples.reduce((sum, value) => sum + value, 0)}
         {@const unit = definition.id === 'chart.latency' ? 'MS' : definition.id === 'chart.success' ? '%' : 'REQ'}
         <div class="flex h-full min-h-0 flex-col gap-2.5" data-testid={definition.id === 'chart.requests' ? 'dashboard-chart-traffic' : undefined}>
-          <div class="dashboard-chart-summary flex max-h-[22px] flex-wrap items-baseline gap-x-[18px] gap-y-1.5 overflow-hidden">
+          <div class="dashboard-chart-summary flex shrink-0 flex-wrap items-baseline gap-x-[18px] gap-y-1.5">
             <span class="flex items-baseline gap-1.5 font-display text-lg font-bold leading-none text-zinc-100">{values.length ? definition.id === 'chart.latency' ? Math.round(calculatedStats?.avgResponseTime ?? 0).toLocaleString() : definition.id === 'chart.success' ? calculatedStats?.successRate?.toFixed(2) ?? '—' : total.toLocaleString() : '—'}<small class="font-mono text-2xs font-normal tracking-chiseled text-zinc-500">{unit}</small></span>
             {#if definition.id === 'chart.success'}
               <span class="dashboard-stat">{$_('dashboardLayout.lowest')} <b>{samples.length ? `${Math.min(...samples).toFixed(1)}%` : '—'}</b></span>
@@ -596,15 +595,15 @@
           {#if definition.id === 'chart.status'}
             {#if upstreamStats.length}<BCarouselList items={upstreamStats} itemKey={row => row.upstream} labels={carouselLabels} ariaLabel={$_(definition.title)}>
               {#snippet children(row, measuring)}
-              <section class="space-y-2" aria-label={upstreamHost(row.upstream)} data-testid={measuring ? undefined : 'upstream-status-row'}>
-                <MetricBar label={upstreamHost(row.upstream)} value={row.totalRequests} max={row.totalRequests} tone="neutral"
+              <section class="space-y-2" aria-label={row.upstream} data-testid={measuring ? undefined : 'upstream-status-row'}>
+                <MetricBar label={row.upstream} value={row.totalRequests} max={row.totalRequests} tone="neutral"
                   valueLabel={`${$_('dashboardLayout.total')} ${row.totalRequests.toLocaleString()}`}
-                  segments={statusSegments.map(segment => ({ label: segment.key === 'statusOther' ? $_('dashboardLayout.otherStatus') : segment.label, value: row.httpStatusCounts?.[segment.key] ?? 0, tone: segment.tone }))} />
+                  segments={statusSegments.map(segment => ({ label: segment.key === 'statusOther' ? $_('dashboardLayout.otherStatus') : segment.label, value: row[segment.key], tone: segment.tone }))} />
                 <dl class="dashboard-status-breakdown font-mono text-2xs tabular-nums">
                   {#each statusSegments as segment}
                     <div class="min-w-0" data-status={segment.key}>
                       <dt class="flex items-center gap-1.5 text-zinc-400"><i class="h-2 w-2 shrink-0 {segment.color}" aria-hidden="true"></i>{segment.key === 'statusOther' ? $_('dashboardLayout.otherStatus') : segment.label}</dt>
-                      <dd class="mt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5"><span class="text-zinc-200">{row.httpStatusCounts?.[segment.key].toLocaleString() ?? '—'}</span><span class="text-zinc-500">{row.httpStatusCounts ? `${row.totalRequests ? (row.httpStatusCounts[segment.key] / row.totalRequests * 100).toFixed(1) : '0.0'}%` : '—'}</span></dd>
+                      <dd class="mt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5"><span class="text-zinc-200">{row[segment.key].toLocaleString()}</span><span class="text-zinc-500">{row.totalRequests ? (row[segment.key] / row.totalRequests * 100).toFixed(1) : '0.0'}%</span></dd>
                     </div>
                   {/each}
                 </dl>
@@ -621,9 +620,9 @@
                 <span class="dashboard-stat">{$_('dashboardLayout.failedRequests')} <b>{upstreamStats.reduce((sum, row) => sum + row.failedRequests, 0)}</b></span>
               {:else}<span class="dashboard-stat">{$_('dashboardLayout.total')} <b>{total.toLocaleString()}</b></span>{/if}
             </div>
-            {#snippet distributionRow(row: UpstreamOutcomeStats, measuring = false)}
+            {#snippet distributionRow(row: DashboardUpstream, measuring = false)}
               <div class="space-y-1.5" data-testid={measuring ? undefined : failure ? 'upstream-failure-row' : 'upstream-distribution-row'}>
-                <MetricBar label={upstreamHost(row.upstream)} value={failure ? row.failedRequests : row.totalRequests} max={failure ? row.totalRequests : maximum} tone="neutral"
+                <MetricBar label={row.upstream} value={failure ? row.failedRequests : row.totalRequests} max={failure ? row.totalRequests : maximum} tone="neutral"
                   valueLabel={failure ? $_('dashboardLayout.attemptCount', { values: { count: row.totalRequests } }) : `${row.totalRequests.toLocaleString()} · ${$_('dashboardLayout.trafficShare')} ${row.percentage.toFixed(1)}%`}
                   segments={failure ? [
                     { label: $_('dashboardLayout.failedRequests'), value: row.failedRequests, tone: 'danger' },
@@ -711,6 +710,11 @@
   .dashboard-no-data { display: flex; height: 100%; min-height: 56px; align-items: center; justify-content: center; font-family: theme('fontFamily.mono'); font-size: 11px; color: var(--nx-text-mute); }
   .dashboard-health-row { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 6px 10px; padding: 9px 0; border-bottom: 1px solid var(--nx-edge); }
   @container (max-height: 170px) { .dashboard-chart-summary { display: none; } }
+  @container (max-width: 300px) {
+    .widget-summary { max-width: 26cqi; }
+    .dashboard-health-row > :nth-child(2), .dashboard-health-row > :nth-child(3) { grid-column: 2 / 4; }
+  }
+  @container (max-width: 200px) { .widget-summary { display: none; } }
   @container (max-height: 180px) { .dashboard-health-summary { display: none; } }
   @container (max-width: 300px) { .dashboard-feature-tag { display: none; } }
 </style>

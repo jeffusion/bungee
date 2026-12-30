@@ -1,5 +1,7 @@
 <script lang="ts">
   import { _, isLoading } from '$i18n';
+  import { Button } from '$components/ui/button';
+  import { ChevronDown, ShieldCheck } from 'lucide-svelte';
   import type { RedactionEvidence } from '$api/logs';
   import { isRedactionRuleId, isSafeRedactionPath } from '@jeffusion/bungee-types/redaction';
 
@@ -11,6 +13,7 @@
     evidence,
     outboundEvidence,
     dual = false,
+    compact = false,
     title,
     note,
     logLoading = false,
@@ -18,6 +21,7 @@
     evidence?: RedactionEvidence;
     outboundEvidence?: RedactionEvidence;
     dual?: boolean;
+    compact?: boolean;
     title?: string;
     note?: string;
     logLoading?: boolean;
@@ -109,8 +113,6 @@
     return name;
   }
 
-  const chipBase =
-    'inline-flex items-center gap-1.5 border px-2 py-1 font-mono text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-nexus-500';
 </script>
 
 {#snippet evidenceTable(
@@ -208,6 +210,14 @@
   </div>
 {/snippet}
 
+{#if compact}
+  <Button size="sm" variant="ghost" aria-expanded={showLog} onclick={() => togglePanel('log')}
+    class="ml-auto border-transparent px-0 text-sm font-normal normal-case tracking-normal text-zinc-400 aria-expanded:text-nexus-300">
+    <ShieldCheck class="size-4" aria-hidden="true" />
+    <span class={logSummary.state === 'zero' ? '' : 'text-amber-300'}>{t('compactLog')} {chipSummaryText(logSummary)}</span>
+    <ChevronDown class="size-4 {showLog ? 'rotate-180' : ''}" aria-hidden="true" />
+  </Button>
+{:else}
 <div class="mb-3 min-w-0 space-y-2">
   <div class="flex flex-wrap items-center justify-between gap-2 border border-carbon-600 bg-carbon-900 px-3 py-2">
     <div class="min-w-0">
@@ -223,9 +233,7 @@
 
     <div class="flex flex-wrap items-center gap-2">
       {#if dual}
-        <button
-          type="button"
-          class={`${chipBase} ${showOutbound ? 'border-nexus-500 bg-carbon-950 text-nexus-300' : 'border-carbon-500 bg-carbon-950 text-zinc-200 hover:border-nexus-500 hover:text-nexus-300'}`}
+        <Button size="sm" variant="ghost" class="aria-expanded:border-nexus-500"
           aria-expanded={showOutbound}
           onclick={() => togglePanel('outbound')}
         >
@@ -236,11 +244,9 @@
           {#if outboundSummary.revision !== undefined}
             <span class="text-zinc-400">(r{outboundSummary.revision})</span>
           {/if}
-        </button>
+        </Button>
 
-        <button
-          type="button"
-          class={`${chipBase} ${showLog ? 'border-nexus-500 bg-carbon-950 text-nexus-300' : 'border-carbon-500 bg-carbon-950 text-zinc-200 hover:border-nexus-500 hover:text-nexus-300'}`}
+        <Button size="sm" variant="ghost" class="aria-expanded:border-nexus-500"
           aria-expanded={showLog}
           onclick={() => togglePanel('log')}
         >
@@ -251,20 +257,16 @@
           {#if logSummary.revision !== undefined}
             <span class="text-zinc-400">(r{logSummary.revision})</span>
           {/if}
-        </button>
+        </Button>
 
-        <button
-          type="button"
-          class={`${chipBase} ${openPanel === 'both' ? 'border-nexus-500 bg-carbon-950 text-nexus-300' : 'border-carbon-500 bg-carbon-950 text-zinc-300 hover:border-nexus-500 hover:text-nexus-300'}`}
+        <Button size="sm" variant="ghost" class="aria-expanded:border-nexus-500"
           aria-expanded={openPanel === 'both'}
           onclick={() => togglePanel('both')}
         >
           {openPanel === 'both' ? t('collapseEvidence') : t('expandBothStages')}
-        </button>
+        </Button>
       {:else}
-        <button
-          type="button"
-          class={`${chipBase} ${showLog ? 'border-nexus-500 bg-carbon-950 text-nexus-300' : 'border-carbon-500 bg-carbon-950 text-zinc-200 hover:border-nexus-500 hover:text-nexus-300'}`}
+        <Button size="sm" variant="ghost" class="aria-expanded:border-nexus-500"
           aria-expanded={showLog}
           onclick={() => togglePanel('log')}
         >
@@ -274,7 +276,7 @@
           {#if logSummary.revision !== undefined}
             <span class="text-zinc-400">(r{logSummary.revision})</span>
           {/if}
-        </button>
+        </Button>
       {/if}
     </div>
   </div>
@@ -290,7 +292,10 @@
     )}
   {/if}
 
+</div>
+{/if}
   {#if showLog}
+    <div class={compact ? 'w-full min-w-0' : 'mb-3 min-w-0'}>
     {@render evidenceTable(
       t(dual ? 'logCopyEvidence' : 'logEvidence'),
       t('logStage'),
@@ -299,5 +304,5 @@
       false,
       dual && logLoading
     )}
+    </div>
   {/if}
-</div>

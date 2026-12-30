@@ -5,16 +5,18 @@
   import BKpiMetric from './BKpiMetric.svelte';
   import KpiTrendValue from './KpiTrendValue.svelte';
   let { label, value = null, valueTitle = '', unit = '', trend = null, trendChange, trendLabel = '', trendCaption = 'TREND:',
-    trendTitle = '', trendDirection = 'up', tone = 'auto', stripe = 'orange', href = null,
+    trendDetail = '', trendTitle = '', trendDirection = 'up', tone = 'auto', stripe = 'orange', href = null,
     corners = true, class: extraClass = '', leading, 'icon-head': iconHead, icon, foot,
     children, headerClass = '', bodyInert = false, fillHeight = false, reserveFooter = false, 'data-testid': testId }:
     { label: string; value?: string | number | null; valueTitle?: string; unit?: string; href?: string | null;
       tone?: 'auto' | 'ok' | 'warn' | 'danger' | 'accent'; stripe?: 'orange' | 'amber' | 'red' | 'emerald' | 'zinc';
       trend?: number | null; trendLabel?: string; trendCaption?: string; trendTitle?: string; trendDirection?: 'up' | 'down';
-      trendChange?: 'up' | 'down' | 'flat';
+      trendChange?: 'up' | 'down' | 'flat'; trendDetail?: string;
       corners?: boolean; class?: string; leading?: Snippet; 'icon-head'?: Snippet; icon?: Snippet;
       foot?: Snippet; children?: Snippet; headerClass?: string; bodyInert?: boolean; fillHeight?: boolean; reserveFooter?: boolean; 'data-testid'?: string } = $props();
   const stripeClass = { orange: 'nx-stripe', amber: 'nx-stripe nx-stripe-amber', red: 'nx-stripe nx-stripe-red', emerald: 'nx-stripe nx-stripe-emerald', zinc: 'nx-stripe nx-stripe-zinc' };
+  let availableWidth = $state(0);
+  let detailWidth = $state(0);
   const trendText = $derived(trendLabel || (trend != null ? `${trend >= 0 ? '+' : ''}${trend.toFixed(1)}%` : ''));
   const change = $derived(trendChange ?? (trend == null ? null : trend > 0 ? 'up' : trend < 0 ? 'down' : 'flat'));
   const outerClass = $derived(`nx-panel-raised ${corners ? 'nx-bracketed' : ''} ${fillHeight ? 'kpi-fill' : ''} ${extraClass}`);
@@ -38,9 +40,14 @@
   {#if foot}
     <footer class="kpi-footer border-t border-carbon-600" inert={bodyInert}>{@render foot()}</footer>
   {:else if trendText}
-    <footer class="kpi-footer kpi-trend border-t border-carbon-600 flex flex-wrap items-center gap-x-1.5 gap-y-0.5" title={`${trendText} ${trendCaption} ${trendTitle}`} data-testid="kpi-trend" inert={bodyInert}>
+    <footer class="kpi-footer kpi-trend border-t border-carbon-600 flex flex-wrap items-center gap-x-1.5 gap-y-0.5" title={`${trendText} ${trendCaption}${trendDetail ? ` · ${trendDetail}` : ''} ${trendTitle}`} data-testid="kpi-trend" inert={bodyInert}>
       <KpiTrendValue value={trendText} {change} direction={trendDirection} clamp={fillHeight} />
-      {#if trendCaption}<span class="nx-label-sm">{trendCaption}</span>{/if}
+      {#if trendCaption}<span class="nx-label-sm max-w-full truncate">{trendCaption}</span>{/if}
+      {#if trendDetail}
+        <span class="nx-label-sm -ml-1.5 flex min-w-0 flex-1 overflow-hidden" bind:clientWidth={availableWidth}>
+          <span class="shrink-0 whitespace-nowrap pl-1.5" class:invisible={!detailWidth || detailWidth > availableWidth} bind:offsetWidth={detailWidth}>· {trendDetail}</span>
+        </span>
+      {/if}
     </footer>
   {:else if reserveFooter}
     <footer class="kpi-footer" aria-hidden="true"></footer>
@@ -57,6 +64,7 @@
   .kpi-fill .kpi-body { flex: 1; display: flex; align-items: center; padding-bottom: 16px; }
   .kpi-fill .kpi-body.has-reserved-footer { padding-block: 8px; }
   .kpi-fill .kpi-footer { flex: 0 0 32px; margin-bottom: 0; padding-top: 0; align-content: center; overflow: hidden; }
+  .kpi-fill .kpi-trend { row-gap: 0; }
   @container (max-width: 190px) {
     .kpi-fill .nx-panel-body { padding: 8px 12px; }
     .kpi-fill .kpi-footer { margin-inline: 12px; }

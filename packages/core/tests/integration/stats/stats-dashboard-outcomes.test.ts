@@ -144,11 +144,17 @@ describe('dashboard request results and native attempt facts',()=>{
     }
     await writer.flush();
     expect((await query.getDashboardStats(base,base+60000,'minute')).upstreams).toMatchObject([{
-      totalRequests:3,percentage:100,successRequests:0,failedRequests:0,cancelledRequests:2,successRate:null,failureRate:null,
+      totalRequests:3,percentage:100,successRequests:0,failedRequests:0,cancelledRequests:2,pendingAttempts:1,successRate:null,failureRate:null,
     }]);
     attempt(writer,'success','request',200);await writer.flush();
     expect((await query.getDashboardStats(base,base+60000,'minute')).upstreams).toMatchObject([{
       totalRequests:4,successRequests:1,cancelledRequests:2,successRate:100,failureRate:0,
+    }]);
+    writer.writeAttempt({scope:'request',revision:1,requestId:'failed-pending',accessId:'request',recordKind:'attempt',timestamp:base,
+      method:'GET',path:'/test',duration:10,status:502,transportType:'http',transportOutcome:'pending',upstream:target});
+    await writer.flush();
+    expect((await query.getDashboardStats(base,base+60000,'minute')).upstreams).toMatchObject([{
+      pendingAttempts:1,transportCounts:{pending:3},failedRequests:1,successRate:50,failureRate:50,
     }]);
   });
   test('uses HTTP protocol completion with cancelled but not unknown transport',async()=>{

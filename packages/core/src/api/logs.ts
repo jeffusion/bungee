@@ -34,7 +34,7 @@ export interface TimeSeriesStatsPoint {
 export interface UpstreamOutcomeStats extends Omit<TimeSeriesStatsPoint,'timestamp'|'avgResponseTime'|'requestCounts'> {
   scope: RequestLogScope;
   unit: 'attempt';
-  upstream: string; count: number; percentage: number; cancelledRequests: number;
+  upstream: string; count: number; percentage: number; cancelledRequests: number; pendingAttempts: number;
   status2xx: number; status3xx: number; status4xx: number; status5xx: number; statusOther: number; failed2xx: number;
 }
 export interface RouteUpstreamAttemptStats {
@@ -335,7 +335,7 @@ export class LogQueryService {
       const {timestamp,avgResponseTime,requestCounts,...stats}=this.summary(row);
       const cancelledRequests = row.cancelled_attempts;
       const eligible = stats.totalRequests - cancelledRequests - row.pending_attempts;
-      return {...stats,scope,unit:'attempt',upstream:row.target,count:stats.totalRequests,cancelledRequests,
+      return {...stats,scope,unit:'attempt',upstream:row.target,count:stats.totalRequests,cancelledRequests,pendingAttempts:row.pending_attempts,
         percentage:total ? stats.totalRequests/total*100 : 0,successRate:eligible ? stats.successRequests/eligible*100 : null,
         failureRate:eligible ? stats.failedRequests/eligible*100 : null,...stats.httpStatusCounts,failed2xx:row.failed2xx ?? 0};
     });

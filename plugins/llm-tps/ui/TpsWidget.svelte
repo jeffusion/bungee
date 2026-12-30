@@ -105,6 +105,7 @@
   .tps-samples { display: flex; flex-wrap: wrap; gap: 6px 18px; font-family: var(--font-mono, 'DM Mono', monospace); font-size: 10px; letter-spacing: .08em; color: var(--nx-text-mute); }
   .tps-samples b { margin-left: 4px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--nx-text); }
   .ranking-unit { white-space: nowrap; font: 10px var(--font-mono, 'DM Mono', monospace); letter-spacing: .08em; color: var(--nx-text-dim); }
+  @container (max-width: 240px) { .ranking-unit { display: none; } }
   .ranking-list { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
   .ranking-list::-webkit-scrollbar { display: none; }
   .ranking-items { display: grid; grid-template-columns: 20px minmax(0, 1fr) max-content; column-gap: 8px; list-style: none; margin: 0; padding: 0; }
@@ -117,4 +118,11 @@
   .ranking-value { grid-column: 3; grid-row: 1 / 3; text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; color: var(--nx-text); }
   .ranking-track { grid-column: 2; height: 6px; }
   .ranking-bar { display: block; height: 100%; background: var(--nx-accent); }
+  @container (max-width: 190px) {
+    .ranking-items { grid-template-columns: auto minmax(0, 1fr); }
+    .ranking-position { grid-row: 1; }
+    .ranking-identity { grid-column: 1 / -1; grid-row: 2; }
+    .ranking-value { grid-column: 2; grid-row: 1; }
+    .ranking-track { grid-column: 1 / -1; }
+  }
 </style>

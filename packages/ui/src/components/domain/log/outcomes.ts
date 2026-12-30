@@ -9,6 +9,25 @@ export function transportTypeLabel(value: LogEntry['transportType']): string {
   return value === 'http' ? 'HTTP' : value === 'websocket' ? 'WS' : '—';
 }
 
+// A saved projection alone is not a readable copy of the original payload.
+export function bodyStatus(view: LogEntry['input'], t: (key: string) => string): string {
+  const { capture, nativeRef, contentRef } = view;
+  if (capture.state === 'pending' || nativeRef.state === 'pending' || contentRef.state === 'pending') return t('logs.capture.pending');
+  if (capture.state === 'empty' && nativeRef.state === 'empty') return t('logs.capture.empty');
+  if (nativeRef.state === 'available') return t('logs.capture.available');
+  if (contentRef.state === 'available' && nativeRef.state === 'unavailable' && nativeRef.reason !== 'expired') {
+    return t('logs.capture.noOriginal');
+  }
+  const reason = nativeRef.state === 'unavailable' ? nativeRef.reason
+    : capture.state === 'unavailable' ? capture.reason : undefined;
+  if (reason) {
+    const key = `logs.capture.reasons.${reason}`;
+    const label = t(key);
+    return label === key ? `${t('logs.capture.unavailable')} · ${reason}` : label;
+  }
+  return t('logs.capture.unavailable');
+}
+
 export function transportOutcome(value: unknown): TransportOutcome {
   return TRANSPORT_OUTCOMES.includes(value as TransportOutcome) ? value as TransportOutcome : 'unknown';
 }

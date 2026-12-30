@@ -75,6 +75,8 @@
   const MAX_ZOOM = 2.5;
 
   let width = $state(0);
+  let panelHeight = $state(0);
+  let summaryOpen = $state(false);
   let viewportWidth = $state(0);
   let viewportHeight = $state(0);
   let issuesOnly = $state(false);
@@ -150,6 +152,7 @@
   let lastAutoFitSig = '';
 
   const narrow = $derived(width > 0 && width < 640);
+  const collapseSummary = $derived(!autoHeight && showGraph && panelHeight < (narrow ? 420 : 260));
   const flowDisplay = createTopologyFlowDisplay();
   const displayRuntime = $derived(flowDisplay(runtime));
   const receivedAt = $derived(displayRuntime?.receivedAt ?? performance.now());
@@ -352,7 +355,10 @@
   }
 
   function measureWidth(element: HTMLElement) {
-    const observer = new ResizeObserver(([entry]) => { width = entry.contentRect.width; });
+    const observer = new ResizeObserver(([entry]) => {
+      width = entry.contentRect.width;
+      panelHeight = entry.contentRect.height;
+    });
     observer.observe(element);
     return { destroy: () => observer.disconnect() };
   }
@@ -428,6 +434,12 @@
     const fitK = Math.min((vw - padX * 2) / Math.max(1, world.width), (availableHeight - padY * 2) / Math.max(1, world.height));
     const k = narrow ? Math.max(manual ? minZoom : 0.8, Math.min(1, fitK)) : Math.max(0.52, Math.min(1.22, fitK));
     userAdjustedView = false;
+    // A short card should open on a readable node. Explicit Fit still shows the whole graph.
+    const first = compact?.nodes[0];
+    if (!manual && collapseSummary && first && (first.y + 44) * k + padY > availableHeight) {
+      moveView({ x: Math.round(vw / 2 - first.x * k), y: Math.round(availableHeight / 2 - (first.y + 10) * k), k }, animate);
+      return;
+    }
     const x = world.width * k < vw ? Math.round((vw - world.width * k) / 2) : padX;
     const y = world.height * k < availableHeight ? Math.round((availableHeight - world.height * k) / 2) : padY;
     moveView({ x, y, k }, animate);
@@ -801,7 +813,12 @@
 <div class="flex min-w-0 flex-col gap-2 {autoHeight ? '' : 'h-full min-h-0 overflow-hidden'}" use:measureWidth data-testid="route-topology" data-view={narrow ? 'compact' : 'graph'}>
   {#if !$isLoading}
     {@const targetCounts = $_('routeTopology.targetCounts', { values: { targets: visibleEndpoints.length, instances: instanceCount } })}
-    <div class="shrink-0 space-y-1.5">
+    {#if collapseSummary}
+      <Button variant="ghost" size="sm" class="shrink-0 self-start" aria-expanded={summaryOpen} onclick={() => summaryOpen = !summaryOpen}>
+        {$_('routeTopology.summaryFilters')}
+      </Button>
+    {/if}
+    <div class="shrink-0 space-y-1.5" hidden={collapseSummary && !summaryOpen} class:bounded-summary={!autoHeight && showGraph}>
       <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-carbon-600/80 pb-2">
         <div class="{loading || configUnavailable || (activeFilterApplied && statsUnavailable && !showGraph) ? 'hidden' : 'flex'} flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-zinc-300">
           <span>{$_('routeTopology.counts', { values: {
@@ -1154,6 +1171,7 @@
 </div>
 
 <style>
+  .bounded-summary { max-height: 50%; overflow-y: auto; }
   .topology-schematic-grid {
     background-image: radial-gradient(circle, rgba(161, 161, 170, 0.14) 1px, transparent 1px);
     background-size: 24px 24px;

@@ -115,12 +115,14 @@
 
   .metric-bar-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 0.75rem;
+    gap: 0.2rem 0.75rem;
   }
 
   .metric-bar-label {
+    max-width: 100%;
     font-family: 'DM Mono', monospace;
     font-size: 10px;
     font-weight: 700;
@@ -135,6 +137,8 @@
 
   .metric-bar-value {
     flex: none;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-family: 'DM Mono', monospace;
     font-size: 10px;
     font-weight: 700;
