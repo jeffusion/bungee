@@ -417,7 +417,7 @@
     "reset": "重置",
     "refresh": "刷新",
     "search": "搜索",
-    "clear": "\u6e05\u9664",
+    "clear": "清除",
     "noMatches": "无匹配项",
     "filter": "筛选",
     "export": "导出",
@@ -902,10 +902,10 @@
     "telemetry": {
       "label": "路由状态概览",
       "totalChannels": "路由总数",
-      "upstreamFleet": "上游端点",
-      "liveInFlight": "进行中请求",
+      "upstreamFleet": "健康端点 / 总数",
+      "liveInFlight": "上游进行中",
       "attention": "异常路由",
-      "nominal": "全部正常",
+      "nominal": "暂无异常路由",
       "idle": "当前空闲",
       "noUpstreams": "暂无上游",
       "filterAttentionHint": "点击筛选异常路由",
@@ -918,7 +918,7 @@
       "kindMissingShort": "缺失",
       "kindEmptyShort": "空",
       "kindOtherShort": "其他",
-      "fleetHealthyRatio": "{healthy} / {enabled} 启用健康",
+      "fleetHealthyRatio": "共 {total} 个端点，{healthy} 个健康",
       "fleetDisabledShort": "{count} 禁用",
       "fleetUnhealthyShort": "{count} 故障",
       "fleetWarnShort": "{count} 待定",
@@ -941,17 +941,25 @@
       "sortHealth": "排序：异常优先",
       "sortActivity": "排序：进行中请求",
       "sortPath": "排序：路径 A → Z",
-      "directShort": "直出",
-      "missingShort": "缺失服务",
-      "emptyShort": "未配置",
       "providerPrefix": "PVD",
       "servicePrefix": "SVC",
       "endpointPrefix": "EP",
       "missingPrefix": "ERR",
       "directPrefix": "DIR",
-      "emptyPrefix": "—",
-      "moreGroups": "+{count} 组",
-      "extraEndpoints": "+{count} 端点"
+      "services": {
+        "available": "{count} 个服务可用",
+        "unavailable": "{count} 个服务不可用",
+        "unknown": "{count} 个服务状态待定",
+        "disabled": "{count} 个服务已禁用",
+        "degraded": "{count} 个服务降级",
+        "missing": "{count} 个服务缺失"
+      },
+      "endpoints": {
+        "available": "{count} 个端点可用",
+        "unavailable": "{count} 个端点不可用",
+        "unknown": "{count} 个端点状态待定",
+        "disabled": "{count} 个端点已禁用"
+      }
     },
     "resetFilters": "重置筛选",
     "importAllFailed": "共 {failed} 个路由导入失败",
@@ -1016,19 +1024,16 @@
       "unhealthy": "有异常"
     },
     "tableHeaders": {
-      "route": "路由 / 重写",
-      "target": "转发目标 / 响应",
+      "route": "匹配入口",
+      "target": "转发目标",
       "features": "策略与插件",
-      "health": "上游健康",
-      "activity": "进行中",
+      "health": "上游状态",
       "actions": "操作"
     },
     "sortByRoute": "按路由路径排序",
     "sortByHealth": "按健康状况排序",
     "sortByActivity": "按进行中请求排序",
-    "rewriteEmpty": "(空)",
-    "sharedServiceBadge": "共享 ×{count}",
-    "sharedServiceTooltip": "与 {routes} 共用此上游服务",
+    "rewriteEmpty": "移除匹配部分",
     "sharedActivityTag": "共享",
     "inspector": {
       "title": "路由详情",
@@ -1625,7 +1630,7 @@
     "retry": "重试",
     "directResponse": "直接响应",
     "plugins": "插件",
-    "modification": "修改"
+    "modification": "改写规则"
   },
   "relationshipLink": {
     "brokenService": "失效的服务引用: {name}",

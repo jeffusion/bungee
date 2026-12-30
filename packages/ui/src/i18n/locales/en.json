@@ -571,7 +571,7 @@
     "bands": {
       "label": "Service status filter",
       "all": "All",
-      "attention": "Attention",
+      "attention": "Issues",
       "healthy": "Healthy",
       "unreferenced": "Unreferenced"
     },
@@ -902,10 +902,10 @@
     "telemetry": {
       "label": "Route status overview",
       "totalChannels": "Total Routes",
-      "upstreamFleet": "Upstream Endpoints",
-      "liveInFlight": "In-Flight Requests",
+      "upstreamFleet": "Healthy / Total",
+      "liveInFlight": "In-flight",
       "attention": "Attention",
-      "nominal": "Nominal",
+      "nominal": "No alerts",
       "idle": "Idle",
       "noUpstreams": "No upstreams",
       "filterAttentionHint": "Click to filter routes with issues",
@@ -918,7 +918,7 @@
       "kindMissingShort": "MISS",
       "kindEmptyShort": "EMPTY",
       "kindOtherShort": "OTH",
-      "fleetHealthyRatio": "{healthy} / {enabled} enabled healthy",
+      "fleetHealthyRatio": "{healthy} of {total} endpoints healthy",
       "fleetDisabledShort": "{count} disabled",
       "fleetUnhealthyShort": "{count} fault",
       "fleetWarnShort": "{count} warn",
@@ -941,17 +941,25 @@
       "sortHealth": "Sort: Issues first",
       "sortActivity": "Sort: In-flight",
       "sortPath": "Sort: Path A → Z",
-      "directShort": "Direct",
-      "missingShort": "Missing",
-      "emptyShort": "Empty",
       "providerPrefix": "PVD",
       "servicePrefix": "SVC",
       "endpointPrefix": "EP",
       "missingPrefix": "ERR",
       "directPrefix": "DIR",
-      "emptyPrefix": "—",
-      "moreGroups": "+{count} groups",
-      "extraEndpoints": "+{count} EP"
+      "services": {
+        "available": "{count, plural, one {# service} other {# services}} available",
+        "unavailable": "{count, plural, one {# service} other {# services}} unavailable",
+        "unknown": "{count, plural, one {# service} other {# services}} status unknown",
+        "disabled": "{count, plural, one {# service} other {# services}} disabled",
+        "degraded": "{count, plural, one {# service} other {# services}} degraded",
+        "missing": "{count, plural, one {# service} other {# services}} missing"
+      },
+      "endpoints": {
+        "available": "{count, plural, one {# endpoint} other {# endpoints}} available",
+        "unavailable": "{count, plural, one {# endpoint} other {# endpoints}} unavailable",
+        "unknown": "{count, plural, one {# endpoint} other {# endpoints}} status unknown",
+        "disabled": "{count, plural, one {# endpoint} other {# endpoints}} disabled"
+      }
     },
     "resetFilters": "Reset Filters",
     "importAllFailed": "{failed} route(s) failed to import",
@@ -1016,19 +1024,16 @@
       "unhealthy": "Has Issues"
     },
     "tableHeaders": {
-      "route": "Route / Rewrite",
-      "target": "Target / Response",
+      "route": "Match entry",
+      "target": "Forwarding Target",
       "features": "Policies & Plugins",
-      "health": "Upstream Health",
-      "activity": "In-flight",
+      "health": "Upstream state",
       "actions": "Actions"
     },
     "sortByRoute": "Sort by route path",
     "sortByHealth": "Sort by health status",
     "sortByActivity": "Sort by in-flight requests",
-    "rewriteEmpty": "(empty)",
-    "sharedServiceBadge": "Shared ×{count}",
-    "sharedServiceTooltip": "Shared upstream service with {routes}",
+    "rewriteEmpty": "Remove match",
     "sharedActivityTag": "Shared",
     "inspector": {
       "title": "Route Details",
@@ -1606,7 +1611,7 @@
     "retry": "Retry",
     "directResponse": "Direct response",
     "plugins": "Plugins",
-    "modification": "Modification"
+    "modification": "Transforms"
   },
   "relationshipLink": {
     "brokenService": "Broken service reference: {name}",
