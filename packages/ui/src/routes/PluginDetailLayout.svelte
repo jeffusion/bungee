@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { querystring, replace } from 'svelte-spa-router';
-  import { _ } from '$i18n';
+  import { _, isLoading } from '$i18n';
   import { guardedLocation as location } from '$stores/navigation-guard';
   import { PluginsAPI, type Plugin } from '$api/plugins';
   import ModelMappingCatalogManager from '$components/domain/model-mapping/ModelMappingCatalogManager.svelte';
@@ -21,6 +21,10 @@
   let loading = $state(true);
   let activeTabPath = $state('');
   const navigation = $derived(plugin && resolveNativeNavigation(plugin, activeTabPath, generatedWidgetRegistry, componentSourceMap));
+  const activeNavigation = $derived(plugin?.metadata?.contributes?.navigation?.find(page => page.path === activeTabPath));
+  const pageTitle = $derived(!$isLoading && activeNavigation?.label
+    ? getPluginText(activeNavigation.label, plugin?.name ?? '', $_)
+    : '');
   let settings = $derived(plugin ? (navigation
     ?? (params.path !== undefined
       ? (plugin.uiExtensionMode === 'native-static' ? { kind: 'none' as const } : { kind: 'sandbox' as const })
@@ -125,7 +129,7 @@
       <div class="flex-1 min-w-0">
         <div class="flex items-center gap-3 flex-wrap">
           <h1 class="nx-display text-xl text-zinc-50 tracking-[0.02em] truncate">
-            {(NativeSettingsComponent && headerMeta?.title) || getPluginText(plugin.metadata?.name, plugin.name, $_) || plugin.name}
+            {pageTitle || (NativeSettingsComponent && headerMeta?.title) || getPluginText(plugin.metadata?.name, plugin.name, $_) || plugin.name}
           </h1>
           <span class="font-mono text-label uppercase tracking-command text-zinc-500">
             {plugin.version && plugin.version !== 'unknown' ? `v${plugin.version}` : $_('plugins.unversioned')}

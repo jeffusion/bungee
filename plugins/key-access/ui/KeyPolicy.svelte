@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { toast } from '$stores/toast';
   import { Button } from '$components/ui/button';
+  import { Eye, Pencil, Ellipsis, RefreshCw, Settings2, Plus } from 'lucide-svelte';
+  import { BDropdownAction, BSelect } from '$components/industrial';
   import KeyRound from 'lucide-svelte/icons/key-round';
   import RouteIcon from 'lucide-svelte/icons/route';
   import { onMount } from 'svelte';
@@ -42,7 +45,27 @@
     readonly content: Message;
     constructor(content: Message) { super(content.key); this.content = content; }
   }
-  const keyStatusText = (key: ApiKey) => t(keyStatus(key) === '有效' ? 'ui.keyActive' : keyStatus(key) === '已过期' ? 'ui.keyExpired' : 'ui.keyRevoked');
+  let now = $state(Date.now());
+  const day = 86400000;
+  const keyState = (key: ApiKey) => {
+    const state = keyStatus(key, now);
+    if (state !== '有效') return state === '已过期' ? 'ui.keyExpired' : 'ui.keyRevoked';
+    return key.expiresAt !== null && key.expiresAt - now <= 7 * day ? 'ui.expiring' : 'ui.keyActive';
+  };
+  const keyStatusText = (key: ApiKey) => t(keyState(key));
+  let query = $state(''), stateFilter = $state(''), routeFilter = $state('');
+  const needle = $derived(query.trim().toLowerCase());
+  const filtered = $derived(keys.filter(key =>
+    (!needle || key.name.toLowerCase().includes(needle) || key.prefix.toLowerCase().includes(needle)) &&
+    (!stateFilter || keyState(key) === stateFilter) && (!ready || !routeFilter || isKeyApplied(routeFilter, key.id))));
+  type Route = { id: string; path: string };
+  let change = $state<Route | null>(null);
+  const boundKeys = (id: string) => keys.filter(key => isKeyApplied(id, key.id));
+  const iconClass = 'border-transparent text-zinc-400';
+  function notifyPublication(result: {ready?:boolean;published?:boolean}) {
+    ready = result.ready !== false && result.published !== false;
+    toast.show(t(publicationMessage(result)), ready ? 'success' : 'warning');
+  }
   function errorMessage(e: unknown): Message {
     if (e instanceof LocalizedError) return e.content;
     if (e instanceof ApiError && (e.body as any)?.error === 'key_name_exists') return message('ui.keyNameExists');
@@ -75,6 +98,8 @@
       routes = config.config.logical_configuration.routes.map(route => ({id:route.id,path:route.path,plugins:route.plugins}));
       enabledPluginNames = new Set(plugins.filter(plugin => plugin.enabled).map(plugin => plugin.name));
       pluginSchemas = schemas;
+      if (!routes.some(route => route.id === routeFilter)) routeFilter = '';
+      now = Date.now();
       inactive = !plugins.find(plugin => plugin.name === pluginName)?.enabled;
       if (inactive) { ready = false; status = message('ui.inactive'); return; }
       const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean}>('/routes','GET');
@@ -83,7 +108,11 @@
       status = ready ? null : message('ui.configurationPending');
     } catch(e) { ready = false; failure(e); } finally { loading = false; }
   }
-  onMount(() => { void refresh(); return () => guard.invalidate(); });
+  onMount(() => {
+    void refresh();
+    const timer = setInterval(() => { now = Date.now(); }, 60000);
+    return () => { clearInterval(timer); guard.invalidate(); };
+  });
   const routeOverride = (routeId: string) => Object.hasOwn(routeAuth, routeId) ? routeAuth[routeId] : undefined;
   function openAuth(route:{id:string;path:string}|null) {
     authRoute = route; authSession++; authOpen = true; error = null; status = null;
@@ -94,7 +123,7 @@
     try {
       const body = authRoute ? {scope:'route',routeId:authRoute.id,policy} : {scope:'default',policy};
       const result = await control<{defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean;published?:boolean}>('/auth-policy','PUT',body);
-      defaultAuth = result.defaultAuth; routeAuth = result.routeAuth; authOpen = false; status = message(publicationMessage(result)); ready = result.ready !== false;
+      defaultAuth = result.defaultAuth; routeAuth = result.routeAuth; authOpen = false; notifyPublication(result);
     } catch(e) { failure(e); } finally { busy = false; }
   }
   function newKey(routeId?:string) { if (secretOpen) return; name = ''; expires = ''; allRoutes = false; allowed = routeId ? [routeId] : []; models = ''; error = null; createOpen = true; }
@@ -113,7 +142,7 @@
     try {
       const result = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];ready?:boolean;published?:boolean}>('/route-key','PUT',{routeId:selectedRoute.id,keyId:key.id});
       protectedIds = result.protectedRouteIds; routeKeyBindings = result.routeKeyBindings; unrestrictedKeyIds = result.unrestrictedKeyIds ?? []; ready = result.ready !== false;
-      status = message(publicationMessage(result)); routeConfigOpen = false;
+      notifyPublication(result); routeConfigOpen = false;
     } catch(e) { failure(e); } finally { busy = false; }
   }
   function toggleRoute(id:string,checked:boolean) { allowed = checked ? [...allowed,id] : allowed.filter(value => value !== id); }
@@ -135,7 +164,7 @@
     const scope = {routes:allRoutes ? null : allowed,models:modelPatterns(models)};
     const result = includeDetails ? await keysApi.update(id,{name,expiresAt:expiration(),...scope}) : await control<{ready?:boolean;published?:boolean}>(`/keys/${encodeURIComponent(id)}`,'PUT',scope);
     if ('key' in result) { const key = result.key as ApiKey; keys = keys.map(item => item.id === id ? key : item); target = key; }
-    if (result.ready === false || result.published === false) throw new LocalizedError(message('ui.keyRoutesPending'));
+    if (result.ready === false || result.published === false) { ready = false; throw new LocalizedError(message('ui.keyRoutesPending')); }
     const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[]}>('/routes','GET');
     protectedIds = protection.protectedRouteIds; routeKeyBindings = protection.routeKeyBindings; unrestrictedKeyIds = protection.unrestrictedKeyIds ?? [];
   }
@@ -156,7 +185,6 @@
       stage = 'ui.stageSavePolicy';
       await savePolicy(created.key.id);
       secretStatus = message('ui.createdPublic');
-      status = secretStatus;
     } catch(e) { failure(e); if (secret) secretStatus = message('ui.createdIncomplete', { stage: message(stage), reason: error ?? message('ui.operationFailed') }); }
     finally { busy = false; }
   }
@@ -164,33 +192,50 @@
     event.preventDefault(); if (busy || policyLoading || !policyReady || !target) return;
     try { expiration(); } catch(e) { failure(e); return; }
     busy = true; error = null; status = null;
-    try { await savePolicy(target.id,true); policyOpen = false; status = message('ui.policyPublished'); }
+    try { await savePolicy(target.id,true); policyOpen = false; toast.show(t('ui.policyPublished'),'success'); }
     catch(e) { failure(e); } finally { busy = false; }
   }
-  async function protect(id:string,checked:boolean) {
-    if (busy) return;
-    busy = true; error = null; status = null;
-    try { const result = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];ready?:boolean;published?:boolean}>('/routes','PUT',{protectedRouteIds:checked ? [...new Set([...protectedIds,id])] : protectedIds.filter(value => value !== id)}); protectedIds = result.protectedRouteIds; routeKeyBindings = result.routeKeyBindings; unrestrictedKeyIds = result.unrestrictedKeyIds ?? []; status = message(publicationMessage(result)); ready = result.ready !== false; }
-    catch(e) { await refresh(); failure(e); } finally { busy = false; }
+  async function changeAccess() {
+    if (busy || !ready || !change) return;
+    const id = change.id;
+    const protectedRouteIds = protectedIds.includes(id) ? protectedIds.filter(value => value !== id) : [...protectedIds,id];
+    busy = true;
+    try {
+      const result = await control<{ready:boolean;published:boolean}>('/routes','PUT',{protectedRouteIds});
+      notifyPublication(result);
+    } catch(e) {
+      toast.show(displayMessage(errorMessage(e)), 'error');
+    } finally {
+      change = null;
+      await refresh();
+      busy = false;
+    }
   }
   async function removeKey() {
     if (busy || !target) return; busy = true; error = null; status = null;
-    try { const result = await keysApi.remove(target.id); status = message(publicationMessage(result)); deleteOpen = false; await refresh(); }
+    try { const result = await keysApi.remove(target.id); notifyPublication(result); deleteOpen = false; await refresh(); }
     catch(e) { failure(e); } finally { busy = false; }
   }
   async function copySecret(value=secret) { if (await copyToClipboard(value)) { copied = true; } else { secretStatus = secretStatus ? { ...secretStatus, append: message('ui.clipboardUnavailable') } : message('ui.clipboardUnavailable'); } }
 </script>
 <div class="space-y-4" data-testid="access-control-settings">
-  <div class="flex flex-wrap items-center justify-between gap-3"><SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => void refresh()} ariaLabel={t('ui.settings')} /><Button variant="ghost" disabled={busy || loading} onclick={refresh}>{t('ui.refresh')}</Button></div>
-  {#if !ready && !inactive}<p role="alert" class="text-sm text-amber-400">{t('ui.notReady')}</p>{/if}
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <SegmentedControl options={[{value:'keys',label:t('ui.keys')},{value:'routes',label:t('ui.routeAccess')}]} bind:value={tab} onchange={() => { if (!loading && !busy) void refresh(); }} ariaLabel={t('ui.settings')} />
+    <div class="ml-auto flex gap-2">
+      <Button variant="ghost" size="icon" aria-label={t('ui.refresh')} title={t('ui.refresh')} disabled={busy} pending={loading} onclick={refresh}><RefreshCw class="size-4" /></Button>
+      {#if tab === 'keys' && keys.length}{@render createKeyAction()}{/if}
+    </div>
+  </div>
+  {#if !loading && !ready && !inactive && !status}<p role="alert" class="text-sm text-amber-400">{t('ui.notReady')}</p>{/if}
   {#if status}<p role="status" class="border border-carbon-600 bg-carbon-900/50 px-3 py-2 text-sm text-zinc-300">{displayMessage(status)}</p>{/if}
   {#if error && !createOpen && !policyOpen && !deleteOpen && !routeConfigOpen && !authOpen}<p role="alert" class="border border-red-700/60 bg-red-950/20 px-3 py-2 text-sm text-red-400">{displayMessage(error)}</p>{/if}
   {#if tab === 'keys'}
-    <PanelCard title={t('ui.keys')} tag={t('ui.keyCount', { count: keys.length })}>
-      {#if loading || keys.length}
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <p class="text-sm text-zinc-400">{t('ui.keyHelp')}</p>
-          {@render createKeyAction()}
+    <PanelCard title={t('ui.keys')} tag={t('ui.keyCount', { count: filtered.length })}>
+      {#if keys.length}
+        <div class="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-[2fr_1fr_1fr]">
+          <div class="col-span-2 sm:col-span-1"><Input type="search" bind:value={query} aria-label={t('ui.searchKeys')} placeholder={t('ui.searchKeys')} /></div>
+          <BSelect bind:value={stateFilter} ariaLabel={t('ui.status')} options={[{value:'',label:t('ui.anyStatus')}, ...['ui.keyActive','ui.expiring','ui.keyExpired','ui.keyRevoked'].map(value => ({value,label:t(value)}))]} />
+          <BSelect bind:value={routeFilter} ariaLabel={t('ui.scope')} disabled={!ready} options={[{value:'',label:t('ui.anyRoute')}, ...routes.map(route => ({value:route.id,label:route.path}))]} />
         </div>
       {/if}
       {#if loading}
@@ -200,19 +245,53 @@
           {#snippet icon()}<KeyRound class="h-5 w-5" />{/snippet}
           {#snippet actions()}{@render createKeyAction()}{/snippet}
         </BEmptyState>
-      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><thead class="text-zinc-400"><tr><th class="px-2 py-3">{t('ui.name')}</th><th class="px-2 py-3">{t('ui.prefix')}</th><th class="px-2 py-3">{t('ui.validity')}</th><th class="px-2 py-3">{t('ui.status')}</th><th class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each keys as key (key.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle">{key.name}</td><td class="px-2 py-3 align-middle font-mono">{key.prefix}…</td><td class="px-2 py-3 align-middle">{key.expiresAt == null ? t('ui.noExpiration') : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}</td><td class="px-2 py-3 align-middle"><StatusBadge variant={keyStatus(key) === '有效' ? 'active' : 'muted'}>{keyStatusText(key)}</StatusBadge></td><td class="px-2 py-3 align-middle"><div class="flex justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy || inactive} onclick={() => revealKey(key)}>{t('ui.view')}</Button><Button variant="ghost" size="sm" disabled={busy || !ready || key.revokedAt !== null} onclick={() => edit(key)}>{t('ui.edit')}</Button><Button variant="destructive" size="sm" disabled={busy || !ready} onclick={() => { target = key; error = null; deleteOpen = true; }}>{t('ui.delete')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
+      {:else if !filtered.length}
+        <BEmptyState title={t('ui.noMatches')} size="sm" />
+      {:else}
+        <table class="access-table">
+          <thead><tr>{#each ['ui.name','ui.prefix','ui.scope','ui.validity','ui.status','ui.actions'] as title}<th scope="col">{t(title)}</th>{/each}</tr></thead>
+          <tbody>{#each filtered as key (key.id)}
+            {@const state = keyState(key)}
+            {@const count = routes.filter(route => isKeyApplied(route.id,key.id)).length}
+            {@const editable = ready && !busy && key.revokedAt === null}
+            <tr>
+              <td class="font-medium">{key.name}</td>
+              <td class="font-mono text-zinc-400">{key.prefix}…</td>
+              <td>
+                {#if ready}
+                  <Button variant="link" size="sm" class="px-0" disabled={!editable} title={t('ui.editKey',{name:key.name})} onclick={() => edit(key)}>
+                    {unrestrictedKeyIds.includes(key.id) ? t('ui.allRoutes') : count ? t('ui.routeCount',{count}) : t('ui.noScope')}
+                  </Button>
+                {:else}—{/if}
+              </td>
+              <td class="text-zinc-400" title={key.expiresAt === null ? undefined : new Date(key.expiresAt).toLocaleString($locale ?? undefined)}>
+                {key.expiresAt === null ? t('ui.noExpiration') : state === 'ui.expiring' ? t('ui.daysLeft',{count:Math.ceil((key.expiresAt-now)/day)}) : new Date(key.expiresAt).toLocaleDateString($locale ?? undefined)}
+              </td>
+              <td><StatusBadge variant={state === 'ui.keyActive' ? 'active' : state === 'ui.expiring' ? 'standby' : 'muted'}>{keyStatusText(key)}</StatusBadge></td>
+              <td><div class="flex justify-end gap-1">
+                <Button variant="ghost" size="icon-sm" class={iconClass} aria-label={`${t('ui.viewKey')} · ${key.name}`} title={t('ui.viewKey')} disabled={busy || inactive} onclick={() => revealKey(key)}><Eye class="size-4" /></Button>
+                <Button variant="ghost" size="icon-sm" class={iconClass} aria-label={t('ui.editKey',{name:key.name})} title={t('ui.edit')} disabled={!editable} onclick={() => edit(key)}><Pencil class="size-4" /></Button>
+                <BDropdownAction triggerSize="icon-sm" triggerClass={iconClass} items={[{label:t('ui.delete'),value:'delete',disabled:busy || !ready}]} onselect={() => { target = key; error = null; deleteOpen = true; }}>
+                  {#snippet trigger()}<span title={t('ui.more')}><Ellipsis class="size-4" /><span class="sr-only">{t('ui.more')} · {key.name}</span></span>{/snippet}
+                </BDropdownAction>
+              </div></td>
+            </tr>
+          {/each}</tbody>
+        </table>
+      {/if}
     </PanelCard>
   {:else}
     <PanelCard title={t('ui.routeAccess')} tag={t('ui.routeCount', { count: routes.length })}>
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border border-carbon-600 bg-carbon-900/50 p-3">
-        <div class="min-w-0 space-y-1.5">
+      <p class="mb-3 text-sm text-zinc-400">{t('ui.routeHelp')}</p>
+      {#if ready && !loading}
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2 border border-carbon-600 bg-carbon-900 px-3 py-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-3">
           <p class="nx-field-label">{t('ui.defaultAuth')}</p>
-          <p class="text-sm text-zinc-400">{t('ui.authDefaultDescription')}</p>
-          {#if !loading && !inactive}{@render policySummary(defaultAuth)}{/if}
+          {@render policySummary(defaultAuth)}
         </div>
         <Button variant="secondary" size="sm" disabled={busy || loading || !ready} onclick={() => openAuth(null)}>{t('ui.editDefaultAuth')}</Button>
       </div>
-      {#if loading || routes.length}<p class="mb-4 text-sm text-zinc-400">{t('ui.routeHelp')}</p>{/if}
+      {/if}
       {#if loading}
         <LoadingIndicator label={t('ui.loadingRoutes')} height="sm" />
       {:else if !routes.length}
@@ -220,42 +299,83 @@
           {#snippet icon()}<RouteIcon class="h-5 w-5" />{/snippet}
           {#snippet actions()}<Button variant="secondary" href="#/routes">{t('ui.manageRoutes')}</Button>{/snippet}
         </BEmptyState>
-      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><caption class="sr-only">{t('ui.routeAccess')}</caption><thead class="text-zinc-400"><tr><th scope="col" class="px-2 py-3">{t('ui.route')}</th><th scope="col" class="px-2 py-3">{t('ui.public')}</th><th scope="col" class="px-2 py-3">{t('ui.authMethod')}</th><th scope="col" class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}
-        {@const dispatchSources = protectedIds.includes(route.id) ? routeDispatchSources[route.id] ?? [] : []}
-        {@const publicEntries = dispatchSources.filter(item => item.isPublic).map(item => item.entryPath)}
-        <tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle">
-        <div class="space-y-1.5">
-          <span class="block font-mono">{route.path}</span>
-          {#if publicEntries.length}
-            <div class="flex flex-wrap items-center gap-1.5">
-              <StatusBadge variant="standby">{t('ui.dispatchPublicBadge')}</StatusBadge>
-              <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchPublicNote', { entries: publicEntries }))}</span>
-            </div>
-          {:else if dispatchSources.length}
-            <div class="flex flex-wrap items-center gap-1.5">
-              <StatusBadge variant="muted">{t('ui.dispatchProtectedBadge')}</StatusBadge>
-              <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchProtectedNote', { entries: dispatchSources.map(item => item.entryPath) }))}</span>
-            </div>
-          {/if}
-        </div>
-      </td><td class="px-2 py-3 align-middle"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
-      </td><td class="px-2 py-3 align-middle">
-        {#if protectedIds.includes(route.id)}
-          {@const override = routeOverride(route.id)}
-          <div class="space-y-1.5">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <StatusBadge variant={override ? 'online' : 'muted'}>{t(override ? 'ui.authBadgeCustom' : 'ui.authBadgeInherit')}</StatusBadge>
-              {#if !(override ?? defaultAuth).stripMatched}<StatusBadge variant="standby">{t('ui.authPassthrough')}</StatusBadge>{/if}
-            </div>
-            {@render extractorChips(override ?? defaultAuth)}
-          </div>
-        {:else}—{/if}
-      </td><td class="px-2 py-3 align-middle"><div class="flex flex-wrap justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy || loading || !ready || !protectedIds.includes(route.id)} onclick={() => openAuth(route)}>{t('ui.authMethod')}</Button><Button variant="ghost" size="sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}
+      {:else if ready}
+        <table class="access-table">
+          <thead><tr>{#each ['ui.route','ui.strategy','ui.authMethod','ui.boundKeys','ui.entries','ui.actions'] as title}<th scope="col">{t(title)}</th>{/each}</tr></thead>
+          <tbody>{#each routes as route (route.id)}
+            {@const secured = protectedIds.includes(route.id)}
+            {@const override = routeOverride(route.id)}
+            {@const policy = override ?? defaultAuth}
+            {@const dispatchSources = secured ? routeDispatchSources[route.id] ?? [] : []}
+            {@const publicEntries = dispatchSources.filter(item => item.isPublic).map(item => item.entryPath)}
+            {@const configure = () => { selectedRoute = route; error = null; routeConfigOpen = true; }}
+            <tr>
+              <td class="font-mono">{route.path}</td>
+              <td><div class="flex items-center gap-2 whitespace-nowrap">
+                {#key change?.id === route.id}
+                  <BSwitch checked={!secured} description={t('ui.isRoutePublic',{path:route.path})} disabled={busy} onchange={() => { change = route; }} />
+                {/key}
+                {t(secured ? 'ui.requiresKey' : 'ui.publicRoute')}
+              </div></td>
+              <td data-label={t('ui.authMethod')}>
+                {#if secured}
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge variant={override ? 'online' : 'muted'}>{t(override ? 'ui.authBadgeCustom' : 'ui.authBadgeInherit')}</StatusBadge>
+                    {#if !policy.stripMatched}<StatusBadge variant="standby">{t('ui.authPassthrough')}</StatusBadge>{/if}
+                    {#each policy.extractors.slice(0,2) as extractor, index}
+                      {#if index}<span class="text-zinc-500">·</span>{/if}
+                      <code class="text-zinc-300">{formatExtractor(extractor)}</code>
+                    {/each}
+                    {#if policy.extractors.length > 2}<Button variant="link" size="sm" disabled={busy} aria-label={t('ui.authMethod')} onclick={() => openAuth(route)}>+{policy.extractors.length-2}</Button>{/if}
+                  </div>
+                {:else}—{/if}
+              </td>
+              <td data-label={t('ui.boundKeys')}>
+                {#if secured}
+                  <Button variant="link" size="sm" class="px-0" title={t('ui.configureDescription',{path:route.path})} disabled={busy} onclick={configure}>{t('ui.keyCount',{count:boundKeys(route.id).length})}</Button>
+                {:else}—{/if}
+              </td>
+              <td data-label={t('ui.entries')}>
+                {#if publicEntries.length}
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge variant="standby">{t('ui.dispatchPublicBadge')}</StatusBadge>
+                    <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchPublicNote', { entries: publicEntries }))}</span>
+                  </div>
+                {:else if dispatchSources.length}
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge variant="muted">{t('ui.dispatchProtectedBadge')}</StatusBadge>
+                    <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchProtectedNote', { entries: dispatchSources.map(item => item.entryPath) }))}</span>
+                  </div>
+                {:else}—{/if}
+              </td>
+              <td><div class="flex justify-end gap-1">
+                <Button variant="ghost" size="icon-sm" class={iconClass} title={t('ui.authMethod')} aria-label={t('ui.authRouteDescription',{path:route.path})} disabled={busy || !secured} onclick={() => openAuth(route)}><Settings2 class="size-4" /></Button>
+                <Button variant="ghost" size="icon-sm" class={iconClass} title={t('ui.configureKey')} aria-label={t('ui.configureDescription',{path:route.path})} disabled={busy || secretOpen} onclick={configure}><KeyRound class="size-4" /></Button>
+              </div></td>
+            </tr>
+          {/each}</tbody>
+        </table>
+      {/if}
     </PanelCard>
   {/if}
 </div>
+{#if change}
+  {@const opening = protectedIds.includes(change.id)}
+  <IndustrialDialog open closeLabel={t('ui.close')} title={t(opening ? 'ui.makePublic' : 'ui.protect')} description={change.path} {busy} onOpenChange={open => { if (!open) change = null; }}>
+    {#snippet body()}
+      <p class="text-sm text-zinc-200">{t(opening ? 'ui.publicWarning' : 'ui.protectWarning')}</p>
+      {#if !opening && !boundKeys(change.id).some(key => keyStatus(key,now) === '有效')}
+        <p class="mt-2 text-sm text-amber-400">{t('ui.noActiveKeys')}</p>
+      {/if}
+    {/snippet}
+    {#snippet footer()}
+      <Button variant="ghost" disabled={busy} onclick={() => change = null}>{t('ui.cancel')}</Button>
+      <Button variant={opening ? 'destructive' : 'default'} pending={busy} onclick={changeAccess}>{t(opening ? 'ui.makePublic' : 'ui.protect')}</Button>
+    {/snippet}
+  </IndustrialDialog>
+{/if}
 {#snippet createKeyAction()}
-  <Button disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}>{t('ui.createKey')}</Button>
+  <Button disabled={busy || loading || !ready || secretOpen} onclick={() => newKey()}><Plus class="size-4" />{t('ui.createKey')}</Button>
 {/snippet}
 {#snippet extractorChips(policy: RouteAuthPolicy)}
   <div class="flex flex-wrap items-center gap-1.5">
@@ -348,3 +468,27 @@
   {/snippet}
   {#snippet footer()}<Button variant="ghost" disabled={busy} onclick={() => routeConfigOpen = false}>{t('ui.cancel')}</Button>{/snippet}
 </IndustrialDialog>
+
+<style>
+  .access-table { @apply w-full text-left text-sm text-zinc-200; }
+  th { @apply px-2 py-2 text-zinc-400; }
+  tr { @apply border-b border-carbon-600; }
+  tbody tr:last-child { border-bottom: none; }
+  tbody tr:hover { @apply bg-carbon-700; }
+  td { @apply px-2 py-2 align-middle; overflow-wrap: anywhere; }
+  td:first-child, td:nth-child(5) { max-width: 16rem; }
+  td:nth-child(3) { max-width: 26rem; }
+  th:last-child { text-align: right; }
+  @media (max-width: 900px) {
+    thead { @apply sr-only; }
+    tbody, table { display: block; }
+    tbody tr { @apply grid items-center gap-x-2 gap-y-1 py-3; grid-template-columns: minmax(0,1fr) auto; }
+    tbody tr td { min-width: 0; max-width: none; padding: 0; }
+    td:last-child { grid-area: 1 / 2; }
+    td[data-label] { @apply flex flex-wrap items-center gap-2; grid-column: 1 / -1; }
+    td[data-label]::before { content: attr(data-label); @apply text-zinc-400; }
+    td:nth-child(2):has(div) { grid-column: 1 / -1; }
+    td:nth-child(5):not([data-label]) { grid-area: 3 / 2; }
+    td:nth-child(4):not([data-label]) { grid-area: 3 / 1; }
+  }
+</style>

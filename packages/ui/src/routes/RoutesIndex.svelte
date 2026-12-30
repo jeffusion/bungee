@@ -41,7 +41,6 @@
     RouteFeatureBadgeSection,
     RouteHealthBand,
     RouteTargetSummaryKind,
-    ServiceEndpointPreviewGroup,
     ServiceHealthAggregate,
     ServiceReferencePreviewItem,
   } from '$utils/route-service-view-model';
@@ -433,7 +432,7 @@
         healthBreakdown: getRouteHealthBreakdown(target.kind, healthAgg),
         healthBand: getRouteHealthBand(target.kind, healthAgg),
         serviceTargets: items.filter((item): item is ServiceReferencePreviewItem => item.kind === 'service'),
-        endpointTargets: items.filter((item): item is ServiceEndpointPreviewGroup => item.kind === 'endpoint'),
+        directTargets: items,
         sharedPeers: getSharedRoutePeers(route, serviceShareMap),
         activity: collectRouteRuntimeActivity([route], services, $runtimeUpstreams),
         response: {
@@ -641,12 +640,6 @@
     handleEdit(routePath, getEditorSectionForFeature(section));
   }
 
-  function serviceShareCountForRow(row: RouteConsoleRow): number {
-    const first = row.serviceTargets[0];
-    if (!first) return 0;
-    return serviceShareMap.get(first.serviceId)?.length ?? 0;
-  }
-
   onMount(() => {
     loadRoutes();
     if ($pluginList.length === 0) {
@@ -675,7 +668,7 @@
 </script>
 
 {#snippet routeSearch(id: string)}
-  <div class="relative min-w-0 flex-1">
+  <div class="relative min-w-0 flex-1 sm:basis-52">
     <svg class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
       <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
     </svg>
@@ -704,20 +697,16 @@
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2">
-      <Button variant="ghost" onclick={handleExportAll}>
+    <div class="flex flex-wrap items-center gap-2 lg:justify-end">
+      <Button variant="ghost" size="sm" onclick={handleExportAll}>
         <Download class="h-3.5 w-3.5" aria-hidden="true" />
         {$isLoading ? '' : $_('routes.export')}
       </Button>
-      <Button variant="ghost" onclick={handleImportRoutes} disabled={importing} aria-busy={importing}>
-        {#if importing}
-          <LoadingIndicator label="" size="xs" centered={false} />
-        {:else}
-          <Upload class="h-3.5 w-3.5" aria-hidden="true" />
-        {/if}
+      <Button variant="ghost" size="sm" onclick={handleImportRoutes} pending={importing}>
+        {#snippet icon()}<Upload class="size-3.5" aria-hidden="true" />{/snippet}
         {$isLoading ? '' : $_('routes.import')}
       </Button>
-      <Button onclick={handleCreate} data-testid="route-new-button">
+      <Button size="sm" onclick={handleCreate} data-testid="route-new-button">
         <svg viewBox="0 0 24 24" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
         </svg>
@@ -778,7 +767,12 @@
         <!-- >= sm (640px+): Band SegmentedControl + View Switch | Search + 3 BSelects + Reset -->
         <div class="hidden space-y-2 sm:block">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <SegmentedControl
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="nx-panel-head-title">
+                <span class="nx-stripe" aria-hidden="true"></span>
+                {$isLoading ? '' : $_(viewMode === 'list' ? 'routes.listTitle' : 'routes.views.topologyTitle')}
+              </div>
+              <SegmentedControl
               size="sm"
               options={bandSegmentOptions}
               value={filterBand}
@@ -788,7 +782,8 @@
                   filterBand = next;
                 }
               }}
-            />
+              />
+            </div>
             <SegmentedControl
               size="sm"
               options={viewOptions}
@@ -933,16 +928,16 @@
         <!-- Full-width Industrial Channel Rack (100% chassis width across all viewports) -->
         <div
           bind:this={rackContainer}
+          style="--route-columns: minmax(0,1.35fr) minmax(0,1.5fr) minmax(0,1.1fr) minmax(11rem,1fr) 4.75rem"
           class="min-w-0"
           data-testid="route-channel-rack"
         >
-          <!-- Desktop column header aligned with 6-zone RouteRackItem grid -->
-          <div class="hidden items-center gap-x-4 border-b border-carbon-600 bg-carbon-900/50 px-4 py-2 lg:grid lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1.45fr)_minmax(0,1.15fr)_minmax(8.25rem,0.78fr)_4.75rem_4.75rem]">
+          <!-- Desktop column header aligned with five-column RouteRackItem grid -->
+          <div class="hidden items-center gap-x-4 border-b border-carbon-600 bg-carbon-900/50 px-4 py-2 lg:grid lg:grid-cols-[var(--route-columns)]">
             <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400">{$isLoading ? '' : $_('routes.tableHeaders.route')}</span>
             <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400">{$isLoading ? '' : $_('routes.tableHeaders.target')}</span>
             <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400">{$isLoading ? '' : $_('routes.tableHeaders.features')}</span>
             <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400">{$isLoading ? '' : $_('routes.tableHeaders.health')}</span>
-            <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400 text-center">{$isLoading ? '' : $_('routes.tableHeaders.activity')}</span>
             <span class="font-mono text-label font-semibold uppercase tracking-command text-zinc-400 text-right">{$isLoading ? '' : $_('routes.tableHeaders.actions')}</span>
           </div>
 
@@ -955,8 +950,6 @@
             {#each displayRoutes as row (row.route._uid ?? row.route.path)}
               <RouteRackItem
                 {row}
-                selected={showDrawer && selectedRow?.route.path === row.route.path}
-                serviceShareCount={serviceShareCountForRow(row)}
                 duplicating={duplicatingPaths.has(row.route.path)}
                 deleting={deletingPaths.has(row.route.path)}
                 canDuplicate={loadedRevision !== null}

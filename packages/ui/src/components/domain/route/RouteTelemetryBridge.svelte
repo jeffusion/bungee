@@ -94,7 +94,7 @@
         ? 'text-zinc-400'
         : fleet.healthy === fleet.enabled
           ? 'text-emerald-400'
-          : fleet.healthy === 0
+          : fleet.healthy === 0 && fleet.unhealthy > 0
             ? 'text-red-400'
             : 'text-zinc-50'
   );
@@ -136,7 +136,7 @@
 </script>
 
 <section
-  class="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4"
+  class="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-4"
   aria-label={$isLoading ? '' : $_('routes.telemetry.label')}
   data-testid="route-telemetry-bridge"
 >
@@ -149,11 +149,11 @@
     <header class="nx-panel-head shrink-0 gap-2 px-3.5 py-2">
       <div class="nx-panel-head-title min-w-0 flex-1">
         <span class="nx-stripe shrink-0" aria-hidden="true"></span>
-        <span class="truncate">{$isLoading ? '' : $_('routes.telemetry.totalChannels')}</span>
+        <span class="break-words">{$isLoading ? '' : $_('routes.telemetry.totalChannels')}</span>
       </div>
     </header>
 
-    <div class="flex flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+    <div class="flex flex-1 flex-col justify-between gap-1.5 px-3.5 py-2.5">
       <div class="flex items-baseline gap-1.5">
         <span class="nx-metric text-2xl tabular-nums text-zinc-50 sm:text-3xl">
           {filtered ? visibleRoutes : totalRoutes}
@@ -163,7 +163,7 @@
         {/if}
       </div>
 
-      <p class="truncate font-mono text-label tabular-nums text-zinc-400" title={allKindParts.join(' · ')}>
+      <p class="font-mono text-label tabular-nums text-zinc-400" title={allKindParts.join(' · ')}>
         {displayKindParts.length > 0 ? displayKindParts.join(' · ') : '—'}
       </p>
     </div>
@@ -178,24 +178,22 @@
     <header class="nx-panel-head shrink-0 gap-2 px-3.5 py-2">
       <div class="nx-panel-head-title min-w-0 flex-1">
         <span class="nx-stripe shrink-0 {fleetStripeClass}" aria-hidden="true"></span>
-        <span class="truncate">{$isLoading ? '' : $_('routes.telemetry.upstreamFleet')}</span>
+        <span class="break-words">{$isLoading ? '' : $_('routes.telemetry.upstreamFleet')}</span>
       </div>
-      {#if fleet.disabled > 0 && !$isLoading}
-        <span class="shrink-0 font-mono text-label tabular-nums text-zinc-400">
-          {$_('routes.telemetry.fleetDisabledShort', { values: { count: fleet.disabled } })}
-        </span>
-      {/if}
     </header>
 
-    <div class="flex flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+    <div class="flex flex-1 flex-col justify-between gap-1.5 px-3.5 py-2.5">
       {#if fleet.total > 0}
         <div class="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
           <div class="flex items-baseline gap-1">
             <span class="nx-metric text-2xl tabular-nums sm:text-3xl {fleetValueClass}">{fleet.healthy}</span>
-            <span class="font-mono text-sm tabular-nums text-zinc-400">/ {fleet.enabled}</span>
+            <span class="font-mono text-sm tabular-nums text-zinc-400">/ {fleet.total}</span>
           </div>
-          {#if !$isLoading && (fleet.unhealthy > 0 || fleet.warning > 0)}
-            <div class="flex items-center gap-1.5 font-mono text-label tabular-nums">
+          {#if !$isLoading && (fleet.unhealthy > 0 || fleet.warning > 0 || fleet.disabled > 0)}
+            <div class="flex flex-wrap items-center gap-1.5 font-mono text-label tabular-nums">
+              {#if fleet.disabled > 0}
+                <span class="text-zinc-400">{$_('routes.telemetry.fleetDisabledShort', { values: { count: fleet.disabled } })}</span>
+              {/if}
               {#if fleet.unhealthy > 0}
                 <span class="text-red-400">
                   {$_('routes.telemetry.fleetUnhealthyShort', { values: { count: fleet.unhealthy } })}
@@ -214,7 +212,7 @@
           label={$isLoading ? '' : $_('routes.telemetry.upstreamFleet')}
           value={fleet.healthy}
           max={fleet.total}
-          valueLabel={$isLoading ? '' : $_('routes.telemetry.fleetHealthyRatio', { values: { healthy: fleet.healthy, enabled: fleet.enabled } })}
+          valueLabel={$isLoading ? '' : $_('routes.telemetry.fleetHealthyRatio', { values: { healthy: fleet.healthy, total: fleet.total } })}
           segments={fleetSegments}
         />
       {:else}
@@ -236,11 +234,11 @@
     <header class="nx-panel-head shrink-0 gap-2 px-3.5 py-2">
       <div class="nx-panel-head-title min-w-0 flex-1">
         <span class="nx-stripe shrink-0 {activityStripeClass}" aria-hidden="true"></span>
-        <span class="truncate">{$isLoading ? '' : $_('routes.telemetry.liveInFlight')}</span>
+        <span class="break-words">{$isLoading ? '' : $_('routes.telemetry.liveInFlight')}</span>
       </div>
     </header>
 
-    <div class="flex flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+    <div class="flex flex-1 flex-col justify-between gap-1.5 px-3.5 py-2.5">
       {#if activity.status === 'complete'}
         {@const activeReq = activity.activeRequests ?? 0}
         {@const activeEp = activity.activeEndpoints ?? 0}
@@ -281,7 +279,7 @@
     <div class="nx-panel-head w-full shrink-0 gap-2 px-3.5 py-2">
       <div class="nx-panel-head-title min-w-0 flex-1">
         <span class="nx-stripe shrink-0 {attentionStripeClass}" aria-hidden="true"></span>
-        <span class="truncate {attentionActive ? 'text-nexus-300' : ''}">
+        <span class="min-w-0 truncate {attentionActive ? 'text-nexus-300' : ''}">
           {$isLoading ? '' : $_('routes.telemetry.attention')}
         </span>
       </div>
@@ -298,7 +296,7 @@
       </div>
     </div>
 
-    <div class="flex w-full flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+    <div class="flex w-full flex-1 flex-col justify-between gap-1.5 px-3.5 py-2.5">
       <div
         class="nx-metric text-2xl tabular-nums sm:text-3xl {bands.attention === 0
           ? 'text-emerald-400'
