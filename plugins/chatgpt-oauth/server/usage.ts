@@ -26,6 +26,13 @@ export interface UsageWindow {
   readonly resetAt: number;
 }
 
+export interface UsageCredits {
+  readonly hasCredits: boolean;
+  readonly unlimited: boolean;
+  readonly balance?: number;
+  readonly overageLimitReached?: boolean;
+}
+
 export interface UsageSummary {
   readonly state: ResourceState;
   readonly planType?: string;
@@ -34,6 +41,7 @@ export interface UsageSummary {
   readonly availableCount?: number;
   readonly primary?: UsageWindow;
   readonly secondary?: UsageWindow;
+  readonly credits?: UsageCredits;
   readonly error?: UsageErrorBody;
 }
 
@@ -198,10 +206,28 @@ function parseWindow(value: unknown, now: number): UsageWindow {
   return { usedPercent, windowSeconds, resetAfterSeconds, resetAt };
 }
 
+function parseCreditBalance(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const balance = finiteNumber(typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(boundedString(value))
+    ? Number(value) : value);
+  return balance === 0 ? 0 : balance;
+}
+
+function parseCredits(value: unknown): UsageCredits {
+  const input = object(value);
+  const balance = parseCreditBalance(input.balance);
+  return {
+    hasCredits: bool(input.has_credits),
+    unlimited: bool(input.unlimited),
+    ...(balance === undefined ? {} : { balance }),
+    ...(input.overage_limit_reached == null ? {} : { overageLimitReached: bool(input.overage_limit_reached) }),
+  };
+}
+
 function parseUsage(value: unknown, now: number): Omit<UsageSummary, 'state' | 'error'> {
   const input = object(value);
   const rate = input.rate_limit === undefined ? input : object(input.rate_limit);
-  const result: { planType?: string; allowed?: boolean; limitReached?: boolean; availableCount?: number; primary?: UsageWindow; secondary?: UsageWindow } = {};
+  const result: { planType?: string; allowed?: boolean; limitReached?: boolean; availableCount?: number; primary?: UsageWindow; secondary?: UsageWindow; credits?: UsageCredits } = {};
   if (input.plan_type !== undefined) result.planType = boundedString(input.plan_type);
   if (input.allowed !== undefined) result.allowed = bool(input.allowed);
   else if (rate.allowed !== undefined) result.allowed = bool(rate.allowed);
@@ -213,8 +239,9 @@ function parseUsage(value: unknown, now: number): Omit<UsageSummary, 'state' | '
   }
   if (rate.primary_window !== undefined && rate.primary_window !== null) result.primary = parseWindow(rate.primary_window, now);
   if (rate.secondary_window !== undefined && rate.secondary_window !== null) result.secondary = parseWindow(rate.secondary_window, now);
+  if (input.credits != null) result.credits = parseCredits(input.credits);
   if (result.planType === undefined && result.allowed === undefined && result.limitReached === undefined && result.availableCount === undefined
-    && result.primary === undefined && result.secondary === undefined) throw new UpstreamError('invalid_response');
+    && result.primary === undefined && result.secondary === undefined && result.credits === undefined) throw new UpstreamError('invalid_response');
   return result;
 }
 

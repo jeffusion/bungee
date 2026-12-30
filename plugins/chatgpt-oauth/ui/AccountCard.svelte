@@ -13,7 +13,7 @@
   import Link2 from 'lucide-svelte/icons/link-2';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
-  import { accountStates, type accountSummary, type accountUsage } from './account-model.js';
+  import { accountStates, type accountSummary, type accountUsage, type creditsPresentation } from './account-model.js';
 
   type Account = ReturnType<typeof accountSummary>;
   type AccountUsage = ReturnType<typeof accountUsage>;
@@ -23,12 +23,14 @@
 
   let {
     account, snapshot, status, creditStatus, credits = [], pending = undefined, count = undefined, staleCount = false,
+    points = null, formatPoints,
     usageRefreshing = false, actionBusy = false, clock = Date.now(), referencesSummary = null,
     t, dateText, resetTime, formatWindow, windowLabel, resetTypeLabel,
     onRefreshUsage, onOpenReset, onOpenPendingReset, onOpenAction, onOpenLogin,
   }: {
     account: Account; snapshot: UsageSnapshot; status: string; creditStatus: string; credits?: Credit[];
     pending?: PendingReset; count?: number; staleCount?: boolean; usageRefreshing?: boolean;
+    points?: ReturnType<typeof creditsPresentation>; formatPoints: (value: number) => string;
     actionBusy?: boolean; clock?: number; referencesSummary?: { services: number; routes: number } | null;
     t: (key: string, values?: Record<string, string | number>) => string;
     dateText: (value: number) => string; resetTime: (value: unknown) => string; formatWindow: (seconds: unknown) => string;
@@ -59,6 +61,12 @@
   let showEmail = $derived(!!account.email && account.email !== account.label);
   let hasMeta = $derived(showEmail || !!account.plan || typeof account.expiresAt === 'number');
   let resetCardsStale = $derived(creditStatus === 'stale' || creditStatus === 'refreshFailed' || staleCount);
+  let pointsText = $derived.by(() => {
+    if (!points) return '';
+    const value = points.kind === 'unlimited' ? t('ui.pointsUnlimited')
+      : points.kind === 'available' ? t('ui.pointsAvailable') : formatPoints(points.balance!);
+    return points.stale ? t('ui.pointsLastKnown', { value }) : value;
+  });
   let hasNoCreditsCollapsed = $derived(!pending && !credits.length && count === 0);
   let usageWindowEveryLineHasPrefix = $derived(windows.length > 0 && windows.every(window => {
     const label = windowLabel(window.windowSeconds);
@@ -160,6 +168,24 @@
           </div>
         {/if}
       </section>
+
+      {#if points}
+        <section class="border-t border-carbon-600/80 px-4 py-3" data-testid="account-credits">
+          <div class="flex min-h-control-sm flex-wrap items-center gap-2">
+            <span class="nx-field-label">{t('ui.points')}</span>
+            <span class="inline-flex" data-testid="account-points-value" title={points.stale ? t('ui.pointsDataStale') : undefined}>
+              <StatusBadge variant={points.stale ? 'standby' : points.kind === 'zero' ? 'muted' : 'active'} class="leading-4 tabular-nums">
+                {pointsText}
+              </StatusBadge>
+            </span>
+            {#if points.overageLimitReached}
+              <span class="inline-flex" data-testid="account-points-overage">
+                <StatusBadge variant="standby" class="leading-4">{t('ui.pointsOverageLimitReached')}</StatusBadge>
+              </span>
+            {/if}
+          </div>
+        </section>
+      {/if}
 
       <section class="space-y-2.5 border-t border-carbon-600/80 px-4 py-3" data-testid="account-reset-cards">
         <div class="flex min-h-control-sm flex-wrap items-center gap-2" data-testid="reset-heading">

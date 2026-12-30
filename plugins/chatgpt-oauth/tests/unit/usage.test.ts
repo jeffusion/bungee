@@ -78,6 +78,42 @@ function api(control: ReturnType<typeof createControl>, handler: string, request
 }
 
 describe('ChatGPT usage control', () => {
+  test('normalizes optional point balances independently of reset cards', async () => {
+    let credits: unknown;
+    let now = Date.now();
+    const fetchImpl: FetchLike = async input => String(input).endsWith('/usage')
+      ? json({ ...usageBody(), credits }) : json(creditsBody());
+    const { account, control } = await setup(fetchImpl, () => now);
+    const query = async () => {
+      now += 30_001;
+      return (await api(control, 'getAccountUsage', new Request(`http://localhost/accounts/usage?accountRef=${account.id}`))).json();
+    };
+    const upstream = { has_credits: true, unlimited: false };
+    const normalized = { hasCredits: true, unlimited: false };
+    try {
+      for (const [balance, expected] of [['1000', 1000], ['120.84', 120.84], [42.5, 42.5], ['-0', 0], [null, undefined], ['', undefined]] as const) {
+        credits = { ...upstream, balance };
+        const body = await query();
+        expect(body.usage.credits).toEqual(expected === undefined ? normalized : { ...normalized, balance: expected });
+        expect(body.resetCredits.availableCount).toBe(3);
+      }
+      credits = { ...upstream, unlimited: true, overage_limit_reached: true };
+      expect((await query()).usage.credits).toEqual({ ...normalized, unlimited: true, overageLimitReached: true });
+      for (const missing of [null, undefined]) {
+        credits = missing;
+        expect((await query()).usage).not.toHaveProperty('credits');
+      }
+      for (const invalid of [{ ...upstream, balance: 'abc' }, { ...upstream, has_credits: 'true' }, []]) {
+        credits = invalid;
+        const body = await query();
+        expect(body.usage).toMatchObject({ state: 'stale', error: { code: 'invalid_response' } });
+        expect(body.usage).not.toHaveProperty('credits');
+        expect(body.resetCredits.state).toBe('fresh');
+      }
+    } finally {
+      await control.dispose();
+    }
+  });
   test('official nullable usage windows are absent without fabricating windows', async () => {
     const readUsage = async (value: unknown) => {
       const fetchImpl: FetchLike = async (_input) => String(_input).endsWith('/usage') ? json(value) : json(creditsBody());
@@ -212,7 +248,8 @@ describe('ChatGPT usage control', () => {
     let failed = false;
     const fetchImpl: FetchLike = async (_input, init) => {
       if (failed) throw new Error('offline');
-      return String(_input).endsWith('/usage') ? json(usageBody()) : json(creditsBody());
+      return String(_input).endsWith('/usage')
+        ? json({ ...usageBody(), credits: { has_credits: true, unlimited: false, balance: '120.84' } }) : json(creditsBody());
     };
     const { account, control } = await setup(fetchImpl, () => now);
     await api(control, 'getAccountUsage', new Request(`http://localhost/accounts/usage?accountRef=${account.id}`));
@@ -220,7 +257,7 @@ describe('ChatGPT usage control', () => {
     failed = true;
     const response = await api(control, 'getAccountUsage', new Request(`http://localhost/accounts/usage?accountRef=${account.id}`));
     const body = await response.json();
-    expect(body.usage).toMatchObject({ state: 'stale', planType: 'plus' });
+    expect(body.usage).toMatchObject({ state: 'stale', planType: 'plus', credits: { balance: 120.84 } });
     expect(body.resetCredits).toMatchObject({ state: 'stale', availableCount: 3 });
     await control.dispose();
   });

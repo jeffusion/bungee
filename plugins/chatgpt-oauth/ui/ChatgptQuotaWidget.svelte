@@ -6,7 +6,7 @@
   import { getPluginText } from '$utils/plugin-i18n';
   import type { NativeWidgetHeaderChange } from '$components/native-widgets/widget-header';
   import { BCarouselList, LoadingIndicator, MetricBar, StatusBadge } from '$components/industrial';
-  import { accountSummary, accountUsage, errorText, canQueryUsage, creditCount, usageState } from './account-model.js';
+  import { accountSummary, accountUsage, errorText, canQueryUsage, creditCount, usageState, creditsPresentation, formatCreditBalance, visibleInQuotaWidget } from './account-model.js';
 
   let { pluginName = 'chatgpt-oauth', onHeaderChange }: { pluginName?: string; selectedRange?: string; onHeaderChange?: NativeWidgetHeaderChange } = $props();
   type Row = { account: ReturnType<typeof accountSummary>; usage?: ReturnType<typeof accountUsage>; error?: string };
@@ -51,6 +51,7 @@
           const account = accountSummary(value);
           if (!account.id || seen.has(account.id)) throw new Error('invalid_response');
           seen.add(account.id);
+          if (!visibleInQuotaWidget(account)) continue;
           next.push({ account, usage: canQueryUsage(account) ? rows.find(row => row.account.id === account.id)?.usage : undefined });
         } catch { notice = 'ui.widgetPartialAccounts'; }
       }
@@ -91,6 +92,9 @@
 {#snippet accountContent(row: Row, measuring = false)}
   {@const account = row.account}
   {@const state = usageState(row, busy, notice)}
+  {@const points = creditsPresentation(row.usage, account, Boolean(row.error || (notice && notice !== 'ui.widgetPartialAccounts')))}
+  {@const pointsText = !points ? '' : points.kind === 'unlimited' ? t('ui.pointsUnlimited')
+    : points.kind === 'available' ? t('ui.pointsAvailable') : formatCreditBalance(points.balance!, $locale ?? 'en')}
   <section class="quota-account grid shrink-0 min-w-0 grid-cols-1 items-start gap-3" data-testid={measuring ? undefined : 'quota-account'}>
     <div class="min-w-0 space-y-1.5">
     <div class="flex flex-wrap items-start justify-between gap-1">
@@ -100,7 +104,16 @@
     {#if account.email && account.email !== account.label}<p class="break-all text-xs text-zinc-400">{account.email}</p>{/if}
     {#if account.plan}<p class="text-xs text-zinc-400">{t('ui.accountType', { plan: account.plan })}</p>{/if}
     {#if account.authType !== 'siwc'}
-    <div class="flex flex-wrap items-baseline gap-x-2 text-xs text-zinc-400"><span>{t('ui.resetCredits')} · <span class="nx-display tabular-nums text-zinc-100" data-testid="quota-count">{creditCount(row) ?? '—'}</span></span>{#if state !== 'fresh'}<span data-testid="quota-state" class={state === 'stale' || state === 'partial' ? 'text-amber-300' : 'text-zinc-400'}>{t(`ui.usage.${state}`)}</span>{/if}</div>
+    <div class="flex flex-wrap items-baseline gap-x-2 text-xs text-zinc-400">
+      <span>{t('ui.resetCredits')} · <span class="nx-display tabular-nums text-zinc-100" data-testid="quota-count">{creditCount(row) ?? '—'}</span></span>
+      {#if points}
+        <span data-testid={measuring ? undefined : 'quota-points'}>{t('ui.points')} · <span
+          class="{points.kind === 'balance' || points.kind === 'zero' ? 'nx-display tabular-nums' : 'font-medium'} {points.stale ? 'text-amber-300' : points.kind === 'zero' ? 'text-zinc-400' : 'text-zinc-100'}"
+          data-testid={measuring ? undefined : 'quota-points-value'}>{pointsText}</span></span>
+        {#if points.overageLimitReached}<span class="text-amber-300" data-testid={measuring ? undefined : 'quota-points-overage'}>{t('ui.pointsOverageLimitReached')}</span>{/if}
+      {/if}
+      {#if state !== 'fresh'}<span data-testid="quota-state" class={state === 'stale' || state === 'partial' ? 'text-amber-300' : 'text-zinc-400'}>{t(`ui.usage.${state}`)}</span>{/if}
+    </div>
     {#if row.error}<p class="text-xs text-amber-300">{t(row.error)}</p>{/if}
     {/if}
     </div>

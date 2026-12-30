@@ -25,7 +25,7 @@
   import { getPluginText } from '$utils/plugin-i18n';
   import { loginStates, terminal, verificationUrl, loginStatus, parseLoginStart, accountSummary, accountUsage, usageDisplayState,
     resetCardDisplayState, resetOutcome, resetOutcomeToast, errorText, errorCode, canQueryUsage, loginMethods,
-    authoritativeCreditCount, creditCountIsStale, accountNeedsAttention, summarizeAccounts, filterAccounts, sortAccounts } from './account-model.js';
+    authoritativeCreditCount, creditCountIsStale, creditsPresentation, formatCreditBalance, accountNeedsAttention, summarizeAccounts, filterAccounts, sortAccounts } from './account-model.js';
   import AccountCard from './AccountCard.svelte';
   import AccountLoginDialog from './AccountLoginDialog.svelte';
 
@@ -675,9 +675,11 @@
           {@const pending = pendingReset(account)}
           {@const count = authoritativeCreditCount(snapshot)}
           {@const staleCount = creditCountIsStale(snapshot, account)}
+          {@const points = creditsPresentation(snapshot, account, !!usageErrors[account.id])}
           {@const needs = accountNeedsAttention(account, snapshot, !!usageErrors[account.id], !!pending, clock)}
           <div class="flex flex-col" data-testid="account-card" data-attention={needs ? 'true' : 'false'}>
-            <AccountCard {account} {snapshot} {status} {creditStatus} {credits} {pending} {count} {staleCount} {clock}
+            <AccountCard {account} {snapshot} {status} {creditStatus} {credits} {pending} {count} {staleCount} {clock} {points}
+              formatPoints={(value: number) => formatCreditBalance(value, $locale ?? 'en')}
               referencesSummary={referenceCounts?.[account.id] ?? null}
               usageRefreshing={!!usageRefreshing[account.id]} actionBusy={actionBusy} {t} {dateText} {resetTime} {formatWindow} {windowLabel} {resetTypeLabel}
               onRefreshUsage={() => { if (!usageRefreshing[account.id]) void refreshUsage(account, true); }}
