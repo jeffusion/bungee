@@ -372,9 +372,8 @@ export class ScopedPluginRegistry {
 
 
   /** Execute async admission work under the original retained request lease. */
-  invokeAdmissionRpc(plugin: string, method: string, payload: unknown, target: import('./plugin-extensions').AdmissionTarget, lease: () => void, proof?: import('./data-admission/rpc').ObservationProof,
-    admissionProof?: import('./data-admission/rpc').InternalAnonymousProof): Promise<unknown> {
-    return this.invokeBusinessRpc(plugin, 'global', 'admissionRpcContract', method, payload, {kind: 'admission', target, ...(proof && {proof}), ...(admissionProof && {admissionProof})}, lease);
+  invokeAdmissionRpc(plugin: string, method: string, payload: unknown, target: import('./plugin-extensions').AdmissionTarget, lease: () => void, proof?: import('./data-admission/rpc').ObservationProof): Promise<unknown> {
+    return this.invokeBusinessRpc(plugin, 'global', 'admissionRpcContract', method, payload, {kind: 'admission', target, ...(proof && {proof})}, lease);
   }
 
   /** Binding caller identity remains separate from the global control provider. */

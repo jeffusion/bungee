@@ -1,10 +1,10 @@
-type DispatchField = { readonly name: string; readonly type: string; readonly items?: DispatchField; readonly properties?: readonly DispatchField[] };
+import type { PluginConfigField } from '../plugin.types';
 import type { GatewayDispatchTarget } from './contracts';
 
 /** Extract references only from the trusted schema, never from arbitrary request JSON. */
-export function declaredDispatchTargets(options: Record<string, unknown>, fields: readonly DispatchField[]): GatewayDispatchTarget[] {
+export function declaredDispatchTargets(options: Record<string, unknown>, fields: readonly PluginConfigField[]): GatewayDispatchTarget[] {
   const result: GatewayDispatchTarget[] = [];
-  const walk = (value: unknown, field: DispatchField) => {
+  const walk = (value: unknown, field: PluginConfigField) => {
     if (field.type === 'gateway_target' && value && typeof value === 'object') {
       const target = value as GatewayDispatchTarget;
       if (['route','service'].includes(target.type) && typeof target.id === 'string') result.push({type:target.type,id:target.id});

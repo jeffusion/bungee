@@ -1,24 +1,4 @@
 {
-  "dispatchAuthorization": {
-    "title": "Authorize route forwarding",
-    "description": "Protected routing targets",
-    "protectedEntry": "Protected entry",
-    "publicEntry": "Public entry",
-    "pending": "Publication pending",
-    "help": "Authorization applies to this entry and target pair. Anyone who can use the entry can use its mapped models. Direct requests to the target still require its key. Use a Service if you only need to share an upstream.",
-    "unsupported": "A protection plugin does not support this authorization.",
-    "permission": "Access-control write permission is required.",
-    "retry": "Configuration saved, but authorization is not confirmed. Retry authorization without saving again.",
-    "forbidden": "Configuration saved, but you no longer have permission to authorize forwarding.",
-    "conflict": "Configuration saved, but the authorization no longer matches the configuration. Reload and review the routing targets.",
-    "close": "Close",
-    "later": "Close and keep saved configuration",
-    "cancel": "Cancel",
-    "saveOnly": "Save only",
-    "saving": "Saving…",
-    "retryAction": "Retry authorization",
-    "grant": "Authorize and save"
-  },
   "conditionEditor": {
     "opTrue": "Is true",
     "opFalse": "Is false",

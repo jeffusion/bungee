@@ -27,18 +27,10 @@ export function parseAdmissionTarget(value: unknown): AdmissionTarget {
     ...(Object.hasOwn(target,'authentication') ? ['authentication'] : []),
     'requestId','attemptId','principal','routeId','serviceId','upstreamId','url','model','now',
     ...(Object.hasOwn(target,'entryRouteId') ? ['entryRouteId'] : []),
-    ...(Object.hasOwn(target,'internalDispatch') ? ['internalDispatch'] : []),
     ...(Object.hasOwn(target,'serviceIds') ? ['serviceIds'] : []),
     ...(Object.hasOwn(target,'clientModel') ? ['clientModel'] : []),
   ]);
   if (Object.hasOwn(target,'entryRouteId') && (typeof target.entryRouteId !== 'string' || !target.entryRouteId || target.entryRouteId.length > 256)) throw new Error('invalid RPC entry route');
-  if (Object.hasOwn(target, 'internalDispatch')) {
-    const dispatch = object(target.internalDispatch);
-    exact(dispatch, ['plugin', 'targetType', ...(Object.hasOwn(dispatch, 'auxiliary') ? ['auxiliary'] : [])]);
-    if (typeof dispatch.plugin !== 'string' || !dispatch.plugin.length || dispatch.plugin.length > 128
-      || (dispatch.targetType !== 'route' && dispatch.targetType !== 'service')
-      || (Object.hasOwn(dispatch, 'auxiliary') && dispatch.auxiliary !== true)) throw new Error('invalid RPC dispatch');
-  }
   if (Object.hasOwn(target,'serviceIds')) {
     if (!Array.isArray(target.serviceIds) || target.serviceIds.length > 64 || target.serviceIds.some(id => typeof id !== 'string' || !id || id.length > 256)) {
       throw new Error('invalid RPC serviceIds');
@@ -64,7 +56,7 @@ async function read(request: Request): Promise<unknown> {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally { clearTimeout(timer); reader.releaseLock(); }
 }
-export interface WorkerStateRpcCall { readonly plugin: string; readonly method: string; readonly payload: unknown; readonly target: AdmissionTarget; readonly proof?: ObservationProof; readonly admissionProof?: InternalAnonymousProof }
+export interface WorkerStateRpcCall { readonly plugin: string; readonly method: string; readonly payload: unknown; readonly target: AdmissionTarget; readonly proof?: ObservationProof }
 export function createSignedWorkerRpcServer(options: {
   transportSecret: string;
   identity: RateLimitIngressIdentity;
@@ -131,23 +123,6 @@ export function verifyObservation(key: Readonly<Uint8Array>, scope: ObservationS
     && timingSafeEqual(Buffer.from(proof.signature, 'hex'), observationMac(key, scope, proof.connectionId, proof.expires));
 }
 
-export interface InternalAnonymousProof {
-  readonly expires: number;
-  readonly policyVersion: number;
-  readonly signature: string;
-}
-
-function internalAnonymousMac(key: Readonly<Uint8Array>, worker: RateLimitWorkerIdentity, target: AdmissionTarget, policyVersion: number, expires: number) {
-  return createHmac('sha256', key).update('bungee-internal-anonymous-admission/v1\0')
-    .update(canonicalJson([expires, policyVersion, worker, target])).digest();
-}
-
-export function verifyInternalAnonymousAdmission(key: Readonly<Uint8Array>, worker: RateLimitWorkerIdentity, target: AdmissionTarget, proof: InternalAnonymousProof): boolean {
-  return Number.isSafeInteger(proof?.expires) && proof.expires >= Date.now() && Number.isSafeInteger(proof.policyVersion)
-    && typeof proof.signature === 'string' && /^[0-9a-f]{64}$/.test(proof.signature)
-    && timingSafeEqual(Buffer.from(proof.signature, 'hex'), internalAnonymousMac(key, worker, target, proof.policyVersion, proof.expires));
-}
-
 export function createDataAdmissionRpcServer(options: { observationKey?: Readonly<Uint8Array>; host: DataAdmissionHost; transportSecret: string; identity: RateLimitIngressIdentity; authorizeWorker(worker: RateLimitWorkerIdentity): string }) {
   return createSignedWorkerRpcServer({...options, handle(operation,payload,worker) {
     if (operation === 'release') { const input=object(payload); exact(input,['requestId']); if(typeof input.requestId!=='string') throw new Error('invalid release'); options.host.release(input.requestId,worker); return null; }
@@ -171,14 +146,7 @@ export function createDataAdmissionRpcServer(options: { observationKey?: Readonl
     }
     const target = parseAdmissionTarget(payload);
     if (operation === 'inspect') return options.host.inspect(target,worker);
-    if (operation === 'preview') {
-      const { grant, internalAnonymousAllowed } = options.host.preview(target, worker);
-      if (!internalAnonymousAllowed || !options.observationKey) return grant;
-      const expires = Date.now() + 15000;
-      const policyVersion = grant.version;
-      return { ...grant, admissionProof: { expires, policyVersion, signature: internalAnonymousMac(options.observationKey, worker,
-        { ...target, principal: grant.principal }, policyVersion, expires).toString('hex') } };
-    }
+    if (operation === 'preview') return options.host.admit(target,worker,true);
     if (operation === 'attempt') return options.host.beforeAttempt(target,worker);
     throw new Error('unknown admission operation');
   }});

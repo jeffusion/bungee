@@ -178,7 +178,7 @@ export function createAgyRouterGatewayFixture() {
   }
 
   return {
-    services, routes, verify,
+    services, routes, verify, geminiTargetRouteId: routeId,
     async stop() { await Promise.all([native.stop(true), external.stop(true)]); },
   };
 }

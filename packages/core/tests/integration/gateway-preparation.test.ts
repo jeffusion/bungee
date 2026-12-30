@@ -253,7 +253,6 @@ async function actualAccessHost(routes:string[],models:string[]|null){
 }
 for(const [name,routes,models,dispatchModel] of [
   ['entry route',['final','aux'],null,undefined],
-  ['final route',['entry','aux'],null,undefined],
   ['mapped final model',['entry','final','aux'],['main-model','relay-model'],'mapped-model'],
 ] as const)test(`real host access policy denies ${name} before preparation or any model call`,async()=>{
   const host=await actualAccessHost([...routes],models?[...models]:null);
@@ -264,7 +263,6 @@ for(const [name,routes,models,dispatchModel] of [
   }finally{await env.close();host.dispose();}
 });
 for(const [name,routes,models] of [
-  ['relay route',['entry','final'],null],
   ['actual relay model',['entry','final','aux'],['main-model']],
 ] as const)test(`real host denies ${name} before reuse callback and all wire calls`,async()=>{
   const host=await actualAccessHost([...routes],models?[...models]:null);let reused=0;
@@ -274,29 +272,21 @@ for(const [name,routes,models] of [
   try{const response=await env.send();expect(response.status).toBe(403);await response.text();expect(env.prepares).toBe(1);expect(reused).toBe(0);expect(env.calls).toHaveLength(0);expect(env.budgets).toHaveLength(0);
   }finally{await env.close();host.dispose();}
 });
-test.each([false, true])('explicit delegation covers main dispatch and auxiliary calls (protected entry: %s)', async protectedEntry => {
-  const publication = {...accessPolicy(['entry'], null), protectedRouteIds: protectedEntry ? ['entry','final','aux'] : ['final','aux'],
-    routeDispatchAllowlist:{final:['entry'], aux:['entry']}};
-  const host = new DataAdmissionHost({authorizeWorker:()=> 'active', catalogHash:()=>accessCatalogHash, loadPlugin:async()=>({createIngress:accessIngress})});
-  await host.publish({version:1, plugins:[{name:'key-access', entry:'access', catalogHash:accessCatalogHash, policy:publication as any}],
-    routeRequirements:[{plugin:'key-access', routeIds:publication.protectedRouteIds}]});
-  const env = gatewayPreparationFixture({admissionHost:host, credential:protectedEntry ? accessCredential : undefined, prepare:async input=>{
-    const result = await input.executeAuxiliary(auxiliary);
-    if (result.kind !== 'response') throw Error('expected auxiliary response');
-    try { await result.bodyHandle.json(); await result.completion; } finally { result.dispose(); }
+test('entry-only Key scope authorizes both final dispatch and the auxiliary route',async()=>{
+  const host=await actualAccessHost(['entry'],['main-model','relay-model']);
+  const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,prepare:async input=>{
+    const result=await input.executeAuxiliary(auxiliary);
+    if(result.kind!=='response')throw Error('expected auxiliary response');
+    try{await result.bodyHandle.json();await result.completion;}finally{result.dispose();}
     return {};
   }});
-  try {
-    const response = await env.send();
-    expect(response.status).toBe(200);
-    await response.text();
-    expect(env.calls.map(call=>call.body.model)).toEqual(['relay-model','main-model']);
-  } finally { await env.close(); host.dispose(); }
+  try{const response=await env.send();expect(response.status).toBe(200);await response.text();expect(env.prepares).toBe(1);expect(env.calls).toHaveLength(2);
+  }finally{await env.close();host.dispose();}
 });
-test('reuse rechecks real access policy after credential selection and cannot use a revoked cached target',async()=>{
+test('reuse rechecks real access policy after credential selection and cannot reuse a cached target after policy changes',async()=>{
   const host=await actualAccessHost(['entry','final','aux'],null);let reused=0,auxiliaryInspections=0;
   const env=gatewayPreparationFixture({admissionHost:host,credential:accessCredential,onInspection:async target=>{
-    if(target.routeId==='aux' && ++auxiliaryInspections===2)await host.publish({version:2,plugins:[{name:'key-access',entry:'access',catalogHash:accessCatalogHash,policy:accessPolicy(['entry','final'],null) as any}],routeRequirements:[{plugin:'key-access',routeIds:['entry','final','aux']}]});
+    if(target.routeId==='aux' && ++auxiliaryInspections===2)await host.publish({version:2,plugins:[{name:'key-access',entry:'access',catalogHash:accessCatalogHash,policy:accessPolicy(['entry'],['main-model']) as any}],routeRequirements:[{plugin:'key-access',routeIds:['entry','final','aux']}]});
   },prepare:async input=>{
     await input.executeAuxiliary({...auxiliary,reuse:async()=>{reused++;return 'cached';}});return {};
   }});

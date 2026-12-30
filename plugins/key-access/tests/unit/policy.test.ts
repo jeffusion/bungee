@@ -1,5 +1,6 @@
 import {expect, test} from 'bun:test';
 import {createHash} from 'node:crypto';
+import {collectRouteDispatchSources} from '../../ui/route-dispatch-sources';
 import {createIngress, validatePolicy, validatePublication, validateRouteAuthPolicy, DEFAULT_ROUTE_AUTH_POLICY, type AccessPublication, type CredentialExtractor} from '../../server/policy';
 import {ANONYMOUS_PRINCIPAL} from '../../../../packages/core/src/plugin-extensions';
 const token = `bng_data_${'A'.repeat(43)}`;
@@ -92,38 +93,62 @@ test('configured literal carriers resolve the same Key and strip only the select
   }
 });
 
-test('first protected route selects the carrier without changing Key route scope', () => {
+test('entry route governs authentication, carrier stripping, and Key route scope during internal dispatch', () => {
   const plugin = createIngress(), value = publication();
   value.routeAuth = {route: authPolicy([gemini]), other: authPolicy([custom])};
   const inbound = source(request({'x-goog-api-key': token, 'x-private-key': `Key=${token}`}), value);
-  expect(plugin.resolveStripCarriers!({...inbound, entryRouteId: 'route', routeId: 'other'}, value as any)).toEqual([{kind: 'header', name: gemini.name}]);
-  expect(plugin.resolveStripCarriers!({...inbound, entryRouteId: 'public', routeId: 'other'}, value as any)).toEqual([{kind: 'header', name: custom.name}]);
-  expect(plugin.plan({...inbound, principal: target.principal, entryRouteId: 'route', routeId: 'other'}, value as any, null).denial?.status).toBe(403);
-  expect(plugin.resolveIdentity!({...inbound, routeId: 'public'}, value as any)).toEqual(ANONYMOUS_PRINCIPAL);
-  expect(plugin.resolveStripCarriers!({...inbound, routeId: 'public'}, value as any)).toEqual([]);
+  const dispatched = {...inbound, entryRouteId: 'route', routeId: 'other'};
+  expect(plugin.resolveIdentity!(dispatched, value as any)).toEqual(target.principal);
+  expect(plugin.resolveStripCarriers!(dispatched, value as any)).toEqual([{kind: 'header', name: gemini.name}]);
+  const authenticated = {...dispatched, principal: target.principal};
+  const allowed = plugin.plan(authenticated, value as any, null);
+  expect(allowed.denial).toBeUndefined();
+  expect(plugin.beforeAttempt!(authenticated, allowed.snapshot!)).toBeNull();
+  expect(plugin.beforeAttempt!({...authenticated, entryRouteId: 'public'}, allowed.snapshot!)).toMatchObject({status: 403});
+  expect(plugin.beforeAttempt!({...authenticated, routeId: 'public'}, allowed.snapshot!)).toMatchObject({status: 403});
+  expect(plugin.beforeAttempt!({...authenticated, model: 'denied'}, allowed.snapshot!)).toMatchObject({status: 403});
+
+  const publicDispatch = {...inbound, principal: ANONYMOUS_PRINCIPAL, entryRouteId: 'public', routeId: 'other'};
+  expect(plugin.resolveIdentity!(publicDispatch, value as any)).toEqual(ANONYMOUS_PRINCIPAL);
+  expect(plugin.resolveStripCarriers!(publicDispatch, value as any)).toEqual([]);
+  expect(plugin.authorize!(publicDispatch, value as any)).toBeNull();
+  expect(plugin.plan(publicDispatch, value as any, null)).toEqual({snapshot: null});
+
+  const direct = {...inbound, routeId: 'other'};
+  expect(() => plugin.resolveIdentity!({...direct, authentication: undefined}, value as any)).toThrow('unauthorized');
+  expect(plugin.plan({...direct, principal: target.principal}, value as any, null).denial).toMatchObject({status: 403});
   const wrongCarrier = source(request({authorization: `Bearer ${token}`}), value);
   expect(() => plugin.resolveIdentity!(wrongCarrier, value as any)).toThrow('unauthorized');
   value.routeAuth.route = authPolicy([gemini, query]);
   expect(() => plugin.resolveIdentity!(inbound, value as any)).toThrow('admission_policy_changed');
 });
 
-test('explicit route delegation keeps entry identity and strips only recognized credentials', () => {
-  const plugin = createIngress(), value = publication();
-  value.routeDispatchAllowlist = {other: ['public', 'route']};
-  const policy = value as any;
-  const internalDispatch = {plugin: 'router', targetType: 'route' as const};
-  for (const [header, strip] of [[`Bearer ${token}`, true], [`Bearer bng_data_${'X'.repeat(43)}`, true], ['Bearer oauth-token', false]] as const) {
-    const call = {...source(request({authorization: header}), value), routeId:'other', entryRouteId:'public', internalDispatch};
-    expect(plugin.resolveIdentity!(call, policy)).toEqual(ANONYMOUS_PRINCIPAL);
-    expect(plugin.resolveStripCarriers!(call, policy)).toEqual(strip ? [{kind:'header', name:'authorization'}] : []);
-    expect(plugin.allowsInternalAnonymous!(call, policy)).toBe(true);
-    expect(plugin.plan(call, policy, null)).toEqual({snapshot:null});
-  }
-  const call = {...source(request({authorization:`Bearer ${token}`}), value), routeId:'other', entryRouteId:'route', internalDispatch};
-  expect(plugin.resolveIdentity!(call, policy)).toEqual(target.principal);
-  expect(plugin.resolveStripCarriers!(call, policy)).toEqual([{kind:'header', name:'authorization'}]);
-  expect(plugin.plan({...call, principal:target.principal}, policy, null).snapshot).toMatchObject({scopes:['route']});
-  expect(plugin.authorize!({...call, principal:target.principal, internalDispatch:undefined}, policy)).toMatchObject({status:403});
+test('route dispatch source hint detects nested targets and prioritizes public entries', () => {
+  const schemas = {
+    'codex-router': {configSchema: [{name: 'models', type: 'array', items: {type: 'object', properties: [
+      {name: 'target', type: 'gateway_target'},
+    ]}}]},
+    'agy-router': {configSchema: [{name: 'groups', type: 'object', properties: [
+      {name: 'models', type: 'array', items: {type: 'object', properties: [{name: 'target', type: 'gateway_target'}]}},
+    ]}]},
+  };
+  const routes = [
+    {id: 'protected-entry', path: '/private/', plugins: [{name: 'codex-router', options: {models: [{target: {type: 'route', id: 'target'}}]}}]},
+    {id: 'public-entry', path: '/public/', plugins: [{name: 'agy-router', options: {groups: {models: [
+      {target: {type: 'route', id: 'target'}}, {target: {type: 'route', id: 'target'}},
+      {target: {type: 'service', id: 'service'}}, {target: {type: 'route', id: 'public-entry'}},
+    ]}}}]},
+    {id: 'binding-disabled', path: '/binding-disabled/', plugins: [{name: 'agy-router', enabled: false, options: {groups: {models: [{target: {type: 'route', id: 'target'}}]}}}]},
+  ] as const;
+  const sources = collectRouteDispatchSources(routes, new Set(['codex-router', 'agy-router']), schemas, ['protected-entry']);
+  expect(sources.target).toEqual([
+    {entryId: 'public-entry', entryPath: '/public/', isPublic: true},
+    {entryId: 'protected-entry', entryPath: '/private/', isPublic: false},
+  ]);
+  expect(collectRouteDispatchSources(routes, new Set(['codex-router']), schemas, []).target).toEqual([
+    {entryId: 'protected-entry', entryPath: '/private/', isPublic: true},
+  ]);
+  expect(collectRouteDispatchSources(routes, new Set(['codex-router', 'agy-router']), null, [])).toEqual({});
 });
 
 test('multiple agreeing carriers select one principal; conflicting and ambiguous credentials are denied', () => {

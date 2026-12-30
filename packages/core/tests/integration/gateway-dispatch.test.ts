@@ -61,15 +61,19 @@ test('dispatch annotations cross route, service and replacement upstream context
     expect(state.frozen).toEqual([Array(5).fill(true),Array(5).fill(true)]);expect(state.mutations).toEqual([false,false]);
   }finally{runtimeState.cleanup();await registry.destroy();delete (globalThis as any)[key];}
 });
-test('key admission checks and pins both protected route scopes without a second plan',()=>{
+test('key admission authorizes the entry route and pins internal target identity without a second plan',()=>{
   const ingress=createIngress();const principal={domain:'data',keyId:'k',credentialVersion:1};
   const credential=`bng_data_${'D'.repeat(43)}`;
   const request=new Request('http://up/responses',{headers:{authorization:`Bearer ${credential}`}});
   const publication:any={protectedRouteIds:['entry','target'],byKey:{k:{routes:['entry'],models:null}},credentials:[{...principal,id:'k',digest:createHash('sha256').update(credential).digest('hex'),expiresAt:null,revokedAt:null}]};
   const target:any={requestId:'r',attemptId:'a',entryRouteId:'entry',routeId:'target',serviceId:null,upstreamId:'u',url:'http://up/responses',model:'m',now:1,principal};
-  expect(ingress.plan(target,publication,null).denial?.status).toBe(403);
-  publication.byKey.k.routes.push('target');const plan=ingress.plan(target,publication,null);expect(plan.denial).toBeUndefined();expect(ingress.beforeAttempt!({...target,entryRouteId:'other'},plan.snapshot!)).toMatchObject({status:403});
-  publication.protectedRouteIds=['entry'];
+  const plan=ingress.plan(target,publication,null);expect(plan.denial).toBeUndefined();
+  expect(ingress.beforeAttempt!({...target,entryRouteId:'other'},plan.snapshot!)).toMatchObject({status:403});
+  expect(ingress.beforeAttempt!({...target,routeId:'other'},plan.snapshot!)).toMatchObject({status:403});
+  expect(ingress.plan({...target,entryRouteId:undefined},publication,null).denial?.status).toBe(403);
+  const anonymous={...target,entryRouteId:'public',principal:ANONYMOUS_PRINCIPAL};
+  expect(ingress.resolveIdentity!(anonymous,publication)).toEqual(ANONYMOUS_PRINCIPAL);
+  expect(ingress.plan(anonymous,publication,null)).toEqual({snapshot:null});
   const authentication=ingress.authenticate!(request,publication,1);
   expect(ingress.resolveIdentity!({...target,...authentication},publication)).toEqual(principal);
   expect(()=>ingress.resolveIdentity!({...target,principal:ANONYMOUS_PRINCIPAL},publication)).toThrow('unauthorized');

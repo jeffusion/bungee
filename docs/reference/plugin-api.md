@@ -239,7 +239,7 @@ WebSocket 正文开启且宿主有流式存储时提供 `bodies`。`bodies.start
 
 ## 内部调度与准备
 
-`onDispatchRequest` 只解析编译配置声明的 `gateway_target`，返回最终 target/protocol 及可选一次性 `prepareRequest`。宿主先执行入口和最终目标的只读访问授权，再调用准备回调，随后转换正文并进入正常上游链路。Ingress 插件通过 `authorize(target, policy)` 返回拒绝或 null；此阶段不调用 plan、生成准入票据或提交预算。实际发送前仍执行正式准入，每次最终模型映射和尝试都检查适用权限。
+`onDispatchRequest` 只解析编译配置声明的 `gateway_target`，返回最终 target/protocol 及可选一次性 `prepareRequest`。宿主按入口路由执行访问控制，并结合最终目标模型与适用策略进行只读授权；内部派发目标路由不重复执行入站鉴权。准备回调随后运行，再转换正文并进入正常上游链路。Ingress 插件通过 `authorize(target, policy)` 返回拒绝或 null；此阶段不调用 plan、生成准入票据或提交预算。实际发送前仍执行正式准入，每次最终模型映射和尝试都检查适用权限；预算与限速继续作用于实际目标。
 
 HTTP 调度收到 ingress 验证的 `trustedPeer`，无法验证时为空。按声明预读 JSON，也可以由调度 Hook 在确有需要时通过共享 `bodyHandle` 读取。成功选中目标时，调度上下文的请求头成为目标规则执行前的输入，可用于移除原入口凭据。目标服务和上游仍可通过自身规则设置出站凭据。
 

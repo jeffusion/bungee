@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { toast } from '$stores/toast';
-  let dispatchAllowlist = $state<Record<string, string[]>>({});
   import { Button } from '$components/ui/button';
   import KeyRound from 'lucide-svelte/icons/key-round';
   import RouteIcon from 'lucide-svelte/icons/route';
@@ -10,7 +8,7 @@
   import { copyToClipboard } from '$utils/clipboard';
   import { requestPluginControl, ApiError } from '$api/client';
   import { getConfigSnapshot } from '$api/config';
-  import { PluginsAPI } from '$api/plugins';
+  import { PluginsAPI, type PluginSchema } from '$api/plugins';
   import { keysApi, type ApiKey } from '$api/keys';
   import { PanelCard, IndustrialDialog, LoadingIndicator, StatusBadge, SegmentedControl, BSwitch, BEmptyState } from '$components/industrial';
   import { Input } from '$components/ui/input';
@@ -18,8 +16,12 @@
   import { keyStatus, modelPatterns, latestRequest } from '$components/domain/credentials/policy-state';
   import AuthPolicyDialog from './AuthPolicyDialog.svelte';
   import { createdCredential, publicationMessage, keyApplied, renderMessage, formatExtractor, DEFAULT_ROUTE_AUTH_POLICY, type RouteAuthPolicy, type Message } from './key-flow';
+  import { collectRouteDispatchSources, type DispatchSourceRoute } from './route-dispatch-sources';
   let { pluginName = 'key-access' }: {pluginName?:string;apiBase?:string} = $props();
-  let tab = $state('keys'), keys = $state<ApiKey[]>([]), routes = $state<{id:string;path:string}[]>([]), protectedIds = $state<string[]>([]);
+  let tab = $state('keys'), keys = $state<ApiKey[]>([]), routes = $state<DispatchSourceRoute[]>([]), protectedIds = $state<string[]>([]);
+  let pluginSchemas = $state<Record<string, PluginSchema> | null>(null);
+  let enabledPluginNames = $state<Set<string>>(new Set());
+  const routeDispatchSources = $derived(collectRouteDispatchSources(routes, enabledPluginNames, pluginSchemas, protectedIds));
   let loading = $state(true), busy = $state(false), error = $state<Message | null>(null), status = $state<Message | null>(null), ready = $state(false), inactive = $state(false);
   let createOpen = $state(false), policyOpen = $state(false), secretOpen = $state(false), deleteOpen = $state(false);
   let target = $state<ApiKey | null>(null), name = $state(''), expires = $state(''), allRoutes = $state(false), allowed = $state<string[]>([]), models = $state('');
@@ -58,18 +60,25 @@
     return message('ui.operationFailed');
   }
   const guard = latestRequest();
-  const control = <T,>(path:string,method:'GET'|'PUT'|'DELETE',body?:unknown) => requestPluginControl<T>(pluginName,path,method,body);
+  const control = <T,>(path:string,method:'GET'|'PUT',body?:unknown) => requestPluginControl<T>(pluginName,path,method,body);
   function failure(e:unknown) { if (e instanceof ApiError && (e.body as any)?.ready === false) ready = false; error = errorMessage(e); }
   async function refresh() {
     loading = true; error = null;
     try {
-      const [credentials, config, plugins] = await Promise.all([keysApi.list(),getConfigSnapshot(),PluginsAPI.list()]);
-      keys = credentials.keys; routes = config.config.logical_configuration.routes.map(route => ({id:route.id,path:route.path}));
+      const [credentials, config, plugins, schemas] = await Promise.all([
+        keysApi.list(),
+        getConfigSnapshot(),
+        PluginsAPI.list(),
+        PluginsAPI.getSchemas().catch(() => null),
+      ]);
+      keys = credentials.keys;
+      routes = config.config.logical_configuration.routes.map(route => ({id:route.id,path:route.path,plugins:route.plugins}));
+      enabledPluginNames = new Set(plugins.filter(plugin => plugin.enabled).map(plugin => plugin.name));
+      pluginSchemas = schemas;
       inactive = !plugins.find(plugin => plugin.name === pluginName)?.enabled;
       if (inactive) { ready = false; status = message('ui.inactive'); return; }
-      const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];routeDispatchAllowlist?:Record<string,string[]>;defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean}>('/routes','GET');
+      const protection = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];defaultAuth:RouteAuthPolicy;routeAuth:Record<string,RouteAuthPolicy>;ready?:boolean}>('/routes','GET');
       protectedIds = protection.protectedRouteIds; routeKeyBindings = protection.routeKeyBindings; unrestrictedKeyIds = protection.unrestrictedKeyIds ?? [];
-      dispatchAllowlist = protection.routeDispatchAllowlist ?? {};
       defaultAuth = protection.defaultAuth; routeAuth = protection.routeAuth; ready = protection.ready !== false;
       status = ready ? null : message('ui.configurationPending');
     } catch(e) { ready = false; failure(e); } finally { loading = false; }
@@ -164,18 +173,6 @@
     try { const result = await control<{protectedRouteIds:string[];routeKeyBindings:Record<string,{id:string;name:string}[]>;unrestrictedKeyIds?:string[];ready?:boolean;published?:boolean}>('/routes','PUT',{protectedRouteIds:checked ? [...new Set([...protectedIds,id])] : protectedIds.filter(value => value !== id)}); protectedIds = result.protectedRouteIds; routeKeyBindings = result.routeKeyBindings; unrestrictedKeyIds = result.unrestrictedKeyIds ?? []; status = message(publicationMessage(result)); ready = result.ready !== false; }
     catch(e) { await refresh(); failure(e); } finally { busy = false; }
   }
-  async function revokeDispatch(targetId: string, entryId: string) {
-    if (busy) return;
-    busy = true;
-    try {
-      const result = await control<{routeDispatchAllowlist: Record<string, string[]>}>(`/dispatch-allowlist/${encodeURIComponent(targetId)}/${encodeURIComponent(entryId)}`, 'DELETE');
-      dispatchAllowlist = result.routeDispatchAllowlist;
-      toast.show(t('ui.dispatchRevoked'), 'success');
-    } catch (cause) {
-      await refresh();
-      toast.show(displayMessage(errorMessage(cause)), 'error');
-    } finally { busy = false; }
-  }
   async function removeKey() {
     if (busy || !target) return; busy = true; error = null; status = null;
     try { const result = await keysApi.remove(target.id); status = message(publicationMessage(result)); deleteOpen = false; await refresh(); }
@@ -223,7 +220,25 @@
           {#snippet icon()}<RouteIcon class="h-5 w-5" />{/snippet}
           {#snippet actions()}<Button variant="secondary" href="#/routes">{t('ui.manageRoutes')}</Button>{/snippet}
         </BEmptyState>
-      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><caption class="sr-only">{t('ui.routeAccess')}</caption><thead class="text-zinc-400"><tr><th scope="col" class="px-2 py-3">{t('ui.route')}</th><th scope="col" class="px-2 py-3">{t('ui.public')}</th><th scope="col" class="px-2 py-3">{t('ui.authMethod')}</th><th scope="col" class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}<tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle font-mono">{route.path}</td><td class="px-2 py-3 align-middle"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
+      {:else}<div class="overflow-x-auto"><table class="w-full text-left text-sm"><caption class="sr-only">{t('ui.routeAccess')}</caption><thead class="text-zinc-400"><tr><th scope="col" class="px-2 py-3">{t('ui.route')}</th><th scope="col" class="px-2 py-3">{t('ui.public')}</th><th scope="col" class="px-2 py-3">{t('ui.authMethod')}</th><th scope="col" class="px-2 py-3 text-right">{t('ui.actions')}</th></tr></thead><tbody>{#each routes as route (route.id)}
+        {@const dispatchSources = protectedIds.includes(route.id) ? routeDispatchSources[route.id] ?? [] : []}
+        {@const publicEntries = dispatchSources.filter(item => item.isPublic).map(item => item.entryPath)}
+        <tr class="border-t border-carbon-600"><td class="px-2 py-3 align-middle">
+        <div class="space-y-1.5">
+          <span class="block font-mono">{route.path}</span>
+          {#if publicEntries.length}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge variant="standby">{t('ui.dispatchPublicBadge')}</StatusBadge>
+              <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchPublicNote', { entries: publicEntries }))}</span>
+            </div>
+          {:else if dispatchSources.length}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge variant="muted">{t('ui.dispatchProtectedBadge')}</StatusBadge>
+              <span class="text-xs text-zinc-400">{displayMessage(message('ui.dispatchProtectedNote', { entries: dispatchSources.map(item => item.entryPath) }))}</span>
+            </div>
+          {/if}
+        </div>
+      </td><td class="px-2 py-3 align-middle"><BSwitch checked={!protectedIds.includes(route.id)} description={t('ui.isRoutePublic', { path: route.path })} disabled={busy || loading || !ready} onchange={isPublic => protect(route.id,!isPublic)} />
       </td><td class="px-2 py-3 align-middle">
         {#if protectedIds.includes(route.id)}
           {@const override = routeOverride(route.id)}
@@ -233,17 +248,6 @@
               {#if !(override ?? defaultAuth).stripMatched}<StatusBadge variant="standby">{t('ui.authPassthrough')}</StatusBadge>{/if}
             </div>
             {@render extractorChips(override ?? defaultAuth)}
-            {#if dispatchAllowlist[route.id]?.length}
-              <p class="text-xs text-zinc-400">{t('ui.dispatchSources')}</p>
-              <ul class="space-y-1">
-                {#each dispatchAllowlist[route.id] as entryId (entryId)}
-                  {@const source = routes.find(item => item.id === entryId)?.path ?? t('ui.deletedRoute', {id:entryId})}
-                  <li class="flex flex-wrap items-center gap-2"><code class="break-all">{source}</code>
-                    <Button variant="ghost" size="sm" aria-label={t('ui.revokeDispatchLabel', {source})} disabled={busy || !ready} onclick={() => revokeDispatch(route.id, entryId)}>{t('ui.revokeDispatch')}</Button>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
           </div>
         {:else}—{/if}
       </td><td class="px-2 py-3 align-middle"><div class="flex flex-wrap justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy || loading || !ready || !protectedIds.includes(route.id)} onclick={() => openAuth(route)}>{t('ui.authMethod')}</Button><Button variant="ghost" size="sm" disabled={busy || loading || !ready || secretOpen} onclick={() => { selectedRoute = route; error = null; routeConfigOpen = true; }}>{t('ui.configureKey')}</Button></div></td></tr>{/each}</tbody></table></div>{/if}

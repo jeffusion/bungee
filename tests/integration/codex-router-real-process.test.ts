@@ -1046,7 +1046,26 @@ describe('CodexRouter actual master + two workers (local catalog/protocol fixtur
 
   test('agy-router adds and replaces models while preserving unbound Cloud Code traffic and isolating credentials', async () => {
     if (!agy) throw new Error('AGY fixture unavailable');
-    await agy.verify(proxy);
+    const protectedRouteIds = [...PROTECTED_ROUTES, NATIVE, ANTHROPIC, agy.geminiTargetRouteId];
+    try {
+      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds})).response.status).toBe(200);
+      for (const [path, init] of [
+        [`/agy-gemini-target/v1beta/models/fixture-gemini:streamGenerateContent?alt=sse&probe=direct-auth`, {}],
+        [`/anthropic-target/v1/messages`, {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'fixture',messages:[]})}],
+      ] as const) {
+        const unauthorized = await fetch(`${proxy}${path}`, init);
+        expect(unauthorized.status).toBe(401); await unauthorized.text();
+        const forbidden = await fetch(`${proxy}${path}`, {...init, headers:{...('headers' in init ? init.headers : {}),authorization:`Bearer ${token}`}});
+        expect(forbidden.status).toBe(403); await forbidden.text();
+      }
+      for (const model of ['org/native','org/anthropic']) {
+        const forwarded = await post({model,input:'protected internal target'});
+        expect(forwarded.status).toBe(200);
+      }
+      await agy.verify(proxy);
+    } finally {
+      expect((await control('/api/plugins/key-access/control/routes', 'PUT', {protectedRouteIds:PROTECTED_ROUTES})).response.status).toBe(200);
+    }
   }, 30_000);
 
   afterAll(async () => {

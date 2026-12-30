@@ -1,24 +1,4 @@
 {
-  "dispatchAuthorization": {
-    "title": "授权路由转发",
-    "description": "转发目标受访问控制保护",
-    "protectedEntry": "受保护入口",
-    "publicEntry": "公开入口",
-    "pending": "待发布",
-    "help": "授权按入口和目标复用。能访问入口的人即可使用该入口映射的模型；直连目标仍需其密钥。只需复用上游时可选择服务。",
-    "unsupported": "有保护插件不支持此授权。",
-    "permission": "需要访问控制写入权限。",
-    "retry": "配置已保存，但未确认授权生效。可只重试授权，无需重新保存。",
-    "forbidden": "配置已保存，但你没有转发授权权限。",
-    "conflict": "配置已保存，但授权条件已变化。请刷新后重新核对转发目标。",
-    "close": "关闭",
-    "later": "关闭并保留已保存配置",
-    "cancel": "取消",
-    "saveOnly": "仅保存",
-    "saving": "保存中…",
-    "retryAction": "重试授权",
-    "grant": "授权转发并保存"
-  },
   "conditionEditor": {
     "opTrue": "为真",
     "opFalse": "为假",
