@@ -8,7 +8,7 @@
   import { formatEstimatedUsd, formatTokenCount, usagePresentation } from './labels';
   import { getStatsResource } from './stats';
   import type { StatsState, StatsResource } from './stats-resource';
-  import { overviewTrends } from './overview-trends';
+  import { overviewTrends, type OverviewTrend } from './overview-trends';
 
   let { pluginName = 'token-stats', selectedRange = '24h', onHeaderChange }:
     { pluginName?: string; selectedRange?: TimeRange; onHeaderChange?: NativeWidgetHeaderChange } = $props();
@@ -38,6 +38,15 @@
   });
 </script>
 
+{#snippet trendValue(item: OverviewTrend)}
+  {@const value = item.isNew ? t('ui.newActivity') : item.percent == null ? '—' : `${item.percent >= 0 ? '+' : ''}${item.percent.toFixed(1)}%`}
+  {@const description = `${t(item.metric === 'cost' ? 'ui.estimatedCostUsd' : `ui.${item.metric}`)} ${value} ${comparisonCaption}`}
+  <div class="flex min-w-0 flex-wrap items-center gap-x-1.5" title={description} aria-label={description}>
+    <KpiTrendValue {value} change={item.change} direction={item.metric === 'cost' ? 'down' : 'up'} clamp />
+    {#if comparisonCaption}<span class="trend-caption nx-label-sm">{comparisonCaption}</span>{/if}
+  </div>
+{/snippet}
+
 {#snippet trendFooter()}
   {#if state.error}
     <p role="alert" class="text-xs text-red-300">{t('ui.loadFailed')}</p>
@@ -46,14 +55,10 @@
   {:else}
   <div class="overview-trends w-full" data-testid="token-stats-overview-trends">
     {#each trends as item}
-      {@const value = item.isNew ? t('ui.newActivity') : item.percent == null ? '—' : `${item.percent >= 0 ? '+' : ''}${item.percent.toFixed(1)}%`}
-      <div class="flex min-w-0 flex-wrap items-center gap-x-1.5" data-testid={`token-stats-trend-${item.metric}`}
-        aria-label={`${t(item.metric === 'cost' ? 'ui.estimatedCostUsd' : `ui.${item.metric}`)} ${value} ${comparisonCaption}`}>
-        <KpiTrendValue {value} change={item.change} direction={item.metric === 'cost' ? 'down' : 'up'} clamp />
-        {#if comparisonCaption}<span class="nx-label-sm">{comparisonCaption}</span>{/if}
-      </div>
+      <div class="min-w-0" data-testid={`token-stats-trend-${item.metric}`}>{@render trendValue(item)}</div>
     {/each}
   </div>
+  <div class="shared-caption nx-label-sm truncate" title={comparisonCaption}>{comparisonCaption}</div>
   {/if}
 {/snippet}
 
@@ -62,7 +67,8 @@
 <div class="kpi-metric-row w-full min-w-0" data-testid="token-stats-overview" aria-busy={state.busy}>
   {#if state.busy && !state.data}<span role="status" class="sr-only">{t('ui.loading')}</span>{/if}
     <div class="kpi-metric-row overview-metrics">
-      {#each ['input', 'output', 'cost'] as metric}
+      {#each trends as item}
+        {@const metric = item.metric}
         {@const fullValue = metric === 'cost' ? formatEstimatedUsd(state.data?.estimatedCostUsd)
           : formatTokenCount(metric === 'input' ? usage?.input : usage?.output)}
         {@const value = metric === 'cost'
@@ -72,6 +78,7 @@
         <div class="min-w-0" data-testid={`token-stats-metric-${metric}`}>
           <div class="nx-label mb-2">{t(metric === 'cost' ? 'ui.estimatedCostUsd' : `ui.${metric}`)}</div>
           <div class="overview-value nx-metric text-zinc-50" title={fullValue} aria-label={fullValue}>{value}</div>
+          <div class="inline-trend" class:invisible={!!state.error || usage?.state === 'empty' || !state.data}>{@render trendValue(item)}</div>
         </div>
       {/each}
     </div>
@@ -79,9 +86,14 @@
 
 <style>
   .overview-metrics, .overview-trends { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .shared-caption, .inline-trend { display: none; }
   .overview-trends > div + div { padding-left: 16px; }
   .overview-metrics > div + div { border-left: 1px solid var(--nx-edge); padding-left: 16px; }
   .overview-value { font-size: clamp(18px, 2vw, 28px); }
+  @container (max-width: 530px) {
+    .trend-caption { display: none; }
+    .shared-caption { display: block; }
+  }
   @container (max-width: 380px) {
     .overview-metrics, .overview-trends { gap: 8px; }
     .overview-trends > div + div { padding-left: 8px; }
@@ -89,7 +101,11 @@
     .overview-value { font-size: 16px; }
   }
   @container (max-width: 220px) {
+    .overview-trends { display: none; }
+    .inline-trend { display: block; margin-left: auto; }
     .overview-metrics { grid-template-columns: 1fr; }
+    .overview-metrics > div { display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; }
+    .overview-metrics .nx-label { width: 100%; margin-bottom: 0; }
     .overview-metrics > div + div { border-left: 0; padding-left: 0; }
   }
 </style>

@@ -32,7 +32,6 @@
   const axisTicks = $derived(!tickStarts.length ? ['', '', ''] : dayBuckets
     ? tickStarts.map(start => new Intl.DateTimeFormat($locale ?? undefined, { month: 'numeric', day: 'numeric' }).format(start))
     : timeAxisLabels(tickStarts, $locale ?? undefined));
-  const denseAxis = $derived(axisTicks.join('').length > 42);
   let plotWidth = $state(0);
   const pageTickLabels = $derived(dayBuckets
     ? trend.buckets.map(bucket => new Intl.DateTimeFormat($locale ?? undefined, { month: 'numeric', day: 'numeric' }).format(bucket.startMs))
@@ -68,9 +67,9 @@
   const chartPlugins: Plugin<'bar'>[] = [{
     id: 'token-stats-bar-style',
     beforeUpdate(chart) {
-      // Dashboard bars retain their fixed gutter; page bars stay centered and capped.
+      // Leave each bucket a visible bar even in the narrowest dashboard slot.
       const slotWidth = chart.width / Math.max(1, chart.data.labels?.length ?? 0);
-      const gap = pageChart ? Math.min(12, slotWidth / 4) : 12;
+      const gap = Math.min(12, slotWidth / 4);
       const width = Math.max(0, slotWidth - gap);
       for (const dataset of chart.data.datasets) dataset.barThickness = pageChart ? Math.min(40, width) : width;
       // A refresh can remove a model or bucket that was active in the previous snapshot.
@@ -190,10 +189,10 @@
         {#if pageChart && metric === 'cost' && !trend.models.length}
           <div class="pointer-events-none absolute inset-0 grid place-items-center text-xs text-zinc-400" data-testid="token-stats-chart-no-cost">{emptyBucketLabel}</div>
         {/if}
-        <div class="pointer-events-none absolute inset-y-0 z-10 {pageChart ? 'inset-x-0' : '-left-[6px] -right-[6px]'}">
+        <div class="pointer-events-none absolute inset-0 z-10">
           <BarChart {data} {options} plugins={chartPlugins} bind:chart aria-hidden="true" />
         </div>
-        <div class="h-full {pageChart ? 'grid' : 'flex items-end gap-[12px]'}" style:grid-template-columns={pageChart ? `repeat(${trend.buckets.length}, minmax(0, 1fr))` : undefined}
+        <div class="grid h-full" style:grid-template-columns={`repeat(${trend.buckets.length}, minmax(0, 1fr))`}
           bind:this={bucketTriggers} role="group" aria-label={t('ui.timeChart')}>
           {#each trend.buckets as bucket, index (bucket.startMs)}
             <button type="button" aria-pressed={selectedBucketStart === bucket.startMs}
@@ -240,9 +239,9 @@
         </div>
       {:else}
         <div class="mt-1 flex shrink-0 items-start justify-between gap-1 font-mono text-2xs leading-tight text-zinc-400" aria-hidden="true">
-          <span class="shrink-0 whitespace-nowrap">{axisTicks[0]}</span>
-          <span class="min-w-0 whitespace-nowrap text-center {denseAxis ? 'hidden sm:inline' : ''}">{axisTicks[1]}</span>
-          <span class="shrink-0 whitespace-nowrap text-right">{axisTicks[2]}</span>
+          <span class="truncate" title={axisTicks[0]}>{axisTicks[0]}</span>
+          {#if plotWidth >= axisTicks.join('').length * 7 + 16}<span class="whitespace-nowrap">{axisTicks[1]}</span>{/if}
+          <span class="truncate text-right" title={axisTicks[2]}>{axisTicks[2]}</span>
         </div>
       {/if}
     </div>
@@ -271,7 +270,7 @@
       </div>
     {/if}
   </Tooltip.SharedContent>
-  <div class="mt-2 flex shrink-0 flex-wrap gap-x-3 gap-y-1 font-mono {pageChart ? 'text-xs' : 'text-2xs'} text-zinc-300" data-testid="token-stats-chart-legend">
+  <div class="mt-2 flex shrink-0 flex-wrap gap-x-3 gap-y-1 font-mono {pageChart ? 'text-xs' : 'text-2xs max-h-[35%] overflow-y-auto'} text-zinc-300" data-testid="token-stats-chart-legend">
     {#each trend.models as id (id)}
       {#if pageChart}
         <button type="button" aria-pressed={!hidden.has(id)} onclick={() => toggleSeries(id)}

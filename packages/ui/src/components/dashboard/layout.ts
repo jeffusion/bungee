@@ -54,6 +54,7 @@ export interface KpiMetric {
   trendChange?: 'up' | 'down' | 'flat';
   trendLabel?: string;
   trendCaption?: string;
+  trendDetail?: string;
   trendTitle?: string;
   trendDirection?: 'up' | 'down';
   stripe?: CardDefinition['stripe'];

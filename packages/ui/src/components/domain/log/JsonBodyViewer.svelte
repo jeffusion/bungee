@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { toast } from '$stores/toast';
   import { copyToClipboard } from '$utils/clipboard';
+  import { Button } from '$components/ui/button';
+  import { Check, Copy, X } from 'lucide-svelte';
   import { onDestroy } from 'svelte';
   import { JSONEditor, expandAll as expandAllNodes, getSelectionPaths, Mode } from 'svelte-jsoneditor';
   import type { Content, JSONEditorSelection, JSONSelection } from 'svelte-jsoneditor';
@@ -24,6 +27,7 @@
   const content = $derived<Content>({ json: normalizeValue(value) });
   let copyFeedback = $state(false);
   let copyFailed = $state(false);
+  const copyLabel = $derived([copyText, title, copyFeedback ? copiedText : copyFailed ? copyFailedText : ''].filter(Boolean).join(' · '));
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let lastExpandedValue: unknown | typeof UNINITIALIZED = UNINITIALIZED;
   let contextMenuVisible = $state(false);
@@ -46,7 +50,7 @@
       return input;
     }
 
-    if (input === undefined || input === null) {
+    if (input === undefined) {
       return '';
     }
 
@@ -68,9 +72,6 @@
     const copied = await copyToClipboard(text, viewerRoot);
     copyFeedback = copied;
     copyFailed = !copied;
-    if (!copied) {
-      console.error('Failed to copy body content');
-    }
 
     resetCopyFeedbackTimer();
   }
@@ -347,23 +348,13 @@
     }
   }
 
-  async function copyAll(): Promise<void> {
-    await writeTextToClipboard(toClipboardText(value));
+  async function copyFromMenu(scope: 'selection' | 'all'): Promise<void> {
+    const selection = scope === 'selection';
+    const text = selection ? contextSelectionText || getCopySelectionText() : toClipboardText(value);
+    const label = selection ? copySelectionText : copyAllContentText;
     closeContextMenu();
-  }
-
-  async function copySelectionFromMenu(): Promise<void> {
-    const selection = contextSelectionText || getCopySelectionText();
-    if (!selection) {
-      copyFeedback = false;
-      copyFailed = true;
-      resetCopyFeedbackTimer();
-      closeContextMenu();
-      return;
-    }
-
-    await writeTextToClipboard(selection);
-    closeContextMenu();
+    const copied = (!selection || !!text) && await copyToClipboard(text);
+    toast.show(`${label} · ${copied ? copiedText : copyFailedText}`, copied ? 'success' : 'error');
   }
 
   async function expandAll(): Promise<void> {
@@ -442,12 +433,15 @@
 {:else}
   <div class="viewer-shell relative min-w-0 border border-carbon-600 bg-carbon-900" bind:this={viewerRoot}>
     <div class="flex min-h-control-lg flex-wrap items-center justify-between gap-x-3 border-b border-carbon-600 bg-carbon-950/70 px-3 py-1">
-      <h3 class="text-sm font-semibold text-zinc-200">{title || 'JSON'}</h3>
-      <div class="flex flex-wrap items-center gap-1">
-        <button type="button" class="viewer-action" onclick={expandAll}>{expandAllText}</button>
-        <button type="button" class="viewer-action" onclick={collapseAll}>{collapseAllText}</button>
-        <button type="button" class="viewer-action" onclick={copyAll}>{copyText}</button>
-        <span role="status" class="text-sm {copyFailed ? 'text-red-300' : 'text-emerald-300'}">{copyFeedback ? copiedText : copyFailed ? copyFailedText : ''}</span>
+      {#if title}<h3 class="text-sm font-semibold text-zinc-200">{title}</h3>{/if}
+      <div class="ml-auto flex flex-wrap items-center gap-1.5">
+        <Button size="sm" variant="ghost" onclick={expandAll}>{expandAllText}</Button>
+        <Button size="sm" variant="ghost" onclick={collapseAll}>{collapseAllText}</Button>
+        <Button size="icon-sm" variant="ghost" title={copyLabel} aria-label={copyLabel} onclick={() => writeTextToClipboard(toClipboardText(value))}>
+          {#if copyFeedback}<Check aria-hidden="true" class="size-4 text-emerald-400" />
+          {:else if copyFailed}<X aria-hidden="true" class="size-4 text-red-400" />
+          {:else}<Copy aria-hidden="true" class="size-4" />{/if}
+        </Button>
       </div>
     </div>
     <div class="overflow-x-auto p-2" bind:this={viewerContentArea}>
@@ -472,26 +466,22 @@
         tabindex="0"
         oncontextmenu={(event) => event.preventDefault()}
       >
-        <button
-          class="w-full rounded-none px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60 disabled:opacity-40 disabled:cursor-not-allowed"
-          onclick={copySelectionFromMenu}
+        <Button size="sm" variant="ghost" role="menuitem"
+          class="w-full justify-start border-transparent normal-case tracking-normal"
+          onclick={() => copyFromMenu('selection')}
           disabled={!hasSelectionInViewer}
         >
           {copySelectionText}
-        </button>
-        <button class="mt-0.5 w-full rounded-none px-2 py-1.5 text-left text-sm hover:bg-carbon-950/60" onclick={copyAll}>
+        </Button>
+        <Button size="sm" variant="ghost" role="menuitem" class="mt-0.5 w-full justify-start border-transparent normal-case tracking-normal" onclick={() => copyFromMenu('all')}>
           {copyAllContentText}
-        </button>
+        </Button>
       </div>
     {/if}
   </div>
 {/if}
 
 <style>
-  .viewer-action {
-    @apply min-h-control-sm px-2 text-sm text-zinc-400 hover:bg-carbon-800 hover:text-zinc-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-nexus-500;
-  }
-
   .viewer-shell {
     --jse-font-size-mono: 0.9286rem;
     --jse-line-height: 1.55;

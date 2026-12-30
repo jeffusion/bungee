@@ -84,6 +84,7 @@ export interface UpstreamStatusCodeStats {
 }
 
 export interface UpstreamOutcomeStats extends UpstreamStatusCodeStats {
+  pendingAttempts: number;
   scope: RequestLogScope;
   unit: 'attempt';
   upstream: string;

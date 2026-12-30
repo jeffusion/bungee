@@ -33,7 +33,7 @@
 </script>
 
 {#snippet headerActions()}
-  <a href={`/#/extensions/${pluginName}/statistics`} class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-label text-zinc-400 hover:text-nexus-300 hover:underline">{t('page.viewModels')} <span>→</span></a>
+  <a href={`/#/extensions/${pluginName}/statistics`} aria-label={t('page.viewModels')} title={t('page.viewModels')} class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-label text-zinc-400 hover:text-nexus-300 hover:underline"><span class="models-label">{t('page.viewModels')}</span> <span>→</span></a>
 {/snippet}
 
 <div class="flex h-full min-h-0 flex-col gap-2" data-testid="plugin-widget-token-stats">
@@ -50,3 +50,7 @@
     {/if}
   {/if}
 </div>
+
+<style>
+  @container (max-width: 340px) { .models-label { display: none; } }
+</style>
