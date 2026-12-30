@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { accountSummary, accountUsage, authoritativeCreditCount, creditCountIsStale, accountNeedsAttention,
-  summarizeAccounts, filterAccounts, sortAccounts, resetOutcomeToast } from '../../ui/account-model.js';
+  summarizeAccounts, filterAccounts, sortAccounts, resetOutcomeToast, creditsPresentation, formatCreditBalance, usageState,
+  visibleInQuotaWidget } from '../../ui/account-model.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -17,6 +18,59 @@ function usage({ usageState = 'fresh', creditsState = 'fresh', count, primaryRes
     resetCredits: { state: creditsState, value: creditCount === undefined ? undefined : { availableCount: creditCount, credits: [] } },
   });
 }
+
+describe('point balance presentation', () => {
+  const base = { hasCredits: true, unlimited: false };
+  const snapshot = (credits?: unknown, state = 'fresh') => accountUsage({
+    usage: { state, credits, primary: { usedPercent: 10, windowSeconds: 18000, resetAt: NOW + 3_600_000 } },
+    resetCredits: { state: 'fresh', availableCount: 1, credits: [] },
+  });
+
+  test('validates the normalized contract in usage snapshots', () => {
+    const wrapped = accountUsage({ usage: { state: 'fresh', value: { credits: { ...base, balance: -0 } } }, resetCredits: { state: 'unavailable' } });
+    expect(wrapped.usage.value?.credits?.balance).toBe(0);
+    for (const invalid of [[], { ...base, hasCredits: 1 }, { ...base, unlimited: null }, { ...base, balance: '2' }, { ...base, balance: Infinity }, { ...base, overageLimitReached: 'true' }]) {
+      expect(() => snapshot(invalid)).toThrow('invalid_response');
+    }
+  });
+
+  test('distinguishes finite, unlimited, zero, unknown amount and absent points', () => {
+    for (const [credits, kind, balance, overageLimitReached] of [
+      [{ ...base, balance: 120.84 }, 'balance', 120.84, false],
+      [{ ...base, balance: 0 }, 'zero', 0, false],
+      [{ ...base, hasCredits: false }, 'zero', 0, false],
+      [{ ...base, unlimited: true, balance: 10 }, 'unlimited', undefined, false],
+      [{ ...base, overageLimitReached: true }, 'available', undefined, true],
+    ] as const) {
+      expect(creditsPresentation(snapshot(credits), account())).toEqual({ kind, balance, overageLimitReached, stale: false });
+    }
+    expect(creditsPresentation(snapshot(), account())).toBeNull();
+    expect(creditsPresentation(snapshot(null), account())).toBeNull();
+    expect(creditsPresentation(snapshot(base, 'unavailable'), account())).toBeNull();
+  });
+
+  test('marks last-known balances on refresh failure, stale usage or ineligible accounts', () => {
+    expect(creditsPresentation(snapshot(base), account(), true)?.stale).toBe(true);
+    expect(creditsPresentation(snapshot(base, 'stale'), account())?.stale).toBe(true);
+    expect(creditsPresentation(snapshot(base), account({ status: 'disabled' }))?.stale).toBe(true);
+  });
+
+  test('formats localized balances with up to two decimals and no negative zero', () => {
+    expect(formatCreditBalance(1000, 'zh-CN')).toBe('1,000');
+    expect(formatCreditBalance(120.846)).toBe('120.85');
+    expect(formatCreditBalance(42.5)).toBe('42.5');
+    expect(formatCreditBalance(1234.56, 'de-DE')).toBe('1.234,56');
+    expect(formatCreditBalance(-0)).toBe('0');
+  });
+
+  test('point state does not change quota health or account attention', () => {
+    for (const credits of [undefined, { ...base, balance: 0 }, { ...base, overageLimitReached: true }]) {
+      const usage = snapshot(credits);
+      expect(usageState({ account: account(), usage })).toBe('fresh');
+      expect(accountNeedsAttention(account(), usage, false, false, NOW)).toBe(false);
+    }
+  });
+});
 
 describe('authoritativeCreditCount', () => {
   test('prefers fresh data over stale, and within a freshness the reset-credit resource wins', () => {
@@ -79,6 +133,14 @@ describe('summarizeAccounts', () => {
     expect(summary.totalResetCredits).toBe(0);
     expect(summary.attention).toBe(0);
   });
+});
+
+test('the quota widget hides only disabled accounts, regardless of sign-in type or availability', () => {
+  expect(visibleInQuotaWidget(account({ status: 'disabled', available: false }))).toBe(false);
+  expect(visibleInQuotaWidget(account({ status: 'disabled', available: false, authType: 'siwc' }))).toBe(false);
+  expect(visibleInQuotaWidget(account())).toBe(true);
+  expect(visibleInQuotaWidget(account({ authType: 'siwc' }))).toBe(true);
+  expect(visibleInQuotaWidget(account({ status: 'reauth_required', available: false }))).toBe(true);
 });
 
 describe('filterAccounts', () => {

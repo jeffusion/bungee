@@ -85,6 +85,8 @@ export function accountSummary(input) {
     email: typeof identity.email === 'string' ? identity.email : undefined,
     plan, quotaCycle: quotaCycle(plan) };
 }
+/** @param {{status: string}} account */
+export const visibleInQuotaWidget = account => account.status !== 'disabled';
 /** @param {{authType?: string, status: string}} account */
 export const canQueryUsage = account => account.authType !== 'siwc' && account.status === 'active';
 /** New accounts default to SIWC; reauthentication stays in its original family.
@@ -101,18 +103,23 @@ function usageWindow(input) {
   return { usedPercent, windowSeconds, resetAt };
 }
 /** @param {unknown} input */
+function usageCredits(input) {
+  if (input == null) return undefined;
+  const { hasCredits, unlimited, balance, overageLimitReached } = record(input);
+  if (typeof hasCredits !== 'boolean' || typeof unlimited !== 'boolean'
+    || (balance !== undefined && (typeof balance !== 'number' || !Number.isFinite(balance)))
+    || (overageLimitReached !== undefined && typeof overageLimitReached !== 'boolean')) throw new Error('invalid_response');
+  return { hasCredits, unlimited, balance: balance === 0 ? 0 : balance, overageLimitReached };
+}
+/** @param {unknown} input */
 function usageResource(input) {
   const value = record(input);
   if (typeof value.state !== 'string' || !Object.hasOwn(resourceStates, value.state)) throw new Error('invalid_response');
-  /** @type {{state: string, value: {availableCount: number|undefined, primary: object|undefined, secondary: object|undefined}|undefined}} */
-  const resource = { state: value.state, value: undefined };
-  if (value.value !== undefined) {
-    const body = record(value.value);
-    resource.value = { availableCount: safeCount(body.availableCount), primary: usageWindow(body.primary), secondary: usageWindow(body.secondary) };
-  } else if (value.availableCount !== undefined || value.primary !== undefined || value.secondary !== undefined || value.planType !== undefined) {
-    resource.value = { availableCount: safeCount(value.availableCount), primary: usageWindow(value.primary), secondary: usageWindow(value.secondary) };
-  }
-  return resource;
+  const body = value.value !== undefined ? record(value.value)
+    : value.availableCount !== undefined || value.primary !== undefined || value.secondary !== undefined || value.planType !== undefined || value.credits !== undefined ? value : undefined;
+  return { state: value.state, value: body === undefined ? undefined : {
+    availableCount: safeCount(body.availableCount), primary: usageWindow(body.primary), secondary: usageWindow(body.secondary), credits: usageCredits(body.credits),
+  } };
 }
 const creditStatuses = new Set(['available', 'redeeming', 'redeemed', 'unknown']);
 const resetOutcomes = new Set(['reset', 'already_redeemed', 'nothing_to_reset', 'no_credit']);
@@ -165,6 +172,28 @@ function resetCreditsResource(input) {
 export function accountUsage(input) {
   const value = record(input);
   return { usage: usageResource(value.usage), resetCredits: resetCreditsResource(value.resetCredits) };
+}
+/** @param {number} value @param {string} [locale] */
+export function formatCreditBalance(value, locale = 'en') {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value === 0 ? 0 : value);
+}
+/**
+ * @param {ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}|undefined} snapshot
+ * @param {{authType?: string, status: string}} [account]
+ * @param {boolean} [requestFailed]
+ */
+export function creditsPresentation(snapshot, account, requestFailed = false) {
+  if (!snapshot || !('usage' in snapshot) || snapshot.usage.state === 'unavailable') return null;
+  const credits = snapshot.usage.value?.credits;
+  if (!credits) return null;
+  const status = {
+    stale: Boolean(requestFailed || (account && !canQueryUsage(account)) || snapshot.usage.state === 'stale'),
+    overageLimitReached: Boolean(credits.overageLimitReached),
+  };
+  if (credits.unlimited) return { ...status, kind: 'unlimited', balance: undefined };
+  if (credits.balance !== undefined) return { ...status, kind: credits.balance > 0 ? 'balance' : 'zero', balance: credits.balance };
+  if (!credits.hasCredits) return { ...status, kind: 'zero', balance: 0 };
+  return { ...status, kind: 'available', balance: undefined };
 }
 /** @param {ReturnType<typeof accountUsage>|{state:'loading'|'unavailable'}} snapshot @param {boolean} [requestFailed] @param {number} [now] */
 export function usageDisplayState(snapshot, requestFailed = false, now = Date.now()) {
