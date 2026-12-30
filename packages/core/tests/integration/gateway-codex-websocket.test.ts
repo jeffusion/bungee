@@ -1316,7 +1316,7 @@ test('response.interrupt cancels a hosted HTTP generation as the caller stopping
     });  }finally{await env.close();upstream.stop(true);}
 });
 
-test('public WS entry dispatching to protected target supports reconnect continuation while rejecting unauthorized and public-target anonymous lookups', async () => {
+test('WS dispatch authorizes the entry route and isolates authenticated reconnect history from public entries', async () => {
   const { randomUUID } = await import('node:crypto');
   const { DataAdmissionHost } = await import('../../src/data-admission/host');
   const { createDataAdmissionRpcServer, createSignedWorkerRpcClient, DATA_ADMISSION_RPC_PATH } = await import('../../src/data-admission/rpc');
@@ -1348,10 +1348,9 @@ test('public WS entry dispatching to protected target supports reconnect continu
       entry: 'access',
       catalogHash,
       policy: {
-        // Entry route 'entry' and target 'public-target' are public; only 'protected-target' is protected.
-        protectedRouteIds: ['protected-target'],
+        protectedRouteIds: ['protected-entry', 'protected-target'],
         byKey: {
-          allowed: { routes: ['protected-target'], models: null },
+          allowed: { routes: ['protected-entry'], models: null },
           denied: { routes: ['other-route'], models: null },
         },
         credentials: [
@@ -1360,7 +1359,7 @@ test('public WS entry dispatching to protected target supports reconnect continu
         ],
       } as any,
     }],
-    routeRequirements: [{ plugin: 'key-access', routeIds: ['protected-target'] }],
+    routeRequirements: [{ plugin: 'key-access', routeIds: ['protected-entry', 'protected-target'] }],
   });
 
   const upstreamCalls: Array<{ path: string; auth: string | null; body: any }> = [];
@@ -1386,11 +1385,11 @@ test('public WS entry dispatching to protected target supports reconnect continu
 
   const config: any = {
     routes: [
-      {
-        id: 'entry',
-        path: '/codex',
+      ...[['entry', '/codex-public'], ['protected-entry', '/codex-protected']].map(([id, entryPath]) => ({
+        id,
+        path: entryPath,
         websocket: { enabled: true },
-        path_rewrite: { '^/codex': '' },
+        path_rewrite: { [`^${entryPath}`]: '' },
         plugins: [{
           name: 'codex-router',
           path,
@@ -1402,8 +1401,8 @@ test('public WS entry dispatching to protected target supports reconnect continu
             ],
           },
         }],
-        endpoints: [{ id: 'entry-ep', target: `http://127.0.0.1:${upstream.port}` }],
-      },
+        endpoints: [{ id: `${id}-ep`, target: `http://127.0.0.1:${upstream.port}` }],
+      })),
       {
         id: 'protected-target',
         path: '/protected-target',
@@ -1453,8 +1452,8 @@ test('public WS entry dispatching to protected target supports reconnect continu
     },
   });
 
-  const connect = async (authorization?: string) => {
-    const publicReq = new Request('http://public/codex/responses', {
+  const transportHeaders = (requestPath: string, authorization?: string) => {
+    const publicReq = new Request(`http://public${requestPath}`, {
       headers: authorization ? { authorization } : {},
     });
     const authResult = admissionHost.authenticate(publicReq);
@@ -1463,9 +1462,38 @@ test('public WS entry dispatching to protected target supports reconnect continu
       principal: authResult.principal,
       ...(authResult.authentication ? { authentication: authResult.authentication } : {}),
     });
-    const initHeaders: Record<string, string> = {};
-    wireHeaders.forEach((value, key) => { initHeaders[key] = value; });
-    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/codex/responses`, { headers: initHeaders } as any);
+    return Object.fromEntries(wireHeaders);
+  };
+  const probeHandshake = async (requestPath: string, authorization?: string) => {
+    const { request } = await import('node:http');
+    return new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const client = request({
+        host: '127.0.0.1', port: server.port, path: requestPath,
+        headers: {
+          ...transportHeaders(requestPath, authorization),
+          connection: 'Upgrade', upgrade: 'websocket',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13',
+        },
+      }, response => {
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => { text += chunk; });
+        response.on('error', reject);
+        response.on('end', () => {
+          try { resolve({ status: response.statusCode ?? 0, body: text ? JSON.parse(text) : null }); }
+          catch (error) { reject(error); }
+        });
+      });
+      client.on('upgrade', (_response, socket) => { socket.destroy(); resolve({ status: 101, body: null }); });
+      client.on('error', reject);
+      client.end();
+    });
+  };
+  const publicPath = '/codex-public/responses';
+  const protectedPath = '/codex-protected/responses';
+  const connect = async (requestPath: string, authorization?: string) => {
+    const headers = transportHeaders(requestPath, authorization);
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}${requestPath}`, { headers } as any);
     const events: any[] = [];
     ws.onmessage = event => events.push(JSON.parse(String(event.data)));
     await new Promise<void>((resolve, reject) => {
@@ -1489,8 +1517,8 @@ test('public WS entry dispatching to protected target supports reconnect continu
   };
 
   try {
-    // 1. First connection: public entry -> protected target with valid key succeeds and stores shared history.
-    const firstConn = await connect(`Bearer ${validKey}`);
+    // A key scoped only to the protected entry can generate through the protected target.
+    const firstConn = await connect(protectedPath, `Bearer ${validKey}`);
     const turn1 = await firstConn.send({ type: 'response.create', model: 'm-protected', input: 'remember secret-topic' });
     expect(turn1.type).toBe('response.completed');
     const previousResponseId = turn1.response.id as string;
@@ -1500,8 +1528,8 @@ test('public WS entry dispatching to protected target supports reconnect continu
     await firstConn.close();
     await waitUntil(() => bridge.stats.connections === 0 && completions.size === 0);
 
-    // 2. Reconnect on a brand-new WS connection with valid key -> previous_response_id restores history!
-    const secondConn = await connect(`Bearer ${validKey}`);
+    // A new authenticated connection can restore the previous turn.
+    const secondConn = await connect(protectedPath, `Bearer ${validKey}`);
     const turn2 = await secondConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'what did I say?' });
     expect(turn2.type).toBe('response.completed');
     expect(upstreamCalls).toHaveLength(2);
@@ -1513,30 +1541,31 @@ test('public WS entry dispatching to protected target supports reconnect continu
     ]);
     await secondConn.close();
 
-    // 3. Reconnect with missing key or invalid key -> 401 unauthorized, upstream not called.
     for (const authHeader of [undefined, 'Bearer bng_data_' + 'X'.repeat(43)]) {
-      const unauthConn = await connect(authHeader);
-      const denied = await unauthConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'denied' });
-      expect(denied).toMatchObject({ type: 'error', status: 401, error: { code: 'unauthorized' } });
-      await unauthConn.close();
+      expect(await probeHandshake(protectedPath, authHeader)).toEqual({ status: 401, body: { error: 'unauthorized' } });
     }
     expect(upstreamCalls).toHaveLength(2);
 
-    // 4. Reconnect with valid key lacking target route scope -> 403 scope_denied, upstream not called.
-    const forbiddenConn = await connect(`Bearer ${otherKey}`);
-    const forbidden = await forbiddenConn.send({ type: 'response.create', model: 'm-protected', previous_response_id: previousResponseId, input: 'forbidden' });
-    expect(forbidden).toMatchObject({ type: 'error', status: 403, error: { code: 'key-access.scope_denied' } });
-    await forbiddenConn.close();
+    expect(await probeHandshake(protectedPath, `Bearer ${otherKey}`)).toEqual({ status: 403, body: { error: 'key-access.scope_denied' } });
     expect(upstreamCalls).toHaveLength(2);
 
-    // 5. Public target rejects anonymous shared continuation with 422 (even if client carried a key for another route).
+    const anonymousConn = await connect(publicPath);
+    const anonymous = await anonymousConn.send({ type: 'response.create', model: 'm-protected', input: 'start anonymously' });
+    expect(anonymous.type).toBe('response.completed');
+    expect(upstreamCalls).toHaveLength(3);
+    expect(upstreamCalls[2]!.auth).toBeNull();
+    await anonymousConn.close();
+
+    // A public entry stays anonymous, regardless of the target or supplied key.
     for (const authHeader of [undefined, `Bearer ${validKey}`]) {
-      const pubConn = await connect(authHeader);
-      const rejected = await pubConn.send({ type: 'response.create', model: 'm-public', previous_response_id: previousResponseId, input: 'public-continue' });
-      expect(rejected).toMatchObject({ type: 'error', status: 422, error: { code: 'codex_router_history_missing_start_new_conversation' } });
+      const pubConn = await connect(publicPath, authHeader);
+      for (const model of ['m-protected', 'm-public']) {
+        const rejected = await pubConn.send({ type: 'response.create', model, previous_response_id: previousResponseId, input: 'public-continue' });
+        expect(rejected).toMatchObject({ type: 'error', status: 422, error: { code: 'codex_router_history_missing_start_new_conversation' } });
+      }
       await pubConn.close();
     }
-    expect(upstreamCalls).toHaveLength(2);
+    expect(upstreamCalls).toHaveLength(3);
   } finally {
     await waitUntil(() => bridge.stats.connections === 0 && completions.size === 0).catch(() => undefined);
     await bridge.stop();
